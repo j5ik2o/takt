@@ -28,6 +28,8 @@ import { sanitizeTerminalText } from '../../shared/utils/text.js';
 import { BUILTIN_RESUME_WAITING_REASON } from '../../core/worker-pool/scheduler.js';
 import type { RemoteProjectRequest, RemoteProjectReply } from '../../core/worker-pool/remoteProtocol.js';
 import { prepareRemoteExecutionInput } from './remoteExecutionInput.js';
+import { runtimeAssignmentUnavailableReason } from '../tasks/execute/runtimeAssignmentGuard.js';
+import { isRuntimeAssignmentSelectionErrorFor } from '../../infra/config/runtime-provider/loader.js';
 
 const log = createLogger('builtin-worker');
 
@@ -169,6 +171,10 @@ export class BuiltinProjectRuntime implements WorkerProject {
         this.saveCompletion(this.runner.failUnreadableGoalTask(result.taskName));
         return { kind: 'claim', assignment: null };
       }
+      if (result.kind === 'setup_failed') {
+        this.saveCompletion(this.runner.failGoalTaskSetup(result.taskName, (task) => runtimeAssignmentUnavailableReason(this.cwd, task)));
+        return { kind: 'claim', assignment: null };
+      }
       return result;
     } finally { this.releaseIdleLock(); }
   }
@@ -238,6 +244,13 @@ export class BuiltinProjectRuntime implements WorkerProject {
       try { await checkQueuedTaskProviders(this.cwd, pending, {}, undefined, this.controller.signal); }
       catch (error) {
         if (this.controller.signal.aborted) return { kind: 'declined' };
+        if (isRuntimeAssignmentSelectionErrorFor(error, record.runtime_assignment)) {
+          let failedSetup;
+          try { failedSetup = this.runner.failGoalTaskSetup(taskName, (task) => runtimeAssignmentUnavailableReason(this.cwd, task)); }
+          catch (setupError) { return this.acquisitionFailed(setupError); }
+          this.saveCompletion(failedSetup);
+          return { kind: 'declined' };
+        }
         return this.preparationFailed(error);
       }
       if (this.controller.signal.aborted) return { kind: 'declined' };

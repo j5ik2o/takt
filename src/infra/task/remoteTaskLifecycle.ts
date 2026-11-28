@@ -23,6 +23,7 @@ import { TaskStoppedError } from './taskStop.js';
 import { publishAndClearPendingMark } from './goalCompletionPublication.js';
 import { clearCompletionPublicationPendingFromStore } from './taskLifecycleService.js';
 import { toTaskState } from './mapper.js';
+import { isRuntimeAssignmentSelectionErrorFor } from '../config/runtime-provider/loader.js';
 import { resumesLocalRun } from './taskRecordMutations.js';
 import type { TaskState } from './types.js';
 import { warn } from '../../shared/ui/index.js';
@@ -61,7 +62,7 @@ export class RemoteTaskLifecycle {
     return this.store.read().tasks.flatMap((task) => { const record = remoteRecord(task); return record === undefined ? [] : [record]; });
   }
 
-  async request(request: RemoteProjectRequest, concurrency: number): Promise<RemoteProjectReply | { kind: 'unreadable'; taskName: string }> {
+  async request(request: RemoteProjectRequest, concurrency: number): Promise<RemoteProjectReply | { kind: 'unreadable'; taskName: string } | { kind: 'setup_failed'; taskName: string }> {
     const startedAt = performance.now();
     if (request.kind === 'claim') return this.claim(request, concurrency);
     if (request.kind === 'execution') return this.execution(request);
@@ -245,7 +246,7 @@ export class RemoteTaskLifecycle {
     return { kind: 'execution', response: { kind: 'record', acknowledgedSequence } };
   }
 
-  private async claim(request: Extract<RemoteProjectRequest, { kind: 'claim' }>, concurrency: number): Promise<RemoteProjectReply | { kind: 'unreadable'; taskName: string }> {
+  private async claim(request: Extract<RemoteProjectRequest, { kind: 'claim' }>, concurrency: number): Promise<RemoteProjectReply | { kind: 'unreadable'; taskName: string } | { kind: 'setup_failed'; taskName: string }> {
     const origin = await this.origin();
     if (origin === undefined) return { kind: 'claim', assignment: null };
     const record = this.store.read().tasks.find((task) => task.name === request.taskName);
@@ -260,7 +261,13 @@ export class RemoteTaskLifecycle {
       || previous.registrationGeneration !== request.registrationGeneration)) return { kind: 'claim', assignment: null };
     const originalSha = previous?.originalSha ?? await resolveGoalBranchSha(this.cwd, record.base_branch ?? goal.branch, undefined);
     const executionId = randomUUID();
-    this.prepareInput(record, executionId);
+    try { this.prepareInput(record, executionId); }
+    catch (error) {
+      if (isRuntimeAssignmentSelectionErrorFor(error, record.runtime_assignment)) {
+        return { kind: 'setup_failed', taskName: request.taskName };
+      }
+      throw error;
+    }
     if (previous === undefined) await runGoalGit(this.cwd, ['push', 'origin', `${originalSha}:${toLocalBranchRef(record.base_branch ?? goal.branch)}`], 16 * 1024, undefined);
     let unreadable = false;
     const saved = withGoalExecutionLock(this.cwd, () => this.store.update((current) => {
