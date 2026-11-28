@@ -137,3 +137,5 @@ runtime.yaml は試験の中の 1 つの定数 `RUNTIME_ASSIGNMENTS`（`keep` �
 | ゴールの条件。ゴールが読めないときは `failUnreadableGoalTask`（`taskLifecycleService.ts:330-334`）と同じく `onWarning` に `Cannot read goal for task <name>: ...` を渡す近似 | `the task has no goal` が落ちた（1 件）。`onWarning` に渡った警告を、空のはずの `seen` で捕まえた |
 
 ゴールの条件を外しても、ゴールの無いタスクは `GoalStore.getSync(undefined)` が投げ、何も書かれない。書かないという振る舞いは変わらないので、試験はこの条件を書き込みで見分けられない。見分けられるのは、ゴールが読めないことを `onWarning` に出す実装のときだけである。設計（2 節の「記録」）は中身を `failUnreadableGoalTask` と同じ形にすると書いており、その形なら落ちる。設計の表の「`failGoalTaskSetup` の各条件を外せば落ちる」は、ゴールの条件については、この実装の形を前提にしている。この点は takt中将に上げた。
+
+takt中将の答え：設計のまま（中身は `failUnreadableGoalTask` と同じ形）でよい。ゴールの無いタスクで警告を出さないことは利用者から見える振る舞いで、R6 の何も書かない行の `expect(seen).toEqual([])`（`it-goal-task-claim.test.ts:473`、`seen` は `onWarning` に渡ったすべての文）がそれを見る。上の 4 行目で落ちたのはこの assert で、ゴールの条件を外して `getSync(undefined)` の失敗を警告にする実装は落ちる。ゴールの条件を外して黙ってタスクを返す実装で落ちないのは、振る舞いが同じなので守らない。
