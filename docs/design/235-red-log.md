@@ -81,3 +81,46 @@ runtime.yaml は試験の中の 1 つの定数 `RUNTIME_ASSIGNMENTS`（`keep` �
 試験の形：タスクはこのファイルの `addTask`（`workflow: 'preflight-it'`）で `goal_id` を付けて積む。runtime.yaml が無い行は `keep` で積んでから runtime.yaml を消す。記録を `toTaskInfo(projectDir, runner.getTasksFilePath(), record)` で `TaskInfo` にし、`checkQueuedTaskProviders(projectDir, info, {}, undefined)` を呼ぶ。例外を `try/catch` で受けてから `instanceof` と `assignmentName` を見るので、reject しなければ `undefined` が `RuntimeAssignmentSelectionError` でないことで落ちる。
 
 `npx tsc -p tsconfig.tests.json --noEmit` は通った。
+
+## 3 コミット目：`it-worker-pool-completion-publication.test.ts`（R7・R10・R11）
+
+ファイル：`src/__tests__/it-worker-pool-completion-publication.test.ts`（既存に足す、heavy の並列 IT。`tsconfig.tests.json` に載っており、`it-*.test.ts` の glob に当たる）。このファイルは runtime.yaml を書かないので、`runtime_assignment: 'vanished'` のタスクは、remote の claim の解決でも、直した後の確かめ直し（`runtimeAssignmentUnavailableReason`）でも選べない（`No assignments are defined.`）。builtin の行は、preflight のモックがそのタスクのときだけ `RuntimeAssignmentSelectionError('vanished', ...)` で reject する（このファイルは preflight をモックしている）。
+
+結果：**22 件が走り、6 件が落ち、16 件が通った。** 足す前は 16 件が走り、すべて通った。足した 6 件（R7 の 2 件、R10・R11 の `it.each` に足した 2 行ずつ）がすべて落ちた。既存の 16 件は通った（R10・R11 の既存の行を含む）。`npx tsc -p tsconfig.tests.json --noEmit` は通った。
+
+| # | 試験 | 落ちた所 |
+|---|---|---|
+| R7 | `marks a goal task with an unavailable runtime assignment for resend when the worker pool notification hits ENOSPC: builtin start` | `start` が `{ kind: 'preparation_failed', message: 'Cannot select runtime assignment "vanished". No assignments are defined.' }` を返した |
+| R7 | 同 `remote claim` | remote の claim が `RuntimeAssignmentSelectionError: Cannot select runtime assignment "vanished". No assignments are defined.` で reject した |
+| R10 | `calls the task finish hook exactly once for each worker pool terminal save: runtime assignment (builtin start)` | `start` が `preparation_failed` を返した |
+| R10 | 同 `runtime assignment (remote claim)` | remote の claim が `RuntimeAssignmentSelectionError` で reject した |
+| R11 | `keeps A running when a worker pool setup failure notification hits ENOSPC: runtime assignment (builtin start)` | B が pending のまま（`expected 'pending' to be 'failed'`）。`preparationFailed` のままなので記録が書かれない |
+| R11 | 同 `runtime assignment (remote claim)` | A が動いている間の B の remote の claim が `RuntimeAssignmentSelectionError` で reject した |
+
+### 試験の形と、設計の表との違い
+
+- R7 は、設計の表の `mockImplementationOnce` ではなく、`saveManagerEvent` をそのタスクの completion のときだけ ENOSPC で投げる `mockImplementation` にした（R11 と S21 の既存の試験と同じ形）。直す前は通知が呼ばれないので、`Once` のままだと使われずに残った 1 回分が、`vi.clearAllMocks()` では消えずに次の試験の最初の通知を落とし、red の数が試験の順で変わる。通知だけを失敗させ、tasks.yaml の保存は止めないことは同じである。
+- R7 は `start` が `declined` を、remote の claim が `{ kind: 'claim', assignment: null }` を返すことも見る（手本の `Promise.allSettled` より強い）。通知の失敗は `publishSetupFailure` の中で警告になり、外へ投げないためである。
+- R11 は、設計のとおり B の名前を変数 `bName` に入れ、通知を落とすモックはその変数を見る。既存の 2 行（`unreadable task`・`failed claim`）は、B を A の後・dispatch の前に積む順も、見ることも変わらない（`b.name` を `bName!` に置き換えただけ）。remote の行は、`enableRemote()` の後で factory の `BuiltinProjectRuntime` の第 4 引数に `true` を渡し、`pool.dispatch()` で A が動き出した後に B を積み、`runtime.inspect()` の後に `runtime.remote` で claim する。
+- R10 の 2 行は、既存の分かれの最後の `else`（`unreadable task`・`failed claim`）の前に足した。既存の行の通る道は変わらない。
+
+## 直しの近似で緑になること、外せば落ちることの確かめ（3 つのコミットの全部）
+
+使い捨ての作業ツリー（`git worktree add --detach` で cd9b8195b を作り、このコミットの試験を写した。node_modules と dist はこの作業ツリーのものを symlink した。コミットせず、終わった後に消した）に、設計の P1〜P6 を最小限で書いた：`isRuntimeAssignmentSelectionErrorFor`（`loader.ts`）、`TaskLifecycleService.failGoalTaskSetup`（`failUnreadableGoalTask` と同じ条件、ロックの中で理由の関数を呼び、印を付ける）と `TaskRunner.failGoalTaskSetup`、`RemoteTaskLifecycle.claim` の `prepareInput` の `catch` と `setup_failed`、`BuiltinProjectRuntime.remote` の `setup_failed` の分かれと `startTask` の preflight の `catch` の判定（どちらも `(task) => runtimeAssignmentUnavailableReason(this.cwd, task)` を渡して `saveCompletion` を呼ぶ）。本番の型の確かめは通していない（`remote` の戻りの型の絞り込みで 1 件の型の誤りが出たまま流した。vitest は型を落とす）。
+
+直しの近似では、4 つのファイルがすべて通った：`it-worker-pool-runtime.test.ts` 68 件、`it-worker-pool-completion-publication.test.ts` 22 件、`runtime-assignment-missing-goal-task.integration.test.ts` 8 件、`it-goal-task-claim.test.ts` 69 件。足した red の試験は、直せば緑になれる。
+
+そこから 1 か所ずつ外して流した：
+
+| 外したもの | 落ちた試験 | 通った試験 |
+|---|---|---|
+| P6 の名前の比較（`error instanceof RuntimeAssignmentSelectionError` だけにする） | R5（1 件） | 同じファイルのほかの 67 件 |
+| P5 の理由の関数を、確かめ直さない `() => sanitizeSensitiveText(getErrorMessage(error))` にする | R8（1 件） | ほかの 67 件 |
+| P4 の理由の関数を、確かめ直さない固定の文にする | R2 と R1 の 2 件（R1 は固定の文に名前が入らないため） | ほかの 65 件 |
+| P1 のゴールの一時停止と中止の確かめ | R3 の 2 件 | ほかの 66 件 |
+| P1 の pending の確かめ | R6 の `the task is not pending`（1 件） | ほかの 68 件 |
+| P1 の記録の印 `completion_publication_pending` | R6 の書く行（1 件）。`it-worker-pool-completion-publication.test.ts` では R7 の 2 件と R11 の 2 行 | ほかの 68 件、ほかの 18 件 |
+| P5 で `saveCompletion` の代わりに `publishSetupFailure` だけを呼ぶ（終了フックを予約しない） | R10 の `runtime assignment (builtin start)`（1 件） | ほかの 21 件 |
+| P5 で `saveCompletion` の後にもう 1 度終了フックを予約する | 同上（1 件） | ほかの 21 件 |
+
+外して流していないもの：R6 のロックの行（ロックの外で確かめるか書く形）、R10 の remote の行の終了フック、R11 で通知の失敗を捕まえずに投げる形。どれも試験の文と設計を読んで、落ちる形であることを確かめた。

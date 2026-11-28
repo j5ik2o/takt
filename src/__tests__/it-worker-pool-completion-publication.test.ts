@@ -37,6 +37,7 @@ import { prepareTaskSpecDirectory } from '../infra/task/enqueueService.js';
 import { withTaskFinishHook } from '../features/tasks/execute/taskFinishHook.js';
 import { executionIdentity, type RemoteExecutionIdentity } from '../core/worker-pool/remoteProtocol.js';
 import type { TaskInfo } from '../infra/task/types.js';
+import { RuntimeAssignmentSelectionError } from '../infra/config/runtime-provider/loader.js';
 
 const doubles = vi.hoisted(() => ({ execute: vi.fn(), preflight: vi.fn(), terminate: vi.fn(), cleanup: vi.fn() }));
 vi.mock('../features/tasks/execute/runTaskExecution.js', () => ({ executeRunTaskAndCompleteWithDetails: doubles.execute }));
@@ -155,6 +156,26 @@ function remoteEnd(kind: 'finish' | 'fail', assignment: RemoteExecutionIdentity)
     : { kind, assignment, now: Date.now(), success: false, reason: 'Provider failed' };
 }
 
+// #235 (docs/design/issue-235-runtime-assignment-claim.md, R7, R10, R11): this file writes no runtime.yaml, so a
+// goal task saved with the assignment "vanished" cannot be selected by the remote claim nor by the recheck.
+const ASSIGNMENT_UNAVAILABLE = 'Cannot select runtime assignment "vanished"';
+
+function unavailableAssignmentTask(name: string): string {
+  return runner.addTask(name, { goal_id: goalRecord().id, workflow: 'remote-test', runtime_assignment: 'vanished' }).name;
+}
+
+/** The builtin preflight of `name` throws as the real one does for an assignment that cannot be selected (R9). */
+function rejectAssignmentOf(name: string): void {
+  doubles.preflight.mockImplementation(async (_cwd: string, task: TaskInfo) => {
+    if (task.name === name) throw new RuntimeAssignmentSelectionError('vanished', `${ASSIGNMENT_UNAVAILABLE}. No assignments are defined.`);
+  });
+}
+
+function remoteClaim(taskName: string) {
+  return runtime.remote({ kind: 'claim', taskName, workerId: 'w1', registrationGeneration: randomUUID(),
+    requestId: randomUUID(), leaseExpiresAt: Date.now() + 60_000 });
+}
+
 beforeEach(async () => {
   vi.clearAllMocks();
   const actualEvents = await vi.importActual<typeof import('../infra/goals/events.js')>('../infra/goals/events.js');
@@ -198,6 +219,30 @@ it('marks an unreadable goal task failure for resend when the worker pool notifi
   expect((await pendingCompletions()).map(({ name, status }) => ({ name, status }))).toEqual([{ name: task.name, status: 'failed' }]);
   expect(readManagerEvents(cwd)).toEqual([]);
 });
+
+// R7 (#235): only the notification of the task fails; a failed write of tasks.yaml would stop the save itself.
+it.each(['builtin start', 'remote claim'] as const)(
+  'marks a goal task with an unavailable runtime assignment for resend when the worker pool notification hits ENOSPC: %s', async (path) => {
+    if (path === 'remote claim') await enableRemote();
+    const name = unavailableAssignmentTask('unavailable assignment');
+    const actualEvents = await vi.importActual<typeof import('../infra/goals/events.js')>('../infra/goals/events.js');
+    vi.mocked(saveManagerEvent).mockImplementation((projectCwd, event) => {
+      if (event.kind === 'completion' && event.taskName === name) throw diskFull();
+      return actualEvents.saveManagerEvent(projectCwd, event);
+    });
+    if (path === 'builtin start') {
+      rejectAssignmentOf(name);
+      expect(await runtime.start(name, 'builtin')).toEqual({ kind: 'declined' });
+    } else {
+      await runtime.inspect();
+      expect(await remoteClaim(name)).toEqual({ kind: 'claim', assignment: null });
+    }
+    expect(savedRecord(name)).toMatchObject({ status: 'failed', failure: { error: expect.stringContaining(ASSIGNMENT_UNAVAILABLE) },
+      run_slug: expect.stringMatching(/^setup-/), completion: { success: false, workflowResult: 'error' } });
+    expect(savedRecord(name)?.completion_publication_pending).toBe(true);
+    expect((await pendingCompletions()).map(({ name: pending, status }) => ({ name: pending, status }))).toEqual([{ name, status: 'failed' }]);
+    expect(readManagerEvents(cwd)).toEqual([]);
+  });
 
 it('marks a remote terminal record for resend when its manager notification fails', async () => {
   const assignment = await claimRemotely('remote work');
@@ -253,7 +298,8 @@ it('clears the completion mark after the worker pool notifies a normal completio
   expect(fatal).not.toHaveBeenCalled();
 });
 
-it.each(['unreadable task', 'failed claim', 'remote finish', 'remote fail', 'builtin completion'] as const)(
+it.each(['unreadable task', 'failed claim', 'remote finish', 'remote fail', 'builtin completion',
+  'runtime assignment (builtin start)', 'runtime assignment (remote claim)'] as const)(
   'calls the task finish hook exactly once for each worker pool terminal save: %s', async (path) => {
     const hook = writeConfig({ gated: false });
     let taskName: string;
@@ -277,6 +323,19 @@ it.each(['unreadable task', 'failed claim', 'remote finish', 'remote fail', 'bui
       expect(await runtime.start(taskName, 'builtin')).toEqual({ kind: 'started' });
       await vi.waitFor(() => expect(finished).toHaveBeenCalledWith(taskName));
       await vi.waitFor(() => expect(lines(hook.out)).toEqual([taskName]), { timeout: HOOK_WAIT_MS });
+    } else if (path === 'runtime assignment (builtin start)' || path === 'runtime assignment (remote claim)') {
+      // R10 (#235)
+      if (path === 'runtime assignment (remote claim)') await enableRemote();
+      taskName = unavailableAssignmentTask(`hook ${path}`);
+      if (path === 'runtime assignment (builtin start)') {
+        rejectAssignmentOf(taskName);
+        expect(await runtime.start(taskName, 'builtin')).toEqual({ kind: 'declined' });
+      } else {
+        await runtime.inspect();
+        expect(await remoteClaim(taskName)).toEqual({ kind: 'claim', assignment: null });
+      }
+      expect(savedRecord(taskName)?.status).toBe('failed');
+      await vi.waitFor(() => expect(lines(hook.out)).toEqual([taskName]), { timeout: HOOK_WAIT_MS });
     } else {
       const task = unreadableTask(`hook ${path}`);
       taskName = task.name;
@@ -290,12 +349,22 @@ it.each(['unreadable task', 'failed claim', 'remote finish', 'remote fail', 'bui
     expect(lines(hook.out)).toEqual([taskName]);
   });
 
-it.each(['unreadable task', 'failed claim'] as const)(
+it.each(['unreadable task', 'failed claim', 'runtime assignment (builtin start)', 'runtime assignment (remote claim)'] as const)(
   'keeps A running when a worker pool setup failure notification hits ENOSPC: %s', async (path) => {
+    // R11 (#235): the remote row claims B through the runtime after A started, so B's name is set later.
+    const remote = path === 'runtime assignment (remote claim)';
+    if (remote) await enableRemote();
     const a = runner.addTask('A', { goal_id: goalRecord().id });
-    const b = unreadableTask('blocked setup');
-    if (path === 'unreadable task') rmSync(b.file);
-    else failClaimOf(b.name, b.file);
+    let bName: string | undefined;
+    if (path === 'unreadable task' || path === 'failed claim') {
+      const b = unreadableTask('blocked setup');
+      bName = b.name;
+      if (path === 'unreadable task') rmSync(b.file);
+      else failClaimOf(b.name, b.file);
+    } else if (path === 'runtime assignment (builtin start)') {
+      bName = unavailableAssignmentTask('blocked setup');
+      rejectAssignmentOf(bName);
+    }
     const release = deferred<void>();
     let signal: AbortSignal | undefined;
     doubles.execute.mockImplementation(async (task: TaskInfo, executingRunner: TaskRunner, _cwd, _options, options) => {
@@ -310,28 +379,34 @@ it.each(['unreadable task', 'failed claim'] as const)(
     });
     const actualEvents = await vi.importActual<typeof import('../infra/goals/events.js')>('../infra/goals/events.js');
     vi.mocked(saveManagerEvent).mockImplementation((projectCwd, event) => {
-      if (event.kind === 'completion' && event.taskName === b.name) throw diskFull();
+      if (event.kind === 'completion' && event.taskName === bName) throw diskFull();
       return actualEvents.saveManagerEvent(projectCwd, event);
     });
     await runtime.close();
     const closes = vi.fn();
     const pool = new TaskDispatcher({ workers: [new BuiltinWorkerAdapter({ name: 'builtin', kind: 'builtin', concurrency: 2 })],
       projects: async () => [cwd], wake: vi.fn(), onError: vi.fn(), factory: { create(_cwd, done) {
-        runtime = new BuiltinProjectRuntime(cwd, (name) => { finished(name); done(name); }, fatal);
+        runtime = new BuiltinProjectRuntime(cwd, (name) => { finished(name); done(name); }, fatal, remote);
         return { inspect: () => runtime.inspect(), setWaitingReasons: (reasons) => runtime.setWaitingReasons(reasons),
           start: (name, worker) => runtime.start(name, worker), close: async () => { closes(); await runtime.close(); done(); } };
       } },
     });
     try {
       await pool.dispatch();
-      await vi.waitFor(() => expect(savedRecord(b.name)?.status).toBe('failed'));
+      if (remote) {
+        expect(signal).toBeDefined();
+        bName = unavailableAssignmentTask('blocked setup');
+        await runtime.inspect();
+        expect(await remoteClaim(bName)).toEqual({ kind: 'claim', assignment: null });
+      }
+      await vi.waitFor(() => expect(savedRecord(bName!)?.status).toBe('failed'));
       expect(signal).toBeDefined();
       expect(signal!.aborted).toBe(false);
       expect(closes).not.toHaveBeenCalled();
       expect(fatal).not.toHaveBeenCalled();
       expect(savedRecord(a.name)?.status).toBe('running');
-      expect(savedRecord(b.name)?.completion_publication_pending).toBe(true);
-      expect(notNotifiedWarnings(b.name)).toHaveLength(1);
+      expect(savedRecord(bName!)?.completion_publication_pending).toBe(true);
+      expect(notNotifiedWarnings(bName!)).toHaveLength(1);
       release.resolve();
       await vi.waitFor(() => expect(finished).toHaveBeenCalledWith(a.name));
       expect(savedRecord(a.name)).toMatchObject({ status: 'completed', completion: { success: true, interrupted: false } });
