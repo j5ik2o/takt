@@ -49,3 +49,35 @@ runtime.yaml は試験の中の 1 つの定数 `RUNTIME_ASSIGNMENTS`（`keep` �
 - R8：P5 が確かめ直さない関数（`() => sanitizeSensitiveText(error.message)` など）を渡すと、spy が戻した後も理由が返って failed を書き、「pending」で落ちる。preflight のモックは判定に関わらない。
 
 どれも試験の文と設計を読んで確かめた。直した本番はまだ無いので、外して流してはいない。
+
+## 2 コミット目：`it-goal-task-claim.test.ts`（R6）と `runtime-assignment-missing-goal-task.integration.test.ts`（R9）
+
+既存の試験は変えていない。どちらのファイルも `tsconfig.tests.json` に載っている。`it-goal-task-claim.test.ts` は `scripts/test-classification.mjs` の `lightNamedIntegrationTestFiles`（light の IT）、`runtime-assignment-missing-goal-task.integration.test.ts` は `heavyParallelIntegrationTestFiles`（heavy の並列 IT）にある。
+
+### R6（`it-goal-task-claim.test.ts`）
+
+結果：**69 件が走り、6 件が落ち、63 件が通った。** 足す前は 63 件が走り、すべて通った。足した 6 件がすべて落ちた。
+
+| # | 試験 | 落ちた所 |
+|---|---|---|
+| R6 | `saving a pending goal task as a setup failure (#235) > saves the failure with the completion mark, returns its state, and warns once` | `TypeError: runner.failGoalTaskSetup is not a function` |
+| R6 | 同 `writes nothing and returns undefined when the reason is undefined` / `the task is not pending` / `the task has a deletion reservation` / `the task has no goal`（4 件） | 同上 |
+| R6 | 同 `lets a goal-execution.lock timeout out as it is, without reading the reason or changing tasks.yaml` | 外に出た例外が `PrivateFileLockTimeoutError` でなく、関数が無いことの `TypeError` だった |
+
+試験の形：
+
+- 何も書かない 4 件は、理由の関数が `undefined` を返す行のほかは、理由の文を返す関数を渡す。条件の 1 つだけで書かないことになるので、どの条件を外しても failed が書かれ、tasks.yaml のバイトが変わって落ちる（pending でない行は Quint の `brokenNoPendingCheck` に当たる）。pending でない行は、ゴールのタスクを `claimTask` で running にしてから呼ぶ。
+- 書く行は、記録の `completion_publication_pending: true`（Quint の `brokenNoMark`）、`started_at`・`completed_at`、`failure.error`、`run_slug` の `setup-`、`completion` の中身（`failureReason`・`shaUnavailableReason` まで）、返る `TaskState`、`onWarning` の文 `Task <name> cannot run: <理由>`（`takt run` の claim の `taskLifecycleService.ts:429` と同じ文）を見る。理由の関数が 1 回、pending の記録で呼ばれることも見る。
+- ロックの行は、このファイルの `goalLock.before` で `PrivateFileLockTimeoutError` を投げる。ロックの外で確かめるか書くと、理由の関数が呼ばれるか tasks.yaml が変わって落ちる。
+
+### R9（`runtime-assignment-missing-goal-task.integration.test.ts`、守り）
+
+結果：**8 件が走り、8 件が通った。** 足す前は 6 件が走り、すべて通った。足した 2 件も通った。
+
+| # | 試験 | 守りであること | 本番のどこを壊せば落ちるか |
+|---|---|---|---|
+| R9 | `IT: runtime assignment removed from runtime.yaml > lets the selection error of a goal task out of the queued task preflight unwrapped: assignment removed from runtime.yaml` / `runtime.yaml removed`（2 件） | 本物の `checkQueuedTaskProviders`（preflight をモックしない）が、タスクの割り当てを選べないとき `RuntimeAssignmentSelectionError` を包まずに投げ、`assignmentName` がタスクの `runtime_assignment` と同じであることを守る。P5 の判定はこの前提に立つ | `checkQueuedTaskProviders`（`providerPreflight.ts:49-54`）が例外を包み直すと落ちる。使い捨ての作業ツリー（`git worktree add --detach`、コミットせず）で、`checkQueuedTaskProviders` を `try/catch` で囲み `new Error(\`Provider preflight failed: ...\`)` で投げ直す形に書き換えて流すと、R9 の 2 件が落ち、既存の 6 件は通った |
+
+試験の形：タスクはこのファイルの `addTask`（`workflow: 'preflight-it'`）で `goal_id` を付けて積む。runtime.yaml が無い行は `keep` で積んでから runtime.yaml を消す。記録を `toTaskInfo(projectDir, runner.getTasksFilePath(), record)` で `TaskInfo` にし、`checkQueuedTaskProviders(projectDir, info, {}, undefined)` を呼ぶ。例外を `try/catch` で受けてから `instanceof` と `assignmentName` を見るので、reject しなければ `undefined` が `RuntimeAssignmentSelectionError` でないことで落ちる。
+
+`npx tsc -p tsconfig.tests.json --noEmit` は通った。
