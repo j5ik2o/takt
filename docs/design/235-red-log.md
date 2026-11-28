@@ -66,7 +66,7 @@ runtime.yaml は試験の中の 1 つの定数 `RUNTIME_ASSIGNMENTS`（`keep` �
 
 試験の形：
 
-- 何も書かない 4 件は、理由の関数が `undefined` を返す行のほかは、理由の文を返す関数を渡す。条件の 1 つだけで書かないことになるので、どの条件を外しても failed が書かれ、tasks.yaml のバイトが変わって落ちる（pending でない行は Quint の `brokenNoPendingCheck` に当たる）。pending でない行は、ゴールのタスクを `claimTask` で running にしてから呼ぶ。
+- 何も書かない 4 件は、理由の関数が `undefined` を返す行のほかは、理由の文を返す関数を渡す。条件の 1 つだけで書かないことになるので、pending・削除の予約の条件を外すと failed が書かれ、tasks.yaml のバイトが変わって落ちる（pending でない行は Quint の `brokenNoPendingCheck` に当たる）。ゴールの無い行は、下の「直しの近似」の追記のとおり、ゴールが読めないときの扱いしだいで落ちない（初めのこの版では「どの条件を外しても落ちる」と書いたが、ゴールの条件は流して確かめていなかった）。pending でない行は、ゴールのタスクを `claimTask` で running にしてから呼ぶ。
 - 書く行は、記録の `completion_publication_pending: true`（Quint の `brokenNoMark`）、`started_at`・`completed_at`、`failure.error`、`run_slug` の `setup-`、`completion` の中身（`failureReason`・`shaUnavailableReason` まで）、返る `TaskState`、`onWarning` の文 `Task <name> cannot run: <理由>`（`takt run` の claim の `taskLifecycleService.ts:429` と同じ文）を見る。理由の関数が 1 回、pending の記録で呼ばれることも見る。
 - ロックの行は、このファイルの `goalLock.before` で `PrivateFileLockTimeoutError` を投げる。ロックの外で確かめるか書くと、理由の関数が呼ばれるか tasks.yaml が変わって落ちる。
 
@@ -99,7 +99,7 @@ runtime.yaml は試験の中の 1 つの定数 `RUNTIME_ASSIGNMENTS`（`keep` �
 
 ### 試験の形と、設計の表との違い
 
-- R7 は、設計の表の `mockImplementationOnce` ではなく、`saveManagerEvent` をそのタスクの completion のときだけ ENOSPC で投げる `mockImplementation` にした（R11 と S21 の既存の試験と同じ形）。直す前は通知が呼ばれないので、`Once` のままだと使われずに残った 1 回分が、`vi.clearAllMocks()` では消えずに次の試験の最初の通知を落とし、red の数が試験の順で変わる。通知だけを失敗させ、tasks.yaml の保存は止めないことは同じである。
+- R7 は、設計の表の `mockImplementationOnce` ではなく、`saveManagerEvent` をそのタスクの completion のときだけ ENOSPC で投げる `mockImplementation` にした（R11 と S21 の既存の試験と同じ形）。直す前は通知が呼ばれないので、`Once` のままだと使われずに残った 1 回分が、`vi.clearAllMocks()` では消えずに次の試験の最初の通知を落とし、red の数が試験の順で変わる、と読んだ（vitest の `mockClear` は `Once` の実装を消さない。`Once` の形で流しては確かめていない）。通知だけを失敗させ、tasks.yaml の保存は止めないことは同じである。
 - R7 は `start` が `declined` を、remote の claim が `{ kind: 'claim', assignment: null }` を返すことも見る（手本の `Promise.allSettled` より強い）。通知の失敗は `publishSetupFailure` の中で警告になり、外へ投げないためである。
 - R11 は、設計のとおり B の名前を変数 `bName` に入れ、通知を落とすモックはその変数を見る。既存の 2 行（`unreadable task`・`failed claim`）は、B を A の後・dispatch の前に積む順も、見ることも変わらない（`b.name` を `bName!` に置き換えただけ）。remote の行は、`enableRemote()` の後で factory の `BuiltinProjectRuntime` の第 4 引数に `true` を渡し、`pool.dispatch()` で A が動き出した後に B を積み、`runtime.inspect()` の後に `runtime.remote` で claim する。
 - R10 の 2 行は、既存の分かれの最後の `else`（`unreadable task`・`failed claim`）の前に足した。既存の行の通る道は変わらない。
@@ -124,3 +124,16 @@ runtime.yaml は試験の中の 1 つの定数 `RUNTIME_ASSIGNMENTS`（`keep` �
 | P5 で `saveCompletion` の後にもう 1 度終了フックを予約する | 同上（1 件） | ほかの 21 件 |
 
 外して流していないもの：R6 のロックの行（ロックの外で確かめるか書く形）、R10 の remote の行の終了フック、R11 で通知の失敗を捕まえずに投げる形。どれも試験の文と設計を読んで、落ちる形であることを確かめた。
+
+### 追記：R6 の削除の予約とゴールの無い行（4 コミット目）
+
+3 コミット目の後、R6 の何も書かない行のうち、上の表で外していなかった 2 つの条件を、同じく使い捨ての作業ツリー（5379edd1d から作り、直しの近似の `failGoalTaskSetup` を戻した。コミットせず、終わった後に消した）で外して流した。
+
+| 外したもの | 結果 |
+|---|---|
+| なし（直しの近似のまま） | 69 件がすべて通った |
+| 削除の予約の条件（`task.deletion !== undefined`） | `the task has a deletion reservation` が落ちた（1 件）。ほかの 68 件は通った |
+| ゴールの条件（`task.goal_id === undefined`）。ゴールが読めないときは何も言わずにタスクを返す近似 | **69 件がすべて通った。ゴールの無い行は落ちなかった** |
+| ゴールの条件。ゴールが読めないときは `failUnreadableGoalTask`（`taskLifecycleService.ts:330-334`）と同じく `onWarning` に `Cannot read goal for task <name>: ...` を渡す近似 | `the task has no goal` が落ちた（1 件）。`onWarning` に渡った警告を、空のはずの `seen` で捕まえた |
+
+ゴールの条件を外しても、ゴールの無いタスクは `GoalStore.getSync(undefined)` が投げ、何も書かれない。書かないという振る舞いは変わらないので、試験はこの条件を書き込みで見分けられない。見分けられるのは、ゴールが読めないことを `onWarning` に出す実装のときだけである。設計（2 節の「記録」）は中身を `failUnreadableGoalTask` と同じ形にすると書いており、その形なら落ちる。設計の表の「`failGoalTaskSetup` の各条件を外せば落ちる」は、ゴールの条件については、この実装の形を前提にしている。この点は takt中将に上げた。
