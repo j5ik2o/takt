@@ -23,6 +23,10 @@ import { setGoalExecutionStatus } from '../infra/goals/execution.js';
 import type { TaskRecord } from '../infra/task/schema.js';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { stringify as stringifyYaml } from 'yaml';
+import { RuntimeAssignmentSelectionError } from '../infra/config/runtime-provider/loader.js';
+import { runtimeAssignmentUnavailableReason } from '../features/tasks/execute/runtimeAssignmentGuard.js';
+import type { TaskState } from '../infra/task/types.js';
 
 // FileAsyncLock creates the lock through `${lockPath}.${pid}.${uuid}.tmp` and publishes it with link.
 // Treat that candidate exactly like the published lock so the injected open/write failures still land.
@@ -741,4 +745,168 @@ it('clears a pending waiting reason when the goal is aborted before execution', 
   runner.invalidatePendingGoalTasks(goalRecord().id);
   expect(runner.listTaskStateItems()[0]).toMatchObject({ status: 'failed', name: task.name });
   expect(runner.listTaskStateItems()[0]!.waitingReason).toBeUndefined();
+});
+
+// #235 (docs/design/issue-235-runtime-assignment-claim.md, R1-R5 and R8): a goal task whose saved runtime
+// assignment is no longer selectable is saved as a setup failure by the daemon claims, as `takt run` does.
+// The tests write one runtime.yaml, remove an assignment from it, and write the same text back to restore it.
+const RUNTIME_ASSIGNMENTS = { keep: { defaults: { profile: 'base' } }, vanished: { defaults: { profile: 'base' } } };
+type RuntimeAssignmentName = keyof typeof RUNTIME_ASSIGNMENTS;
+
+function runtimeYaml(names: readonly RuntimeAssignmentName[]): string {
+  return stringifyYaml({ version: 1, companion: { enabled: false }, provider: {
+    defaults: { profile: 'base' }, profiles: { base: { provider: 'mock', model: 'base-model' } },
+    targets: { internal_agents: { selector: { profile: 'base' } } },
+    assignments: Object.fromEntries(names.map((name) => [name, RUNTIME_ASSIGNMENTS[name]])),
+  } });
+}
+
+const ORIGINAL_RUNTIME = runtimeYaml(['keep', 'vanished']);
+const RUNTIME_WITHOUT_VANISHED = runtimeYaml(['keep']);
+const runtimeFile = () => join(cwd, '.takt', 'runtime.yaml');
+const savedTask = (name: string) => new TaskStore(cwd).read().tasks.find((task) => task.name === name);
+const completionEvents = (name: string) => readManagerEvents(cwd)
+  .filter(({ event }) => event.kind === 'completion' && event.taskName === name);
+const selectionError = (name: string, available: string) =>
+  new RuntimeAssignmentSelectionError(name, `Cannot select runtime assignment "${name}". ${available}`);
+
+// failGoalTaskSetup is added by the #235 fix (P1, P2); the cast keeps this file type-checked before and after it.
+type GoalTaskSetupFailing = {
+  failGoalTaskSetup(taskName: string, setupFailureReason: (task: TaskRecord) => string | undefined): TaskState | undefined;
+};
+
+/** Runs `before` and then the real failGoalTaskSetup with the arguments the runtime passed. */
+function beforeGoalTaskSetupFailure(before: () => void) {
+  const prototype = TaskRunner.prototype as unknown as GoalTaskSetupFailing;
+  const original = prototype.failGoalTaskSetup;
+  return vi.spyOn(prototype, 'failGoalTaskSetup').mockImplementation(function (this: GoalTaskSetupFailing, name, reason) {
+    before();
+    return original.call(this, name, reason);
+  });
+}
+
+// R1
+it.each(['assignment removed from runtime.yaml', 'runtime.yaml removed'] as const)(
+  'saves a remote claim of a goal task whose runtime assignment is unavailable as a setup failure: %s', async (condition) => {
+    const claim = await enableRemote();
+    writeFileSync(runtimeFile(), ORIGINAL_RUNTIME);
+    const assignment: RuntimeAssignmentName = condition === 'runtime.yaml removed' ? 'keep' : 'vanished';
+    const task = runner.addTask('unavailable assignment', { goal_id: goalRecord().id, workflow: 'remote-test', runtime_assignment: assignment });
+    const next = runner.addTask('selectable remote work', { goal_id: goalRecord().id, workflow: 'remote-test' });
+    if (condition === 'runtime.yaml removed') rmSync(runtimeFile());
+    else writeFileSync(runtimeFile(), RUNTIME_WITHOUT_VANISHED);
+    const expected = `Cannot select runtime assignment "${assignment}"`;
+    expect(runtimeAssignmentUnavailableReason(cwd, { runtime_assignment: assignment })).toContain(expected);
+    await runtime.inspect();
+    expect(await claim(task.name)).toEqual({ kind: 'claim', assignment: null });
+    const failed = savedTask(task.name)!;
+    expect(failed).toMatchObject({ status: 'failed', failure: { error: expect.stringContaining(expected) },
+      run_slug: expect.stringMatching(/^setup-/), completion: { success: false, workflowResult: 'error' } });
+    expect(failed.completion_publication_pending).toBeUndefined();
+    expect(completionEvents(task.name)).toMatchObject([{ event: { runSlug: failed.run_slug, result: failed.completion } }]);
+    expect(await claim(task.name)).toEqual({ kind: 'claim', assignment: null });
+    expect(savedTask(task.name)).toEqual(failed);
+    expect(completionEvents(task.name)).toHaveLength(1);
+    expect(await claim(next.name)).toMatchObject({ kind: 'claim', assignment: { taskName: next.name } });
+    expect(doubles.preflight).not.toHaveBeenCalled();
+  });
+
+// R2
+it('keeps a remote goal task pending when its runtime assignment returns before the setup failure is saved', async () => {
+  const claim = await enableRemote();
+  writeFileSync(runtimeFile(), ORIGINAL_RUNTIME);
+  const task = runner.addTask('returning assignment', { goal_id: goalRecord().id, workflow: 'remote-test', runtime_assignment: 'vanished' });
+  writeFileSync(runtimeFile(), RUNTIME_WITHOUT_VANISHED);
+  const recheck = beforeGoalTaskSetupFailure(() => writeFileSync(runtimeFile(), ORIGINAL_RUNTIME));
+  expect(await claim(task.name)).toEqual({ kind: 'claim', assignment: null });
+  expect(recheck).toHaveBeenCalledOnce();
+  expect(savedTask(task.name)?.status).toBe('pending');
+  expect(readManagerEvents(cwd)).toEqual([]);
+  expect(await claim(task.name)).toMatchObject({ kind: 'claim', assignment: { taskName: task.name } });
+  expect(recheck).toHaveBeenCalledOnce();
+});
+
+// R3: unlike the unreadable model above, the goal changes inside the save, after the claim checked it.
+it.each(['paused', 'aborted'] as const)(
+  'does not fail a remote goal task with an unavailable runtime assignment when the goal becomes %s before the save', async (executionStatus) => {
+    const claim = await enableRemote();
+    writeFileSync(runtimeFile(), ORIGINAL_RUNTIME);
+    const task = runner.addTask('ineligible assignment', { goal_id: goalRecord().id, workflow: 'remote-test', runtime_assignment: 'vanished' });
+    writeFileSync(runtimeFile(), RUNTIME_WITHOUT_VANISHED);
+    let goalUpdate: Promise<unknown> | undefined;
+    const recheck = beforeGoalTaskSetupFailure(() => {
+      // GoalStore.update writes before its first await, so the goal is changed when the real save reads it.
+      goalUpdate = new GoalStore(cwd).update(goalRecord().id, (goal) => ({ ...goal, executionStatus }));
+      expect(new GoalStore(cwd).getSync(goalRecord().id).executionStatus).toBe(executionStatus);
+    });
+    expect(await claim(task.name)).toEqual({ kind: 'claim', assignment: null });
+    await goalUpdate;
+    expect(recheck).toHaveBeenCalledOnce();
+    expect(savedTask(task.name)?.status).toBe('pending');
+    expect(readManagerEvents(cwd)).toEqual([]);
+  });
+
+// R4
+it('saves a builtin start of a goal task whose runtime assignment is unavailable as a setup failure and keeps starting work', async () => {
+  writeFileSync(runtimeFile(), ORIGINAL_RUNTIME);
+  const task = runner.addTask('unavailable assignment', { goal_id: goalRecord().id, runtime_assignment: 'vanished' });
+  const next = runner.addTask('next builtin work', { goal_id: goalRecord().id });
+  writeFileSync(runtimeFile(), RUNTIME_WITHOUT_VANISHED);
+  const expected = 'Cannot select runtime assignment "vanished"';
+  expect(runtimeAssignmentUnavailableReason(cwd, { runtime_assignment: 'vanished' })).toContain(expected);
+  doubles.preflight.mockImplementation(async (_cwd, info: TaskInfo) => {
+    if (info.name === task.name) throw selectionError('vanished', 'Available assignments: keep.');
+  });
+  doubles.execute.mockImplementation(async (info: TaskInfo, executingRunner: TaskRunner) => {
+    const completion = { success: true, interrupted: false, workflowResult: 'completed' as const };
+    executingRunner.completeTask({ task: info, success: true, completion, response: 'done', executionLog: [],
+      startedAt: new Date().toISOString(), completedAt: new Date().toISOString() });
+    return { completion, runSlug: `run-${info.name}` };
+  });
+  expect(await runtime.start(task.name, 'builtin')).toEqual({ kind: 'declined' });
+  const failed = savedTask(task.name)!;
+  expect(failed).toMatchObject({ status: 'failed', failure: { error: expect.stringContaining(expected) },
+    run_slug: expect.stringMatching(/^setup-/), completion: { success: false, workflowResult: 'error' } });
+  expect(failed.completion_publication_pending).toBeUndefined();
+  expect(completionEvents(task.name)).toMatchObject([{ event: { runSlug: failed.run_slug, result: failed.completion } }]);
+  expect(doubles.execute).not.toHaveBeenCalled();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  expect(fatal).not.toHaveBeenCalled();
+  expect(await runtime.start(next.name, 'builtin')).toEqual({ kind: 'started' });
+  await vi.waitFor(() => expect(finished).toHaveBeenCalledWith(next.name));
+  expect(savedTask(next.name)?.status).toBe('completed');
+  expect(completionEvents(task.name)).toHaveLength(1);
+  expect(fatal).not.toHaveBeenCalled();
+});
+
+// R5 (guard): a selection error about another assignment name stays a preparation failure.
+it('keeps a builtin preparation failure when the selection error names an assignment other than the task\'s', async () => {
+  writeFileSync(runtimeFile(), ORIGINAL_RUNTIME);
+  const task = runner.addTask('selectable assignment', { goal_id: goalRecord().id, runtime_assignment: 'keep' });
+  expect(runtimeAssignmentUnavailableReason(cwd, { runtime_assignment: 'keep' })).toBeUndefined();
+  doubles.preflight.mockRejectedValue(selectionError('other', 'Available assignments: keep, vanished.'));
+  expect(await runtime.start(task.name, 'builtin')).toMatchObject({ kind: 'preparation_failed',
+    message: expect.stringContaining('Cannot select runtime assignment "other"') });
+  expect(savedTask(task.name)?.status).toBe('pending');
+  expect(savedTask(task.name)?.completion).toBeUndefined();
+  expect(readManagerEvents(cwd)).toEqual([]);
+  expect(doubles.execute).not.toHaveBeenCalled();
+});
+
+// R8
+it('leaves a builtin goal task pending when its runtime assignment returns before the setup failure is saved', async () => {
+  writeFileSync(runtimeFile(), ORIGINAL_RUNTIME);
+  const task = runner.addTask('returning assignment', { goal_id: goalRecord().id, runtime_assignment: 'vanished' });
+  writeFileSync(runtimeFile(), RUNTIME_WITHOUT_VANISHED);
+  doubles.preflight.mockImplementation(async (_cwd, info: TaskInfo) => {
+    if (info.name === task.name) throw selectionError('vanished', 'Available assignments: keep.');
+  });
+  const recheck = beforeGoalTaskSetupFailure(() => writeFileSync(runtimeFile(), ORIGINAL_RUNTIME));
+  expect(await runtime.start(task.name, 'builtin')).toEqual({ kind: 'declined' });
+  expect(recheck).toHaveBeenCalledOnce();
+  expect(savedTask(task.name)?.status).toBe('pending');
+  expect(readManagerEvents(cwd)).toEqual([]);
+  expect(doubles.execute).not.toHaveBeenCalled();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  expect(fatal).not.toHaveBeenCalled();
 });
