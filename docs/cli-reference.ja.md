@@ -95,6 +95,8 @@ takt update codex     # 指定対象だけを更新
 
 manager の TUI では `Ctrl+R` で問い合わせ、`Ctrl+G` で進行中のゴールを開きます。この2つのキーは manager が処理中でも使えます。
 
+ゴールタスクの取り込みやタスクの記録の片付けを終えても、手元の作業用クローンは残ります。設定ファイルに `manager.preserve_goal_worktree: false` を明示すると、TAKT は読み込み時に英語の警告 `TAKT_INEFFECTIVE_CONFIG` を出します。同じプロセスではファイルごとに1回だけです。 `TAKT ignores manager.preserve_goal_worktree: false in <source> and keeps goal task work clones after integration. Check the contents before deleting a clone manually. A safe deletion command is planned in #279.` `<source>` には `the project .takt/config.yaml`（プロジェクトの .takt/config.yaml）か `the global config file`（グローバルの設定ファイル）が入ります。 `<設定元> の manager.preserve_goal_worktree: false は効きません。取り込み後も作業用クローンは残ります。手で削除する前に中身を確認してください。安全に削除するコマンドは #279 で計画中です。`
+
 入力欄に `/make-goal` と打って `Enter` を押すと、現在の会話からゴールの登録案を作ります。案が表示済みでも作り直すだけで、登録はしません。`↑↓` で「登録する」または「登録せずに会話に戻る」を選び、`Enter` で決定します。既定では会話に戻り、登録案を取り下げます。登録する場合は「登録する」を選びます。材料が不足している場合はその旨を表示し、会話を続けられます。入力欄で `/` を打つと `/make-goal` が補完候補に出て、`Tab` で確定できます。
 
 `/clear` を送ると会話を新しく始めます。manager の AI は新しいセッションで応答し、それより前の会話は表示しませんが、ゴールや登録案はそのまま残ります。`/make-goal`、`/verify`、`/clear` 以外の `/` で始まる入力は普通の発言として manager に送ります。メニューの操作は[ゴール管理ガイド](./goal-management.ja.md)を参照してください。

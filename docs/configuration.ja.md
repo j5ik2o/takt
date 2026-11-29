@@ -213,7 +213,7 @@ dynamic parallel と `dynamic_facets` の selector は読み取り専用で、`R
 | `ignore_exceed` | boolean | `false` | `takt run` / `takt watch` の iteration 上限無視を設定します。CLI で `--ignore-exceed` を指定した場合は CLI 指定が優先されます |
 | `sync_project_local_takt_on_retry` | boolean | `true` | 既存 worktree の再試行位置を選ぶ前、または SDK を確認する前にルートの project-local `.takt` を同期します。SDK 導入を断った場合や選択を中止した場合も同期済みのファイルは残ります。`false` では worktree 側のコピーを維持します。 |
 | `worktree_dir` | string | - | 共有クローンのディレクトリ（デフォルトは `../{clone-name}`） |
-| `manager.preserve_goal_worktree` | boolean | `false` | manager がゴールタスクの成果を取り込んだ後も worktree と run 証跡を保持します。[ゴールタスクの worktree 保持](#ゴールタスクの-worktree-保持)を参照。 |
+| `manager.preserve_goal_worktree` | boolean | `false` | 互換性のために受け付けます。`false` を明示すると警告が出ます。クローンは残ります。 [ゴールタスクの worktree 保持](#ゴールタスクの-worktree-保持) |
 | `manager.verify_on_register` | boolean | `false` | ゴール登録の完了前に Quint・Alloy を自動検証します。[ゴール登録時の検証](#ゴール登録時の検証)を参照。 |
 | `allow_git_hooks` | boolean | `false` | TAKT 管理の auto-commit 時に git hooks を許可 |
 | `allow_git_filters` | boolean | `false` | TAKT 管理の auto-commit 時に git filter を許可 |
@@ -626,14 +626,21 @@ task_finish_hook:
 
 ## ゴールタスクの worktree 保持
 
-プロジェクトの `.takt/config.yaml` またはグローバルの `~/.takt/config.yaml` で `manager.preserve_goal_worktree: true` を指定すると、manager が `takt_merge_goal_task` でゴールタスクの成果を正常に取り込んだ後も worktree を保持します。project の値が global より優先されます。確認済みの成果が既に取り込み済みだった場合と、その操作で新たにマージした場合の両方に適用されます。
+`takt_merge_goal_task` でゴールタスクの成果を取り込むと、手元の作業用クローンが残ります。Git の管理対象から除外した成果物、未コミットの変更、`.takt/runs` のレポートやログも残ります。成果がすでに取り込み済みの場合も同じです。PR のマージ用タスクが成功した後もクローンが残り、終了フックから参照できます。
 
-```yaml
-manager:
-  preserve_goal_worktree: true
+`takt_remove_goal_task`、`takt_cleanup_tasks`、`takt list` の削除とマージでは、タスクの記録だけを外し、手元の作業用クローンを残します。
+
+設定ファイルに `manager.preserve_goal_worktree: false` を明示すると、TAKT は読み込み時に英語の警告 `TAKT_INEFFECTIVE_CONFIG` を出します。同じプロセスではファイルごとに1回だけです。
+
+```text
+TAKT ignores manager.preserve_goal_worktree: false in <source> and keeps goal task work clones after integration. Check the contents before deleting a clone manually. A safe deletion command is planned in #279.
 ```
 
-worktree、clone metadata、worktree 内の `.takt/runs` の reports・logs はそのまま残ります。completed タスク記録も従来どおり残し、タスク履歴の自動削除は行いません。既定の `false` では、従来の worktree・clone metadata の cleanup と `cleanupWarning` の挙動を維持します。この設定は、通常の `completeTask`、List Tasks からの手動 merge・delete、PR merge タスク、未取り込みタスクには影響しません。
+`<source>` には `the project .takt/config.yaml`（プロジェクトの .takt/config.yaml）か `the global config file`（グローバルの設定ファイル）が入ります。daemon がプロジェクトの設定に警告を出したときは、各プロジェクトの `.takt/config.yaml` を確認してください。
+
+```text
+<設定元> の manager.preserve_goal_worktree: false は効きません。取り込み後も作業用クローンは残ります。手で削除する前に中身を確認してください。安全に削除するコマンドは #279 で計画中です。
+```
 
 ## ゴール登録時の検証
 

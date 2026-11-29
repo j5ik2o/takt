@@ -93,6 +93,8 @@ takt update codex     # 仅更新指定提供者
 
 在 manager TUI 中，`Ctrl+R` 打开询问，`Ctrl+G` 打开进行中的目标。manager 处理过程中也可使用这两个键。输入 `/make-goal` 并按 `Enter`，可根据当前对话生成目标提案。已有提案时只会重新生成，不会注册目标。用 `↑↓` 选择注册目标或不注册并返回对话，再按 `Enter` 确定。默认返回对话并撤回提案；需要注册时请明确选择注册。信息不足时会提示，可继续对话。输入 `/` 可显示 `/make-goal` 补全候选，按 `Tab` 接受。
 
+合并 goal 任务或清理任务记录后，本地工作克隆仍会保留。配置文件中显式设置 `manager.preserve_goal_worktree: false` 时，TAKT 在读取配置时会发出英文警告 `TAKT_INEFFECTIVE_CONFIG`。每个进程对每个文件只警告一次。 `TAKT ignores manager.preserve_goal_worktree: false in <source> and keeps goal task work clones after integration. Check the contents before deleting a clone manually. A safe deletion command is planned in #279.` `<source>` 显示为 `the project .takt/config.yaml`（项目的 .takt/config.yaml）或 `the global config file`（全局配置文件）。 `TAKT 会忽略<配置来源>中的 manager.preserve_goal_worktree: false。合并后仍会保留 goal 任务的工作克隆。手动删除前请先检查克隆的内容。安全删除命令正在 #279 中规划。`
+
 发送 `/clear` 可重新开始对话。manager 的 AI 使用新 session，不再显示此前的对话，目标和提案仍然保留。除 `/make-goal`、`/verify` 和 `/clear` 外，以 `/` 开头的输入作为普通消息发送给 manager。菜单操作参阅[目标管理指南](./goal-management.md)。
 
 打开 manager 时会按需启动 daemon，并等待准备就绪。TUI 向 daemon 发送对话请求并显示结果。已接受的轮次在 TUI 关闭后仍继续执行。重新打开同一仓库或 workspace，或为同一负责对象打开第二个 TUI，都会连接到同一对话，重新显示待批准的摘要。会话日志也会按每轮的发言、已完成工具记录、回复的顺序恢复显示，不包括 Thinking 和工具调用之间的中间正文。消息接受与等待、保存内容及 daemon 重启后的中断处理参阅[目标管理指南](./goal-management.md)。
