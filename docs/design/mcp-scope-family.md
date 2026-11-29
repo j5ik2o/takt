@@ -1,6 +1,6 @@
 # takt-mcp がファイルを開く前に、誰にどの対象を許したかを決める
 
-対象は #285 のうち #260・#262・#263・#275・#278・#293。基点は integration/takt-mcp の `54b2f0c13f87b733c67ed69398b5b6ede836b31c`。stdio、常駐 HTTP、内蔵 manager・director の実装案であり、以下の red はまだ実行していない。#285 の本文は取得せず、指定された因果の地図の該当行と、#268、#280 の取り込み後のソースを照合した。
+対象は #285 のうち #260・#262・#263・#275・#278・#293。基点は integration/takt-mcp の `54b2f0c13f87b733c67ed69398b5b6ede836b31c`。stdio、常駐 HTTP、内蔵 manager・director の実装案であり、PR-1 の red の実行範囲は末尾に記す。#285 の本文は取得せず、指定された因果の地図の該当行と、#268、#280 の取り込み後のソースを照合した。
 
 会話から明示的に workspace を委任された manager は、その担当の質問を扱える。通常のサーバーで利用者が渡す cwd は保存先を選ぶ手掛かりに限る。同じ workspace に属していても、起動根の外で登録した質問まで読める理由にはならない。
 
@@ -143,9 +143,9 @@ Node 標準 fs で通常ファイルを読むときは、候補の実パス・�
 
 ## 関所を迂回する変更を検出する
 
-登録 API は tool 名、用途、handler の組を受け、Scope を組み立ててから handler を呼ぶ。SDK の registerTool を直接使えるのはこのアダプターだけ。TypeScript の負例で CheckedCwd を Approved に渡す、異種の Approved を渡す、引数を省略する、の3通りが型エラーになることを確認する。ESLint は MCP の依存先を再帰して、台帳・質問・workflow・設定の生の reader、fs、動的 import、brand の型アサーションを承認モジュールの外から追加したら落とす。CLI の reader を中継するだけの関数も到達可能性の対象にする。既存の対象外ストアにはファイルと呼出先の組を明記し、新しい経路を一括除外しない。 PR-1 の登録表は src/features/mcp/scope/registry.ts が export する MCP_TOOL_REGISTRATIONS（server・name・purpose）。createTaktMcpServer の options と createDirectorMcpServer の末尾の省略可能な引数に観測口を置く。どちらも observeApproval?<K extends Kind>(event: {requestId: string, tool: string, kind: K, purpose: string, target: Approved<K>}): void を受け、実際に発行した承認だけを通知する。
+登録 API は tool 名、用途、handler の組を受け、Scope を組み立ててから handler を呼ぶ。SDK の registerTool を直接使えるのはこのアダプターだけ。TypeScript の負例で CheckedCwd を Approved に渡す、異種の Approved を渡す、引数を省略する、の3通りが型エラーになることを確認する。ESLint は MCP の依存先を再帰して、台帳・質問・workflow・設定の生の reader、fs、動的 import、brand の型アサーションを承認モジュールの外から追加したら落とす。CLI の reader を中継するだけの関数も到達可能性の対象にする。既存の対象外ストアにはファイルと呼出先の組を明記し、新しい経路を一括除外しない。 PR-1 の登録表は src/features/mcp/scope/registry.ts が export する MCP_TOOL_REGISTRATIONS（server・name・purpose）。createTaktMcpServer の options と createDirectorMcpServer の末尾の省略可能な引数に観測口を置く。どちらも observeApproval?<K extends Kind>(event: {requestId: string, tool: string, kind: K, purpose: string, target: Approved<K>}): void を受け、実際に発行した承認だけを要求の AsyncLocalStorage 内で同期通知する。
 
-stdio で tools/list の実名と登録表を toolSet 別に突き合わせる。一読目の stdio 観測は all 50名、read-only 6名、manager 54名、和集合67名。wait_command は stdio に出ず、manager の pause/resume/abort/finish も接続条件付きである。requestDaemon と goalExecutionConnection を渡したサーバーでも tools/list と handler 呼出しを検査する。alias、view、Epic、director は呼出し時の要求 ID と、関所から reader までの承認イベントを突き合わせ、W/E が登録だけ合わせる迂回も検出する。操作ごとに fs とストアの最下層の読取りを記録し、外と判明した候補では open・一覧・parse・更新がすべて 0、祖先が固定され最終成分の照合が失敗した場合も本文 read・parse・更新が 0 であることを確認する。公開エラーの比較だけでは、読んで握りつぶす変更を検出できない。
+stdio で tools/list の実名と登録表を toolSet 別に突き合わせる。一読目の stdio 観測は all 50名、read-only 6名、manager 54名、和集合67名。wait_command は stdio に出ず、manager の pause/resume/abort/finish も接続条件付きである。requestDaemon と goalExecutionConnection を渡したサーバーでも tools/list と handler 呼出しを検査する。alias、view、Epic、director は呼出し時の要求 ID と、関所の発行イベントと要求 ID を突き合わせ、W/E が登録だけ合わせる迂回も検出する。操作ごとに fs とストアの最下層の読取りを記録し、外と判明した候補では open・一覧・parse・更新がすべて 0、祖先が固定され最終成分の照合が失敗した場合も本文 read・parse・更新が 0 であることを確認する。公開エラーの比較だけでは、読んで握りつぶす変更を検出できない。
 
 | issue | この設計の完了条件 |
 |---|---|
@@ -175,7 +175,7 @@ stdio で tools/list の実名と登録表を toolSet 別に突き合わせる�
 | runtime と子の診断は入力を含まない | runtime.yaml と子の部分エラーが parser message を返す | runtime loader と workflowCallSummary の公開診断 |
 | 起動根の実体を替えると次の操作が止まる | 起動根の文字列を再解決する。通常・質問・manager で観測 | 起動時の識別子照合 |
 | 固定した祖先の下で範囲外の実パス・リンク・fd の不一致を拒む | 台帳・質問・設定・workflow ごとに各照合への到達と本文 read 0 を確認。祖先の同時差し替えは試験対象外 | fstat・再照合と同じ fd からの読取り |
-| 承認前の snapshot と拒否時の autoRun を止める | 拒否で config reader・finally の起動回数がともに 0、get_run・tell_run が worktree 所有確認で拒否された場合も autoRun は 0 回。成功時は従来回数 | server の snapshot と完了条件 |
+| 承認前の snapshot と拒否時の autoRun を止める | 起動根外の cwd の拒否で config reader・autoRun がともに 0、get_run・tell_run が worktree 所有確認で拒否された場合も autoRun は 0 回。成功時は従来回数 | server の snapshot と完了条件 |
 | 発行元が許した場合だけ workspace を作成・追加できる | TUI で指定した repo だけで作成できる。委任変更ターンに接続を作り直し、その workspace 委任で別の未所属 repo の追加に成功。旧接続と接続更新失敗時は元 repo の権限だけ。外部 manager と異なるヘッダーは拒否、保存不変 | 委任元照合と接続更新 |
 | proposal の9登録で別台帳と別 repo の案を読まない | 破損した他台帳と外の既存案を置き、全別名・read-only の該当名を通して read・更新 0 を確認 | proposal owner と revision 別の承認 |
 | 既存・新規 HTTP セッションで同じ起動根を要求する | 両方で元の根を確認し、差替え後は両方拒否。内蔵 manager でも listener とセッションの識別子を比較 | createServerOptions と内蔵接続の根捕捉 |
@@ -186,7 +186,7 @@ stdio で tools/list の実名と登録表を toolSet 別に突き合わせる�
 | 台帳破損を隔離して健全な担当を移行する | 起動移行を2回流しても正常な所属キーは使え、隔離あり未掲載は固定診断。管理 CLI の修復・明示破棄の各経路で最後の隔離を解いた世代を公開し、未掲載 repo の質問・proposal が再開する。隔離が残る全件参照検査は削除を拒む | 移行時の隔離と参照検査 |
 | 同じパスの別 repo に所属を継承しない | キーが同じでも識別子が異なれば台帳・質問を開かない | 索引値の実体照合 |
 | 読取りと旧世代の掃除を競合させても所属が消えない | ポインタ読取り直後に掃除を挟み、待ち時間と owner を観測 | 読取りロックと掃除の排他 |
-| 生の reader に届く新しい依存を lint で拒む | 規則 takt/mcp-approved-readers-only を src/__tests__/fixtures/mcp-scope-lint/ の負例（台帳の直接 import、別名の再 export を経た呼出し、動的 import、fs の直接読取り）に適用し、各例で同規則の診断を確認する | 許可一覧は scope/readers.ts の承認済み reader から用途別ストアへの辺、scope/approval.ts の根・実体照合用 fs、移行まで残す既存の呼出元・呼出先・symbol の完全一致のみ。ディレクトリ単位の例外を禁止し、PR ごとに移行した辺を削る |
+| 生の reader に届く新しい依存を lint で拒む | option のない takt plugin の規則 takt/mcp-approved-readers-only を src/__tests__/fixtures/mcp-scope-lint/ の負例（台帳の直接 import、別名の再 export を経た呼出し、動的 import、fs の直接読取り）に適用し、各例で同規則の診断を確認する | 許可一覧は scope/readers.ts の承認済み reader から用途別ストアへの辺、scope/approval.ts の根・実体照合用 fs、移行まで残す既存の呼出元・呼出先・symbol の完全一致のみ。ディレクトリ単位の例外を禁止し、PR ごとに移行した辺を削る |
 
 Windows の大小文字を区別するディレクトリ、別ドライブ、UNC、junction は最終 PR の実機受け入れ項目とする。macOS の red 件数には含めない。
 
@@ -232,3 +232,27 @@ Windows の大小文字を区別するディレクトリ、別ドライブ、UNC
 **変更履歴の案（実装リリース用）。** repository 専用の保存先にある移行前の質問は、すべて見えなくなります。記録は保存されますが、一覧の件数に含まれず、取り下げもできません。
 
 **上げる点。** takt-dash の外部接続は all で、起動 cwd が根になる。本家と異なる限定一覧を利用者が workspace 全件と受け取り、対応が済んだと誤解する可能性がある。配備ごとの cwd と影響件数は未確認。 隔離した台帳が一冊でも残る間は、所属のないすべての repo で質問と proposal が止まる。
+
+## PR-1 の red が固定する契約と、後続で確かめる範囲
+
+以下は red 枝の `62ed552f0` の実行記録と試験に合わせた実装条件である。PR-1 の7行に対応する60件のうち、記録では31件が失敗、29件が成功した。この設計変更では試験を再実行していない。
+
+**登録表と用途（red 1・19）。** `MCP_TOOL_REGISTRATIONS` は通常サーバーと director の2種類を識別する配列とする。通常側の名前の集合は stdio の all・read-only・manager と、daemon 接続を渡した manager の和集合68名に一致する。director 側は13名と一致する。view=workspace と通常の tell の経路は同名の行にまとめても、別行にしてもよい（通常側68行または70行）。比較の単位は server と name。toolSet 別の実際の公開制限は引き続き tools/list で確かめる。登録表に toolSet 欄は要求しない。
+
+登録の purpose は列挙・取得・変更の3種類とし、代表はそれぞれ list_goals・get_goal・create_goal。値を表す文字列の綴りは試験で固定しない。director の list_goals・get_goal は通常側と同じ用途を使う。成功した各呼出しで、その server・name に登録された用途の承認を少なくとも一つ発行する。同じ呼出しで台帳取得など別用途の承認を併せて発行できる。すべてのイベントの tool は呼び出された名前（別名もそのまま）、requestId は呼出し内で共通、呼出し間で一意の文字列とする。JSON-RPC の ID との一致は要求しない。
+
+**発行と通知。** director の13登録を含むすべての handler が、実際に扱う対象について MCP の関所で承認を得てから読み手や状態変更の処理に渡す。fire_manager や set_goal_question_route の処理を差し替えても発行を観測できる。notify_human は target を持つ場合はその対象、持たない場合も director 自身の通知操作について承認を得る。現 red が呼ぶのは goal の target を持つ場合である。prepare で委任を拒んだ場合は、承認も repository の照会も行わない。
+
+WeakMap への登録直後、発行した実体そのものを target に入れ、要求の AsyncLocalStorage が有効な呼出しスタックで observeApproval を同期に呼ぶ。通知を受けた試験はその場で readLedger を開始できる。通知を後でまとめて送ることはできない。director の観測関数は createDirectorMcpServer の turnScope の次の引数、通常側は options.observeApproval で渡す。実行時に発行を観測した範囲は通常側21呼出しと director 13呼出し。通常側の残りについては登録名の一致までを確認した。
+
+**台帳の読み手（red 2・18・21）。** manager の list_tasks(view=workspace) は対象 workspace 一冊に対して kind が ledger、用途が取得の承認を出す。readLedger が受け付けるのは当該要求・当該対象の取得承認だけであり、Promise<Workspace> を返す。manager の list_goals は goal を列挙するため project の承認も出す。all の list_goals は所属を要求せず、別台帳が壊れていても finally まで含めて workspaces 配下の fs 呼出しは0とする（red 21 が観測するのは all だけ）。型の試験では誤った引数2例は呼出し行の TS2345、省略は TS2554、正例は診断なしを確認する。
+
+失効、偽造（空オブジェクト・展開コピー・prototype・JSON コピー）、別要求、別種別は fs と開いたハンドルの I/O 前に拒否する。同一要求・同一種別で用途だけ違う承認も同じ扱いとする。PR-1 の red 18 はこの最後のケースを観測していない。PR-3 の台帳更新で変更用の ledger 承認を発行する際、同じ要求中にその実体を readLedger に渡して拒否と I/O 0 を確認する。先行 PR で用途照合を省いてよいという意味ではない。
+
+observeApproval は発行だけを通知する。reader が同じイベントを再通知すると、試験の通知内から reader を呼ぶときに再入してしまう。reader 側は有効性確認後の実 I/O と返値を観測する。PR-1 では readLedger の成功時の workspace ID と I/O、拒否時の I/O 0 が対象。ほかのストアは対応する PR の読取り試験で同様に確認する。専用の reader イベントは追加しない。
+
+**拒否時の副作用（red 14）。** 起動根外の cwd は設定取得より前に拒否する。worktree の所有確認自体が設定を読むため、get_run・tell_run の所有確認失敗で 0 回を要求するのは autoRun。成功時は既存の launchAfterOperation と readOnly の条件を維持する。snapshot の回数は project/global の trace reader で測り、試験中の manager の workflow・runtime 割当一覧では各1回、ほかの成功例では0回とする。
+
+**lint（red 25）。** eslint.config.js の plugin 名は takt、規則名は mcp-approved-readers-only。option は持たず、error 指定だけで有効になる。再 export の負例は呼出し側だけを lint して診断する。承認済み reader だけを呼ぶ正例は通す。PR-1 の5例が観測するのはこの正例と4つの依存違反までである。
+
+brand の型アサーションを承認モジュールの外で禁じること、reader が開始した I/O をすべて await すること、既存の依存を呼出元・呼出先・symbol の完全一致でのみ許すことは PR-1 から適用する。これら3条件の専用の負例は現 red 25 に含まれない。PR-2 の reader 移行時に、関所外からの Approved への型アサーション、未 await の読取り、許可辺の3要素を一つずつ変えた依存を fixture に加え、正規の辺だけが通ることを確かめる。
