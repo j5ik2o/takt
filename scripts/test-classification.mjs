@@ -239,6 +239,7 @@ export const fileSystemIntegrationTestFiles = Object.freeze([
   'src/__tests__/builtin-workflow-categories-path.test.ts',
   'src/__tests__/central-task-repository.test.ts',
   'src/__tests__/central-worker.test.ts',
+  'src/__tests__/ci-recovery-regression-256.test.ts',
   'src/__tests__/claim-lock-release.pbt.test.ts',
   'src/__tests__/claude-headless-client.test.ts',
   'src/__tests__/claude-mcp-config.test.ts',

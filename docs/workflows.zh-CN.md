@@ -1237,7 +1237,11 @@ caccia:
 
 `comment_pr`支持可选的`body_format: plain_text`。整个插值后的正文使用代码块输出，反引号分隔符比正文中的最长连续反引号更长。CI恢复停止及push失败评论使用该格式，使检查名、job名、调查摘要和错误保持为字面文本。未指定时继续按原样传递Markdown正文。
 
-恢复输入`pr_ci_failure`接受`source: current_pr`和完整的HEAD状态引用`head_sha`，返回PR、HEAD、完整性、包含run/attempt/job及日志的`checks`、已保存job日志的数量`logCount`（builtin workflow仅在其大于0时进入修复）、`unavailable`、`fixRounds`、`rerunCount`及评论用`details`。指向失败的Actions job的check只包含该job的证据；其他check则以该run的失败job作为证据。在任何step运行前被取消的job没有日志，它以`notStarted: true`保留在`checks`中，不算作证据缺失。在同一失败run中于执行中途被取消且`--log-failed`为空的job，仅当该job没有失败step（所有step的conclusion均为`success`、`cancelled`、`skipped`或`neutral`）、兄弟job的失败完成时间落在该job的开始到完成时间之间、该job的Check Run注释确认了fail-fast取消，且已收集到该兄弟job的失败日志时，才会以`cancelledBySibling: true`保留在`checks`中，不算作证据缺失；其他无法确认原因的取消仍归入`unavailable`。commit status、第三方check等没有Actions日志的失败列在`external`中；它们仍视为失败，但不会使其他check的证据变为不完整。只有应当存在的证据进入`unavailable`，或没有任何可判断的Actions check时，`complete`才为`false`。`rerun_ci` effect接受`pr`和完整证据引用`failure`，仅在证据完整且调查判断为外部原因时对失败run去重并重跑一次。其`rerun`结果保存PR、HEAD及旧attempt；将完整引用传给`pr_status.rerun_from`即可等待新attempt。重跑step执行前，该可选引用保持普通polling。计数属于同一次workflow执行。
+CI 恢复使用的 `pr_ci_failure` 接受 `source: current_pr` 和指向 HEAD 的完整状态引用 `head_sha`。结果用 PR 编号 `number` 和 `headSha` 标识目标。`complete` 表示证据是否齐全，`checks` 保存失败证据，`unavailable` 说明证据缺失的原因。结果还包含修复次数 `fixRounds`、重跑次数 `rerunCount` 和用于评论的字符串 `details`。`logCount` 是已保存的 job 日志数量。内置工作流至少需要一份已保存的日志才会进入修复。
+
+TAKT 收集已读取的每个 Actions run 中的所有失败 job，包括没有被任何检查引用的 job。`checks` 包含 run、attempt、job 信息和已获取的日志正文。指向失败 job 的检查包含该 job 的证据。其他 Actions 检查包含对应 run 中失败 job 的证据。缺少日志正文的失败 job 都会记录在 `unavailable` 中，包括启动前被取消或因同组其他 job 失败而被取消的 job。只有至少有一个失败的 Actions job、所有失败 job 都有日志正文且没有其他证据缺失时，`complete` 才为 `true`。没有 Actions 日志的外部检查失败会记录在 `external` 中，不影响对其他检查的证据是否齐全的判断。恢复工作流时，TAKT 会将已保存的失败证据替换为 `complete: false` 的值。
+
+`rerun_ci` effect 接受 `pr` 和指向失败证据的完整引用 `failure`。只有证据齐全且调查判定为外部原因时，它才会对目标 run 去重并重跑其中的失败 job。最多尝试重跑一次。结果 `rerun` 包含 PR、HEAD 和重跑前的 attempt。将其完整引用传给 `pr_status.rerun_from` 即可等待新的 attempt。重跑步骤执行前继续常规轮询。修复和重跑次数在同一次工作流执行内累计。
 
 ### Caccia system effect
 
