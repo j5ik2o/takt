@@ -418,6 +418,7 @@
     "src/__tests__/it-conversation-goal-registration.test.ts",
     "src/__tests__/it-conversation-task-state-mcp.test.ts",
     "src/__tests__/it-cursor-mcp-exclusions.test.ts",
+    "src/__tests__/it-daemon-child-path.test.ts",
     "src/__tests__/it-daemon-conversations.test.ts",
     "src/__tests__/it-daemon-director-slack-proposal.test.ts",
     "src/__tests__/it-daemon-process.test.ts",

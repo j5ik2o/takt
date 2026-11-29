@@ -67,3 +67,42 @@ U1〜U3'・U5 は、モジュールが無いことで落ちている。assert �
 ### 書いていないもの
 
 - 配置のパスに `:` があるときの Claude SDK の子の `PATH`（読みの中4 の 1 つ目）。`buildSdkOptions` から自分の bin の場所を差し替える入口が無い。`ownBinPathEntries` が空を返すことは U3' が見ていて、M5 はその結果を並べるだけである。
+
+## 2 コミット目：H（`src/__tests__/it-daemon-child-path.test.ts`）
+
+heavy の並列 IT（`scripts/test-classification.mjs` の `it-*.test.ts` の glob）で、`tsconfig.tests.json` に足した。`npm run build` のあと、`PATH="$PWD/bin:$PATH" npm_config_ignore_scripts=true node scripts/run-heavy-it-parallel.mjs src/__tests__/it-daemon-child-path.test.ts` で流した。win32 では全件を飛ばす。
+
+子は `dist` のエントリーポイントから、試験で組んだ env で起こす。渡すのは、一時の `HOME` と設定の根、git の隔離の変数、`TMPDIR`、固定した `SHELL`・`TERM`・`USER`・`LOGNAME`、`PATH`（偽の npm の bin、node のディレクトリ、`/usr/bin`、`/bin`）と、各試験の mock の変数だけである。リポジトリの bin は `PATH` に入れない（試験を流す側の `PATH` にある `bin` は子に渡らない）。
+
+結果：**4 件が走り、3 件が落ち、1 件が通った。**
+
+### 落ちた 3 件（red）
+
+| # | 試験 | 先に通った確認 | 落ちた所 |
+|---|---|---|---|
+| H1 | `a daemon started from a PATH where another takt comes first gives its turn process this install's takt` | 会話の完了、`daemon.json` の `cliPath` が `dist/app/daemon/index.js`、記録したのが `dist/app/daemon-turn/index.js` で daemon とも TUI とも違う PID | ターン用のプロセスの `PATH` の先頭が偽の bin で、`command -v takt` が偽の `takt` |
+| H2 | `takt-mcp over stdio runs a finish hook that resolves takt to this install` | 中止の結果、タスクが `failed`、`which-takt` がある | `which-takt` が偽の `takt` |
+| H3 | `takt run started from a PATH where another takt comes first runs the finish hook with this install's takt` | 終了コード 0、タスクが `completed`、`which-takt` がある | `which-takt` が偽の `takt` |
+
+### 通った 1 件（守り）
+
+| 試験 | 守ること | 本番のどこを壊せば落ちるか |
+|---|---|---|
+| `importing the takt-mcp module without running it leaves PATH as it was`（読みの H2 の行） | `dist/app/mcp/index.js` を読み込むだけの子の `PATH` が変わらない | M3 の呼び出しを `isDirectEntrypoint` の外（モジュールの最上位）に置く |
+
+### 共有の helper の変更
+
+H1 は `managerDaemonFixture`（`src/__tests__/helpers/manager-daemon-tui.ts`）を使う。この helper は子に試験のプロセスの env をそのまま渡し、preload も固定だったので、省略できる引数 `overrides`（子の env の土台と、preload の末尾に足すコード）を足した。引数を渡さない呼び出しは今までと同じ env と preload になる。同じ helper を使う `it-daemon-conversations.test.ts`（30 件）と `it-daemon-process.test.ts`（20 件）を流して、すべて通った。
+
+`releaseVerificationWiring.test.ts` を単独で流して 98 件が通った。`npx tsc -p tsconfig.tests.json --noEmit` は通った。
+
+### 壊して確かめた
+
+U と同じ写しに、M2〜M4 の呼び出しも足して組み立てた。4 件がすべて通った。そのあと `dist` を 1 か所ずつ壊した。
+
+| 壊した所 | 落ちた試験 |
+|---|---|
+| daemon のエントリーポイントの呼び出し（M2）を外す | H1 だけ |
+| takt-mcp のエントリーポイントの呼び出し（M3）を外す | H2 だけ |
+| CLI のエントリーポイントの呼び出し（M4）を外す | H3 だけ |
+| M3 の呼び出しをモジュールの最上位へ移す | 守りだけ |
