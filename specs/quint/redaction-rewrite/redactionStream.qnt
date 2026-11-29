@@ -82,9 +82,14 @@ module redactionStream {
   /// (design 5.4: the skips 1-3 apply only while the values of 5.3 4 are those of the last read). false: the
   /// skips apply as usual.
   const RECHECK_VALUES: bool
-  /// A write after an attempt that held a cut for the secret's prefix is read again, even without a line
-  /// terminator (design 5.4: the skips 1-3 do not apply). false: the skips apply as usual.
+  /// After an attempt that held a cut for the secret's prefix, a write is read again only when that prefix no
+  /// longer continues (it broke, or it became a whole occurrence), with or without a line terminator; while it
+  /// continues, the write only advances the match (design 5.3 4, 5.4, READ-5's 重1). false: the skips 1-3 apply as
+  /// usual and ignore the hold.
   const RECHECK_HELD: bool
+  /// With RECHECK_HELD, a write is skipped only while the held prefix still continues. false: every write after the
+  /// hold is skipped until the window is too long (the prefix is not tracked).
+  const HELD_ALIVE_CHECK: bool
   /// The skip predicate counts the backslash that a forced cut committed right before the window (the new reading
   /// resumes in ESC) as part of the run before a quote at the window's head (design 5.4 2). false: it counts
   /// backslashes inside `pending` only.
@@ -196,10 +201,12 @@ module redactionStream {
     pvHeld: bool,          // some preview did not re-read the frozen reading
     held: bool,            // the last attempt left a cut that only the secret's prefix kept (design 5.3 4, `heldByPrefix`)
     liveAt: bool,          // whether the secret was among the values at the last attempt
+    heldFrom: int,         // with `held`: where the earliest live prefix of the secret starts in `pending`
+    heldSkipped: bool,     // some write was not read because the held prefix continued
   }
 
   val EMPTY: Stream = { pending: [], emitted: [], cn: 0, cp: 0, quotedOpen: false, scanned: 0, forced: 0, skipped: false,
-    pvL: 0, pvFrozen: [], pv: [], pvHeld: false, held: false, liveAt: SECRET_ON }
+    pvL: 0, pvFrozen: [], pv: [], pvHeld: false, held: false, liveAt: SECRET_ON, heldFrom: 0, heldSkipped: false }
 
   /// Whether a is a proper prefix of b.
   pure def properPrefix(a: List[Sym], b: List[Sym]): bool =
@@ -230,6 +237,11 @@ module redactionStream {
 
   pure def lastCut(t: List[Sym], cn: int, cp: int, live: bool): int = lastCutBy(t, cn, cp, live, true, true)
 
+  /// Where the earliest proper prefix of the secret that the text ends with starts (the text's length if none).
+  pure def prefixFrom(t: List[Sym]): int =
+    range(0, t.length()).foldl(t.length(), (best, j) =>
+      if (j < best and properPrefix(t.slice(j, t.length()), SECRET)) j else best)
+
   /// The new reading's mode at the value start of the latest construct it opened in t (the state that
   /// `open.resume` holds), or m0 when it opened none in t.
   pure def valueStartMode(t: List[Sym], m0: int): int = {
@@ -250,14 +262,16 @@ module redactionStream {
     val rp = read(t, s.cp, true)
     if (c > 0)
       { ...s, pending: t.slice(c, t.length()), emitted: s.emitted.concat(hid.slice(0, c)),
-        cn: 0, cp: 0, quotedOpen: false, scanned: 0, pvL: 0, pvFrozen: [], held: held, liveAt: live }
+        cn: 0, cp: 0, quotedOpen: false, scanned: 0, pvL: 0, pvFrozen: [], held: held, liveAt: live,
+        heldFrom: prefixFrom(t.slice(c, t.length())) }
     else if (t.length() > CAP)
       { ...s, pending: [], emitted: s.emitted.concat(hid),
         cn: if (not(RESUME)) 0 else if (RESUME_AT_END) rn.mode else valueStartMode(t, s.cn),
         cp: if (RESUME and RESUME_PREV) rp.mode else 0,
         quotedOpen: false, scanned: 0, forced: s.forced + 1, pvL: 0, pvFrozen: [], held: false, liveAt: live }
     else
-      { ...s, quotedOpen: isQuoted(rn.mode) or (not(SKIP_NEW_ONLY) and isQuoted(rp.mode)), scanned: t.length(), held: held, liveAt: live }
+      { ...s, quotedOpen: isQuoted(rn.mode) or (not(SKIP_NEW_ONLY) and isQuoted(rp.mode)), scanned: t.length(), held: held, liveAt: live,
+        heldFrom: prefixFrom(t) }
   }
 
   /// Backslashes right before index i of t. `carried`: the window starts right after a backslash that a forced
@@ -294,8 +308,10 @@ module redactionStream {
     val from = if (FROM_LAST_SCAN) s.scanned else s.pending.length()
     val bounded = grown.length() <= CAP
     val noNewline = not(chunk.indices().exists(i => chunk[i] == N))
-    if (RECHECK_HELD and s.held) attempt({ ...s, pending: grown }, live)
-    else if (RECHECK_VALUES and s.liveAt != live) attempt({ ...s, pending: grown }, live)
+    if (RECHECK_VALUES and s.liveAt != live) attempt({ ...s, pending: grown }, live)
+    else if (RECHECK_HELD and s.held)
+      if (bounded and (not(HELD_ALIVE_CHECK) or properPrefix(grown.slice(s.heldFrom, grown.length()), SECRET))) { ...s, pending: grown, heldSkipped: true }
+      else attempt({ ...s, pending: grown }, live)
     else if (bounded and noNewline) { ...s, pending: grown }
     else if (bounded and s.quotedOpen and not(closerIn(grown, from, ESC_CARRY and s.cn == 4))) { ...s, pending: grown, skipped: true }
     else attempt({ ...s, pending: grown }, live)
@@ -303,7 +319,7 @@ module redactionStream {
 
   pure def flushOf(s: Stream): Stream =
     { ...s, pending: [], emitted: s.emitted.concat(hidOf(s.pending, s.cn, s.cp, EMIT_UNION)), cn: 0, cp: 0, quotedOpen: false, scanned: 0,
-      pvL: 0, pvFrozen: [], pv: [], held: false }
+      pvL: 0, pvFrozen: [], pv: [], held: false, heldFrom: 0 }
 
   /// What the preview after the latest write hides in `pending` (the preview shows only the pending text).
   pure def previewHid(s: Stream): List[bool] = s.pv
@@ -418,6 +434,8 @@ module redactionStream {
   val wFrozenResumed = ref.forced > 0 and ref.cp != 0
   /// A cut held only by the secret's prefix (design 5.3 4, `heldByPrefix`).
   val wSecretHeld = ref.held
+  /// A write the skipping stream did not read because the held prefix continued (READ-5's 重1, 案2).
+  val wHeldSkipped = skip.heldSkipped
   /// The secret was dropped from the values while the window was not empty.
   val wSecretDropped = SECRET_ON and not(secretLive) and ref.pending.length() > 0
 }
