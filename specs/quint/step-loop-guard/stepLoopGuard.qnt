@@ -16,6 +16,9 @@
 //            leaves lastVerdict stale (false stop on rule 0 -> wait.on_timeout -> rule 0)
 //   "fixed"  follow-up fix: only completed visits count, and matchedRuleIndex === undefined clears
 //            lastVerdict
+//   "mutantEntryOffByOne"
+//            "fixed" with the entry check shifted by one (counted > MAX_VISITS). Not a real version: it
+//            exists so that visitsBounded has a broken model to reject (#241 item 4).
 module stepLoopGuard {
   const CODE: str
   const MAX_VISITS: int
@@ -54,7 +57,8 @@ module stepLoopGuard {
   action enter(isRetry: bool): bool = all {
     status == Running,
     if (isRetry) phase == InVisit else phase == Idle,
-    if (counted >= MAX_VISITS) all {
+    val atLimit = if (CODE == "mutantEntryOffByOne") counted > MAX_VISITS else counted >= MAX_VISITS
+    if (atLimit) all {
       status' = StoppedAtLimit,
       reasons' = reasons.append("Visit limit reached"),
       phase' = phase, counted' = counted, completedVisits' = completedVisits,
@@ -98,7 +102,7 @@ module stepLoopGuard {
     counted' = if (CODE == "first") counted else counted + 1,
     completedVisits' = completedVisits + 1,
     startedVisits' = startedVisits,
-    lastVerdict' = if (CODE == "fixed") NO_VERDICT else lastVerdict,
+    lastVerdict' = if (CODE == "fixed" or CODE == "mutantEntryOffByOne") NO_VERDICT else lastVerdict,
     verdicts' = verdicts.append(NO_VERDICT),
     status' = Running,
     reasons' = reasons,
@@ -138,6 +142,10 @@ module stepLoopGuard {
 
   // Tightened from MAX_VISITS + 1: completed visits never exceed started visits, and neither exceeds MAX_VISITS.
   val visitsBounded = completedVisits <= startedVisits and startedVisits <= MAX_VISITS
+
+  // The #164 form of visitsBounded. Not part of safety: kept only to show that it lets
+  // mutantEntryOffByOne through while visitsBounded rejects it.
+  val visitsBoundedLoose = completedVisits <= MAX_VISITS + 1
 
   // Retrying the same visit never uses the limit: a stop at the limit means MAX_VISITS visits completed.
   val retriesFree = status == StoppedAtLimit implies completedVisits == MAX_VISITS
@@ -190,4 +198,8 @@ module pr164Version {
 
 module firstVersion {
   import stepLoopGuard(CODE = "first", MAX_VISITS = 3, STOP_ON_REPEATED_VERDICT = true).*
+}
+
+module mutantEntryOffByOne {
+  import stepLoopGuard(CODE = "mutantEntryOffByOne", MAX_VISITS = 3, STOP_ON_REPEATED_VERDICT = true).*
 }
