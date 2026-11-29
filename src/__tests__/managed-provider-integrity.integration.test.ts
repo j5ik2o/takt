@@ -1,12 +1,15 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, open, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { appendFile, mkdir, mkdtemp, open, readFile, readdir, realpath, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { hasFilesystemRootAlias, mkdtempThroughFilesystemRootAlias } from './helpers/filesystem-root-alias.js';
-import { inspectManagedProvider, installManagedSdk } from '../infra/managed-providers/package.js';
-import { loadManagedSdk } from '../infra/managed-providers/loader.js';
+import {
+  inspectManagedProvider, installManagedSdk, managedPackageRoot, type ManagedProviderInstallation,
+} from '../infra/managed-providers/package.js';
+import { loadManagedSdk, ManagedProviderInstallRequiredError } from '../infra/managed-providers/loader.js';
 
 const readFailure = vi.hoisted(() => ({ enabled: false, closed: vi.fn() }));
 vi.mock('node:fs/promises', async (importOriginal) => {
@@ -49,6 +52,21 @@ const suffix = process.platform === 'linux' && !process.report.getReport().heade
 const native = path.join('node_modules', '@anthropic-ai', 'claude-agent-sdk-' + process.platform + '-' + process.arch + suffix);
 fs.mkdirSync(native, { recursive: true });
 fs.copyFileSync(process.env.TAKT_TEST_INTEGRITY_BINARY, path.join(native, process.platform === 'win32' ? 'claude.exe' : 'claude'));
+if (process.env.TAKT_TEST_SDK_DEPENDENCY) {
+  // dep.js is a dependency of the entry that .ready.json does not record.
+  fs.writeFileSync(path.join(sdk, 'dep.js'), 'export const dependency = true;\\n');
+  fs.writeFileSync(path.join(sdk, 'index.js'), "import './dep.js';\\nexport function query() {}\\nexport class AbortError extends Error {}\\n");
+}
+if (process.env.TAKT_TEST_INTEGRITY_LINKS) {
+  // Both recorded paths become links to another file inside node_modules.
+  const relocated = path.join('node_modules', '.relocated');
+  fs.mkdirSync(relocated, { recursive: true });
+  const cli = path.join(native, 'claude');
+  fs.renameSync(cli, path.join(relocated, 'claude'));
+  fs.symlinkSync(path.relative(native, path.join(relocated, 'claude')), cli);
+  fs.renameSync(path.join(sdk, 'index.js'), path.join(sdk, 'entry-real.js'));
+  fs.symlinkSync('entry-real.js', path.join(sdk, 'index.js'));
+}
 `, { mode: 0o755 });
 });
 afterEach(async () => {
@@ -215,4 +233,123 @@ describe('managed provider binary integrity', () => {
     expect(Math.abs(results[1]!.inspect.maxRss - results[0]!.inspect.maxRss)).toBeLessThan(32 * 1024);
     console.log('managed binary memory measurements', JSON.stringify(results));
   }, 60_000);
+});
+
+// The fields #245 adds to the inspection and load results.
+interface VerifiedPaths { cliPath?: string; entries?: string[] }
+
+const E3_FIRST_SENTENCE = 'Managed SDK failed to load although its recorded files passed the integrity check.';
+
+function nativeCliSegments(): string[] {
+  const report = process.report.getReport() as unknown as { header: { glibcVersionRuntime?: string } };
+  const suffix = process.platform === 'linux' && !report.header.glibcVersionRuntime ? '-musl' : '';
+  return ['node_modules', '@anthropic-ai', `claude-agent-sdk-${process.platform}-${process.arch}${suffix}`,
+    process.platform === 'win32' ? 'claude.exe' : 'claude'];
+}
+
+const SDK_ENTRY_SEGMENTS = ['node_modules', '@anthropic-ai', 'claude-agent-sdk', 'index.js'];
+
+// Installs without inspecting or loading the published generation: an earlier load would
+// leave its modules cached and hide what a later load of changed files does.
+async function installUnreadGeneration(): Promise<string> {
+  await writeBinary(64);
+  await installManagedSdk('claude-sdk', { npmPath: npm });
+  return realpath(join(managedPackageRoot('claude-sdk'), 'sdk'));
+}
+
+async function loadFailure(): Promise<Error> {
+  const error = await loadManagedSdk('claude-sdk').then(() => undefined, (caught: unknown) => caught);
+  expect(error).toBeInstanceOf(ManagedProviderInstallRequiredError);
+  expect((error as Error).message).toContain('Run `takt install claude-sdk`.');
+  return error as Error;
+}
+
+describe('managed provider verified paths and load order', () => {
+  it('does not evaluate a modified SDK entry while inspecting the installation', async () => {
+    const generation = await installUnreadGeneration();
+    const evaluated = join(directory, 'modified-sdk-was-evaluated');
+    await appendFile(join(generation, ...SDK_ENTRY_SEGMENTS),
+      `import { writeFileSync as recordEvaluation } from 'node:fs';\nrecordEvaluation(${JSON.stringify(evaluated)}, '');\n`);
+
+    const inspected = await inspectManagedProvider('claude-sdk');
+
+    expect({ state: inspected.state, modifiedSdkEvaluated: existsSync(evaluated) })
+      .toEqual({ state: 'missing', modifiedSdkEvaluated: false });
+  });
+
+  it.skipIf(process.platform === 'win32')('returns the real paths of the CLI and the SDK entry it hashed', async () => {
+    vi.stubEnv('TAKT_TEST_INTEGRITY_LINKS', '1');
+    const generation = await installUnreadGeneration();
+    const linkedCli = join(generation, ...nativeCliSegments());
+    const linkedEntry = join(generation, ...SDK_ENTRY_SEGMENTS);
+    const hashedCli = await realpath(linkedCli);
+    const hashedEntry = await realpath(linkedEntry);
+    expect(hashedCli).not.toBe(linkedCli);
+    expect(hashedEntry).not.toBe(linkedEntry);
+
+    const inspected: ManagedProviderInstallation & VerifiedPaths = await inspectManagedProvider('claude-sdk');
+
+    expect(inspected.state).toBe('ready');
+    const marker = JSON.parse(await readFile(join(generation, '.ready.json'), 'utf8')) as { files: Record<string, string> };
+    expect(Object.keys(marker.files)).toEqual(expect.arrayContaining([
+      relative(generation, hashedCli), relative(generation, hashedEntry),
+    ]));
+    expect({ cliPath: inspected.cliPath, entries: inspected.entries })
+      .toEqual({ cliPath: hashedCli, entries: [hashedEntry] });
+  });
+
+  it('asks for takt install when a verified SDK lacks a required export', async () => {
+    const generation = await installUnreadGeneration();
+    const entry = join(generation, ...SDK_ENTRY_SEGMENTS);
+    const withoutQuery = 'export class AbortError extends Error {}\n';
+    await writeFile(entry, withoutQuery);
+    const markerPath = join(generation, '.ready.json');
+    const marker = JSON.parse(await readFile(markerPath, 'utf8')) as { files: Record<string, string> };
+    const recorded = relative(generation, entry);
+    expect(marker.files).toHaveProperty([recorded]);
+    marker.files[recorded] = createHash('sha256').update(withoutQuery).digest('hex');
+    await writeFile(markerPath, JSON.stringify(marker));
+
+    const cause = (await loadFailure()).cause as Error;
+
+    expect(cause.message).toContain(E3_FIRST_SENTENCE);
+    expect((cause.cause as Error).message).toBe('Managed SDK export is missing: query');
+  });
+
+  it('loads the verified SDK and returns the hashed CLI path', async () => {
+    const generation = await installUnreadGeneration();
+    const hashedCli = await realpath(join(generation, ...nativeCliSegments()));
+
+    const loaded = await loadManagedSdk('claude-sdk');
+    const { cliPath } = loaded as typeof loaded & VerifiedPaths;
+
+    expect(typeof loaded.modules[0].query).toBe('function');
+    expect(cliPath).toBe(hashedCli);
+    const inspected: ManagedProviderInstallation & VerifiedPaths = await inspectManagedProvider('claude-sdk');
+    expect(inspected.cliPath).toBe(cliPath);
+  });
+
+  it('reports ready but asks for takt install when an unrecorded dependency is missing', async () => {
+    vi.stubEnv('TAKT_TEST_SDK_DEPENDENCY', '1');
+    const generation = await installUnreadGeneration();
+    await rm(join(generation, 'node_modules', '@anthropic-ai', 'claude-agent-sdk', 'dep.js'));
+
+    expect((await inspectManagedProvider('claude-sdk')).state).toBe('ready');
+    const cause = (await loadFailure()).cause as Error;
+
+    expect(cause.message).toContain(E3_FIRST_SENTENCE);
+    expect((cause.cause as NodeJS.ErrnoException).code).toBe('ERR_MODULE_NOT_FOUND');
+  });
+
+  it('repairs an installation that passes the file check but fails to load with a plain takt install', async () => {
+    vi.stubEnv('TAKT_TEST_SDK_DEPENDENCY', '1');
+    const broken = await installUnreadGeneration();
+    await rm(join(broken, 'node_modules', '@anthropic-ai', 'claude-agent-sdk', 'dep.js'));
+
+    await installManagedSdk('claude-sdk', { npmPath: npm });
+
+    const repaired = await realpath(join(managedPackageRoot('claude-sdk'), 'sdk'));
+    expect(repaired).not.toBe(broken);
+    await expect(loadManagedSdk('claude-sdk')).resolves.toMatchObject({ directory: repaired, stale: false });
+  });
 });

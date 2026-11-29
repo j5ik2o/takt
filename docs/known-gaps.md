@@ -38,3 +38,11 @@
 | タスクの名前だけで照らし合わせるので、同じ名前の別の記録を failed にすることがある | setup の失敗の保存はタスクの名前だけで記録を照らし合わせます。最初に確かめた記録が同じ名前の別の記録（別のゴールのもの、別の worker の再試行の予約付きのもの）に替わっていると、そちらを failed にすることがあります。今の記録の条件は確かめ直すので、データは失いません。 | [#244](https://github.com/j5ik2o/takt/issues/244) 中3 | `src/infra/task/taskLifecycleService.ts:344–357`、`src/infra/task/remoteTaskLifecycle.ts:252–267`、`src/features/workerPool/builtinProjectRuntime.ts:231–251` |
 | 理由の文を伏せる処理を、試験が直に確かめていない | 理由の文を伏せる処理（`sanitizeSensitiveText`）を #235 の R1〜R11 が直に確かめておらず、伏せる1行を外しても試験が落ちません。 | [#244](https://github.com/j5ik2o/takt/issues/244) 軽1 | `src/infra/task/taskLifecycleService.ts:358` |
 | 割り当てを失ったタスクを1件ずつ failed にするので、読み書きが O(F×N) になる | 同じ割り当てを失った goal タスクを1件ずつ failed にします。キューの N 件のうち F 件がそれに当てはまると、`tasks.yaml` の読み書きが O(F×N) になります。 | [#244](https://github.com/j5ik2o/takt/issues/244) 軽2 | `src/infra/task/taskLifecycleService.ts:344–366`、`src/infra/task/store.ts:40–53` |
+
+## 管理 SDK の照合
+
+2026-11-29 の #245 の設計（`docs/design/issue-245-claude-sdk-preflight-integrity.md`）で見つけたものです。
+
+| 穴 | 起きること | issue | 関わるファイル |
+|---|---|---|---|
+| 照合の対象外の依存モジュールは確かめない | 管理 SDK の照合が見るのは、インストールのときに `.ready.json` に記録したファイル（管理用のマニフェストに書いたパッケージの `package.json`、SDK のエントリー、claude-sdk と codex では CLI など）だけです。エントリーが読み込むほかのファイルが書き換わっても照合は通り、そのファイルは読み込みのときに評価されます。claude-sdk・codex・opencode・pi に共通で、本家の main からあります。 | なし（[#245](https://github.com/j5ik2o/takt/issues/245) の設計で範囲の外にしました） | `src/infra/managed-providers/package.ts`、`src/infra/managed-providers/loader.ts` |
