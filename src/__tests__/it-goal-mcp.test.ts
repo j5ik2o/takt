@@ -42,6 +42,7 @@ import { LiveInterventionFileStore } from '../infra/workflow/live-intervention-s
 import { goalId, goalRecord } from './helpers/goal-fixtures.js';
 import { TaskStore } from '../infra/task/store.js';
 import { getCloneMetaPath,saveCloneMeta } from '../infra/task/clone-meta.js';
+import { snapshotFixtureTree } from './helpers/git-fixture.js';
 import { createSharedClone } from '../infra/task/clone.js';
 import { createTaskClonePath } from '../infra/task/clone-path.js';
 import type { TaskRecord } from '../infra/task/schema.js';
@@ -1077,7 +1078,8 @@ describe('local goal integration and inspection through manager MCP', () => {
   }
 
   function cloneSnapshot(clone: { path: string; metadataPath: string }) {
-    return { content: readFileSync(join(clone.path, 'task-owned.txt'), 'utf8'),
+    return { tree: snapshotFixtureTree(clone.path), metaBytes: readFileSync(clone.metadataPath),
+      content: readFileSync(join(clone.path, 'task-owned.txt'), 'utf8'),
       metadata: readFileSync(clone.metadataPath, 'utf8') };
   }
 

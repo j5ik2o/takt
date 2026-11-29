@@ -43,7 +43,7 @@ import { TaskStore } from '../infra/task/store.js';
 import { confirm } from '../shared/prompt/index.js';
 import { DebugLogger } from '../shared/utils/debug.js';
 import { createMockProvider } from './helpers/stdinSimulator.js';
-import { initializeGitFixture } from './helpers/git-fixture.js';
+import { initializeGitFixture, snapshotFixtureTree } from './helpers/git-fixture.js';
 import { goalId } from './helpers/goal-fixtures.js';
 import { firstTextContent } from './helpers/mcp-content.js';
 import { registerFixtureGoal } from './helpers/registered-goal.js';
@@ -828,6 +828,8 @@ describe('goal task retry through manager MCP and persistent task execution', ()
     const meta = getCloneMetaPath(cwd, branch);
     const bytes = readFileSync(meta);
     writeFileSync(join(other, 'marker'), marker);
+    const originalClone = snapshotFixtureTree(clone);
+    const originalOther = snapshotFixtureTree(other);
     const reply = await remove('Finished');
     expect(reply.isError, firstTextContent(reply.content)).toBeUndefined();
     const text = firstTextContent(reply.content);
@@ -841,6 +843,8 @@ describe('goal task retry through manager MCP and persistent task execution', ()
     expect((await store.get(goalId)).workLog.at(-1)?.summary).toBe(`Removed ${taskName}: Finished${unknown ? unknownSuffix : unverifiedSuffix}`);
     expect(runner.listTaskStateItems()).toEqual([]);
     expect(readFileSync(meta)).toEqual(bytes);
+    expect(snapshotFixtureTree(clone)).toEqual(originalClone);
+    expect(snapshotFixtureTree(other)).toEqual(originalOther);
     expect(readFileSync(join(clone, 'result.txt'), 'utf8')).toBe('reviewed fixture result\n');
     expect(readFileSync(join(other, 'marker'), 'utf8')).toBe(marker);
   });

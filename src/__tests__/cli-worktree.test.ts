@@ -18,7 +18,7 @@ vi.mock('../infra/task/git.js', () => ({
 
 vi.mock('../infra/task/clone.js', () => ({
   createSharedClone: vi.fn(),
-  removeClone: vi.fn(),
+  discardFreshClone: vi.fn(),
   resolveBaseBranch: vi.fn(() => ({ branch: 'main' })),
 }));
 

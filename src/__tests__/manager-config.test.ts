@@ -105,7 +105,9 @@ it('tracks manager runtime assignments at both scopes', async () => {
   expect(Object.keys(getGlobalTracedSchema())).toContain('manager.runtime_assignments');
 });
 it('defaults to automatic execution, and approval for main merges', () => {
-  expect(resolveManagerConfig('/project')).toMatchObject({ permission: 'auto', autoRun: true, mainMerge: 'approve' });
+  const config = resolveManagerConfig('/project');
+  expect(config).toMatchObject({ permission: 'auto', autoRun: true, mainMerge: 'approve' });
+  expect(config).not.toHaveProperty('preserveGoalWorktree');
 });
 it.each([true, false])('accepts preserve_goal_worktree=%s at both scopes', (preserve_goal_worktree) => {
   for (const schema of [ProjectConfigSchema, GlobalConfigSchema]) {

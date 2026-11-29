@@ -4,7 +4,8 @@ import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanupOrphanedClone, saveCloneMeta } from '../infra/task/clone.js';
+import * as cloneModule from '../infra/task/clone.js';
+import { saveCloneMeta } from '../infra/task/clone.js';
 import { getCloneMetaPath, saveGeneratedCloneMeta } from '../infra/task/clone-meta.js';
 
 vi.mock('node:fs', async (importOriginal) => {
@@ -78,7 +79,7 @@ describe('generated clone metadata publication', () => {
 });
 
 describe('central clone metadata cleanup', () => {
-  it('removes the clone and metadata from their central state roots', async () => {
+  it('retains the clone and metadata from their central state roots', async () => {
     const root = await createTemporaryDirectory('takt-clone-central-');
     const projectDirectory = join(root, 'project');
     const worktreeBaseDirectory = join(root, 'worktrees');
@@ -87,13 +88,19 @@ describe('central clone metadata cleanup', () => {
     await mkdir(clonePath, { recursive: true });
 
     saveCloneMeta(projectDirectory, 'takt/task', clonePath, metadataDirectory);
-    cleanupOrphanedClone(projectDirectory, 'takt/task', {
-      worktreeBaseDirectory,
-      metadataDirectory,
-    });
-
-    expect(existsSync(clonePath)).toBe(false);
-    expect(existsSync(join(metadataDirectory, 'takt--task.json'))).toBe(false);
+    const outside = join(root, 'outside-marker');
+    const marker = join(clonePath, 'inside-marker');
+    fs.writeFileSync(marker, 'fake'.repeat(3));
+    fs.writeFileSync(outside, 'fake'.repeat(4));
+    const meta = getCloneMetaPath(projectDirectory, 'takt/task', metadataDirectory);
+    const before = fs.readFileSync(meta);
+    const retireClone = Reflect.get(cloneModule, 'retireClone');
+    expect(retireClone({ projectDir: projectDirectory, task: { name: 'task', branch: 'takt/task', worktreePath: clonePath },
+      placement: { cloneBaseDir: worktreeBaseDirectory, metadataDirectory } })).toEqual({ outcome: 'kept', location: { verified: true, path: clonePath, name: 'task-clone' } });
+    expect(existsSync(clonePath)).toBe(true);
+    expect(fs.readFileSync(marker, 'utf8')).toBe('fake'.repeat(3));
+    expect(fs.readFileSync(outside, 'utf8')).toBe('fake'.repeat(4));
+    expect(fs.readFileSync(meta)).toEqual(before);
   });
 
   it('refuses to remove the worktree root when metadata points at that root', async () => {
@@ -104,12 +111,18 @@ describe('central clone metadata cleanup', () => {
     await mkdir(worktreeBaseDirectory, { recursive: true });
 
     saveCloneMeta(projectDirectory, 'takt/root', worktreeBaseDirectory, metadataDirectory);
-    cleanupOrphanedClone(projectDirectory, 'takt/root', {
-      worktreeBaseDirectory,
-      metadataDirectory,
-    });
-
+    const outside = join(root, 'outside-marker');
+    const marker = join(worktreeBaseDirectory, 'inside-marker');
+    fs.writeFileSync(marker, 'fake'.repeat(3));
+    fs.writeFileSync(outside, 'fake'.repeat(4));
+    const meta = getCloneMetaPath(projectDirectory, 'takt/root', metadataDirectory);
+    const before = fs.readFileSync(meta);
+    const retireClone = Reflect.get(cloneModule, 'retireClone');
+    expect(retireClone({ projectDir: projectDirectory, task: { name: 'root', branch: 'takt/root', worktreePath: worktreeBaseDirectory },
+      placement: { cloneBaseDir: worktreeBaseDirectory, metadataDirectory } })).toEqual({ outcome: 'kept', location: { verified: false } });
     expect(existsSync(worktreeBaseDirectory)).toBe(true);
-    expect(existsSync(join(metadataDirectory, 'takt--root.json'))).toBe(true);
+    expect(fs.readFileSync(marker, 'utf8')).toBe('fake'.repeat(3));
+    expect(fs.readFileSync(outside, 'utf8')).toBe('fake'.repeat(4));
+    expect(fs.readFileSync(meta)).toEqual(before);
   });
 });

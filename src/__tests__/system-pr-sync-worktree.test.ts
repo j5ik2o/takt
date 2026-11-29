@@ -14,6 +14,18 @@ const {
   mockResolveCloneBaseDir: vi.fn(),
 }));
 
+vi.mock('node:fs', async (importOriginal) => {
+  const fs = await importOriginal<typeof import('node:fs')>();
+  const rmSync: typeof fs.rmSync = (path, options) => {
+    if (options?.recursive && /\/pr-sync-[0-9]+-[a-f0-9]{16}$/.test(String(path))) {
+      mockRemoveClone(path);
+      return;
+    }
+    fs.rmSync(path, options);
+  };
+  return { ...fs, rmSync, default: { ...fs, rmSync } };
+});
+
 vi.mock('node:crypto', async (importOriginal) => ({
   ...(await importOriginal<typeof import('node:crypto')>()),
   randomBytes: mockRandomBytes,

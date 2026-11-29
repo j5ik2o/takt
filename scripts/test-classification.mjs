@@ -249,6 +249,7 @@ export const fileSystemIntegrationTestFiles = Object.freeze([
   'src/__tests__/clipboardImage.test.ts',
   'src/__tests__/clone-metadata-central.test.ts',
   'src/__tests__/clone-retirement.test.ts',
+  'src/__tests__/clone.test.ts',
   'src/__tests__/codex-client-retry.test.ts',
   'src/__tests__/codex-compaction.test.ts',
   'src/__tests__/codex-interactive-session-recovery.integration.test.ts',
@@ -461,7 +462,6 @@ export const lightNamedIntegrationTestFiles = Object.freeze([
   'src/__tests__/it-manager-conversation-plan.test.ts',
   'src/__tests__/it-manager-goal-specifications.test.ts',
   'src/__tests__/it-manager-verification-interruption.test.ts',
-  'src/__tests__/it-mcp-task-cleanup.test.ts',
   'src/__tests__/it-normal-completion-publication.test.ts',
   'src/__tests__/it-opencode-task-state-mcp.test.ts',
   'src/__tests__/it-opencode-v2-assistant-mcp.test.ts',
@@ -513,6 +513,8 @@ export const lightIntegrationTestFiles = Object.freeze([
 ]);
 
 export const heavyParallelIntegrationTestFiles = Object.freeze([
+  // Checks retained, unpublished commits in real Git clones during batch cleanup.
+  'src/__tests__/it-mcp-task-cleanup.test.ts',
   'src/__tests__/listNonInteractive-completedActions.test.ts',
   'src/__tests__/listTasksInteractiveStatusActions.test.ts',
   'src/__tests__/taskBranchLifecycleActions.test.ts',

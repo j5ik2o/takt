@@ -6,13 +6,15 @@ import { projectManagerDisplayEvents } from '../features/manager/savedEvents.js'
 import { GoalPullRequestUnavailableError, prepareGoalPullRequest } from '../infra/goals/pull-request.js';
 import { afterEach,beforeEach,describe,expect,it,vi } from 'vitest';
 import { clearGoalPullRequestStatusCache } from '../infra/goals/pull-request-status.js';
-import { checkGoalCompletion,completeGoal,integrateGoalTask,reopenGoal,updateGoalBranches } from '../infra/goals/integration.js';
+import { checkGoalCompletion,completeGoal,integrateGoalTask as integrateReviewedTask,reopenGoal,updateGoalBranches } from '../infra/goals/integration.js';
+import type { GoalIntegrationWithLegacyFlag } from './helpers/goal-fixtures.js';
+const integrateGoalTask: GoalIntegrationWithLegacyFlag = integrateReviewedTask;
 import type { Goal,GoalQuestion } from '../infra/goals/schema.js';
 import { goalRecord } from './helpers/goal-fixtures.js';
 const doubles = vi.hoisted(() => ({ get: vi.fn(), getSync: vi.fn(), list: vi.fn(), update: vi.fn(), tasks: vi.fn(), merge: vi.fn(), sha: vi.fn(), remoteSha: vi.fn(), included: vi.fn(), contentIncluded: vi.fn(), worktrees: vi.fn(), diff: vi.fn(), environment: vi.fn(), gitSync: vi.fn() }));
 const standalone = vi.hoisted(() => ({ construct: vi.fn(), create: vi.fn(), answer: vi.fn(), withdraw: vi.fn() }));
-const clones = vi.hoisted(() => ({ cleanup: vi.fn(), load: vi.fn() }));
-vi.mock('../infra/task/clone.js', () => ({ cleanupOrphanedClone: clones.cleanup }));
+const clones = vi.hoisted(() => ({ retire: vi.fn(), load: vi.fn() }));
+vi.mock('../infra/task/clone.js', () => ({ retireClone: clones.retire, cleanupOrphanedClone: vi.fn() }));
 vi.mock('../infra/task/clone-meta.js', () => ({ loadCloneMeta: clones.load }));
 const github = vi.hoisted(() => ({ command: vi.fn() }));
 const publication = vi.hoisted(() => ({ git: vi.fn(), find: vi.fn(), details: vi.fn(), create: vi.fn() }));
@@ -103,6 +105,7 @@ function syncGitResult(args: string[], target: string, included: boolean) {
 beforeEach(() => {
   clearGoalPullRequestStatusCache();
   vi.resetAllMocks(); goal = goalRecord();
+  clones.retire.mockReturnValue({ outcome: 'none' });
   clones.load.mockReturnValue({ clonePath: '/takt-worktrees/task-clone' });
   github.command.mockRejectedValue(new Error('GitHub fake is unavailable'));
   vi.mocked(prepareGoalPullRequest).mockResolvedValue({ number: 1950, url: 'https://github.com/example/project/pull/1950' });
@@ -371,31 +374,32 @@ it('integrates reviewed task work and records it only in the shared work log', a
   expect(doubles.merge).toHaveBeenCalledExactlyOnceWith('/project', sourceSha, goal.branch, undefined);
   expect(goal.workLog).toEqual([expect.objectContaining({ summary: expect.stringContaining('task') })]);
   expect(goal.notifications).toEqual([expect.objectContaining({ kind: 'progress' })]);
-  expect(clones.cleanup).toHaveBeenCalledExactlyOnceWith('/project', 'takt/result', { throwOnError: true });
-  expect(doubles.update.mock.invocationCallOrder[0]).toBeLessThan(clones.cleanup.mock.invocationCallOrder[0]!);
+  expect(clones.retire).toHaveBeenCalledExactlyOnceWith({ projectDir: '/project', task: expect.objectContaining({ name: 'task', branch: 'takt/result' }) });
+  expect(clones.retire.mock.invocationCallOrder[0]).toBeLessThan(doubles.update.mock.invocationCallOrder[0]!);
 });
 it('cleans the clone without duplicating integration when Git already contains a result whose recording failed', async () => {
   doubles.update.mockRejectedValueOnce(new Error('save failed'));
   await expect(integrateGoalTask('/project', goal.id, 'task', sourceSha, undefined, policy, 'ja', false)).rejects.toThrow();
-  expect(clones.cleanup).not.toHaveBeenCalled();
+  expect(clones.retire).toHaveBeenCalledTimes(1);
+  clones.retire.mockClear();
   doubles.included.mockResolvedValue(true);
   expect(await integrateGoalTask('/project', goal.id, 'task', sourceSha, undefined, policy, 'ja', false)).toMatchObject({ status: 'merged' });
   expect(doubles.merge).toHaveBeenCalledOnce();
   expect(doubles.update).toHaveBeenCalledOnce();
-  expect(clones.cleanup).toHaveBeenCalledExactlyOnceWith('/project', 'takt/result', { throwOnError: true });
+  expect(clones.retire).toHaveBeenCalledExactlyOnceWith({ projectDir: '/project', task: expect.objectContaining({ name: 'task', branch: 'takt/result' }) });
 });
 it.each(['changed SHA', 'different goal', 'still running', 'still pending'])('rejects %s before changing Git', async (condition) => {
   if (condition === 'changed SHA') doubles.sha.mockResolvedValue(targetSha);
   else doubles.tasks.mockReturnValue([{ name: 'task', goalId: condition === 'different goal' ? 'other' : goal.id, status: condition === 'still pending' ? 'pending' : 'running', branch: 'takt/result', completion: { branch: 'takt/result' } }]);
   await expect(integrateGoalTask('/project', goal.id, 'task', sourceSha, undefined, policy, 'ja', false)).rejects.toThrow();
   expect(doubles.merge).not.toHaveBeenCalled(); expect(doubles.update).not.toHaveBeenCalled();
-  expect(clones.cleanup).not.toHaveBeenCalled();
+  expect(clones.retire).not.toHaveBeenCalled();
 });
 it.each(['conflict', 'checked_out'] as const)('leaves work unrecorded after a %s merge result', async (status) => {
   doubles.merge.mockResolvedValue({ status, conflicts: ['file'], worktrees: ['/worktree'] });
   expect(await integrateGoalTask('/project', goal.id, 'task', sourceSha, undefined, policy, 'en', false)).toMatchObject({ status });
   expect(doubles.update).not.toHaveBeenCalled();
-  expect(clones.cleanup).not.toHaveBeenCalled();
+  expect(clones.retire).not.toHaveBeenCalled();
 });
 it.each(['pending', 'running'])('preserves a %s task clone even when its reviewed SHA is already included', async (status) => {
   doubles.included.mockResolvedValue(true);
@@ -403,7 +407,7 @@ it.each(['pending', 'running'])('preserves a %s task clone even when its reviewe
 
   await integrateGoalTask('/project', goal.id, 'task', sourceSha, undefined, policy, 'ja', false);
 
-  expect(clones.cleanup).not.toHaveBeenCalled();
+  expect(clones.retire).not.toHaveBeenCalled();
   expect(doubles.merge).not.toHaveBeenCalled();
   expect(doubles.update).not.toHaveBeenCalled();
 });
@@ -416,21 +420,22 @@ it.each([false, true])('preserves the clone and metadata without reading cleanup
   expect(result).toMatchObject({ status: 'merged', sha: targetSha });
   expect(result).not.toHaveProperty('cleanupWarning');
   expect(clones.load).not.toHaveBeenCalled();
-  expect(clones.cleanup).not.toHaveBeenCalled();
+  expect(clones.retire).toHaveBeenCalledTimes(1);
   expect(doubles.merge).toHaveBeenCalledTimes(included ? 0 : 1);
   expect(doubles.tasks()).toEqual(expect.arrayContaining([expect.objectContaining({ name: 'task', status: 'completed' })]));
   expect(goal.workLog).toHaveLength(included ? 0 : 1);
 });
-it.each([false, true])('returns the merged result and clone cleanup failure with already included=%s', async (included) => {
+it.each([false, true])('returns the merged result without exposing an unverifiable location with already included=%s', async (included) => {
   doubles.included.mockResolvedValue(included);
   doubles.sha.mockResolvedValueOnce(sourceSha).mockResolvedValueOnce(targetSha);
-  clones.cleanup.mockImplementation(() => { throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' }); });
+  clones.retire.mockReturnValue({ outcome: 'kept', location: { verified: false } });
 
   const result = await integrateGoalTask('/project', goal.id, 'task', sourceSha, undefined, policy, 'ja', false);
 
+  expect(result).not.toHaveProperty('cleanupWarning');
   expect(result).toMatchObject({ status: 'merged', sha: targetSha, sourceBranch: 'takt/result', expectedSha: sourceSha,
-    targetBranch: goal.branch, cleanupWarning: { path: '/takt-worktrees/task-clone', reason: expect.stringMatching(/permission denied/i) } });
-  expect(clones.cleanup).toHaveBeenCalledExactlyOnceWith('/project', 'takt/result', { throwOnError: true });
+    targetBranch: goal.branch, worktreeKept: { pathUnverified: true } });
+  expect(clones.retire).toHaveBeenCalledExactlyOnceWith({ projectDir: '/project', task: expect.objectContaining({ name: 'task', branch: 'takt/result' }) });
   expect(goal.workLog).toHaveLength(included ? 0 : 1);
 });
 it('does not clean the task clone when the Git merge throws', async () => {
@@ -439,7 +444,7 @@ it('does not clean the task clone when the Git merge throws', async () => {
 
   await expect(integrateGoalTask('/project', goal.id, 'task', sourceSha, undefined, policy, 'ja', false)).rejects.toBe(failure);
 
-  expect(clones.cleanup).not.toHaveBeenCalled();
+  expect(clones.retire).not.toHaveBeenCalled();
   expect(doubles.update).not.toHaveBeenCalled();
 });
 it('preserves the clone if the task resumes before integration finishes', async () => {
@@ -451,7 +456,7 @@ it('preserves the clone if the task resumes before integration finishes', async 
 
   expect(await integrateGoalTask('/project', goal.id, 'task', sourceSha, undefined, policy, 'ja', false)).toMatchObject({ status: 'merged' });
 
-  expect(clones.cleanup).not.toHaveBeenCalled();
+  expect(clones.retire).not.toHaveBeenCalled();
 });
 it('waits for the target branch to contain the saved goal SHA before completing', async () => {
   goal = { ...goal, questions: completionInquiries() };
@@ -844,7 +849,7 @@ it('lets the manager integrate reviewed useful work from a failed task', async (
   doubles.tasks.mockReturnValue([{ name: 'task', goalId: goal.id, goalPurpose: '確認済みの途中成果', status: 'failed', branch: 'takt/result', completion: { success: false, branch: 'takt/result' } }]);
   expect(await integrateGoalTask('/project', goal.id, 'task', sourceSha, undefined, policy, 'ja', false)).toMatchObject({ status: 'merged' });
   expect(doubles.merge).toHaveBeenCalledOnce();
-  expect(clones.cleanup).toHaveBeenCalledExactlyOnceWith('/project', 'takt/result', { throwOnError: true });
+  expect(clones.retire).toHaveBeenCalledExactlyOnceWith({ projectDir: '/project', task: expect.objectContaining({ name: 'task', branch: 'takt/result' }) });
 });
 
 it.each(['  追加の修正が必要  ', '理'.repeat(128 * 1024)])('reopens waiting work while preserving evidence and the complete reason', async (reason) => {

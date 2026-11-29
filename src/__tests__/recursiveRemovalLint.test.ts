@@ -1,4 +1,5 @@
-import { ESLint } from 'eslint';
+import { resolve } from 'node:path';
+import { ESLint, RuleTester } from 'eslint';
 import { expect, it } from 'vitest';
 
 const id = 'takt/recursive-removal-through-gate';
@@ -66,4 +67,19 @@ it('enables the rule for production sources and matches every allowed removal co
 it('rejects a stale allowance after the only removal in the fresh clone helper disappears', async () => {
   const code = "import fs from 'node:fs'; function removeFreshCloneTree(p) { fs.statSync(p) }";
   expect(await reports(code, clone)).not.toHaveLength(0);
+});
+
+it('checks the registered rule with ordinary and recursive calls in RuleTester', async () => {
+  const config = await eslint.calculateConfigForFile(clone);
+  const rule = config.plugins.takt?.rules?.['recursive-removal-through-gate'];
+  expect(rule).toBeDefined();
+  class InlineRuleTester extends RuleTester {
+    static describe = (_name: string, run: () => void) => run();
+    static it = InlineRuleTester.describe;
+  }
+  const filename = resolve('src/features/tasks/list/lint-fixture.js');
+  new InlineRuleTester().run(id, rule, {
+    valid: [{ filename, code: "import {unlinkSync} from 'node:fs'; unlinkSync(path)" }],
+    invalid: [{ filename, code: snippets[0]!, errors: 1 }],
+  });
 });

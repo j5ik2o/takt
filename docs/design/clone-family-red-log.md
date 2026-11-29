@@ -21,13 +21,13 @@
 
 | ケース | 元の期待 | 新しい期待と理由 |
 |---|---|---|
-| T1 | manager の既定値が false、プロジェクトの値が優先 | 他の既定値、設定の読み取り・保存は維持。3.4節に従い両方の設定値で manager の返り値にキーが無い |
-| P1 新規取り込み | clone と meta が消える | (A)、2.2節。中のファイルと meta が残る。completed と作業記録1件の増加は維持 |
-| P1 取り込み済み | clone と meta が消える | (A)、2.2節。中のファイルと meta が残る。completed と作業記録が増えないことは維持 |
-| N2 | A のみ消える | (A)、2.5節。A も中身・meta が残る。後続・未取り込みのクローンの内容と状態の照合も維持 |
-| P2 | rm が試され、失敗が cleanupWarning に入る | (A)、7.1節。削除を試さず、警告なし、保存した場所の文と通知が全文一致 |
-| outside path | 外の場所と理由を cleanupWarning に入れる | (A)、7.1節。警告なし、場所未確認の文と通知が全文一致。外のクローン・meta はそのまま |
-| outward symlink | 外を指すリンクと理由を cleanupWarning に入れる | (A)、2.2節と7.1節。リンクと記録の実パスは同じ。警告なし、場所未確認の文と通知が全文一致 |
+| T1（manager-config:105,119,121） | manager の既定値が false、プロジェクトの値が優先 | 他の既定値、設定の読み取り・保存は維持。3.4節に従い両方の設定値で manager の返り値にキーが無い |
+| P1 新規取り込み（it-goal-mcp:1078） | clone と meta が消える | (A)、2.2節。中のファイルと meta が残る。completed と作業記録1件の増加は維持 |
+| P1 取り込み済み（it-goal-mcp:1078） | clone と meta が消える | (A)、2.2節。中のファイルと meta が残る。completed と作業記録が増えないことは維持 |
+| N2（it-goal-mcp:1146） | A のみ消える | (A)、2.5節。A も中身・meta が残る。後続・未取り込みのクローンの内容と状態の照合も維持 |
+| P2（it-goal-mcp:1178） | rm が試され、失敗が cleanupWarning に入る | (A)、7.1節。削除を試さず、警告なし、保存した場所の文と通知が全文一致 |
+| outside path（it-goal-mcp:1204） | 外の場所と理由を cleanupWarning に入れる | (A)、7.1節。警告なし、場所未確認の文と通知が全文一致。外のクローン・meta はそのまま |
+| outward symlink（it-goal-mcp:1204） | 外を指すリンクと理由を cleanupWarning に入れる | (A)、2.2節と7.1節。リンクと記録の実パスは同じ。警告なし、場所未確認の文と通知が全文一致 |
 
 設計との違いとして、6.2節の T5 に加え、指示で P1 から outward symlink までの6ケースを移行した。
 
@@ -64,31 +64,121 @@
 | ファイル・行 | 元の期待 | 新しい期待 | 設計 |
 |---|---|---|---|
 | it-list-filtered-delete:151 | 先に錠を取った削除がクローンを消す | 同じ錠の中で記録が外れ、sentinel は同じ | 6.3 R12 |
-| it-list-filtered-delete:178 | claim しなければ3資源が消える | session だけが claim の有無に従う。HEAD と meta のバイト列が残る | 6.3 R12 |
+| it-list-filtered-delete:178（比較1、claim=false） | claim しなければ3資源が消える | session だけが claim の有無に従う。HEAD と meta のバイト列が残る | 6.3 R12 |
+| it-list-filtered-delete:178（比較1、claim=true） | claim しなければ3資源が消える | session だけが claim の有無に従う。HEAD と meta のバイト列が残る | 6.3 R12 |
+| it-list-filtered-delete:178（比較2、claim=false） | claim しなければ3資源が消える | session だけが claim の有無に従う。HEAD と meta のバイト列が残る | 6.3 R12 |
+| it-list-filtered-delete:178（比較2、claim=true） | claim しなければ3資源が消える | session だけが claim の有無に従う。HEAD と meta のバイト列が残る | 6.3 R12 |
+| it-list-filtered-delete:178（比較3、claim=false） | claim しなければ3資源が消える | session だけが claim の有無に従う。HEAD と meta のバイト列が残る | 6.3 R12 |
+| it-list-filtered-delete:178（比較3、claim=true） | claim しなければ3資源が消える | session だけが claim の有無に従う。HEAD と meta のバイト列が残る | 6.3 R12 |
 | it-list-filtered-delete:190 | クローンが既に無い場合、meta・session も消える | meta のバイト列は同じ、session は消える | 2.2・R12 |
 | it-list-filtered-delete:230 | 選んだ3資源が消える | session は消え、HEAD・meta のバイト列と別記録・成果物が残る。場所未確認の文 | 2.2・R12 |
 | it-list-filtered-delete:317 | meta だけが指すクローンと meta が消える | 両方の内容が同じで所有不明の文 | 2.2・R12 |
 | it-list-filtered-delete:377 | PR のクローンが消える | 作業リポジトリの HEAD のコミットが残り、root の枝はそのまま | R12 |
 | it-list-filtered-delete:396 | 所有するプロジェクトの3資源が消える | session が消え、所有側の HEAD・meta が同じ。呼び出し側の記録はそのまま | R12 |
 | it-completed-task-root-branch:312 | 取り込んだ枝と全資源が消える | 枝・session・記録は消え、スライドと meta のバイト列は同じ | R14 |
-| it-completed-task-root-branch:344 | 全資源が消える（HEAD と取り込みの6組） | 各組で session が消え、スライドと meta のバイト列は同じ。枝の判定を維持 | R14 |
+| it-completed-task-root-branch:344（HEAD=matching、merged=true） | 全資源が消える | session が消え、スライドと meta のバイト列は同じ。枝の判定を維持 | R14 |
+| it-completed-task-root-branch:344（HEAD=matching、merged=false） | 全資源が消える | session が消え、スライドと meta のバイト列は同じ。枝の判定を維持 | R14 |
+| it-completed-task-root-branch:344（HEAD=different、merged=true） | 全資源が消える | session が消え、スライドと meta のバイト列は同じ。枝の判定を維持 | R14 |
+| it-completed-task-root-branch:344（HEAD=different、merged=false） | 全資源が消える | session が消え、スライドと meta のバイト列は同じ。枝の判定を維持 | R14 |
+| it-completed-task-root-branch:344（HEAD=detached、merged=true） | 全資源が消える | session が消え、スライドと meta のバイト列は同じ。枝の判定を維持 | R14 |
+| it-completed-task-root-branch:344（HEAD=detached、merged=false） | 全資源が消える | session が消え、スライドと meta のバイト列は同じ。枝の判定を維持 | R14 |
 | it-completed-task-root-branch:374 | 未取り込みの枝は残りクローンの資源は消える | 枝・スライドと meta の中身が残り、session・記録は消える | R14 |
 | taskDeleteActions:278 | PR クローンが消える | note.txt の元の内容が残る | R15 |
 | taskDeleteActions:439 | 単一の削除で枝の処理を確認 | 枝の期待を維持し、実ファイルが残ることも確認 | R15 |
 | taskDeleteActions:577 | 一括の削除で枝の処理を確認 | 枝の期待を維持し、実ファイルが残ることも確認 | R15 |
 | deleteSelectedTasks:219,222 | validate → rm → 記録を外す | validate → 記録を外す。rm は0回、main の処理も0回 | R16 |
 | listTasksInteractiveStatusActions:291 | 失敗した PR タスクで生のパスを表示 | 場所を確認できない入力ではパスが表示に出ない。PR と選択肢は維持 | 6.4・R19 |
-| taskBranchLifecycleActions:116,120 | orphan の片付けが Git より先 | unlink は session に限る。枝の処理を維持 | R17 |
-| taskBranchLifecycleActions:150,152,159 | rm・unlink・orphan・Git の順 | rm と meta の unlink は0件、session の unlink が Git より先 | R17 |
-| taskBranchLifecycleActions:206,208 | 安全に枝を消せない場合も rm と orphan を呼ぶ | rm と meta の unlink は0件、session と枝の警告は従来どおり | R17 |
+| taskBranchLifecycleActions:116,120（resume=undefined） | orphan の片付けが Git より先 | unlink は session に限る。枝の処理を維持 | R17 |
+| taskBranchLifecycleActions:116,120（resume=false） | orphan の片付けが Git より先 | unlink は session に限る。枝の処理を維持 | R17 |
+| taskBranchLifecycleActions:116,120（resume=true） | orphan の片付けが Git より先 | unlink は session に限る。枝の処理を維持 | R17 |
+| taskBranchLifecycleActions:150,152,159（resume=undefined） | rm・unlink・orphan・Git の順 | rm と meta の unlink は0件、session の unlink が Git より先 | R17 |
+| taskBranchLifecycleActions:150,152,159（resume=false） | rm・unlink・orphan・Git の順 | rm と meta の unlink は0件、session の unlink が Git より先 | R17 |
+| taskBranchLifecycleActions:150,152,159（resume=true） | rm・unlink・orphan・Git の順 | rm と meta の unlink は0件、session の unlink が Git より先 | R17 |
+| taskBranchLifecycleActions:206,208（quiet=undefined） | 安全に枝を消せない場合も rm と orphan を呼ぶ | rm と meta の unlink は0件、session と枝の警告は従来どおり | R17 |
+| taskBranchLifecycleActions:206,208（quiet=false） | 安全に枝を消せない場合も rm と orphan を呼ぶ | rm と meta の unlink は0件、session と枝の警告は従来どおり | R17 |
+| taskBranchLifecycleActions:206,208（quiet=true） | 安全に枝を消せない場合も rm と orphan を呼ぶ | rm と meta の unlink は0件、session と枝の警告は従来どおり | R17 |
 | taskBranchLifecycleActions:239,241 | Git の検査失敗後に rm・orphan が走り例外を表示 | 両資源が残る。決まった枝名の失敗文だけを表示 | R17 |
 | taskBranchLifecycleActions:252 | orphan の失敗を作り、rm の後で停止 | session の unlink を失敗させると枝に進まず、クローン・meta が残る | R17 |
 | taskBranchLifecycleActions:271 | パスを持たない pending タスクで orphan を呼ぶ | meta の unlink は0件。共有する枝は残る | R17 |
-| taskBranchLifecycleActions:289 | 残った枝・orphan を再処理 | 枝だけ条件に従い処理。クローンと meta は消さない | R17 |
+| taskBranchLifecycleActions:289（branchExists=false） | 残った枝・orphan を再処理 | 枝だけ条件に従い処理。クローンと meta は消さない | R17 |
+| taskBranchLifecycleActions:289（branchExists=true） | 残った枝・orphan を再処理 | 枝だけ条件に従い処理。クローンと meta は消さない | R17 |
 | taskBranchLifecycleActions:297 | ref が読めないと orphan を呼ばない | false を返し、meta の unlink は0件 | R17 |
 | taskBranchLifecycleActions:309 | orphan の失敗を次回でやり直す | ref の検査の失敗をやり直す。既に消えた枝を消し直さず meta に触れない | R17 |
 | taskBranchLifecycleActions:318 | 枝も meta も無ければ orphan を呼ばない | Git の削除も meta の unlink も0件 | R17 |
 | taskBranchLifecycleActions:325 | 不要な meta の検査の失敗で false | クローンと枝が無ければ成功、meta を消さない | R17 |
-| taskBranchLifecycleActions:341,343 | 残ったディレクトリと meta の数だけ削除 | ディレクトリ・meta の削除は0回、session の有無でだけ unlink の回数が変わる | R17 |
+| taskBranchLifecycleActions:341,343（directory/session/meta=false,false,false） | 残ったディレクトリと meta の数だけ削除 | ディレクトリ・meta の削除は0回、session の有無でだけ unlink の回数が変わる | R17 |
+| taskBranchLifecycleActions:341,343（directory/session/meta=false,false,true） | 残ったディレクトリと meta の数だけ削除 | ディレクトリ・meta の削除は0回、session の有無でだけ unlink の回数が変わる | R17 |
+| taskBranchLifecycleActions:341,343（directory/session/meta=false,true,false） | 残ったディレクトリと meta の数だけ削除 | ディレクトリ・meta の削除は0回、session の有無でだけ unlink の回数が変わる | R17 |
+| taskBranchLifecycleActions:341,343（directory/session/meta=false,true,true） | 残ったディレクトリと meta の数だけ削除 | ディレクトリ・meta の削除は0回、session の有無でだけ unlink の回数が変わる | R17 |
+| taskBranchLifecycleActions:341,343（directory/session/meta=true,false,false） | 残ったディレクトリと meta の数だけ削除 | ディレクトリ・meta の削除は0回、session の有無でだけ unlink の回数が変わる | R17 |
+| taskBranchLifecycleActions:341,343（directory/session/meta=true,false,true） | 残ったディレクトリと meta の数だけ削除 | ディレクトリ・meta の削除は0回、session の有無でだけ unlink の回数が変わる | R17 |
+| taskBranchLifecycleActions:341,343（directory/session/meta=true,true,false） | 残ったディレクトリと meta の数だけ削除 | ディレクトリ・meta の削除は0回、session の有無でだけ unlink の回数が変わる | R17 |
+| taskBranchLifecycleActions:341,343（directory/session/meta=true,true,true） | 残ったディレクトリと meta の数だけ削除 | ディレクトリ・meta の削除は0回、session の有無でだけ unlink の回数が変わる | R17 |
 
 R13 の失敗側は、実 CLI に削除できない記録を混ぜて終了コード・残る記録・例外文の秘匿を検査する。R17 は本物の Git クローンで削除・merge の両方を通し、間接的な削除も成果物と meta のバイト比較で検出する。G11 は PR 用の4操作を一つでも許すと終了コード・表示・Git の状態の比較で失敗する。
+
+## PR 用クローン、削除の境界、作成失敗の後始末
+
+| ファイル（各 .test.ts） | 実行 | 失敗 | 検出する変更 |
+|---|---:|---:|---|
+| merge-clone.integration | 94 | 16 | G4。prepare と merge の後でクローンを消す、記録から場所を消す、finish hook に場所を渡さない |
+| resolveTask | 79 | 0 | G6。同期・非同期の作成に失敗した際に対象を残す、隣も消す、コールバック失敗時に対象か meta を残すと落ちる |
+| clone | 90 | 3 | G6。外・直下・外向きリンクの判定。内外のファイル、meta、rm と unlink を照合 |
+| clone-metadata-central | 7 | 2 | 中央の置き場直下と置き場自体で異なる結果を返し、両方で内容が残る |
+| goal-integration-state | 185 | 7 | 取り込みの成功・取り込み済みの記録を手放す関数に渡す。拒否、競合、状態変更では呼ばない |
+| cli-worktree、runAllTasks-concurrency | 7 + 39 | 0 | クローン作成と並列実行の従来の動作 |
+| system-pr-sync-worktree、it-system-pr-sync-effects、system-step-services | 3 + 6 + 86 | 0 | PR 同期の一時クローンは今までどおり同じ場所を片付ける |
+| manager-config 再実行 | 162 | 7 | T1 の既定のケースでも、戻り値からキーが消えたことを直接検査 |
+| recursiveRemovalLint 再実行 | 40 | 37 | G5。RuleTester で通常の unlink と再帰削除を比較し、ESLint で実ファイルの設定を含めて検査 |
+| 計 | 798 | 72 | manager-config と recursiveRemovalLint の初回分は最後の合計で二重に数えない |
+
+| 基点のファイル・行（src/__tests__ 内、拡張子 .test.ts） | 元の期待 | 新しい期待 | 理由 |
+|---|---|---|---|
+| merge-clone.integration:776 | 成功した実行先が消える | code.txt が PR の元のバイト列と一致 | (A)、2.5・G4 |
+| merge-clone.integration:810,814 | 再実行成功でクローンが消え、完了記録の場所も無い | 元のファイルが残り、完了記録が同じ場所を持つ | (A)、2.5・G4 |
+| merge-clone.integration:836 | 準備中断から再開し成功するとクローンが消える | 成功後のファイルが元の内容と一致 | (A)、2.5・G4。作成失敗直後の852行は従来どおり |
+| merge-clone.integration:943 | 相対 workflow の実行先が消える | パス解決を維持し code.txt が残る | (A)、2.5・G4 |
+| merge-clone.integration:1004（smudge、allowGitFilters=false） | checkout filter の処理後にクローンが消える | 設定と filter の各組で元のファイルが残る。filter が実行されないことも維持 | (A)、2.5・G4 |
+| merge-clone.integration:1004（smudge、allowGitFilters=true） | checkout filter の処理後にクローンが消える | 設定と filter の各組で元のファイルが残る。filter が実行されないことも維持 | (A)、2.5・G4 |
+| merge-clone.integration:1004（process、allowGitFilters=false） | checkout filter の処理後にクローンが消える | 設定と filter の各組で元のファイルが残る。filter が実行されないことも維持 | (A)、2.5・G4 |
+| merge-clone.integration:1004（process、allowGitFilters=true） | checkout filter の処理後にクローンが消える | 設定と filter の各組で元のファイルが残る。filter が実行されないことも維持 | (A)、2.5・G4 |
+| merge-clone.integration:1233 | 失敗した1個目だけ残る | 1個目も2個目も残り、成功した2個目の内容を照合 | (A)、2.5・G4 |
+| merge-clone.integration:1373（uncommitted） | 明示の discard でクローンが消える | 記録が外れ、未公開ファイルと元のファイルが残る | (A)、6.4・R8 |
+| merge-clone.integration:1373（staged） | 明示の discard でクローンが消える | 記録が外れ、未公開ファイルと元のファイルが残る | (A)、6.4・R8 |
+| merge-clone.integration:1373（unpushed） | 明示の discard でクローンが消える | 記録が外れ、未公開ファイルと元のファイルが残る | (A)、6.4・R8 |
+| merge-clone.integration:1373（untracked-hidden-by-config） | 明示の discard でクローンが消える | 記録が外れ、未公開ファイルと元のファイルが残る | (A)、6.4・R8 |
+| merge-clone.integration:1394 | 公開したクローンは discard なしで消える | 記録が外れ、公開したファイルと元のファイルが残る | (A)、2.5・R8 |
+| clone:2643 | 置き場外でエラーログ、削除0件 | verified が false、rm・unlink は0件、置き場内外と meta の内容は同じ | (A)、2.2・G6 |
+| clone:2664 | 直下なら正常に再帰削除 | verified が true、実パスと名前、内外と meta の内容が同じ | (A)、2.2・G6 |
+| clone:2689 | 置き場から出るリンクでエラーログ、削除0件 | verified が false、rm・unlink は0件、内外と meta の内容は同じ | (A)、2.2・G6 |
+| clone-metadata-central:90 | 中央のクローンと meta は消える | verified が true、中央の実パスと名前が一致し内外と meta が残る | (A)、2.2・G6 |
+| clone-metadata-central:107 | 中央の置き場のルートは削除されず meta が残る | verified が false、ルートと内外の内容、meta のバイト列は同じ | (A)、2.2・G6 |
+| goal-integration-state:374 | 記録更新の後に枝名で orphan を削除 | 対象のタスクを一度渡し、その結果を記録更新に使う | (A)、2.5・6.1 M2 |
+| goal-integration-state:380,385 | 保存失敗時は orphan を呼ばず、再試行時に呼ぶ | 各回の対象で保持を判定。Git と作業記録の回数を維持 | (A)、2.5・6.1 M2 |
+| goal-integration-state:392（changed SHA） | SHA・ゴール・状態で拒否すると orphan を呼ばない | 保持の判定も呼ばない | 2.5・6.1 M2 |
+| goal-integration-state:392（different goal） | SHA・ゴール・状態で拒否すると orphan を呼ばない | 保持の判定も呼ばない | 2.5・6.1 M2 |
+| goal-integration-state:392（still running） | SHA・ゴール・状態で拒否すると orphan を呼ばない | 保持の判定も呼ばない | 2.5・6.1 M2 |
+| goal-integration-state:392（still pending） | SHA・ゴール・状態で拒否すると orphan を呼ばない | 保持の判定も呼ばない | 2.5・6.1 M2 |
+| goal-integration-state:398（conflict） | conflict と checked_out の場合は orphan を呼ばない | 保持の判定も呼ばず記録はそのまま | 2.5・6.1 M2 |
+| goal-integration-state:398（checked_out） | conflict と checked_out の場合は orphan を呼ばない | 保持の判定も呼ばず記録はそのまま | 2.5・6.1 M2 |
+| goal-integration-state:406（pending） | pending・running の取り込み済みは orphan を呼ばない | 保持の判定も呼ばず更新しない | 2.5・6.1 M2 |
+| goal-integration-state:406（running） | pending・running の取り込み済みは orphan を呼ばない | 保持の判定も呼ばず更新しない | 2.5・6.1 M2 |
+| goal-integration-state:419（included=false） | 明示の true は orphan を呼ばない | 保持の判定を1回、記録・通知・meta を直接読まない期待を維持 | (A)、2.5・6.1 M2 |
+| goal-integration-state:419（included=true） | 明示の true は orphan を呼ばない | 保持の判定を1回、記録・通知・meta を直接読まない期待を維持 | (A)、2.5・6.1 M2 |
+| goal-integration-state:432（included=false） | 削除失敗時にパスと例外が cleanupWarning に入る | 場所が確認できなければ worktreeKept.pathUnverified、cleanupWarning は無い | (A)、7.1・6.1 M2 |
+| goal-integration-state:432（included=true） | 削除失敗時にパスと例外が cleanupWarning に入る | 場所が確認できなければ worktreeKept.pathUnverified、cleanupWarning は無い | (A)、7.1・6.1 M2 |
+| goal-integration-state:442 | Git の例外で orphan を呼ばない | 保持の判定も呼ばない | 2.5・6.1 M2 |
+| goal-integration-state:454 | 途中で再開したタスクでは orphan を呼ばない | 保持の判定も呼ばない | 2.5・6.1 M2 |
+| goal-integration-state:847 | failed の成果を取り込んだ後に orphan を呼ぶ | 取り込んだ記録を保持の判定に一度渡す | (A)、2.5・6.1 M2 |
+
+PR 同期用の一時クローンの試験では、元の公開関数で観測していた削除先と呼び出し回数を、移設後の fs.rmSync でも同じ期待で確認する。作成の失敗で消える3経路は G6 の守りの試験で、削除を止めると失敗する。いずれも一時ディレクトリで Git の file プロトコルを使って実行した。
+
+G1 の16条件は削除や meta の書き換えを1つでも戻すとディレクトリ全体の比較で落ちる。G2・G3 は同じ枝の後続クローンを meta の所有者だと扱う変更を検出する。G10 は警告の重複、設定パスや別の値の表示を検出する。G5 の正常なファイル削除3件は通り、規則を実装した後もこれらを禁止すると落ちる。
+
+### 最終確認
+
+- R3・R5 は対象・比較先の両クローンについて、ディレクトリの一覧、リンクの指す先、ファイルの全バイトを追加で比較した。再実行は2件中2件失敗。
+- it-goal-mcp は P1・N2 など6ケースと、P3 の2ケース・N1 を同じスナップショットで再実行し、9件中6件失敗。P3 と N1 の3件は成功。
+- `npm run build` と `npx tsc -p tsconfig.tests.json --noEmit` は終了コード0。`npm test -- src/__tests__/releaseVerificationWiring.test.ts` は単独で98件実行、失敗0件。
+- 最終判定に採用した対象は、同じケースの再実行を1件と数えて1,505件。228件が失敗し、1,277件が成功した。このうち98件は分類の確認。最終コミットで確かめ直した分は798件に上記の2件・9件と分類98件を加えた907件で、失敗80件。
+- PR-1 の G1〜G6・G10・G11、T1〜T13、R1〜R23 に試験を置いた。新しい関数と lint 規則はこの基点に存在せず、それらを実装した後の green は未検証。
