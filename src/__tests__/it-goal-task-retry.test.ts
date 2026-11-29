@@ -887,6 +887,38 @@ describe('goal task retry through manager MCP and persistent task execution', ()
       }
     });
 
+  it.each(['unknown ownership', 'no clone'] as const)('reports %s after a work-log write failure', async shape => {
+    noResult();
+    configureBase();
+    if (shape === 'unknown ownership') {
+      const other = join(root, 'other-clone');
+      mkdirSync(other);
+      saveCloneMeta(cwd, branch, other);
+    } else {
+      renameSync(clone, join(root, 'moved-clone'));
+    }
+    vi.spyOn(GoalStore.prototype, 'update').mockRejectedValueOnce(new Error(marker));
+    const reply = await remove('Finished');
+    const text = firstTextContent(reply.content);
+    const payload = JSON.parse(text);
+    expect(reply.isError).toBe(true);
+    expect(payload.status).toBe('removed');
+    expect(runner.listTaskStateItems()).toEqual([]);
+    expect(text).not.toContain(marker);
+    expect(payload.workLogError).toContain('goal work log could not be saved');
+    if (shape === 'unknown ownership') {
+      expect.soft(payload.worktreeKept).toEqual({ pathUnverified: true, ownershipUnverified: true });
+      expect(payload.keptCloneNotes).toEqual([
+        "Kept the work clone without deleting it. It could not be confirmed as this task's clone, so its location is not shown.",
+        ...checks,
+      ]);
+    } else {
+      expect(payload.worktreeKept).toBeUndefined();
+      expect(payload.keptCloneNotes).toBeUndefined();
+      expect(payload.workLogError).not.toContain('its work clone is kept');
+    }
+  });
+
   it('shortens the removal reason on a grapheme boundary before appending the location note', async () => {
     noResult();
     const prefix = `Removed ${taskName}: `;

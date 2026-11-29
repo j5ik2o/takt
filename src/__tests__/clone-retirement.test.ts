@@ -6,6 +6,8 @@ import * as clone from '../infra/task/clone.js';
 import { getCloneMetaPath, saveCloneMeta } from '../infra/task/clone-meta.js';
 import { TaskStore } from '../infra/task/store.js';
 
+import { keptCloneFirstLine } from '../features/tasks/list/keptCloneNotice.js';
+
 function tree(root: string): unknown {
   const stat = fs.lstatSync(root);
   if (stat.isSymbolicLink()) return { link: fs.readlinkSync(root) };
@@ -14,6 +16,7 @@ function tree(root: string): unknown {
 }
 
 const cases = [
+  ['metadata only with ENOTDIR', 'unknown'], ['metadata only with ENOENT', 'none'],
   ['no claims', 'none'], ['metadata only', 'unknown'], ['missing directory', 'none'],
   ['lstat fails with ENOTDIR', 'unverified'], ['different metadata path', 'unknown'],
   ['no metadata', 'verified'], ['invalid metadata', 'verified'], ['same real path', 'unknown'],
@@ -39,6 +42,7 @@ it.each(cases)('retires a clone with %s as %s and preserves every file', (scenar
     fs.symlinkSync(outside, join(base, 'link'));
     fs.symlinkSync(a, join(base, 'alias'));
     const paths: Record<string, string | undefined> = {
+      'metadata only with ENOTDIR': undefined, 'metadata only with ENOENT': undefined,
       'no claims': undefined, 'metadata only': undefined, 'missing directory': join(base, 'absent'),
       'lstat fails with ENOTDIR': join(plain, 'child'), 'outside directory': outside, 'regular file': plain,
       'link outside': join(base, 'link'), 'invalid directory name': join(base, '@name'), 'nested directory': join(a, 'nested'),
@@ -59,6 +63,8 @@ it.each(cases)('retires a clone with %s as %s and preserves every file', (scenar
     if (scenario !== 'no claims' && scenario !== 'no metadata') {
       saveCloneMeta(projectDir, task.branch, scenario === 'different metadata path' ? b : worktreePath ?? a);
     }
+    if (scenario === 'metadata only with ENOTDIR') saveCloneMeta(projectDir, task.branch, join(plain, 'child'));
+    if (scenario === 'metadata only with ENOENT') saveCloneMeta(projectDir, task.branch, join(base, 'absent'));
     if (scenario === 'invalid metadata') fs.writeFileSync(getCloneMetaPath(projectDir, task.branch), '{');
     const before = tree(root);
     const retire = (clone as typeof clone & { retireClone(request: { projectDir: string; task: typeof task }): unknown }).retireClone;
@@ -74,4 +80,10 @@ it.each(cases)('retires a clone with %s as %s and preserves every file', (scenar
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+it('escapes terminal controls in a verified clone location with an unsafe ancestor', () => {
+  const path = '/tmp/line\nnext\x1b[2J/worktrees/clone-a';
+  expect(keptCloneFirstLine({ outcome: 'kept', location: { verified: true, name: 'clone-a', path } }, 'en'))
+    .toBe('Kept the work clone without deleting it: /tmp/line\\nnext/worktrees/clone-a');
 });
