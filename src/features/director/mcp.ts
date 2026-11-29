@@ -31,6 +31,8 @@ export const DIRECTOR_TOOL_ALLOWLIST = DIRECTOR_TOOL_NAMES.map((name) => `mcp__$
 
 export interface DirectorStateActions {
   setQuestionRoute(target: DirectorGoalTarget, route: 'human' | 'director', origin: DirectorMessageOrigin): Promise<Record<string, unknown>>;
+  /** 任意。経路の変更が今の人の指示によることを、承認の発行前に確かめる。持つ受理側だけが実装する。 */
+  verifyQuestionRouteInstruction?(origin: DirectorMessageOrigin): void;
   authorizeAddManager(): void;
   addManager(repositoryDirectory: string, signal: AbortSignal): Promise<{ managerId: string }>;
   fireManager(managerId: string, signal: AbortSignal): Promise<{ managerId: string }>;
@@ -178,9 +180,11 @@ export function createDirectorMcpServer(configDirectory: string, actions: Direct
   registerGuarded('takt_set_goal_question_route', { description: 'Change the goal question route only to relay a current human instruction. Autonomous director decisions are rejected.', inputSchema: routeInput },
     async (value: z.infer<typeof routeInput>, _active, _requestId, issuer) => {
     await assertDirectorGoalTarget(configDirectory, value);
-    // 今の人の指示であることを確かめてから発行する（指示の残りの照合は受理側の
-    // changeDirectorGoalQuestionRoute が行い、ここを通らない呼出しは受理側でも拒まれる）。
+    // 今の人の指示であることを確かめてから発行する。指示元が人であることに加え、
+    // 受理側が照合の口を持つ場合はそちらでも確かめる（巡回のターンなどは受理側でだけ分かる）。
+    // setQuestionRoute の中でも同じ照合が行われる。
     if (value.origin !== 'human') throw new Error('A current human instruction is required to change the question route');
+    actions.verifyQuestionRouteInstruction?.(value.origin);
     issuer.issueForTool();
     return jsonResult(await actions.setQuestionRoute(value, value.questionRoute, value.origin));
   });

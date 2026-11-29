@@ -13,12 +13,17 @@ export async function assertDirectorGoalTarget(configDirectory: string, target: 
   if (!assignment.repositoryDirectories.includes(target.cwd)) throw new Error('Repository is outside manager assignment');
 }
 
-export async function changeDirectorGoalQuestionRoute(configDirectory: string, target: DirectorGoalTarget,
-  route: GoalQuestionRoute, origin: DirectorMessageOrigin, event: AcceptedEvent, signal: AbortSignal) {
+/** 経路の変更が今の人の指示によることを確かめる。変更そのものより前に、発行側からも呼べる形に切り出す。 */
+export function assertDirectorGoalQuestionRouteInstruction(origin: DirectorMessageOrigin, event: AcceptedEvent): void {
   if (origin !== 'human' || event.event.kind !== 'human_command' || event.event.command.kind !== 'message'
     || event.event.speaker.namespace === 'agent' || !['tui', 'slack'].includes(event.source)) {
     throw new Error('A current human instruction is required to change the question route');
   }
+}
+
+export async function changeDirectorGoalQuestionRoute(configDirectory: string, target: DirectorGoalTarget,
+  route: GoalQuestionRoute, origin: DirectorMessageOrigin, event: AcceptedEvent, signal: AbortSignal) {
+  assertDirectorGoalQuestionRouteInstruction(origin, event);
   await assertDirectorGoalTarget(configDirectory, target);
   signal.throwIfAborted();
   const goal = await new GoalStore(target.cwd).update(target.goalId, (current) => {
