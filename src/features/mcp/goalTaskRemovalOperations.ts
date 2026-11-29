@@ -39,8 +39,12 @@ function keptCloneSuffix(retirement: CloneRetirement): string {
     : ' Kept its work clone, but could not verify its location, so the location is not recorded.';
 }
 
-function removalSummary(taskName: string, discardUnmerged: boolean, reason: string, suffix: string): string {
-  const prefix = `Removed ${taskName}${discardUnmerged ? ' (discardUnmerged: true)' : ''}: `;
+function removalSummaryPrefix(taskName: string, discardUnmerged: boolean): string {
+  return `Removed ${taskName}${discardUnmerged ? ' (discardUnmerged: true)' : ''}: `;
+}
+
+function removalSummary(prefix: string, reason: string, suffix: string): string {
+  if (suffix === '') return prefix + reason;
   if (Buffer.byteLength(prefix + reason + suffix) <= WORK_LOG_SUMMARY_MAX_BYTES) return prefix + reason + suffix;
   const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
   const budget = WORK_LOG_SUMMARY_MAX_BYTES - Buffer.byteLength(prefix + '…' + suffix);
@@ -90,6 +94,8 @@ export function removeTaktGoalTask(input: RemoveGoalTaskInput, deps: McpOperatio
       && !(target.mergeTask === true && goal.status === 'awaiting_merge')) {
       throw new Error('Pending tasks can only be cancelled for a created goal');
     }
+    const summaryPrefix = removalSummaryPrefix(input.taskName, input.discardUnmerged === true);
+    GoalWorkLogInputSchema.parse({ summary: summaryPrefix + input.reason });
     signal.throwIfAborted();
     const task = runner.listAllTaskItems().find((item) => item.name === input.taskName);
     if (task === undefined || task.kind !== target.status) throw new Error('Task is not available for removal');
@@ -122,7 +128,7 @@ export function removeTaktGoalTask(input: RemoveGoalTaskInput, deps: McpOperatio
       if (firstLine !== undefined) result.keptCloneNotes = [firstLine, ...keptCloneCheckLines(language)];
     }
     const workLog = GoalWorkLogInputSchema.parse({
-      summary: removalSummary(input.taskName, input.discardUnmerged === true, input.reason, keptCloneSuffix(retirement)),
+      summary: removalSummary(summaryPrefix, input.reason, keptCloneSuffix(retirement)),
     });
     try {
       await store.update(goal.id, (current) => appendGoalWorkLog(current, workLog));
