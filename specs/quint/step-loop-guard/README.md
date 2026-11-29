@@ -7,7 +7,7 @@ Quint models for:
 
 | File | Content |
 |---|---|
-| `stepLoopGuard.qnt` | Single-step `StepLoopGuard`. `CODE = "fixed"` is the follow-up fix, `CODE = "pr164"` is merged #164 (stale `lastVerdict` across `wait.on_timeout`), `CODE = "first"` is the first version of #164 (counted retries). |
+| `stepLoopGuard.qnt` | Single-step `StepLoopGuard`. `CODE = "fixed"` is the follow-up fix, `CODE = "pr164"` is merged #164 (stale `lastVerdict` across `wait.on_timeout`), `CODE = "first"` is the first version of #164 (counted retries). `CODE = "mutantEntryOffByOne"` is not a real version: the fixed model with the entry check shifted by one (`counted > MAX_VISITS`), kept so that `visitsBounded` has a broken model to reject ([j5ik2o/takt#241](https://github.com/j5ik2o/takt/issues/241) item 4). |
 | `stepLoopGuard_test.qnt` | Scenario tests for `stepLoopGuard.qnt`. |
 | `replanMonitor.qnt` | `development-core` graph + `CycleDetector` + `StepLoopGuard` + `LoopMonitorJudge`. `fixedMonitor` / `fixedMonitorMax1` / `fixedMonitorMax3` / `fixedMonitorWithEscape` are the follow-up fix; `beforeFollowup` / `beforeFollowupFromPlan` / `beforeFollowupMax3` are merged #164; `judgeBeforeLimitWithEscape` is option (a) of design 中-1 (judge runs at the limit and may escape); `mutantMinTrigger1` / `mutantMinTrigger3` are mutants that `safety` must reject. |
 | `replanMonitor_test.qnt` | Scenario tests for `replanMonitor.qnt`. |
@@ -33,6 +33,7 @@ Not modelled: the LLM decision logic inside the judge (modelled as a nondetermin
 | Name | Meaning |
 |---|---|
 | `visitsBounded` | `completedVisits <= startedVisits and startedVisits <= MAX_VISITS` (tightened from `MAX_VISITS + 1`). |
+| `visitsBoundedLoose` | The #164 form `completedVisits <= MAX_VISITS + 1`. Not part of `safety`; kept only to show that it lets `mutantEntryOffByOne` through while `visitsBounded` rejects it. |
 | `retriesFree` | A stop at the limit means `MAX_VISITS` visits completed; retries never use the limit. |
 | `stopOnRepeatNeedsRepeat` | A stop on repetition needs the setting on and two consecutive equal rule verdicts (`NO_VERDICT` breaks the streak). |
 | `noRepeatWhileRunning` | With the setting on, a running engine never has two consecutive equal rule verdicts. |
@@ -79,6 +80,8 @@ $ quint test --main=alternatingTest stepLoopGuard_test.qnt
 $ quint test --main=pr164VersionTest stepLoopGuard_test.qnt
   1 passing
 $ quint test --main=firstVersionTest stepLoopGuard_test.qnt
+  1 passing
+$ quint test --main=mutantEntryOffByOneTest stepLoopGuard_test.qnt
   1 passing
 $ quint test --main=fixedMonitorTest replanMonitor_test.qnt
   7 passing
@@ -229,6 +232,12 @@ $ quint run --main=firstVersion --invariant=retriesFree --max-samples=5000 --max
 
 $ quint run --main=pr164Version --invariant=stopOnRepeatNeedsRepeat --max-samples=5000 --max-steps=20 --seed=0x1 stepLoopGuard.qnt
 [violation] Found an issue (11ms).  # rule -> wait.on_timeout (-1) -> same rule falsely stops
+
+$ quint run --main=mutantEntryOffByOne --invariant=visitsBounded --max-samples=20000 --max-steps=20 --seed=0x1 stepLoopGuard.qnt
+[violation] Found an issue (10ms).  # off-by-one entry check lets MAX_VISITS + 1 visits start
+
+$ quint run --main=mutantEntryOffByOne --invariant=visitsBoundedLoose --max-samples=20000 --max-steps=20 --seed=0x1 stepLoopGuard.qnt
+[ok] No violation found (1539ms at 12995 traces/second).  # the #164 form misses it
 
 $ quint run --main=beforeFollowup --invariant=noJudgeOnFirstPeerReview --max-samples=5000 --max-steps=30 --seed=0x1 replanMonitor.qnt
 [violation] Found an issue (16ms).  # resume or implement -> replan fires judge on 1st peer-review
