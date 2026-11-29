@@ -24,6 +24,7 @@ import {
   pullFromRemote,
 } from './taskActions.js';
 import { deleteTaskByKind, deleteAllTasks, deleteSelectedTasks } from './taskDeleteActions.js';
+import { printKeptCloneNotice, retireTaskClone, verifiedTaskClonePath } from './keptCloneNotice.js';
 import { forceFailRunningTask } from './taskForceFailActions.js';
 import { stopRunningTask } from './taskStopActions.js';
 import * as taskRetryActions from './taskRetryActions.js';
@@ -119,7 +120,8 @@ async function showFailedTaskAndPromptAction(task: TaskListItem): Promise<Failed
   info(`  Created: ${task.createdAt}`);
   if (task.data?.merge_task === true) {
     info(`  PR: #${task.data.pr_number}`);
-    if (task.worktreePath) info(`  Clone: ${sanitizeTerminalText(task.worktreePath)}`);
+    const clonePath = verifiedTaskClonePath(task);
+    if (clonePath !== undefined) info(`  Clone: ${sanitizeTerminalText(clonePath)}`);
     if (task.failure?.error) info(`  Failure: ${sanitizeTerminalText(task.failure.error)}`);
   }
   if (task.content) {
@@ -326,10 +328,11 @@ export async function listTasks(
         header(formatTaskStatusLabel(task));
         info(`  PR: #${task.data.pr_number}`);
         info('  Pull request merged.');
-        if (task.worktreePath) info(`  Clone cleanup pending: ${sanitizeTerminalText(task.worktreePath)}`);
+        const keptClonePath = verifiedTaskClonePath(task);
+        if (keptClonePath !== undefined) info(`  Work clone: ${sanitizeTerminalText(keptClonePath)}`);
         const mergeAction = await selectOption<'delete'>(
           `Action for ${sanitizeTerminalText(task.name)}:`,
-          [{ label: 'Delete record', value: 'delete', description: 'Remove this task and any remaining clone' }],
+          [{ label: 'Delete record', value: 'delete', description: 'Remove this task record; the work clone is kept' }],
         );
         if (mergeAction === 'delete') await deleteTaskByKind(task);
         continue;
@@ -360,11 +363,14 @@ export async function listTasks(
         case 'try':
           tryMergeBranch(cwd, task);
           break;
-        case 'merge':
+        case 'merge': {
+          const retirement = retireTaskClone(task);
           if (mergeBranch(cwd, task)) {
             runner.deleteTask(task.name, 'completed');
+            printKeptCloneNotice(retirement, lang);
           }
           break;
+        }
         case 'delete':
           await deleteTaskByKind(task);
           break;
@@ -426,11 +432,14 @@ export async function listTasks(
         case 'try':
           tryMergeBranch(cwd, task);
           break;
-        case 'merge':
+        case 'merge': {
+          const retirement = retireTaskClone(task);
           if (mergeBranch(cwd, task)) {
             runner.deleteTask(task.name, 'pr_failed');
+            printKeptCloneNotice(retirement, lang);
           }
           break;
+        }
         case 'delete':
           await deleteTaskByKind(task);
           break;

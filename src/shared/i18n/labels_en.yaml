@@ -24,7 +24,18 @@ taskDeletion:
   empty: "No tasks match the deletion filters."
   deleted: "Deleted task: {name}"
   failed: "Failed to delete task: {name}"
-  failedWithError: "Failed to delete task {name}: {error}"
+  worktreeKept: "Kept the work clone without deleting it: {path}"
+  worktreeKeptUnverified: "Kept the work clone without deleting it. Its location could not be verified inside the worktree directory, so it is not shown."
+  worktreeKeptOwnershipUnverified: "Kept the work clone without deleting it. It could not be confirmed as this task's clone, so its location is not shown."
+  keptCloneCheckStatus: "Before deleting it, check uncommitted changes and untracked files: git -C <clone> status --short"
+  keptCloneCheckStash: "Before deleting it, check stashed changes: git -C <clone> stash list"
+  keptCloneCheckIgnored: "Before deleting it, check ignored files such as rendered videos: git -C <clone> status --short --ignored"
+  keptCloneCheckBranches: "Before deleting it, check branches with commits that HEAD does not contain: git -C <clone> branch --no-merged HEAD"
+  branchCleanupFailed: "Branch cleanup failed: {branch}"
+  mergeFailed: "Merge failed: {branch}. Run git status in the project directory and resolve any conflicts by hand."
+
+merge:
+  prClonePreserved: "Kept the PR work clone without deleting it: {path}"
 
 # ===== Interactive Mode UI =====
 interactive:

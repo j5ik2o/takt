@@ -25,7 +25,18 @@ taskDeletion:
   empty: "削除条件に一致するタスクはありません。"
   deleted: "タスクを削除しました: {name}"
   failed: "タスクの削除に失敗しました: {name}"
-  failedWithError: "タスク {name} の削除に失敗しました: {error}"
+  worktreeKept: "作業用クローンは消さずに残しました: {path}"
+  worktreeKeptUnverified: "作業用クローンは消さずに残しました。置き場の中だと確かめられなかったので、場所は出していません。"
+  worktreeKeptOwnershipUnverified: "作業用クローンは消さずに残しました。このタスクの物だと確かめられなかったので、場所は出していません。"
+  keptCloneCheckStatus: "消す前に、コミットしていない変更と未追跡のファイルを確かめる: git -C <clone> status --short"
+  keptCloneCheckStash: "消す前に、stash に退避した変更を確かめる: git -C <clone> stash list"
+  keptCloneCheckIgnored: "消す前に、ignore されたファイル（動画などの成果物）を確かめる: git -C <clone> status --short --ignored"
+  keptCloneCheckBranches: "消す前に、HEAD に入っていないコミットを持つブランチを確かめる: git -C <clone> branch --no-merged HEAD"
+  branchCleanupFailed: "ブランチの片付けに失敗しました: {branch}"
+  mergeFailed: "merge に失敗しました: {branch}。プロジェクトのディレクトリで git status を見て、競合を手で解いてください。"
+
+merge:
+  prClonePreserved: "PR の作業用クローンは消さずに残しました: {path}"
 
 interactive:
   operation:

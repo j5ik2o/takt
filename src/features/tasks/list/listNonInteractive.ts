@@ -13,9 +13,11 @@ import {
 import { info } from '../../../shared/ui/index.js';
 import { getLabel } from '../../../shared/i18n/index.js';
 import { resolveConfigValue } from '../../../infra/config/index.js';
-import { getErrorMessage, sanitizeTerminalText } from '../../../shared/utils/index.js';
+import { sanitizeTerminalText } from '../../../shared/utils/index.js';
 import { selectTasksForDeletion, type DeletableTaskStatus } from './taskDeleteSelection.js';
 import { executeTaskDeletion } from './taskDeleteExecution.js';
+import { retireClone } from '../../../infra/task/clone.js';
+import { keptCloneFirstLine, printKeptCloneCheckLines } from './keptCloneNotice.js';
 import {
   type ListAction,
   tryMergeBranch,
@@ -94,17 +96,24 @@ function deleteFilteredTasks(tasks: TaskListItem[], options: ListNonInteractiveO
     return;
   }
   const results = executeTaskDeletion(targets);
+  let printedKeptClone = false;
   for (const result of results) {
     const name = sanitizeTerminalText(result.task.name);
     if (result.success) {
       info(getLabel('taskDeletion.deleted', language, { name }));
-    } else if (result.error !== undefined) {
-      info(getLabel('taskDeletion.failedWithError', language, {
-        name, error: sanitizeTerminalText(getErrorMessage(result.error)),
-      }));
+      if (result.retirement !== undefined) {
+        const firstLine = keptCloneFirstLine(result.retirement, language);
+        if (firstLine !== undefined) {
+          info(firstLine);
+          printedKeptClone = true;
+        }
+      }
     } else {
       info(getLabel('taskDeletion.failed', language, { name }));
     }
+  }
+  if (printedKeptClone) {
+    printKeptCloneCheckLines(language);
   }
   if (results.some((result) => !result.success)) process.exit(1);
 }
@@ -155,6 +164,11 @@ export async function listTasksNonInteractive(
     process.exit(1);
   }
 
+  if (task.data?.merge_task === true) {
+    info('PR merge tasks support only --action delete.');
+    process.exit(1);
+  }
+
   switch (nonInteractive.action) {
     case 'diff':
       showDiffStatForTask(cwd, task);
@@ -167,10 +181,18 @@ export async function listTasksNonInteractive(
         process.exit(1);
       }
       return;
-    case 'merge':
+    case 'merge': {
+      const retirement = retireClone({ projectDir: cwd, task });
       if (mergeBranch(cwd, task)) {
         runner.deleteTask(task.name, 'completed');
+        const language = resolveConfigValue(cwd, 'language');
+        const firstLine = keptCloneFirstLine(retirement, language);
+        if (firstLine !== undefined) {
+          info(firstLine);
+          printKeptCloneCheckLines(language);
+        }
       }
       return;
+    }
   }
 }
