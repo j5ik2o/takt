@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { WaitCommandInputSchema } from '../../core/daemon/waitCommand.js';
 import type { DaemonStateReply, DaemonStateRequest } from '../../core/daemon/processProtocol.js';
 import { jsonResult } from './response.js';
@@ -99,7 +100,8 @@ import type { GoalDriver } from '../../infra/goals/driver-lease.js';
 import { managerImageDirectory } from '../manager/imageAttachments.js';
 import { conversationId } from '../../infra/conversations/identity.js';
 import {
-  APPROVAL_PURPOSE_GET, issueApproval, issueToolApproval, runApprovalRequest, type ObserveApproval,
+  APPROVAL_PURPOSE_GET, runApprovalRequest,
+  type ApprovalIssuer, type Approved, type Kind, type ObserveApproval,
 } from './scope/approval.js';
 
 
@@ -210,7 +212,9 @@ export function createTaktMcpServer(
   const withTurn = (action: () => Promise<CallToolResult>): Promise<CallToolResult> => options.turnScope === undefined
     ? action() : options.turnScope.run(action);
   const turnSignal = (signal: AbortSignal): AbortSignal => options.turnScope === undefined ? signal : options.turnScope.signal(signal);
-  const operation = async (cwd: string, errorContext: string, action: (deps: McpOperationDependencies, assignment: ManagerAssignment | undefined) => CallToolResult | Promise<CallToolResult>, launchAfterOperation = true, configScopes: readonly ('workflow' | 'runtimeAssignments')[] = []): Promise<CallToolResult> => {
+  // 登録アダプター（registerTool）が要求ごとに受け取る発行関数を、operation へ渡すための文脈。
+  const approvalIssuerStorage = new AsyncLocalStorage<ApprovalIssuer>();
+  const operation = async (cwd: string, errorContext: string, action: (deps: McpOperationDependencies, assignment: ManagerAssignment | undefined, approval: Approved<Kind> | undefined) => CallToolResult | Promise<CallToolResult>, launchAfterOperation = true, configScopes: readonly ('workflow' | 'runtimeAssignments')[] = []): Promise<CallToolResult> => {
     try { return await withTurn(async () => {
       const assignment = options.toolSet === 'manager' ? await currentAssignment() : undefined;
       const scopedDeps = { ...operationDeps, turnOperationId: options.turnScope?.operationId };
@@ -218,6 +222,8 @@ export function createTaktMcpServer(
         ? { ...scopedDeps, allowedProjectRoot: await resolveAssignedProjectRoot(cwd, assignment) }
         : scopedDeps;
       assertCwdAllowedByMcpRoot(cwd, currentDeps.allowedProjectRoot);
+      // 承認は、起動根の照合と担当の解決が通った後にだけ発行し、実体を handler へ渡す。
+      const approval = approvalIssuerStorage.getStore()?.issueForTool();
       const projectCwd = projectInput({ cwd }, currentDeps).cwd;
       const useWorkflowConfig = configScopes.includes('workflow') && options.toolSet === 'manager';
       const useRuntimeAssignmentConfig = configScopes.includes('runtimeAssignments');
@@ -237,7 +243,7 @@ export function createTaktMcpServer(
               managerRuntimeAssignments: resolveManagerRuntimeAssignmentSelection(projectCwd, resolveManagerConfig(projectCwd)).runtimeAssignments,
             } : {}),
           };
-          const result = await action(deps, assignment);
+          const result = await action(deps, assignment, approval);
           operationResult = result;
           return result;
         }
@@ -256,13 +262,13 @@ export function createTaktMcpServer(
     name: 'takt',
     version: packageVersion,
   });
-  // 全登録を共通の関所へ通す。呼出しごとに要求を作り、登録表の用途で承認を発行してから handler を呼ぶ。
+  // 全登録を共通の関所へ通す。呼出しごとに要求を作り、発行関数は登録アダプターだけが
+  // 受け取る。承認の発行そのものは、各入口の照合が通った後（operation 等）で行う。
   const registerTool: McpServer['registerTool'] = ((name: string, config: unknown, handler: unknown) => {
     const wrapped = (input: unknown, extra: unknown): Promise<CallToolResult> => runApprovalRequest(
-      name, options.observeApproval, async () => {
-        issueToolApproval(name);
-        return (handler as (i: unknown, e: unknown) => Promise<CallToolResult>)(input, extra);
-      });
+      name, options.observeApproval, async (issuer) => approvalIssuerStorage.run(
+        issuer, () => (handler as (i: unknown, e: unknown) => Promise<CallToolResult>)(input, extra),
+      ));
     return (server.registerTool as unknown as (n: string, c: unknown, h: unknown) => unknown)(name, config, wrapped);
   }) as unknown as McpServer['registerTool'];
   const workspaceOperation = async (
@@ -342,18 +348,28 @@ export function createTaktMcpServer(
       title: 'Add an assigned repository', description: `Add a Git repository to the manager workspace, creating a workspace when needed. ${workspaceRetrieval}`,
       inputSchema: { repositoryDirectory: z.string().min(1) },
     }, (input) => workspaceOperation(async () => {
-      const workspace = await addManagerRepository(await currentAssignment(), input.repositoryDirectory, globalConfigDirectory);
+      const assignment = await currentAssignment();
+      approvalIssuerStorage.getStore()?.issueForTool();
+      const workspace = await addManagerRepository(assignment, input.repositoryDirectory, globalConfigDirectory);
       if (workspace !== undefined) managerIdentity = { kind: 'workspace', workspaceId: workspace.id };
       return workspace;
     }));
     registerTool('takt_remove_workspace_repository', {
       title: 'Remove an assigned repository', description: `Remove an assigned repository without unfinished goals. ${workspaceRetrieval}`,
       inputSchema: { repositoryDirectory: z.string().min(1) },
-    }, (input) => workspaceOperation(async () => removeManagerRepository(await currentAssignment(), input.repositoryDirectory, globalConfigDirectory)));
+    }, (input) => workspaceOperation(async () => {
+      const assignment = await currentAssignment();
+      approvalIssuerStorage.getStore()?.issueForTool();
+      return removeManagerRepository(assignment, input.repositoryDirectory, globalConfigDirectory);
+    }));
     registerTool('takt_rename_workspace', {
       title: 'Rename the assigned workspace', description: `Change the saved name of the manager workspace. ${workspaceRetrieval}`,
       inputSchema: { name: z.string().trim().min(1) },
-    }, (input) => workspaceOperation(async () => renameManagerWorkspace(await currentAssignment(), input.name, globalConfigDirectory)));
+    }, (input) => workspaceOperation(async () => {
+      const assignment = await currentAssignment();
+      approvalIssuerStorage.getStore()?.issueForTool();
+      return renameManagerWorkspace(assignment, input.name, globalConfigDirectory);
+    }));
     registerTool('takt_verify_goal_specification', {
       title: 'Verify a goal formal specification',
       description: 'Run the same formal specification verification as the TUI /verify command over the goal\'s saved Quint and Alloy specifications. specifications selects quint, alloy or both; omission verifies every saved formal specification. Returns the verdict, each stage result, and artifact and log locations. Goals without a saved formal specification are errors. Oversized responses are summarized within 64 KiB and provide verificationResultPath for the full result.',
@@ -611,7 +627,9 @@ export function createTaktMcpServer(
       if (options.toolSet !== 'manager') throw new Error('Workspace view is only available to managers');
       const assignment = await currentAssignment();
       if (assignment.kind !== 'workspace') throw new Error('Manager does not belong to a workspace');
-      issueApproval('ledger', APPROVAL_PURPOSE_GET, { globalConfigDirectory, workspaceId: assignment.workspaceId });
+      const issuer = approvalIssuerStorage.getStore();
+      issuer?.issueForTool();
+      issuer?.issue('ledger', APPROVAL_PURPOSE_GET, { globalConfigDirectory, workspaceId: assignment.workspaceId });
       return { id: assignment.workspaceId, name: assignment.name, repositoryDirectories: assignment.repositoryDirectories };
     }, input) : operation(input.cwd, 'Task list failed', (deps) => listTaktTasks(projectInput(input, deps), deps, turnSignal(extra.signal))),
   );

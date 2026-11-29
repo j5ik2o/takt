@@ -7,7 +7,7 @@ import * as epics from '../../infra/epics/index.js';
 import { epicSchemas, type EpicToolName } from './epicSchemas.js';
 import { epicListPage, epicListResult, epicResult } from './epicResponse.js';
 import { errorResult } from './operations.js';
-import { issueToolApproval, runApprovalRequest, type ObserveApproval } from './scope/approval.js';
+import { runApprovalRequest, type ObserveApproval } from './scope/approval.js';
 
 export const EPIC_TOOL_NAMES = Object.keys(epicSchemas) as EpicToolName[];
 const actions = {
@@ -33,8 +33,7 @@ export function registerEpicTools(server: McpServer, options: {
     inputSchema: epicSchemas[name],
   }, async (input: z.infer<(typeof epicSchemas)[EpicToolName]>, extra: { signal: AbortSignal }) => {
     try {
-      return await runApprovalRequest(name, options.observeApproval, async () => {
-        issueToolApproval(name);
+      return await runApprovalRequest(name, options.observeApproval, async (issuer) => {
         return options.withTurn(async () => {
         const signal = options.turnSignal(extra.signal);
         signal.throwIfAborted();
@@ -49,6 +48,8 @@ export function registerEpicTools(server: McpServer, options: {
             fields[field] = { ...member, repositoryDirectory: await resolveAssignedProjectRoot(member.repositoryDirectory, assignment) };
           }
         }
+        // 承認は、担当の解決と担当範囲の照合がすべて通った後にだけ発行する。
+        issuer.issueForTool();
         const { reason, ...withoutReason } = 'reason' in fields ? fields : { ...fields, reason: undefined };
         const omitReason = name === 'takt_start_epic_verification' || name === 'takt_complete_epic' || name === 'takt_record_epic_verification_result';
         signal.throwIfAborted();

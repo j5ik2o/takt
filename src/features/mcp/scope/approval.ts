@@ -89,39 +89,48 @@ const requestStorage = new AsyncLocalStorage<RequestContext>();
  * 道具の呼出し1件を承認の要求として実行する。要求 ID は呼出しごとに作り、
  * 実行が終われば文脈を失効させる。観測口はこの文脈の中でだけ承認を受ける。
  */
+/**
+ * 登録アダプターだけに渡す発行関数。発行した実体は、呼出し側が handler へ渡す。
+ * この型の関数そのものは承認モジュールの中でだけ作る。
+ */
+export interface ApprovalIssuer {
+  issue<K extends Kind>(kind: K, purpose: string, ledger?: LedgerApprovalTarget): Approved<K> | undefined;
+  issueForTool(): Approved<Kind> | undefined;
+}
+
 export async function runApprovalRequest<T>(
   tool: string,
   observer: ObserveApproval | undefined,
-  action: () => Promise<T>,
+  action: (issuer: ApprovalIssuer) => Promise<T>,
 ): Promise<T> {
   const context: RequestContext = { requestId: randomUUID(), tool, observer, active: true };
+  const issuer: ApprovalIssuer = {
+    issue: (kind, purpose, ledger) => issueApproval(context, kind, purpose, ledger),
+    issueForTool: () => issueApproval(context, approvalKindForTool(tool), approvalPurposeForTool(tool)),
+  };
   try {
-    return await requestStorage.run(context, action);
+    return await requestStorage.run(context, () => action(issuer));
   } finally {
     context.active = false;
   }
 }
 
 /**
- * 現在の要求に対して承認を発行し、WeakMap への登録直後に観測口へ同期で知らせる。
- * 要求の文脈が無い場所では発行しない。
+ * 要求に対して承認を発行し、WeakMap への登録直後に観測口へ同期で知らせる。
+ * 発行関数はこのモジュールの中に閉じ、登録アダプターへは runApprovalRequest が
+ * 要求ごとに作る ApprovalIssuer だけを渡す。文脈が失効していたら発行しない。
  */
-export function issueApproval<K extends Kind>(
+function issueApproval<K extends Kind>(
+  context: RequestContext,
   kind: K,
   purpose: string,
   ledger?: LedgerApprovalTarget,
 ): Approved<K> | undefined {
-  const context = requestStorage.getStore();
-  if (context === undefined || !context.active) return undefined;
+  if (!context.active) return undefined;
   const target = Object.freeze({}) as unknown as Approved<K>;
   approvalRegistry.set(target, { requestId: context.requestId, kind, purpose, ledger, context });
   context.observer?.({ requestId: context.requestId, tool: context.tool, kind, purpose, target });
   return target;
-}
-
-/** 現在の要求の文脈で、道具の登録用途に合う承認を発行する。 */
-export function issueToolApproval(name: string): void {
-  issueApproval(approvalKindForTool(name), approvalPurposeForTool(name));
 }
 
 /**
