@@ -12,10 +12,6 @@ export const PrCiFailureSchema = z.object({
     }),
     jobs: z.array(z.object({
       id: z.number().int().positive(), name: z.string(), url: z.string().url(), log: z.string().optional(),
-      // Cancelled before any step ran: no log exists, and none is missing.
-      notStarted: z.boolean().optional(),
-      // Cancelled mid-execution after a sibling job in the same run failed (e.g. fail-fast): --log-failed has no log.
-      cancelledBySibling: z.boolean().optional(),
     })),
   })),
   // Failed checks with no Actions log reference (commit statuses, third-party checks).
@@ -40,14 +36,6 @@ export function ciFailureRunKey(run: PrCiFailure['checks'][number]['run']): stri
   return JSON.stringify([url.origin, url.pathname.split('/').slice(0, 3), run.id, run.attempt]);
 }
 
-export function ciFailureRunsWithLogs(failure: Pick<PrCiFailure, 'checks'>): Set<string> {
-  return new Set(
-    failure.checks
-      .filter(({ jobs }) => jobs.some((job) => job.log !== undefined && job.log.trim().length > 0))
-      .map(({ run }) => ciFailureRunKey(run)),
-  );
-}
-
 export interface PrCiCheck {
   kind: 'CheckRun' | 'StatusContext';
   name: string;
@@ -61,4 +49,30 @@ export interface PrCiRerunResult extends PrCiRerun {
   failed: boolean;
   headChanged?: boolean;
   error?: string;
+}
+
+export function invalidateRestoredCiFailure(value: unknown): unknown {
+  if (typeof value !== 'object' || value === null) return undefined;
+  const record = value as Record<string, unknown>;
+  const number = record.number;
+  const headSha = record.headSha;
+  if (typeof number !== 'number' || !Number.isInteger(number) || number <= 0) return undefined;
+  if (typeof headSha !== 'string' || headSha.length === 0) return undefined;
+  const fixRounds = typeof record.fixRounds === 'number' ? record.fixRounds : 0;
+  const rerunCount = typeof record.rerunCount === 'number' ? record.rerunCount : 0;
+  const recoveryError = record.recoveryError;
+  const unavailable = [{ name: 'CI', reason: 'CI evidence saved before the resume is not reused' }];
+  return {
+    number,
+    headSha,
+    complete: false,
+    checks: [],
+    logCount: 0,
+    unavailable,
+    fixRounds,
+    rerunCount,
+    recoveryError,
+    promptEvidence: `CI evidence saved before the resume is not reused for PR #${number}, HEAD ${headSha}. Return insufficient_evidence; do not rerun CI.`,
+    details: JSON.stringify({ unavailable, recoveryError }),
+  };
 }
