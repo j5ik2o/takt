@@ -655,7 +655,7 @@ manager 通过 `takt_list_runtime_assignments` 读取候选项及用途说明，
 
 采用上述第3种方法时，如果目标已暂停（`executionStatus` 为 `paused`），请先恢复目标，再重新加入队列。`takt_enqueue_goal_task`、retry 和 requeue 都会拒绝已暂停的目标。可以使用 `takt_resume_goal`，或在 TUI 中按 Ctrl+G，选择目标并恢复。
 
-除 merge 任务和未整合的已完成成果的处理路径外，`takt_remove_goal_task` 会直接删除 worktree，不检查未提交的修改。移除前请检查 worktree，并保存需要的修改。重新加入队列不会恢复已删除的修改。
+`takt_remove_goal_task` 会移除任务记录，保留本地工作克隆及其元数据。手动删除克隆前，请先检查其中的内容。对于分配给远程 worker 的任务，移除任务仍会删除 worker 的工作目录及其中的克隆。此行为计划在 PR-2 中更改（#271）。
 
 只有目标状态为 `created` 时，才能移除 pending 任务。PR 的 merge 任务在目标为 `awaiting_merge` 时也可以移除。不能移除 running 任务。
 

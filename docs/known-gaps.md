@@ -81,6 +81,8 @@
 | lint の束縛と間接呼び出し（2回目・中3） | 現案の構文と関数名・件数の検査では、同名の別スコープ、後始末のラッパー経由、別名、複数の短縮オプションや絶対パスの rm を取り違えることがあります。束縛や呼び出し経路を追う解析は範囲外です。 | [#284](https://github.com/j5ik2o/takt/issues/284) | `scripts/recursive-removal-lint-rules.mjs` |
 | 所有の読み取りと失敗時のログ（2回目・中4） | 既存の台帳・meta 読み取りのロック待ち、例外本文のログ、古い記録による場所の誤案内が残ります。専用の読み取りと所有表示の契約変更は関所が削除しない今回の範囲から外します。 | [#284](https://github.com/j5ik2o/takt/issues/284) | `src/infra/task/store.ts`、`src/infra/task/clone-meta.ts` |
 | 保持試験の入口と副作用（2回目・中6） | 状態の再読込、失敗時のログ、中央の所有検査の呼び忘れなどは、成果物の比較だけでは検出できません。既存の red の入口と観測点を越える網羅的な変異試験は別作業とします。 | [#284](https://github.com/j5ik2o/takt/issues/284) | `src/infra/goals/integration.ts`、`src/features/web-ui/task-actions.ts` |
+| 再帰削除の lint（最終確認・中3） | `recursive` が実行時に真でも、値を `true` と直接書かないと再帰削除を検出できません。たとえば `{ recursive }` や `{ recursive: true as const }` が該当します。 | [#284](https://github.com/j5ik2o/takt/issues/284) | `scripts/recursive-removal-lint-rules.mjs` |
+| 対話で1件を削除したときの表示（最終確認・中4） | `takt list` からタスクを1件削除すると、作業用クローンは残りますが、その旨と、手で消す前に確認する4項目（未コミットの変更と未追跡ファイル、stash、無視されたファイル、HEAD にないコミットを含むブランチ）は表示されません。 | [#284](https://github.com/j5ik2o/takt/issues/284) | `src/features/tasks/list/taskDeleteActions.ts` |
 
 ## マージの workflow の CI の回復の証拠（#256）
 

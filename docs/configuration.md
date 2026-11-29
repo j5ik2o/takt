@@ -614,7 +614,7 @@ Limits to plan for:
 - **Long work started from the command must not keep the command's output open.** TAKT waits until the command's standard output and standard error are closed. A background process that inherits them keeps the command "running" after it exits: with `[sh, -c, 'sleep 5 & exit 0']` and a 1.5-second timeout, TAKT reported a timeout after 2.6 seconds and ended the background `sleep` with the process group. Redirect the output of the background process, for example `[sh, -c, 'long-job >/dev/null 2>&1 &']`; the same test then returned in 31 ms and the process kept running.
 - **An interruption does not stop the command.** The command runs in its own process group, so Ctrl+C does not reach it, and TAKT waits for it (up to the timeout) even while it shuts down. If TAKT itself is killed, a running command is left behind.
 - **On Windows, `.cmd` and `.bat` files cannot be started directly.** Name the interpreter: `[cmd, /c, notify.cmd]`.
-- **`TAKT_FINISH_RUN_DIR` is not kept for the command.** For a task that ran in a clone, the directory is inside the clone and disappears with it when the task is deleted or the goal's clones are cleaned up. A successful PR merge task removes its clone before the command starts, so the variable can then be unset. Copy what you need while the command runs.
+- For a PR merge task, successful preparation or merging keeps the work clone. The finish hook can read its run directory through `TAKT_FINISH_RUN_DIR` if that directory exists when the hook starts.
 
 ## Environment Variable Overrides
 
@@ -721,7 +721,7 @@ Disabling `manager.auto_run` does not stop an active run, which continues claimi
 
 For recovery option 3, resume a paused goal (`executionStatus: paused`) before enqueueing again. `takt_enqueue_goal_task`, retry, and requeue reject paused goals. Use `takt_resume_goal`, or press Ctrl+G in the TUI and select the goal to resume.
 
-Except on the merge-task and unintegrated-completed-result paths, `takt_remove_goal_task` deletes the worktree without checking for uncommitted changes. Inspect the worktree and save any needed changes before removal. Re-enqueueing does not restore deleted changes.
+`takt_remove_goal_task` removes the task record and keeps the local work clone and its metadata. Check the contents before deleting the clone by hand. For tasks assigned to a remote worker, removal still deletes the worker’s execution workspace, including its clone, until PR-2 (#271).
 
 A `pending` task can be removed only while the goal status is `created`. A PR merge task can also be removed while the goal is `awaiting_merge`. A `running` task cannot be removed.
 

@@ -581,7 +581,9 @@ takt list --non-interactive --format json
 
 必须至少指定 `--status`、`--goal` 或 `--branch` 中的一个。不指定筛选条件时，命令报错退出且不删除任何内容。省略 `--yes` 时，显示匹配任务的名称、状态、分支和目标列表，然后正常退出，不执行删除。只有指定 `--yes` 才会删除。配合 `--format json` 可返回 JSON 格式的预览列表，JSON 输出包含 `goal_id`。
 
-删除范围与交互列表中的删除相同，包括任务的工作 clone、worktree 会话文件、clone 元数据、分支和 `.takt/tasks.yaml` 中的记录。配置为 `worktree: false` 的任务会保留记录的分支和工作区中的修改。对于 `worktree` 设置为 `true` 或路径字符串且未记录 `worktree_path` 的任务，无论任务状态或分支是否已合并，都会保留记录的分支。如果该分支仍有 clone 元数据，则仍会清理对应 clone 和元数据。
+删除任务时会移除任务记录，保留本地工作克隆及其元数据。手动删除克隆前，请先检查其中的内容。对于分配给远程 worker 的任务，移除任务仍会删除 worker 的工作目录及其中的克隆。此行为计划在 PR-2 中更改（#271）。
+
+如果记录了克隆的工作路径，TAKT 还会清理 worktree 会话文件，并尝试用 `git branch -d` 删除原仓库中的同名分支。如果 Git 拒绝删除，分支会保留。对于设置了 `worktree: false` 的任务，以及 `worktree` 为 `true` 或路径但未记录 `worktree_path` 的任务，已记录的分支会保留。
 
 ```bash
 # 先确认匹配列表，再执行删除
@@ -592,7 +594,7 @@ takt list --non-interactive --action delete --status failed pr_failed --yes
 takt list --non-interactive --action delete --status failed pr_failed --format json
 ```
 
-在交互模式中，**Delete selected…** 会打开复选列表，只显示非运行中的任务。按 Space 切换选择，按 Enter 确定，然后只需进行一次显示所选数量的删除确认。未选择任务、取消选择或拒绝确认时不会删除任何任务，并返回菜单。每个任务使用与单独 **Delete** 相同的清理流程，包括分支和 merge 任务的克隆；配置为 `worktree: false` 的任务，以及 `worktree` 设置为 `true` 或路径字符串但未记录 `worktree_path` 的任务，无论状态或分支是否已合并，都会保留记录的分支。如果该分支仍有 clone 元数据，则仍会清理对应 clone。某个任务删除失败后仍会继续处理其余任务，最后以 `Deleted M of N tasks.` 显示成功数和所选总数。**All Delete** 和单独 **Delete** 保持原有行为。
+在交互模式中，**Delete selected…** 会打开复选列表，只显示非运行中的任务。按 Space 切换选择，按 Enter 确定，然后只需进行一次显示所选数量的删除确认。未选择任务、取消选择或拒绝确认时不会删除任何任务，并返回菜单。与单独执行 **Delete** 一样，此操作会移除所选任务的记录，保留本地工作克隆及其元数据。某个任务删除失败后仍会继续处理其余任务，最后以 `Deleted M of N tasks.` 显示成功数和所选总数。**All Delete** 和单独 **Delete** 保持原有行为。
 
 #### 咨询运行中的任务
 
@@ -852,7 +854,7 @@ caccia:
 
 GitLab 支持指定 MR 编号和批量选择。Caccia 返回原因是 `github_unavailable` 的 `skipped`，然后 workflow 等待返回 head 的 CI。合并方式和 head 限制仍不受支持，使用这些参数的合并操作会失败。仅完成 CI 等待不计为合并成功。
 
-每个 PR 的合并任务都会显示在 `takt list`。隔离 clone 与普通任务使用相同的 `worktree_dir`：默认位于 `../takt-worktrees`，父目录不可写时使用现有的 `.takt/worktrees` 后备位置。失败或冲突时会保留 clone 及 Git 合并状态，以便检查。再次运行 `takt merge` 会创建新任务和隔离 clone，并保留失败的任务及 clone。要继续原有任务，请在 `takt list` 中使用 **Requeue**；要修改指令后继续，请使用 **Retry**。继续执行时会重新核对 PR 身份和 fork 风险。同一 PR 的合并任务正在运行或等待执行时，会阻止新任务启动及失败任务继续执行。准备或合并成功后删除 clone。AI 可修改与冲突相关的源码、测试和 lockfile；TAKT 暂存本次修改，并保留此前未暂存或未跟踪的用户改动。
+每个 PR 的合并任务都会显示在 `takt list`。隔离 clone 与普通任务使用相同的 `worktree_dir`：默认位于 `../takt-worktrees`，父目录不可写时使用现有的 `.takt/worktrees` 后备位置。失败或冲突时会保留 clone 及 Git 合并状态，以便检查。再次运行 `takt merge` 会创建新任务和隔离 clone，并保留失败的任务及 clone。要继续原有任务，请在 `takt list` 中使用 **Requeue**；要修改指令后继续，请使用 **Retry**。继续执行时会重新核对 PR 身份和 fork 风险。同一 PR 的合并任务正在运行或等待执行时，会阻止新任务启动及失败任务继续执行。准备或合并成功后，工作克隆仍会保留，结束钩子可以读取其中的文件。AI 可修改与冲突相关的源码、测试和 lockfile；TAKT 暂存本次修改，并保留此前未暂存或未跟踪的用户改动。
 
 无论指定编号、批量处理还是自动启动，fork PR 都在主 workflow 前进行威胁检查。同一仓库的 PR 跳过此检查。首先检查 clone 中危险的 Git 配置键，以及累计差异中新增或更改的指令文件和 CI 定义。通过后，AI 在原仓库的项目根目录评估一次差异，并返回结构化判断。差异正文和变更文件列表作为不可信数据传入。
 
