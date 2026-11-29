@@ -144,6 +144,7 @@ export const auditedIntegrationBoundaryTestFiles = Object.freeze([
   'src/__tests__/kiro-config.test.ts',
   'src/__tests__/manager-slack-conversation.integration.test.ts',
   'src/__tests__/mcp-enqueue-draft-pr.integration.test.ts',
+  'src/__tests__/mcp-scope-autorun.integration.test.ts',
   'src/__tests__/mcp-scope-registration.integration.test.ts',
   'src/__tests__/mock-call-log.test.ts',
   'src/__tests__/opencode-client-cleanup.test.ts',

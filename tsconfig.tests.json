@@ -638,6 +638,7 @@
     "src/__tests__/mcp-http-entrypoint.test.ts",
     "src/__tests__/mcp-response-resources.test.ts",
     "src/__tests__/mcp-response.test.ts",
+    "src/__tests__/mcp-scope-autorun.integration.test.ts",
     "src/__tests__/mcp-scope-registration.integration.test.ts",
     "src/__tests__/mcp-scope-types.integration.test.ts",
     "src/__tests__/mcp-workflow.test.ts",

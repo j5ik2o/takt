@@ -27,3 +27,32 @@
 - 用途の文字列は設計に無いので、値は固定しない。`takt_list_goals`・`takt_get_goal`・`takt_create_goal` の3つが互いに違い、全登録の用途がこの3つのどれかであることを見る
 - 要求 ID は、MCP の JSON-RPC の ID と同じとは決めない。1回の呼出しの中で1つで、呼出しごとに違うことを見る
 - 承認イベントは、今の本番で成功する呼出しだけで確かめる。呼出しに使うために、`ensureManagerRun`・`ensureDaemon`・登録案の IPC の client を差し替える。daemon には接続しない
+
+## 14行目「承認前の snapshot と拒否時の autoRun を止める」
+
+| ファイル | 層（設定） | 走った件数 | 成功 | 失敗 |
+|---|---|---|---|---|
+| `src/__tests__/mcp-scope-autorun.integration.test.ts` | heavy（`vitest.config.it.heavy.parallel.ts`） | 22 | 17 | 5 |
+
+| 試験の名前 | 今の結果 | 落ちた内容（期待 → 今の値） |
+|---|---|---|
+| worktree の所有確認で拒否した呼出しは autoRun を起動しない（5件：`takt_get_run` の all・toolSet 無し・manager、`takt_tell_run` の all・toolSet 無し） | 落ちる | `ensureManagerRun` の回数：0 → 1。拒否の理由（所有の記録が無い）は今の本番でも返る |
+| 起動根の外の cwd の拒否は config reader も autoRun も起動しない（6件） | 通る（守り） | — |
+| 成功した呼出しは従来の回数だけ autoRun と snapshot を起動する（11件） | 通る（守り） | — |
+
+- config reader は `loadProjectConfig`・`loadGlobalConfig`・`loadProjectConfigTraceState`・`loadGlobalConfigTraceState`・`resolveManagerConfig` の呼出しを数える。所有確認の拒否では、確認そのものが設定を読むので、reader の回数は見ない
+- 成功時の snapshot の回数は、snapshot だけが呼ぶ2つの trace の reader で数える（manager の workflow 一覧と runtime 割当一覧は1回、ほかは0回）
+- 所有確認の拒否と成功は同じ足場で、違いは clone の持ち主の記録（`saveCloneMeta`）の有無だけである
+
+### 守りの試験と壊す場所
+
+使い捨ての clone で `src/features/mcp/server.ts` を壊して流した。このリポジトリの本番は変えていない。
+
+| 壊し方 | 落ちた守り（red の5件はどの壊し方でも落ちる） |
+|---|---|
+| `operation` の cwd の照合の前に `withWorkflowConfig` を呼ぶ | 外の cwd の拒否：manager の3件。成功：manager の `takt_list_workflows`・`takt_list_runtime_assignments` |
+| cwd の拒否の `catch` でも `ensureManagerRun` を呼ぶ | 外の cwd の拒否：manager の2件と all の3件 |
+| `finally` の `launchAfterOperation` の条件を外す | 成功：all の `takt_list_goal_questions` |
+| `finally` の `readOnly` の条件を外す | 成功：read-only の `takt_get_run`・`takt_list_goals` |
+
+操作がエラーを返したら `ensureManagerRun` を呼ばない仮の直しを同じ clone に入れると、22件すべて通った。この仮の直しは試験が緑になれることの確認で、実装の案ではない。
