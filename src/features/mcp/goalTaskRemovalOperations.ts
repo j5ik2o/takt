@@ -6,13 +6,50 @@ import { hasUnpublishedPrWork, isGoalCommitIncluded, resolveGoalBranchSha } from
 import { TaskRunner } from '../../infra/task/runner.js';
 import { TaskDeletionService } from '../../infra/task/taskDeletionService.js';
 import { TaskStore } from '../../infra/task/store.js';
+import { retireClone, type CloneRetirement } from '../../infra/task/clone.js';
+import { resolveConfigValue } from '../../infra/config/index.js';
 import { lstatIfExists } from '../../shared/utils/pathBoundary.js';
 import { assertReusableWorktreePath } from '../tasks/execute/reusedWorktree.js';
-import { deleteTaskResources } from '../tasks/list/taskDeleteActions.js';
+import { deleteTaskResourcesWithRetirement } from '../tasks/list/taskDeleteActions.js';
 import { deleteBranch } from '../tasks/list/taskBranchLifecycleActions.js';
+import { keptCloneCheckLines, keptCloneFirstLine } from '../tasks/list/keptCloneNotice.js';
 import { goalWrite } from './goalWrite.js';
 import type { McpOperationDependencies } from './operations.js';
 import type { RemoveGoalTaskInput } from './goalTaskRemovalSchemas.js';
+
+const REMOVAL_FAILED_MESSAGE = 'The task could not be removed. Check its state with takt_list_tasks before retrying.';
+const WORK_LOG_ERROR_MESSAGE = 'The task record was removed and its work clone is kept, but the goal work log could not be saved.';
+const WORK_LOG_SUMMARY_MAX_BYTES = 128 * 1024;
+
+type KeptClone = { path: string } | { pathUnverified: true; ownershipUnverified?: true };
+
+function keptClone(retirement: CloneRetirement): KeptClone | undefined {
+  if (retirement.outcome === 'none') return undefined;
+  if (retirement.outcome === 'kept-ownership-unknown') return { pathUnverified: true, ownershipUnverified: true };
+  return retirement.location.verified ? { path: retirement.location.path } : { pathUnverified: true };
+}
+
+function keptCloneSuffix(retirement: CloneRetirement): string {
+  if (retirement.outcome === 'none') return '';
+  if (retirement.outcome === 'kept-ownership-unknown') {
+    return ' Kept a work clone, but could not confirm that it belongs to this task, so the location is not recorded.';
+  }
+  return retirement.location.verified
+    ? ` Kept its work clone ${retirement.location.name} in the worktree directory; check its contents before deleting it.`
+    : ' Kept its work clone, but could not verify its location, so the location is not recorded.';
+}
+
+function removalSummary(taskName: string, discardUnmerged: boolean, reason: string, suffix: string): string {
+  const prefix = `Removed ${taskName}${discardUnmerged ? ' (discardUnmerged: true)' : ''}: `;
+  if (Buffer.byteLength(prefix + reason + suffix) <= WORK_LOG_SUMMARY_MAX_BYTES) return prefix + reason + suffix;
+  const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+  let kept = '';
+  for (const { segment } of segmenter.segment(reason)) {
+    if (Buffer.byteLength(prefix + kept + segment + '…' + suffix) > WORK_LOG_SUMMARY_MAX_BYTES) break;
+    kept += segment;
+  }
+  return prefix + kept + '…' + suffix;
+}
 
 export function removeTaktGoalTask(input: RemoveGoalTaskInput, deps: McpOperationDependencies, signal: AbortSignal) {
   return goalWrite(input, deps, signal, async () => {
@@ -20,16 +57,20 @@ export function removeTaktGoalTask(input: RemoveGoalTaskInput, deps: McpOperatio
     const goal = await store.get(input.goalId);
     const runner = new TaskRunner(input.cwd);
     const target = runner.listTaskStateItems().find((task) => task.name === input.taskName);
-    const result = { taskName: input.taskName, tasksFile: join(input.cwd, '.takt', 'tasks.yaml'), status: 'removed' };
+    const result: Record<string, unknown> = { taskName: input.taskName, tasksFile: join(input.cwd, '.takt', 'tasks.yaml'), status: 'removed' };
     if (target === undefined) return result;
     if (target.goalId !== goal.id) throw new Error('Task does not belong to this goal');
     if (target.status === 'running') throw new Error('Cannot remove a running task');
     if (target.mergeTask === true && input.discardUnmerged !== true
       && target.worktreePath !== undefined && lstatIfExists(target.worktreePath) !== null) {
-      assertReusableWorktreePath(input.cwd, target.worktreePath);
+      try {
+        assertReusableWorktreePath(input.cwd, target.worktreePath);
+      } catch {
+        throw new Error(REMOVAL_FAILED_MESSAGE);
+      }
       if (target.branch === undefined) throw new Error('PR merge task branch is missing');
       if (await hasUnpublishedPrWork(target.worktreePath, target.branch, undefined, signal)) {
-        throw new Error('PR merge task has unpublished changes; use discardUnmerged to discard them explicitly');
+        throw new Error('PR merge task has unpublished changes. Use discardUnmerged to remove the task record. The local work clone is kept.');
       }
     }
     const hasResult = target.status === 'completed' || target.status === 'pr_failed'
@@ -45,19 +86,51 @@ export function removeTaktGoalTask(input: RemoveGoalTaskInput, deps: McpOperatio
       && !(target.mergeTask === true && goal.status === 'awaiting_merge')) {
       throw new Error('Pending tasks can only be cancelled for a created goal');
     }
-    const workLog = GoalWorkLogInputSchema.parse({
-      summary: `Removed ${input.taskName}${input.discardUnmerged === true ? ' (discardUnmerged: true)' : ''}: ${input.reason}`,
-    });
     signal.throwIfAborted();
     const task = runner.listAllTaskItems().find((item) => item.name === input.taskName);
     if (task === undefined || task.kind !== target.status) throw new Error('Task is not available for removal');
+    const language = resolveConfigValue(input.cwd, 'language');
+    let retirement: CloneRetirement = { outcome: 'none' };
     if (task.remoteAssignment !== undefined) {
-      await new TaskDeletionService(new TaskStore(input.cwd)).deleteRemoteTask(task.name, task.kind, signal, () => {
-        if (task.branch !== undefined && !deleteBranch(input.cwd, { ...task, worktreePath: undefined },
-          { quiet: true, requireCleanupSuccess: true, resume: true })) throw new Error('Task branch cleanup failed');
-      });
-    } else if (!deleteTaskResources(task, { quiet: true, requireCleanupSuccess: true })) throw new Error('Task branch cleanup failed');
-    await store.update(goal.id, (current) => appendGoalWorkLog(current, workLog));
+      try {
+        await new TaskDeletionService(new TaskStore(input.cwd)).deleteRemoteTask(task.name, task.kind, signal, () => {
+          if (task.branch !== undefined && !deleteBranch(input.cwd, { ...task, worktreePath: undefined },
+            { quiet: true, requireCleanupSuccess: true, resume: true })) throw new Error('Task branch cleanup failed');
+        });
+      } catch (error) {
+        if (error instanceof Error && error.message === 'Task branch cleanup failed') throw error;
+        throw new Error(REMOVAL_FAILED_MESSAGE);
+      }
+    } else {
+      try {
+        const deletion = deleteTaskResourcesWithRetirement(task, { quiet: true, requireCleanupSuccess: true });
+        if (!deletion.success) throw new Error('Task branch cleanup failed');
+        retirement = deletion.retirement;
+      } catch (error) {
+        if (error instanceof Error && error.message === 'Task branch cleanup failed') throw error;
+        throw new Error(REMOVAL_FAILED_MESSAGE);
+      }
+    }
+    const kept = keptClone(retirement);
+    if (kept !== undefined) {
+      result.worktreeKept = kept;
+      const firstLine = keptCloneFirstLine(retirement, language);
+      if (firstLine !== undefined) result.keptCloneNotes = [firstLine, ...keptCloneCheckLines(language)];
+    }
+    const workLog = GoalWorkLogInputSchema.parse({
+      summary: removalSummary(input.taskName, input.discardUnmerged === true, input.reason, keptCloneSuffix(retirement)),
+    });
+    try {
+      await store.update(goal.id, (current) => appendGoalWorkLog(current, workLog));
+    } catch {
+      if (kept === undefined) return { ...result, workLogError: WORK_LOG_ERROR_MESSAGE };
+      return {
+        taskName: input.taskName, tasksFile: result.tasksFile, status: 'removed',
+        worktreeKept: { pathUnverified: true },
+        keptCloneNotes: [keptCloneFirstLine({ outcome: 'kept', location: { verified: false } }, language) ?? '', ...keptCloneCheckLines(language)],
+        workLogError: WORK_LOG_ERROR_MESSAGE,
+      };
+    }
     return result;
   }, 'Goal task removal failed', 'remove');
 }
