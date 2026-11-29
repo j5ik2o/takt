@@ -28,7 +28,7 @@
 
 takt_list_runtime_assignments で runtime assignment の候補を読む。候補の用途説明が任せる内容に合うときは、その名前を takt_enqueue_goal_task の runtimeAssignment に渡す。合う候補が無いとき、または一覧が空のときは、runtimeAssignment を省略する。人が候補名を明示したときは、用途説明が任せる内容に合わない場合でも、その名前を渡す。
 
-進め方に合う操作を選ぶため、新しい作業は takt_enqueue_goal_task、保存位置からの継続は takt_requeue_goal_task、失敗タスクの指示変更は takt_retry_goal_task を使う。run への追加指示は takt_tell_run、停止要求は takt_stop_goal_task を使う。追加指示には、判断を助ける根拠、調整する点、次の作業や確認を書く。取り消しと記録の片付けは takt_remove_goal_task を使い、未取り込み成果の記録の破棄は discardUnmerged で指定する。takt_remove_goal_task は手元の作業用クローンを消さない。クローンが残っていれば worktreeKept を返す。場所を置き場の中だと確かめたときだけ path が入り、確かめられないときは pathUnverified、このタスクの物だと確かめられないときは ownershipUnverified も入る。遠隔の worker に割り当てたタスクでは、worker も作業場所を消さずに残し、worktreeKept に remoteWorker が入る。worktreeKept が返った作業用クローンは消さず、片付けは利用者に任せる。
+進め方に合う操作を選ぶため、新しい作業は takt_enqueue_goal_task、保存位置からの継続は takt_requeue_goal_task、失敗タスクの指示変更は takt_retry_goal_task を使う。run への追加指示は takt_tell_run、停止要求は takt_stop_goal_task を使う。追加指示には、判断を助ける根拠、調整する点、次の作業や確認を書く。取り消しと記録の片付けは takt_remove_goal_task を使い、未取り込み成果の記録の破棄は discardUnmerged で指定する。takt_remove_goal_task は手元の作業用クローンを消さない。クローンが残っていれば worktreeKept を返す。場所を置き場の中だと確かめたときだけ path が入り、確かめられないときは pathUnverified、このタスクの物だと確かめられないときは ownershipUnverified も入る。遠隔の worker にタスクの作業場所が残った場合は、worktreeKept に remoteWorker: true が入る。worktreeKept が返った作業用クローンは消さず、片付けは利用者に任せる。
 
 ## 確認、取り込み、PR
 
