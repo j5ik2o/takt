@@ -6,10 +6,12 @@ import { StandaloneInquiryStore } from '../infra/goals/standalone-inquiries.js';
 import { StandaloneInquirySchema } from '../infra/goals/schema.js';
 import { askTaktStandaloneQuestion, listTaktStandaloneInquiries } from '../features/mcp/standaloneInquiryOperations.js';
 import { askStandaloneQuestionInputSchema } from '../features/mcp/schemas.js';
-import { sendSavedStandaloneQuestionNotification } from '../features/manager/notifications.js';
+import * as managerNotifications from '../features/manager/notifications.js';
 import { firstTextContent } from './helpers/mcp-content.js';
 
-vi.mock('../features/manager/notifications.js', () => ({ sendSavedStandaloneQuestionNotification: vi.fn() }));
+vi.mock('../features/manager/notifications.js', () => ({
+  resolveStandaloneQuestionNotification: vi.fn(), sendStandaloneQuestionNotification: vi.fn(),
+}));
 vi.mock('../shared/i18n/index.js', () => ({ getLabel: (key: string) => key }));
 
 const io = vi.hoisted(() => ({
@@ -37,6 +39,14 @@ const firstId = '650e8400-e29b-41d4-a716-446655440001';
 const secondId = '650e8400-e29b-41d4-a716-446655440002';
 const now = '2026-10-19T01:00:00.000Z';
 let files: Map<string, string>;
+
+type StandaloneNotification = { webhookUrl: string; language: string; project: string };
+const notification: StandaloneNotification = { webhookUrl: 'https://example.test/secret', language: 'ja', project: 'app' };
+// The #247 fix adds these two functions. The cast lets the test type check pass before they exist.
+const notifications = managerNotifications as unknown as {
+  resolveStandaloneQuestionNotification(cwd: string): StandaloneNotification | undefined;
+  sendStandaloneQuestionNotification(value: StandaloneNotification, question: unknown): Promise<void>;
+};
 
 function missing() {
   return Object.assign(new Error('missing file'), { code: 'ENOENT' });
@@ -111,6 +121,8 @@ it('rejects a director recipient in saved standalone data without rewriting it',
 
 it('saves a standalone MCP question before notifying and returns its saved ID', async () => {
   const input = askStandaloneQuestionInputSchema.parse({ cwd: repository.repositoryDirectory, body: 'Which goal?', options: ['A', 'B'], recommendation: 'A' });
+  const resolve = vi.mocked(notifications.resolveStandaloneQuestionNotification).mockReturnValue(notification);
+  const send = vi.mocked(notifications.sendStandaloneQuestionNotification);
   const result = await askTaktStandaloneQuestion(input, config, workspace, new AbortController().signal);
   expect(JSON.parse(firstTextContent(result.content))).toEqual({ questionId: firstId });
   const saved = await new StandaloneInquiryStore(config, workspace).get(firstId);
@@ -118,23 +130,29 @@ it('saves a standalone MCP question before notifying and returns its saved ID', 
     status: 'pending', kind: 'question', operation: { cwd: input.cwd, toolName: 'takt_ask_standalone_question', args: JSON.stringify(input) } });
   expect(saved).not.toHaveProperty('questionType');
   expect(JSON.parse(files.get(workspaceFile(firstId))!)).not.toHaveProperty('questionType');
-  expect(sendSavedStandaloneQuestionNotification).toHaveBeenCalledExactlyOnceWith(input.cwd, saved);
-  expect(io.write.mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(sendSavedStandaloneQuestionNotification).mock.invocationCallOrder[0]!);
+  expect(resolve).toHaveBeenCalledExactlyOnceWith(input.cwd);
+  expect(send).toHaveBeenCalledExactlyOnceWith(notification, saved);
+  expect(resolve.mock.invocationCallOrder[0]).toBeLessThan(io.write.mock.invocationCallOrder[0]!);
+  expect(io.write.mock.invocationCallOrder[0]).toBeLessThan(send.mock.invocationCallOrder[0]!);
 });
 
 it('does not notify when saving a standalone MCP question fails', async () => {
   io.write.mockImplementationOnce(() => { throw new Error('write failed'); });
   const input = askStandaloneQuestionInputSchema.parse({ cwd: repository.repositoryDirectory, body: 'Which goal?' });
-  await expect(askTaktStandaloneQuestion(input, config, workspace, new AbortController().signal)).rejects.toThrow();
+  const resolve = vi.mocked(notifications.resolveStandaloneQuestionNotification).mockReturnValue(notification);
+  await expect(askTaktStandaloneQuestion(input, config, workspace, new AbortController().signal)).rejects.toThrow('write failed');
   expect(files.size).toBe(0);
-  expect(sendSavedStandaloneQuestionNotification).not.toHaveBeenCalled();
+  expect(resolve).toHaveBeenCalledExactlyOnceWith(input.cwd);
+  expect(notifications.sendStandaloneQuestionNotification).not.toHaveBeenCalled();
 });
 
 it('does not save or notify a cancelled standalone MCP question', async () => {
   const input = askStandaloneQuestionInputSchema.parse({ cwd: repository.repositoryDirectory, body: 'Which goal?' });
+  const resolve = vi.mocked(notifications.resolveStandaloneQuestionNotification).mockReturnValue(notification);
   await expect(askTaktStandaloneQuestion(input, config, workspace, AbortSignal.abort())).rejects.toThrow();
   expect(files.size).toBe(0);
-  expect(sendSavedStandaloneQuestionNotification).not.toHaveBeenCalled();
+  expect(resolve).not.toHaveBeenCalled();
+  expect(notifications.sendStandaloneQuestionNotification).not.toHaveBeenCalled();
 });
 
 it('returns the files skipped by the MCP listing in path order even when they are enumerated in reverse', async () => {

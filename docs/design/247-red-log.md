@@ -131,3 +131,21 @@ M5 で `sendSavedStandaloneQuestionNotification` を消して `resolveStandalone
 流し方：heavy の IT（`scripts/test-classification.mjs` の `auditedIntegrationBoundaryTestFiles`）。結果：**3 ファイルで 67 件が走り、6 件が落ち、61 件が通った。** 書き換える前は 67 件が通った。落ちた 6 件は上の表の 6 件で、どれも `Map keys must be unique at line …` が返って `/DUPLICATE_KEY/` に合わない。
 
 `project-provider-profiles.test.ts` と `global-provider-profiles.test.ts` は `tsconfig.tests.json` に載っていなかったので足した。型の誤りは無かった。`npx tsc -p tsconfig.tests.json --noEmit` は通った。
+
+## 4 コミット目：`standalone-inquiries.test.ts` の 3 件（設計の表に無かった書き換え）
+
+設計の 7 は、`sendSavedStandaloneQuestionNotification` を使う試験はほかに無いとしていたが、違った。`standalone-inquiries.test.ts`（単体）は `notifications.js` を丸ごと mock してこの関数を使い、M5 の後は 3 件が落ち、`tsc` も落ちる。聞いて、書き手が W1 と同じ考えで書き換える答えを受けた。ほかの試験は変えていない。
+
+mock は `resolveStandaloneQuestionNotification` と `sendStandaloneQuestionNotification` の 2 つに差し替え、直す前も `tsc` が通るように、namespace の import を構造の型にキャストして呼ぶ。`resolve` は、3 件とも送る値を返すようにした。`undefined` を返すままだと、間違った実装でも送らないので、「`send` を呼ばない」が空振りする。
+
+流し方：`npx vitest run --config vitest.config.unit.parallel.ts src/__tests__/standalone-inquiries.test.ts`。結果：**64 件が走り、2 件が落ち、62 件が通った。** 書き換える前は 64 件が通った。`npx tsc -p tsconfig.tests.json --noEmit` は通った。
+
+| 試験（名前は変えていない） | 元の assert | 新しい assert | 理由 | 今の本番 |
+|---|---|---|---|---|
+| `saves a standalone MCP question before notifying and returns its saved ID` | 返る ID、保存した記録の中身、`questionType` が無い。古い関数が `(input.cwd, 保存した記録)` で 1 回呼ばれ、書き込みがその呼び出しより前 | 返る ID、記録の中身、`questionType` の assert はそのまま。`resolve` が `input.cwd` で 1 回、`send` が `(resolve の返した値, 保存した記録)` で 1 回。順は `resolve` → 書き込み → `send` | M5 の分割と、設定を保存の前に読む順序（M4）。元の「保存してから通知する」は残し、「読むのは保存の前」を足した | 赤：`No "sendSavedStandaloneQuestionNotification" export is defined on the … mock`（本番がまだ古い関数を呼ぶ） |
+| `does not notify when saving a standalone MCP question fails` | 登録が reject し、何も保存されず、古い関数が呼ばれない | reject の文が `write failed`、何も保存されない、`resolve` が `input.cwd` で 1 回、`send` が呼ばれない | 保存に失敗したら送らないことは残した。読むのは保存の前なので、`resolve` は 1 回呼ばれる。`write failed` まで見て、別の理由の失敗では通らないようにした | 赤：`resolve` が呼ばれない |
+| `does not save or notify a cancelled standalone MCP question` | 登録が reject し、何も保存されず、古い関数が呼ばれない | reject し、何も保存されず、`resolve` も `send` も呼ばれない | 取り消した呼び出しは、設定も読まない | 緑（守り）。壊す場所：`askTaktStandaloneQuestion` で `signal.throwIfAborted()` より前に設定を読むと、`resolve` が呼ばれて落ちる（読みで確かめた） |
+
+### 試験を変えずに、本番の直しの側で守ること
+
+`goal-question-operations.test.ts` の 3 つの assert（`:479` と `:497` の `listPendingPage` の `(offset, limit)`、`:515` の `withdraw` の `(id, reason)`）は、引数の数まで見る。vitest は、末尾に `undefined` を足した呼び出しを一致としない。聞いた答えは、試験を変えず、M3・M4 の直しで「`accepts` が `undefined` のときは引数を足さずに呼ぶ」である。設計の 7 の「`listPendingPage` に足す引数は省けるので、呼び方はそのまま通る」は、この試験には当たらない。
