@@ -45,6 +45,10 @@ module redactionStream {
   /// (false: from where the last write started, which misses a closer that came in a write
   /// that did not attempt).
   const FROM_LAST_SCAN: bool
+  /// The skip decision looks only at the new reading's open construct and closers (the design,
+  /// section 5.4: the frozen reading holds through the shadow of the base stream, and while the new
+  /// reading has a quote open no cut can appear anyway). false: either reading's open quote counts.
+  const SKIP_NEW_ONLY: bool
   /// MAX_PENDING, scaled down.
   const CAP: int
 
@@ -144,7 +148,7 @@ module redactionStream {
         cn: if (RESUME) rn.mode else 0, cp: if (RESUME) rp.mode else 0,
         quotedOpen: false, scanned: 0, forced: s.forced + 1 }
     else
-      { ...s, quotedOpen: isQuoted(rn.mode) or isQuoted(rp.mode), scanned: t.length() }
+      { ...s, quotedOpen: isQuoted(rn.mode) or (not(SKIP_NEW_ONLY) and isQuoted(rp.mode)), scanned: t.length() }
   }
 
   /// Backslashes right before index i of t.
@@ -155,7 +159,7 @@ module redactionStream {
   pure def closerIn(t: List[Sym], from: int): bool =
     from.to(t.length() - 1).exists(i =>
       (t[i] == Q and (if (ESCAPE_PARITY) escRun(t, i) % 2 == 0 else escRun(t, i) == 0))
-      or (PREV_CLOSERS and t[i] == N and escRun(t, i) % 2 == 1))
+      or (not(SKIP_NEW_ONLY) and PREV_CLOSERS and t[i] == N and escRun(t, i) % 2 == 1))
 
   pure def writeRef(s: Stream, chunk: List[Sym]): Stream = attempt({ ...s, pending: s.pending.concat(chunk) })
 
