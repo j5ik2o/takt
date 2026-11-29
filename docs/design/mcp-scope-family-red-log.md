@@ -108,3 +108,65 @@
 | `assertDirectorGoalTarget` の担当の照合を外す | 担当外の cwd：質問の2件 |
 | `add_manager` の準備で、委任の照合より先に repository を調べる | add_manager の準備の1件 |
 | 通常サーバーに `takt_list_managers` を登録する | 通常サーバーの4件 |
+
+## 21行目「所属不要の操作は各 PR で別台帳を開かない」
+
+| ファイル | 層（設定） | 走った件数 | 成功 | 失敗 |
+|---|---|---|---|---|
+| `src/__tests__/mcp-scope-ledger-access.integration.test.ts` | heavy | 3 | 3 | 0 |
+
+守りの試験である。toolSet が `all` の `takt_list_goals` は、別の workspace の台帳が JSON でない、スキーマに合わない、ID がディレクトリと違う、の3件で成功し、`<全体設定>/workspaces` の下の fs の呼出しは0回、応答に台帳の中身の印は無い。`ensureManagerRun` は差し替えず、`finally` の読取りも数える。
+
+| 壊し方（使い捨ての clone の `src/features/mcp/server.ts`） | 落ちた件数と落ち方 |
+|---|---|
+| `operation` が全 toolSet で `currentAssignment()` を解決する | 3件。list_goals が台帳の診断で失敗する |
+| 同じ解決を足して失敗を握りつぶす | 3件。list_goals は成功するが、台帳の呼出しが2回記録される |
+
+## 25行目「生の reader に届く新しい依存を lint で拒む」
+
+| ファイル | 層（設定） | 走った件数 | 成功 | 失敗 |
+|---|---|---|---|---|
+| `src/__tests__/mcp-scope-lint.integration.test.ts` | 軽い | 5 | 0 | 5 |
+
+| 試験の名前 | 落ちた内容（期待 → 今の値） |
+|---|---|
+| 台帳の直接 import／別名の再 export を経た呼出し／動的 import／fs の直接読取り を takt/mcp-approved-readers-only が診断する（4件） | lint の失敗無し → `Could not find "mcp-approved-readers-only" in plugin "takt"` |
+| 承認済みの reader だけを呼ぶ正例は診断しない（1件） | 同上 |
+
+- 負例と正例は `src/__tests__/fixtures/mcp-scope-lint/` に置いた。同じ場所の `tsconfig.json` は、型情報を使う規則のための範囲で、本番のビルドと `tsconfig.tests.json` には含めない
+- リポジトリの `eslint.config.js` を読み、`src/__tests__/` の除外を外して、fixtures にだけ規則を `error` で足す。規則は `takt` という名前の plugin に登録することが前提である。規則に必須の option があると、この呼び方では渡らない
+- 別名の再 export の例は、呼ぶ側のファイルだけに適用する。再 export するファイルの診断では通らない
+
+| 壊し方（使い捨ての clone に仮の規則を入れる） | 落ちた試験 |
+|---|---|
+| 台帳の module への直接の import を見ない | 直接 import の1件 |
+| 再 export の元を見ない | 別名の1件 |
+| 動的 import を見ない | 動的 import の1件 |
+| `node:fs` を見ない | fs の1件 |
+| すべてのファイルを診断する | 正例の1件 |
+
+仮の規則では5件すべて通った。仮の規則は import の文字列を見るだけのもので、実装の案ではない。
+
+## まとめ
+
+PR-1 の7行で60件を走らせ、31件が落ち、29件が通る。軽い IT の2ファイルは9件中9件が落ち、heavy IT の5ファイルは51件中22件が落ちる。
+
+| 行 | 走った件数 | 失敗 | 通る（守り） |
+|---|---|---|---|
+| 1 | 8 | 8 | 0 |
+| 2 | 4 | 4 | 0 |
+| 14 | 22 | 5 | 17 |
+| 18 | 8 | 8 | 0 |
+| 19 | 10 | 1 | 9 |
+| 21 | 3 | 0 | 3 |
+| 25 | 5 | 5 | 0 |
+
+`npm run build` の後の `npm run test:types` は通る。`releaseVerificationWiring.test.ts` を単独で流して98件が通る。
+
+## 設計に無くて書かなかったもの、限ったもの
+
+- 18行目：同じ `ledger` の承認で用途だけが違う場合。`readLedger` がどの用途を受けるかが設計に無い
+- 1行目：承認イベントは、通常サーバーの21の呼出し（O が5、W が3、E が5、G が2、view=workspace と wait_command が各1、登録案の別名が4）と director の13件で見る。残りの登録は、tools/list と登録表の一致だけで見る
+- 1行目：関所から reader までのうち、観測するのは関所が出す承認イベントまでである。reader の側の観測口は設計に無い
+- 25行目：「関所を迂回する変更を検出する」の節にある brand の型アサーションと、直す場所の表にある reader の未 await I/O の禁止は、25行目の負例に無いので書いていない。許可一覧が完全一致で、ディレクトリ単位の例外が無いことも、負例では見ていない
+- 21行目：toolSet は `all` だけである
