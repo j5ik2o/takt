@@ -61,6 +61,17 @@ READ-3（`/Users/j5ik2o/.orca/bots/sub-marshal/audit/takt-redaction-rewrite/READ
 
 READ-3 の「外から分かる」の意味（性質の試験と呼び手が読めることか、出口が満杯を見て振る舞いを変えることか）は、副元帥へ返されたまま、この文書では決めていない。
 
+### PR 1 の Codex のレビューを受けた直し
+
+どちらも、直さないと秘密の文字を出しうる穴、または S-skip を破る穴だった。性質と関門は狭めも緩めもしていない（P6・P8 の生成器を足した）。
+
+| 節 | 変えた所 | 指摘 |
+|---|---|---|
+| 3.1・5.1・5.5 | 強制の切りで窓の全部を確定した後、走査器は `open.resume`（`open.valueStart` の時点の状態）ではなく、確定した文字の終わりまで読んだ状態（新しく足した `ScanResult.end`）から続きを読む。`open.resume` は 5.4 の 3 の値の頭からの読み直しにだけ使う | Advance the scanner state to the forced-cut boundary |
+| 5.1・5.3 の 4・5.4 | 5.3 の 4 の1つ目（窓の末尾が行の終わりを含む値の接頭辞）で切れる所を保留した読みの後は、`heldByPrefix` を立て、5.4 の 1〜3 で読みを省かない。改行の無い write で接頭辞が崩れると、保留した所がまた切れる所になるため | Recheck cuts held by multiline secret prefixes |
+| 7 節・Quint | モデルに `RESUME_AT_END`・`SECRET_ON`・`RECHECK_HELD` を足し、壊した版 `resumeAtValueStart`（`noLeak` に違反）・`skipHeldPrefix`（`skipSound` に違反）と、同じ道で設計の版が `safety` を満たす試験を足した。全部の版を流し直し、witness の数を直した | 両方 |
+| 9 節 | P6 の生成器に、強制の切りが奇数個の `\` の直後と 3.5 の続きの中に来る形を、P8 の生成器に、秘密の接頭辞が改行の無い write で崩れる形を足した | 両方 |
+
 ## 前の版で変えた所（READ-2 を受けた2回目の直し）
 
 READ-2 は `/Users/j5ik2o/.orca/bots/sub-marshal/audit/takt-redaction-rewrite/READ-2.md`。この版の測りは `.tmp-design/fix2/`（コミットしない）に置いた。
@@ -290,7 +301,7 @@ interface Finding {
 interface OpenConstruct {
   readonly start: number;             // 構文の頭
   readonly valueStart: number;        // 今の値の区切りの頭（値がまだなら文の終わり）
-  readonly resume: ResumeState;       // valueStart から読み直すための、走査器の状態（5.4）
+  readonly resume: ResumeState;       // valueStart から読み直すための、走査器の状態（5.4 の 3。強制の切りの後の読みには使わない、5.5）
   readonly closer: CloserKind;        // この構文を終えうる文字の種類（5.4）
 }
 
@@ -310,6 +321,7 @@ interface ScanResult {
   readonly ranges: readonly SensitiveRange[];   // findings の hidden ∪ next（3.5）∪ 再出現（3.2 の S3）
   readonly values: ReadonlySet<string>;          // findings の raw から派生した値（3.3）
   readonly open: OpenConstruct | undefined;      // prefix モードのとき、いちばん早い開いた構文
+  readonly end: ResumeState;                     // 文の終わりまで読んだときの走査器の状態（5.5 の強制の切りの後、次の窓をここから読む）
 }
 
 function scanSensitiveText(text: string, options?: { prefix?: boolean; from?: ResumeState }): ScanResult;
@@ -449,7 +461,8 @@ class SensitiveTextStream {
   private pending: string;         // まだ確定していない文字列
   private open: OpenConstruct | undefined;  // 最後に読んだときの、いちばん早い開いた構文（走査器の読み）
   private scanned: number;         // 最後に読んだときの pending の長さ（5.4）
-  private start: ResumeState | undefined;  // 強制の切りの後、窓の頭で走査器が持つ状態（5.5）
+  private start: ResumeState | undefined;  // 強制の切りの後、窓の頭で走査器が持つ状態（確定した文字の終わりまで読んだ `ScanResult.end`、5.5）
+  private heldByPrefix: boolean;   // 最後の読みで、5.3 の 4 の1つ目（窓の末尾が行の終わりを含む値の接頭辞）だけのために切らなかった切れる所があったか（5.4）
   private endsRedacted: boolean;   // 直前の確定が [REDACTED] で終わったか（続きの値は印を1つにする）
   private shadow: FrozenShadow;     // 変更前の流れなら、まだ保留している区間（5.3 の 3、5.6）
 }
@@ -487,6 +500,8 @@ type SensitiveTextCommit = { readonly text: string; readonly ranges: readonly Se
    - 窓の末尾がその値の接頭辞で、その接頭辞の頭が `c` より前（値が後の write に続く）
    - その値の窓の中の出現が `c` をまたぐ（出現の頭が `c` より前で、終わりが `c` より後ろ）。READ-2 の中2：出現の全部が窓に入っていても、`password="` などが後に開いていて切れる所が出現の中の改行の後にしか無いと、前の半分だけを伏せて確定し、後ろの半分（`def7Wy`）は次の窓で出現にならず、preview と flush に出た
 
+1つ目（窓の末尾が接頭辞）で切れる所を保留した読みの後は、`heldByPrefix` を立て、次の write では 5.4 の 1〜3 で読みを省かない（PR 1 の Codex のレビュー）。改行の無い write でも、窓の末尾の接頭辞が崩れると、保留した切れる所がまた切れる所になるからである。例：実行の秘密 `abc⏎secret` で、`abc⏎sec` を書くと `abc⏎` の後の切れる所を保留する（`shadow` はそこで切っている）。`X` を足すと接頭辞でなくなり、毎回窓の全体を読む流れは `abc⏎` を確定する。5.4 の 1 で読まないと窓の全体を持ち続け、S-skip と P8（確定と保留が、毎回読む流れと等しい）に反する。Quint の `skipHeldPrefix` がこの形で `skipSound` に違反する（7節）。`heldByPrefix` が続くのは、窓の末尾がその値の接頭辞として伸びる間だけである。接頭辞は値の長さを超えない（超えれば出現になり、2つ目で保留する）ので、省かない write の数は値の長さで抑えられる。2つ目（窓の中の出現が `c` をまたぐ）は、後の文字で変わらないので、省いてよい。
+
 3.5 の続き（`\` を含む値の後で次の語を待つ間）は、走査器の開いた構文なので 1 で切らない。
 
 3 が新しい。2つの読みは引用符の対の取り方が違う（1節）ので、走査器から見て閉じた改行でも、e626 の読みでは値の途中のことがある。M1 の2行目の改行がそれで、走査器だけで切ると3行目が新しい窓で読まれ、e626 の (a) の「2行目の値が3行目へ続く」読みを失う。Quint の `holdNewOnly` がこの形で `noLeak` に違反する（7節）。
@@ -519,7 +534,7 @@ type SensitiveTextCommit = { readonly text: string; readonly ranges: readonly Se
 
 **gHeadJson で何が起きているか。** `--password=''v\'⏎` の後に `{"x":"it\'s"} q…⏎` の行が続く形で、走査器は `--password=` の値を、行をまたぐくっついた語として読み、文の終わりまで開いたままにする（`.tmp-design/probe-gh.ts`：`open.start = 0`、`closers = '"'`、範囲は 11 から文の終わりまで）。どの行にもエスケープされていない `"` があるので (b) が効かず、毎行で窓の全体を読み直す。切れる所は無いので、窓は強制の切りの 10,000 字まで育つ。測ると、入力の1文字あたり 49.7 回読み（preview つきで 98.3〜102.2 回）、ほかの形は 2.0 回だった（`.tmp-design/probe-perf.ts`）。256KiB で変更前の 7.07 倍（preview つきで 14.00 倍）はこの読み直しの数で説明が付く。閉じの判定を「`\` の連なりの偶奇で決める」に正しくしても、この形の `"` は本当に閉じの候補なので、読み直しは減らない。
 
-**本番の形。** write のたびに、次の順で決める。どれも走査器の `open` だけで決める。走査器が開いた構文を持つ間は 5.3 の 1 で切れる所が無いので、`shadow`（5.3 の 3）がどこで切っても確定は変わらない。`shadow` は 5.3 の 3 のとおり、読み直しを省いた write でも改行ごとに進める。
+**本番の形。** write のたびに、次の順で決める。どれも走査器の `open` だけで決める。ただし、最後の読みが 5.3 の 4 の1つ目（窓の末尾の接頭辞）で切れる所を保留した（`heldByPrefix`）なら、1〜3 を使わず 4 で読む（5.3 の 4）。走査器が開いた構文を持つ間は 5.3 の 1 で切れる所が無いので、`shadow`（5.3 の 3）がどこで切っても確定は変わらない。`shadow` は 5.3 の 3 のとおり、読み直しを省いた write でも改行ごとに進める。
 
 1. 新しい文字に改行が無く、`pending` が `MAX_PENDING` 以下なら、読まない（試作と同じ。改行が無ければ新しい切れる所は生まれない）。
 2. 最後の読みの `open` があり、`open.closer.kind === 'quote'` で、`pending` の `scanned` から後ろに**その引用を閉じうる文字**が無く、`pending` が `MAX_PENDING` 以下なら、読まない（#233 の形）。閉じうる文字は次のどれか。
@@ -542,7 +557,7 @@ preview も同じにする。preview のたびに窓の全体を読まず、確�
 `pending` が `MAX_PENDING` を超え、切れる所が無いときは試作と同じ。
 
 - 開いた構文が末尾近く（窓の後ろ半分）にあるなら、その頭の前までを確定し、構文は保留に残す。
-- 長い開いた構文なら、窓を全部伏せて確定し、走査器は `open.resume` を `start` にして続きを読む（#215・#232・#234）。続きは同じ値として読まれる。試作は短い頭の文字列と末尾の `\` の連なりを carry にしていた。`ResumeState` は `\` の偶奇を持つので、本番では要らない。
+- 長い開いた構文なら、窓を全部伏せて確定し、走査器は確定した文字の終わりまで読んだ状態（その読みの `ScanResult.end`）を `start` にして続きを読む（#215・#232・#234）。続きは同じ値として読まれる。`open.resume` は使わない。`open.resume` は `open.valueStart` の時点の状態（5.4 の 3 で値の頭から読み直すためのもの）で、捨てた値が奇数個の `\` で終わるときや、3.5 の次の語の続きに入っているときなどに、確定の終わりの状態と違う。そこから読むと続きを読み違え、伏せるべき文字を出しうる（PR 1 の Codex のレビュー。Quint の `resumeAtValueStart` が `noLeak` に違反する、7節）。試作は短い頭の文字列と末尾の `\` の連なりを carry にしていた。`ScanResult.end` は `\` の偶奇を持つので、本番では要らない。
 - 何も開いていなければ、最後の語を保留に残す。
 
 和集合のため、強制で確定する区間の範囲にも凍った e626 の表示の範囲を足す。
@@ -560,7 +575,7 @@ Quint の対応：`RESUME_PREV = true`（強制の切りで凍った読みの状
 
 速さ：凍った読みの窓は、強制の切りの後だけ最大で `MAX_PENDING` だけ長くなる（読む量は高々2倍）。8.3 の速さの門は変えず、本番の形で測り直す。
 
-3.5 の続き（`\` を含む値の後で次の語を待つ間）で強制の切りが来たときは、走査器の `ResumeState` が「次の語を待っている」「行の終わりを1つ越えたか」を持つ（3.5）。
+3.5 の続き（`\` を含む値の後で次の語を待つ間）で強制の切りが来たときは、走査器の `ScanResult.end` が「次の語を待っている」「行の終わりを1つ越えたか」を持つ（3.5）。
 
 ### 5.6 preview
 
@@ -756,15 +771,15 @@ DeepSeek の応答（`deepseek-harness/client.ts`）と OpenCode の応答（`Op
 - 表示＝書いた全体の、2つの読みの和。
 - 流れは2本を同じ write で動かす：`ref`（毎回読む）と `skip`（5.4 の 1・2 で省く）。5.4 の 3（`ResumeState` から読み直す）は、モデルではモードが状態そのものなので自明に正しく、別の版を置いていない。write は1〜2記号、flush は1回、`CAP`（MAX_PENDING の縮小）を超えたら強制の切り。
 - preview は write のたびに `ref` の上で計算して状態に持つ（`withPreview`）。新しい読みは毎回読み、凍った読みは 5.6 の重さの上限のとおり、`pending` が `PV_SMALL` 以下か、最後に読み直した長さの2倍以上に育ったときだけ読み直す。読み直さない回は `pending` の全部を伏せる（`PV_HIDE_ALL`）。前の版の preview は flush と同じ式（`hidOf(pending, cn, cp, true)`）で、`previewCovers` は作りの上で常に真だった（READ-1 の中2）。この版で、`previewCovers` は flush と別の式（重さの上限つきの preview）を比べる。
-- 版は定数で選ぶ：`HOLD_UNION`（5.3 の 3、(d) の注）、`EMIT_UNION`（確定の範囲の和）、`RESUME`（5.5、走査器の `ResumeState`）、`RESUME_PREV`（5.5、凍った読みを `shadow` の保留の頭から読む）、`PREVIEW_UNION`・`PV_SMALL`・`PV_HIDE_ALL`（5.6）、`NEXT_WORD`・`HOLD_NEXT_WORD`（3.5、5.3 の 1）、`ESCAPE_PARITY`・`FROM_LAST_SCAN`・`SKIP_NEW_ONLY`（5.4 の 2）。`SKIP_NEW_ONLY = true` が本番の形（走査器の `open` だけで省く）で、このとき `PREV_CLOSERS` は効かない。`skipUnion`（e626 の読みの開いた引用でも省き、閉じも両方で探す）も正しい別の形で、`newClosersOnly`（e626 の読みの開いた引用で省くのに、閉じは新しい読みでしか探さない）が誤りの形である。
+- 版は定数で選ぶ：`HOLD_UNION`（5.3 の 3、(d) の注）、`EMIT_UNION`（確定の範囲の和）、`RESUME`（5.5、走査器の `ResumeState`）、`RESUME_PREV`（5.5、凍った読みを `shadow` の保留の頭から読む）、`PREVIEW_UNION`・`PV_SMALL`・`PV_HIDE_ALL`（5.6）、`NEXT_WORD`・`HOLD_NEXT_WORD`（3.5、5.3 の 1）、`ESCAPE_PARITY`・`FROM_LAST_SCAN`・`SKIP_NEW_ONLY`（5.4 の 2）、`RESUME_AT_END`（5.5、強制の切りの後を確定の終わりの状態から読む）、`SECRET_ON`・`RECHECK_HELD`（5.3 の 4 と 5.4：行の終わりを含む実行の秘密 `P⏎PP` を1つ置き、その接頭辞で切れる所を保留した後の write を省かない。秘密は切れる所の保留にだけ使い、伏せには使わない）。`SKIP_NEW_ONLY = true` が本番の形（走査器の `open` だけで省く）で、このとき `PREV_CLOSERS` は効かない。`skipUnion`（e626 の読みの開いた引用でも省き、閉じも両方で探す）も正しい別の形で、`newClosersOnly`（e626 の読みの開いた引用で省くのに、閉じは新しい読みでしか探さない）が誤りの形である。
 
 ### (a) 不変条件と、壊した版で違反する
 
-`safety` = `conservation ∧ boundedPending ∧ noLeak ∧ previewCovers ∧ skipSound`。設計の版は `RESUME_PREV = true`・`PV_SMALL = 1`・`PV_HIDE_ALL = true`・`NEXT_WORD = true`・`HOLD_NEXT_WORD = true`。
+`safety` = `conservation ∧ boundedPending ∧ noLeak ∧ previewCovers ∧ skipSound`。設計の版は `RESUME_PREV = true`・`PV_SMALL = 1`・`PV_HIDE_ALL = true`・`NEXT_WORD = true`・`HOLD_NEXT_WORD = true`・`RESUME_AT_END = true`・`SECRET_ON = true`・`RECHECK_HELD = true`。PR 1 の Codex のレビューで後ろの3つを足し、全部の版で流し直した（2026-11-30。`design` の 12 steps・20,000・seed 1/2/3、16 steps・50,000・seed 4、`designWide` の seed 1/2、`skipUnion` の seed 7 で違反なし。壊した版は 11 版とも seed 7 と 21 の両方で狙う不変条件に違反し、足した2版も seed 7 で違反した）。
 
 | 版 | 壊した所 | 狙う不変条件 | `quint run`（max-steps 16、50,000、seed 7） | 場面の試験 |
 |---|---|---|---|---|
-| `design`（CAP 4） | なし | `safety` | 違反なし（12 steps・20,000・seed 1/2/3、16 steps・50,000・seed 4） | `forcedCutResumesTest` 通る |
+| `design`（CAP 4） | なし | `safety` | 違反なし（12 steps・20,000・seed 1/2/3、16 steps・50,000・seed 4） | `forcedCutResumesTest`・`forcedCutEndStateTest`（`resumeAtValueStart` の道で `safety`）・`brokenPrefixReadTest`（`skipHeldPrefix` の道で `safety`）通る |
 | `designWide`（CAP 16） | なし | `safety` | 違反なし（16 steps・30,000・seed 1/2） | `m1HiddenTest`・`escapedQuotesSkippedTest`・`previewHeldTest`（読み直さない preview が flush を覆う）・`nextWordHiddenTest`（3.5）通る |
 | `holdNewOnly` | 保留を新しい読みだけで決める | `noLeak` | **違反** | `holdNewOnlyWide.m1LeaksTest`（M1 で漏れる）・`holdNewOnly.cutWhilePreviousOpenLeaksTest`（PR 1 のレビューで足した）通る |
 | `emitNewOnly` | 確定の範囲を新しい読みだけにする（試作の流れ） | `noLeak` | **違反** | `previousOnlyLeaksTest`（PR 1 のレビューで足した）通る |
@@ -777,6 +792,8 @@ DeepSeek の応答（`deepseek-harness/client.ts`）と OpenCode の応答（`Op
 | `skipUnion`（CAP 8） | 省く判断に e626 の読みの開いた引用も使い、閉じも両方の読みで探す（`SKIP_NEW_ONLY = false`、設計でない別の正しい形） | `safety` | 違反なし | — |
 | `newClosersOnly`（CAP 16） | 省く判断に e626 の読みの開いた引用を使うのに、閉じは新しい読みのものしか探さない | `skipSound` | **違反**（前の版は届かなかった。モードが増えて届いた） | `previousCloserMissedTest`（M1 の2行目の後の `\`⏎）通る |
 | `fromLastWrite` | 閉じの文字を最後の write の頭から探す | `skipSound` | **違反** | `closerInEarlierWriteMissedTest`（PR 1 のレビューで足した）通る |
+| `resumeAtValueStart`（CAP 4、新） | 強制の切りの後、走査器を値の頭の状態（`open.resume`）から読む（5.5 の前の版） | `noLeak` | **違反** | `valueStartResumeLeaksTest`（`password='a\⏎` の後の区切りが出る）通る |
+| `skipHeldPrefix`（CAP 4、新） | 秘密の接頭辞で切れる所を保留した後も、5.4 の 1〜3 で省く（5.3 の 4 の前の版） | `skipSound` | **違反** | `brokenPrefixSkippedTest`（`P⏎P` の後に `V`：毎回読む流れは `P⏎` を確定する）通る |
 
 壊した版は、`skipUnion`（壊していない別の形）を除いてどれも、違反を決まった道で再現する場面の試験を1本以上持つ（PR 1 の CodeRabbit の指摘で、`holdNewOnly`・`emitNewOnly`・`previewNewOnly`・`fromLastWrite`・`resumeNewOnly`・`resumeNewOnlyWide` の6本を足した。乱択の `quint run` が違反に届かなくなっても、場面の試験で気づける）。足した6本の道を設計の版（同じ CAP）に流すと、どれも `safety` を満たす（2026-11-30、quint 0.32.0）。
 
@@ -786,17 +803,18 @@ DeepSeek の応答（`deepseek-harness/client.ts`）と OpenCode の応答（`Op
 
 | witness | 届いた trace |
 |---|---|
-| 強制の切り `wForcedCut` | 8,400 |
-| 改行のある write を省いた `wSkippedNewline` | 196 |
-| 強制でない確定 `wUnforcedCut` | 7,015 |
+| 強制の切り `wForcedCut` | 8,573 |
+| 改行のある write を省いた `wSkippedNewline` | 197 |
+| 強制でない確定 `wUnforcedCut` | 6,712 |
 | 確定した記号のうち、e626 の読みだけが伏せるもの `wPreviousOnlyHide` | 151 |
 | 強制の切りの後に、carry で値の続きを伏せる `wResumeHides` | 2,093 |
-| preview が何かを伏せる `wPreviewHides` | 9,577 |
-| 凍った読みを読み直さない preview `wPreviewHeld`（新） | 7,484 |
-| 3.5 の次の語として伏せて確定した記号 `wNextWordHides`（新） | 1,062 |
-| 凍った読みが値を開いたまま強制の切りを越えた `wFrozenResumed`（新） | 5,589 |
+| preview が何かを伏せる `wPreviewHides` | 9,723 |
+| 凍った読みを読み直さない preview `wPreviewHeld` | 7,668 |
+| 3.5 の次の語として伏せて確定した記号 `wNextWordHides` | 1,061 |
+| 凍った読みが値を開いたまま強制の切りを越えた `wFrozenResumed` | 5,588 |
+| 秘密の接頭辞だけのために切れる所を保留した `wSecretHeld`（PR 1 のレビューで足した） | 1,401 |
 
-`designWide`（16 steps・30,000・seed 1）では順に 1,379／987／13,033／254／440／16,316／15,399／1,738／955。設計の版は `SKIP_NEW_ONLY = true`（5.4 は走査器の `open` だけで省く）。
+`designWide`（16 steps・30,000・seed 1）では順に 1,405／987／12,684／254／440／16,555／15,674／1,736／957／2,766。どちらも PR 1 のレビューで秘密の保留を足した後の数（2026-11-30）で、前の版（8,400／196／7,015／151／2,093／9,577／7,484／1,062／5,589、`designWide` は 1,379／987／13,033／254／440／16,316／15,399／1,738／955）から、秘密の保留で切りが減った分だけ変わった。設計の版は `SKIP_NEW_ONLY = true`（5.4 は走査器の `open` だけで省く）。
 
 ### (c) 設計との対応
 
@@ -808,7 +826,8 @@ DeepSeek の応答（`deepseek-harness/client.ts`）と OpenCode の応答（`Op
 | `stepMode(prev = true)` | 凍った e626 の (a) の引用の式（1節）。`\`＋行の終わりで値が終わる |
 | `displayHid` | 4節の `displayRanges` |
 | `lastCut`（`HOLD_UNION`・`HOLD_NEXT_WORD`） | 5.3 の 1〜3（3 は (d) の注のとおり近似。1 は 3.5 の続きの中で切らない） |
-| `attempt` の強制の切り：`cn`（`RESUME`） | 5.5 の走査器の `ResumeState` |
+| `attempt` の強制の切り：`cn`（`RESUME`・`RESUME_AT_END`） | 5.5 の走査器の `ScanResult.end`（`RESUME_AT_END = false` は `open.resume` から読む誤りの形で、`valueStartMode` が値の頭の状態を返す） |
+| `heldBySecret`・`Stream.held`（`SECRET_ON`）、`writeSkip` の `RECHECK_HELD` | 5.3 の 4（行の終わりを含む値の接頭辞と、`c` をまたぐ出現で切らない）と、5.4 の「`heldByPrefix` なら 1〜3 を使わない」 |
 | `attempt` の強制の切り：`cp`（`RESUME_PREV`） | 5.5 の、凍った読みの carry を `[shadow.start, X)` から取る形（(d) の注） |
 | `writeSkip`・`closerIn`（`ESCAPE_PARITY`・`PREV_CLOSERS`・`FROM_LAST_SCAN`） | 5.4 |
 | `withPreview`（`PV_SMALL`・`PV_HIDE_ALL`）・`previewHid` | 5.6 の preview の範囲と重さの上限（比 2） |
@@ -820,7 +839,7 @@ DeepSeek の応答（`deepseek-harness/client.ts`）と OpenCode の応答（`Op
 - 読みの中身：鍵の種類、URL、ヘッダ、既知のトークン、PEM。モデルの読みは引用と `\` と行の終わりだけを持つ。
 - 3.5 は、むき出しの値の中の `\` だけを持つ。引用の中の `\`（`'v…\"'` の後の語など）と、くっついた語の閉じの引用符の後の `\` はモデルに無い。PBT の P3・P6 と関門が見る。
 - 3.5 の範囲を、値の語の残りから次の語の終わりまでに広げた所（この版、元帥の決め）。モデルの `NEXT_WORD` は、値の語の記号（むき出しの値なので語の全部）と次の語の記号を伏せ、間の区切り `P` と行の終わり `N` は伏せない。間の区切りと行の終わりを伏せるかは、次の語が来るかで決まる（後ろの記号で前の記号の伏せが変わる）ので、位置 i の伏せが i までの記号で決まるモデルの読みの形に入らない。区切りと行の終わりは秘密の記号ではないので、`noLeak` の数には効かない。語の残りの中の目印（READ-2 の中1 の 33 入力）は、引用の中の `\` の形なので、上の行と同じくモデルの外である。モデルは変えておらず、この版では流し直していない。
-- 5.3 の 4 の「窓の中で切れる所をまたぐ出現」と、5.10 の強制の切りの後の接頭辞の持ち越し（READ-2 の中2・軽1）。実行の秘密と既知の値はモデルに無い（下の行）。次元 14 と P11 が見る。
+- 5.3 の 4 と 5.10 のうち、モデルにあるのは、行の終わりを含む実行の秘密を1つ（`P⏎PP`）置いたときの切れる所の保留（窓の末尾の接頭辞と、`c` をまたぐ出現）と、その保留の後の読みの省き（PR 1 のレビューで足した）だけである。秘密の伏せ（確定・preview・表示で秘密の出現を伏せる）、5.10 の強制の切りの後の接頭辞の持ち越し（READ-2 の軽1）、既知の値・`substringValues` は無い。次元 14 と P11 が見る。
 - 5.4 の 3 で文脈を落とす誤り（試作の文字列の `resume` で daemonEsc の出力が変わった形）。モデルの読みは文脈を持たないので出ない。PBT の P8 が見る。
 - 後ろの文字で前の読みが変わる形（D-9、J-2・J-3、外側の引用の偶奇）。モデルの2つの読みは、どちらも位置 i の読みが i までの文字で決まる。
 - 凍った e626 の (b) なぞりと (d) 合成（連なり）。モデルの e626 の読みは (a) の引用の規則だけである。
@@ -984,9 +1003,9 @@ const pick = (n: number) => Math.floor((seed / 0x80000000) * n);   // 上の桁�
 | P3 | S2：走査器の `values` と `findings` が対応する | 断片を並べた文 |
 | P4 | S3：4文字以上の値の再出現は伏せる | 値を前後に置いた文 |
 | P5 | `knownValueRanges` と e626 の `knownValueOccurrences` が同じ範囲を返す | 値の集合と文 |
-| P6 | 流れの S-cons・S-bound・S-window：どの write の割り方でも、確定の連結は書いた文字列を元の位置で伏せたもので、各確定は、その確定の時点の窓（carry＋確定した区間）の表示（4節）が伏せる位置を伏せる | 8.1 の族の断片を 1〜6,000 字の write に割る |
+| P6 | 流れの S-cons・S-bound・S-window：どの write の割り方でも、確定の連結は書いた文字列を元の位置で伏せたもので、各確定は、その確定の時点の窓（carry＋確定した区間）の表示（4節）が伏せる位置を伏せる | 8.1 の族の断片を 1〜6,000 字の write に割る。強制の切りが、奇数個の `\` の並びの直後と、3.5 の次の語の続き（値の後で次の語を待つ間と、次の語の中）に来る形を含める（5.5、PR 1 のレビュー） |
 | P7 | S-preview：どの write の後でも、preview の伏せる位置 ⊇ 写しの redactor で今 flush したときの伏せる位置。5.6 の4つの項（開いた構文の値の頭から終わり、既知の値の切れた接頭辞、変更前の preview、読み直さない回の全部を伏せる）はモデルで確かめていない（7節 (d)）ので、この性質と関門の 13 が受け持つ。時間をまたいだ単調さは見ない（5.9 の注 2） | P6 と同じ。`pending` が 1,024 字を超えて読み直さない回を作る write（2,000〜6,000 字）を含める |
-| P8 | S7 と S-skip：5.4 の 1〜3 で読みを省く流れと、毎回窓の全体を読む参照の流れ（試験の中に置く、5.2 を素直に書いたもの）が、どの割り方でも同じ確定と preview を返す | 開いた引用・`\` の連なり・外側の引用・改行を多く含む断片、daemonEsc と gHeadJson の頭 |
+| P8 | S7 と S-skip：5.4 の 1〜3 で読みを省く流れと、毎回窓の全体を読む参照の流れ（試験の中に置く、5.2 を素直に書いたもの）が、どの割り方でも同じ確定と preview を返す | 開いた引用・`\` の連なり・外側の引用・改行を多く含む断片、daemonEsc と gHeadJson の頭。行の終わりを含む実行の秘密と既知の値の接頭辞で窓が終わり、改行の無い write でその接頭辞が崩れる形（`abc⏎secret` に `abc⏎sec`、`X`。5.3 の 4、PR 1 のレビュー） |
 | P9 | S-values：`write` の後、確定した区間で走査器と凍った e626 が見つけた値が `sensitiveValues` にある（3つ目の入れ物 `streamBound` が値を持てなかったことが無い間、つまり `streamBound.hasUntrackedValues` が偽の間。5.7。元帥の答え、3回目の直し。印は READ-3 の中1 で `exhausted` から替えた）。あわせて、見つけた値を初めて持てなかった操作の後で `streamBound.hasUntrackedValues`（と全体の `hasUntrackedValues`）が真になり、それより前の操作の後では `streamBound.hasUntrackedValues` が偽であることを確かめる（元帥の条件 1。Sonnet が PR 3 で書く）。「それより前は偽」は `streamBound` 自身の印で見る。全体の `hasUntrackedValues` は、`legacyBound` が先に満杯になると、`streamBound` が満杯になる前から真になる（測りの、持てない値が出た 20 通りのうち 17 通り）ので、偽の側の確かめには使えない。`streamBound.hasUntrackedValues` は、`streamBound` の `exhausted`・`skippedValueCount > 0`・`truncatedSourceCount > 0`・写し元から受けた印のどれかで真になる。`exhausted` だけで見ないのは、1つの値が 16 KiB を超えるときと、バイトの和が 1 MiB に届く前に次の値で 1 MiB を超えるときに、値を持たずに `skippedValueCount` だけを数え、`exhausted` が偽のままになるからである（READ-3 の 48 通りのうち 11 通り、5.7） | P6 と同じ。加えて、1回の流れで 1,024 個を超える値を見つける値の多い列（9 節の P10 の生成器と同じもの）と、16 KiB を超える値を含む列、1〜16 KiB の値を並べて数の上限より先にバイトの上限に届く列（READ-3 の中1。`READ-3-files/rd3x/p9x.ts` の 4,000 字 × 200 行・12,000 字 × 150 行・20,000 字 × 40 行の形） |
 | P10 | 流れ ⊇ 変更前の流れ（`legacy-sensitive-stream.ts` の写し、目印の数で）。今の `sensitive-stream-equality.pbt.test.ts`（等しい）を、元帥の答え 3 のとおり Sonnet が書き換える。何を何に替えるかは下の「P10 の形」 | 今の生成器＋下の断片 |
 | P11 | S-exec：実行の秘密を置いて流すと、表示・known・ranges・確定・`SensitiveTextStream`・preview のどれにも、秘密の3つの書き方の出現の位置が伏せられずに出ない（5.10）。write の境・強制の切りをまたいでも | 秘密を実行時に部品から作り、write の境のどこでも割る。10,000 字の前後に置く。JSON の書き方・URI の書き方・行の終わりを含む秘密・空白を含む秘密。READ-2 を受けて：行の終わりを含む秘密の後、次の行の終わりまでの間で割る形と、その後に開いた構文を置く形（中2）、空白を含む秘密の一部だけが表示の範囲に入る形（中3）、`MAX_PENDING / 2` より長い秘密が強制の切りをまたぐ形（軽1）。どれも 8.1 の次元 14 と同じもの |
@@ -1021,8 +1040,10 @@ P10 を「⊇」に替えるのは、流れが変更前と同じであること�
 | 強制の切りの後、凍った読みの carry を空にする | `resumeNewOnly` | P10（M1 の後に 10,500 字、READ-1 の ADV3・ADV4 の形） |
 | 3.5 の続きの中の改行で切る | `nextWordNoHold` | P10（D 族） |
 | 読み直さない preview が前の範囲を使い回す | `previewStale` | P7 |
+| 強制の切りの後、走査器を `open.resume`（値の頭の状態）から読む | `resumeAtValueStart` | P10（強制の切りが奇数個の `\` の直後か 3.5 の続きの中に来る形。PR 1 のレビュー） |
+| 5.3 の 4 の接頭辞で保留した後も 5.4 の 1〜3 で省く | `skipHeldPrefix` | P8（`abc⏎sec` の後に `X`。PR 1 のレビュー） |
 
-PR 3 に、各変異を当てた本番の写しで P10 と P7 を既定の 400 回で流し、どれも落ちることを確かめる台を置き、結果の表を PR に付ける（変異は試験の写しの中だけで作り、本番のコードには置かない）。
+PR 3 に、各変異を当てた本番の写しで P10・P7・P8 を既定の 400 回で流し、どれも落ちることを確かめる台を置き、結果の表を PR に付ける（変異は試験の写しの中だけで作り、本番のコードには置かない）。
 
 **生成器。** 今の生成器（`helpers/sensitive-text-arbitraries.ts` の `leakText`・`chunksOf`）は、M1 の形を偶然にしか作らず（READ-1 で 50,000 件のうち 15 件、0.03%）、10,000 字を超える write を作らない（最長 1,818 字）。P10 の生成器に次を足し、それぞれが引いた入力の 5% 以上に入ることを試験の中で数えて確かめる。
 
@@ -1090,7 +1111,7 @@ P6 は「書いた全体の表示」とは比べない。後ろの文字で前�
 |---|---|---|---|---|
 | 1 | 設計 | この文書と `specs/quint/redaction-rewrite/` | Opus（この枝） | 別の Opus の読み |
 | 2 | 台 | 比べの台を `tools/redaction-gate/` に置く（7群、8.2 の生成器の直し（第3版の台の `rnd()` を含む）、8.1 の門の次元 1〜10・12・12'・13・14 と記録の次元 11、8.1 の「残る形」の記録（#266 の 8 形、#267 の4つの根、候補が表示で直した 40 入力の流れ、#290 の閉じない PEM の後の行）、8.3 の速さ（#233 を時間の門に入れる。daemonEsc の行ごと＋preview を、本体の形で測る行として必ず持ち、2.0 倍を超えたら止めて副元帥へ上げる。READ-3 の軽4）、8.4 の伏せすぎ（種を実装ごとに戻す）、e626 の `git archive` を作る手順）。12' は位置で数える台（変更前の流れの写しと候補の伏せの関数に区間と範囲を返す口、`ToolActivityDisplay` の写しに書いた文字の出所を返す口）を作り、READ-1 の (1) の 2,894 件の分かれ方の表を PR に書く。本番のコードは触らない。e626 を候補にして流すと、次元 14 を除く全次元が 0 件であること（台の自己検査）を PR に書く | Sonnet | 1 |
-| 3 | red | 9 節の性質（P10 は「P10 の形」のとおり書き換え、P11 を足す）と、10.1 の形の固定例を足す（落ちる）。P10・P7 が9節の変異でどれも落ちることを確かめる台と、生成器の断片が 5% 以上入ることの数えを置く。P10-cap と P10-cap' を、9 節の値の多い列と `re-*` の断片で流した表を PR に付ける。P9 の `streamBound.hasUntrackedValues` の真偽（初めて持てなかった操作の前は偽、その後は真）を、9 節の値の多い列と、16 KiB を超える値・バイトの上限に先に届く列（READ-3 の中1）で確かめ、`newBound` の ⊇ を、9 節の `source` を 40 回・1,100 回渡す形で確かめる。既存の赤は 10.2 で向きを付けた表を PR に付ける（このPRでは期待を直さない） | Sonnet | 1、2 |
+| 3 | red | 9 節の性質（P10 は「P10 の形」のとおり書き換え、P11 を足す）と、10.1 の形の固定例を足す（落ちる）。P10・P7・P8 が9節の変異でどれも落ちることを確かめる台と、生成器の断片が 5% 以上入ることの数えを置く。P10-cap と P10-cap' を、9 節の値の多い列と `re-*` の断片で流した表を PR に付ける。P9 の `streamBound.hasUntrackedValues` の真偽（初めて持てなかった操作の前は偽、その後は真）を、9 節の値の多い列と、16 KiB を超える値・バイトの上限に先に届く列（READ-3 の中1）で確かめ、`newBound` の ⊇ を、9 節の `source` を 40 回・1,100 回渡す形で確かめる。既存の赤は 10.2 で向きを付けた表を PR に付ける（このPRでは期待を直さない） | Sonnet | 1、2 |
 | 4 | 本番 | 3〜6 節と 5.10。走査器（3.5 を含む）、凍った e626 の写し（ハッシュで固定）、和集合、流れ（5.3 の `shadow`（変更前の write の順をそのまま写し、PEM の単位を含む。PEM の中では頭を進めない）、5.5 の `shadow` からの carry、5.6 の比 2 と走査器の `open.valueStart` からの読み（必須の項）、5.7 の3つの入れ物と、値の集めを1回にまとめる必須の項）、実行の秘密（5.3 の 4 のまたぐ出現、5.10 の強制の切りの後の持ち越し、表示の口の範囲）、7 つの経路、`SensitiveTextStreamBuffer` の呼び手の移し。2 の台で門の次元が全部 0 件、8.3 の速さ（必須の項と 5.7 を入れた形で測り、load average 20 未満の回の比も PR に書く。jsonLog の行ごとは縁にいるので必ず測る。daemonEsc の行ごと＋preview も、本体の形（`ResumeState`）では誰も測っておらず、測りの候補の近似では 1.93〜2.01 倍にいるので必ず測り、変更前の 2.0 倍を超えたら止めて副元帥へ上げる。READ-3 の軽4）、3.5 の後の (1) の数（8.1）、Quint の対応表に本番の行を足す。`ToolActivityDisplay` は変えない（12' が 0 でなければ (ii) で変える、8.1）。**既存の試験の期待には触らない**（元帥の条件4） | muse | 1〜3 |
 | 4' | 赤の直し（4 の枝の上の別のコミット） | 4 の本番の出力で既存の赤を流し直し、10.2 で1件ずつ向きを書いて、1・2 の期待を直す。3 の本当の後退は直さずに muse へ返す | Sonnet | 4 |
 
@@ -1208,7 +1229,7 @@ READ-2（重い指摘 0、中 4、軽 3）を受けて、元帥が次のとお�
 - 次元 12' を位置で数える台は作っていない（Sonnet の PR 2）。READ-1 の (1) の 2,894 件が位置でどう分かれるかは、台ができてから表にする。
 - Quint は `quint run` の乱択と場面の試験だけで、`quint verify`（TLC）は使っていない。
 - 測りの台の写しと候補は `.tmp-design/`（コミットしない）にある。前の前の版の測りは `.tmp-design/fix1/`（load average 10 以下）、前の版は `.tmp-design/fix2/`（速さは load average 10〜22、表に書いた数は 10〜11 の回。P10 は 20〜31）、この版（3回目の直し）は `.tmp-design/fix3/`（測りの一覧は `NOTES.md`。速さの門の表は load average 7.8〜19.6、それより前の jsonLog の 2.0 倍を超えた回は 12〜23）。
-- Quint のモデルはこの版でも変えていない（3つの入れ物、`shadow` の PEM の単位、値の集めを1回にまとめる項は、どれも値の持ち方と速さの話で、モデルの読みと切れる所には入らない。7 節 (d)）。設計者は typecheck と場面の試験と `quint run` を流し直していない。READ-3 が流し直し、typecheck・場面の試験 11 本・safety・壊した版 11 本の違反・witness のどれも、前と同じだった（READ-3 の 3）。
+- Quint のモデルはこの版でも変えていない（3つの入れ物、`shadow` の PEM の単位、値の集めを1回にまとめる項は、どれも値の持ち方と速さの話で、モデルの読みと切れる所には入らない。7 節 (d)）。設計者は typecheck と場面の試験と `quint run` を流し直していない。READ-3 が流し直し、typecheck・場面の試験 11 本・safety・壊した版 11 本の違反・witness のどれも、前と同じだった（READ-3 の 3）。 PR 1 の Codex のレビューで、モデルに `RESUME_AT_END`（5.5）と `SECRET_ON`・`RECHECK_HELD`（5.3 の 4、5.4）を足し、壊した版 `resumeAtValueStart`・`skipHeldPrefix` を置いて、全部の版を流し直した（7 節 (a)・(b)）。
 - 見られないもの（元帥の条件 2、3回目の直し）：流れが見つけた値のうち、3つ目の入れ物に持てないもの（満杯になった後の値と、16 KiB を超える値）は `sensitiveValues` に入らない（json の 2,100 行で、見つけた 8,401 個のうち 6,353 個を持たない。`streamBound.hasUntrackedValues` が真になる。13 節の known-gaps の1行）。
 
 ## 本体で直すもの／あとで直すもの

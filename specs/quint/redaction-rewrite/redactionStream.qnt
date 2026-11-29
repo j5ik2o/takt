@@ -67,10 +67,23 @@ module redactionStream {
   /// section 5.4: the frozen reading holds through the shadow of the base stream, and while the new
   /// reading has a quote open no cut can appear anyway). false: either reading's open quote counts.
   const SKIP_NEW_ONLY: bool
+  /// After a forced cut that commits the whole window, the new reading resumes from its state at the end of
+  /// the committed text (design 5.5, `ScanResult.end`). false: it resumes from its state at the value start
+  /// of the open construct (`open.resume`, the state for re-reading from `open.valueStart`, design 5.4 3).
+  const RESUME_AT_END: bool
+  /// One execution secret that holds a line terminator (design 5.3 4, 5.10). A cut after a line terminator is
+  /// held while the window ends with a proper prefix of it that starts before the cut, or while an occurrence
+  /// of it crosses the cut. The model only holds cuts for it; it does not hide it. The secret is `P⏎PP`
+  /// (`abc⏎secret`); false: there is no such secret.
+  const SECRET_ON: bool
+  /// A write after an attempt that held a cut for the secret's prefix is read again, even without a line
+  /// terminator (design 5.4: the skips 1-3 do not apply). false: the skips apply as usual.
+  const RECHECK_HELD: bool
   /// MAX_PENDING, scaled down.
   const CAP: int
 
   val SYMS = Set(K, V, P, Q, E, N)
+  val SECRET: List[Sym] = if (SECRET_ON) [P, N, P, P] else []
   val MAXW = 2
 
   // Reading modes.
@@ -171,36 +184,65 @@ module redactionStream {
     pvFrozen: List[bool],  // what the frozen reading hid at that re-read (pvL symbols)
     pv: List[bool],        // what the preview after the latest write hides in `pending`
     pvHeld: bool,          // some preview did not re-read the frozen reading
+    held: bool,            // the last attempt left a cut that only the secret's hold kept (design 5.3 4)
   }
 
   val EMPTY: Stream = { pending: [], emitted: [], cn: 0, cp: 0, quotedOpen: false, scanned: 0, forced: 0, skipped: false,
-    pvL: 0, pvFrozen: [], pv: [], pvHeld: false }
+    pvL: 0, pvFrozen: [], pv: [], pvHeld: false, held: false }
 
-  /// The largest cut after a line terminator where the hold-back sees no open construct, or 0.
-  pure def lastCut(t: List[Sym], cn: int, cp: int): int = {
+  /// Whether a is a proper prefix of b.
+  pure def properPrefix(a: List[Sym], b: List[Sym]): bool =
+    a.length() < b.length() and a.indices().forall(i => a[i] == b[i])
+
+  /// The secret's hold on the cut c (design 5.3 4): the window ends with a proper prefix of the secret that
+  /// starts before c, or an occurrence of the secret crosses c.
+  pure def heldBySecret(t: List[Sym], c: int): bool = {
+    val n = SECRET.length()
+    n > 0 and c > 0 and 0.to(c - 1).exists(j =>
+      properPrefix(t.slice(j, t.length()), SECRET)
+      or (j + n > c and j + n <= t.length() and t.slice(j, j + n) == SECRET))
+  }
+
+  /// The largest cut after a line terminator where the hold-back sees no open construct, or 0. With
+  /// `secret`, the secret's hold also applies.
+  pure def lastCutBy(t: List[Sym], cn: int, cp: int, secret: bool): int = {
     val rn = read(t, cn, false)
     val rp = read(t, cp, true)
     range(1, t.length() + 1).foldl(0, (best, c) =>
       if (t[c - 1] == N and (rn.modes[c] == 0 or (not(HOLD_NEXT_WORD) and rn.modes[c] == 7))
-          and (not(HOLD_UNION) or rp.modes[c] == 0)) c else best)
+          and (not(HOLD_UNION) or rp.modes[c] == 0)
+          and (not(secret) or not(heldBySecret(t, c)))) c else best)
+  }
+
+  pure def lastCut(t: List[Sym], cn: int, cp: int): int = lastCutBy(t, cn, cp, true)
+
+  /// The new reading's mode at the value start of the latest construct it opened in t (the state that
+  /// `open.resume` holds), or m0 when it opened none in t.
+  pure def valueStartMode(t: List[Sym], m0: int): int = {
+    val rn = read(t, m0, false)
+    if (rn.mode == 0) 0
+    else range(0, t.length()).foldl(m0, (acc, i) =>
+      if (rn.modes[i] == 0 and rn.modes[i + 1] != 0) rn.modes[i + 1] else acc)
   }
 
   /// One commit attempt on the window.
   pure def attempt(s: Stream): Stream = {
     val t = s.pending
     val c = lastCut(t, s.cn, s.cp)
+    val held = lastCutBy(t, s.cn, s.cp, false) > c
     val hid = hidOf(t, s.cn, s.cp, EMIT_UNION)
     val rn = read(t, s.cn, false)
     val rp = read(t, s.cp, true)
     if (c > 0)
       { ...s, pending: t.slice(c, t.length()), emitted: s.emitted.concat(hid.slice(0, c)),
-        cn: 0, cp: 0, quotedOpen: false, scanned: 0, pvL: 0, pvFrozen: [] }
+        cn: 0, cp: 0, quotedOpen: false, scanned: 0, pvL: 0, pvFrozen: [], held: held }
     else if (t.length() > CAP)
       { ...s, pending: [], emitted: s.emitted.concat(hid),
-        cn: if (RESUME) rn.mode else 0, cp: if (RESUME and RESUME_PREV) rp.mode else 0,
-        quotedOpen: false, scanned: 0, forced: s.forced + 1, pvL: 0, pvFrozen: [] }
+        cn: if (not(RESUME)) 0 else if (RESUME_AT_END) rn.mode else valueStartMode(t, s.cn),
+        cp: if (RESUME and RESUME_PREV) rp.mode else 0,
+        quotedOpen: false, scanned: 0, forced: s.forced + 1, pvL: 0, pvFrozen: [], held: false }
     else
-      { ...s, quotedOpen: isQuoted(rn.mode) or (not(SKIP_NEW_ONLY) and isQuoted(rp.mode)), scanned: t.length() }
+      { ...s, quotedOpen: isQuoted(rn.mode) or (not(SKIP_NEW_ONLY) and isQuoted(rp.mode)), scanned: t.length(), held: held }
   }
 
   /// Backslashes right before index i of t.
@@ -235,14 +277,15 @@ module redactionStream {
     val from = if (FROM_LAST_SCAN) s.scanned else s.pending.length()
     val bounded = grown.length() <= CAP
     val noNewline = not(chunk.indices().exists(i => chunk[i] == N))
-    if (bounded and noNewline) { ...s, pending: grown }
+    if (RECHECK_HELD and s.held) attempt({ ...s, pending: grown })
+    else if (bounded and noNewline) { ...s, pending: grown }
     else if (bounded and s.quotedOpen and not(closerIn(grown, from))) { ...s, pending: grown, skipped: true }
     else attempt({ ...s, pending: grown })
   }
 
   pure def flushOf(s: Stream): Stream =
     { ...s, pending: [], emitted: s.emitted.concat(hidOf(s.pending, s.cn, s.cp, EMIT_UNION)), cn: 0, cp: 0, quotedOpen: false, scanned: 0,
-      pvL: 0, pvFrozen: [], pv: [] }
+      pvL: 0, pvFrozen: [], pv: [], held: false }
 
   /// What the preview after the latest write hides in `pending` (the preview shows only the pending text).
   pure def previewHid(s: Stream): List[bool] = s.pv
@@ -337,4 +380,6 @@ module redactionStream {
   }
   /// A forced cut while the frozen reading still had a value open (the frozen reading resumes).
   val wFrozenResumed = ref.forced > 0 and ref.cp != 0
+  /// A cut held only by the secret's prefix (design 5.3 4).
+  val wSecretHeld = ref.held
 }

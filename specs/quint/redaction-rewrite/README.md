@@ -7,6 +7,8 @@
 - 新しい読み（走査器）：`\` は、行の終わりも含めて次の1記号をエスケープする。引用の値は行をまたぐ。
 - 凍った e626 の読み：引用の中で `\` の直後の行の終わりはエスケープされず、値はそこで終わる。次の行は新しく読む（M1 族の根、設計の1節）。
 - 新しい読みは、`\` を含むむき出しの値の後の次の語も値として読む（設計 3.5、#194 の D 族。`NEXT_WORD`）。
+- 強制の切りで窓の全部を確定した後、新しい読みは確定の終わりの状態から続きを読む（設計 5.5、`RESUME_AT_END`）。
+- 行の終わりを含む実行の秘密を1つ（`P⏎PP`、`abc⏎secret` の縮小）置き、窓の末尾がその接頭辞か、出現が切れる所をまたぐ間は切らない（設計 5.3 の 4、`SECRET_ON`）。接頭辞で保留した後の write は、改行が無くても読む（設計 5.4、`RECHECK_HELD`）。秘密は保留にだけ使い、伏せには使わない。
 
 preview は write のたびに計算して状態に持つ。凍った読みは、`pending` が `PV_SMALL` 以下か、最後に読み直した長さの2倍以上に育ったときだけ読み直し、読み直さない回は `pending` の全部を伏せる（設計 5.6 の重さの上限、比 2）。
 
@@ -33,6 +35,8 @@ preview は write のたびに計算して状態に持つ。凍った読みは�
 | `newClosersOnly`（CAP 16） | e626 の読みの開いた引用でも省くのに、閉じは新しい読みでしか探さない | `skipSound`（乱択と場面の試験） |
 | `skipUnion`（CAP 8） | 壊していない別の形：e626 の読みの開いた引用でも省き、閉じも両方の読みで探す | なし |
 | `fromLastWrite` | 閉じの文字を最後の write の頭から探す | `skipSound` |
+| `resumeAtValueStart`（CAP 4） | 強制の切りの後、走査器を値の頭の状態（`open.resume`）から読む | `noLeak` |
+| `skipHeldPrefix`（CAP 4） | 秘密の接頭辞で切れる所を保留した後も、読みを省く | `skipSound` |
 
 ## 流し方
 
@@ -45,7 +49,7 @@ quint typecheck redactionStream_test.qnt
 # 場面の試験
 # 壊した版は、skipUnion（壊していない別の形）を除いて、違反を決まった道で再現する試験を持つ
 for m in design designWide holdNewOnly holdNewOnlyWide emitNewOnly noResume resumeNewOnly resumeNewOnlyWide \
-    previewNewOnly previewStale nextWordNoHold escapeAny newClosersOnly fromLastWrite; do
+    previewNewOnly previewStale nextWordNoHold escapeAny newClosersOnly fromLastWrite resumeAtValueStart skipHeldPrefix; do
   quint test --main=$m redactionStream_test.qnt
 done
 
@@ -62,7 +66,7 @@ quint run redactionStream_test.qnt --main=previewStale --invariant=previewCovers
 # 届く状態
 quint run redactionStream_test.qnt --main=design --invariant=safety --max-steps=12 --max-samples=20000 --seed=1 --verbosity=1 \
   --witnesses wForcedCut wSkippedNewline wUnforcedCut wPreviousOnlyHide wResumeHides wPreviewHides \
-    wPreviewHeld wNextWordHides wFrozenResumed
+    wPreviewHeld wNextWordHides wFrozenResumed wSecretHeld
 ```
 
 結果の表は設計の文書の7節にある。`quint verify` は使っていない（`specs/quint/sensitive-stream-buffer/README.md` の記録のとおり、この種のモデルで Apalache は対照の版の違反を見落とした）。
@@ -86,7 +90,7 @@ quint run redactionStream_test.qnt --main=design --invariant=safety --max-steps=
 - 既知の値、値の集め、`substringValues`、実行の秘密、8KiB の切り詰め、preview の「既知の値の切れた接頭辞」と変更前の項（設計 5.6）。
 - 3.5 の続きは、むき出しの値の中の `\` だけ。引用の中の `\` の後の語は無い。
 - 設計 3.5 の範囲は、値の語の残りから次の語の終わりまでの1つの範囲（間の区切りと行の終わりも伏せる）。モデルの `NEXT_WORD` は、値の語と次の語の記号だけを伏せ、間の `P`・`N` は伏せない。区切りを伏せるかは次の語が来るかで決まり、位置 i の伏せが i までの記号で決まるモデルの形に入らない。`P`・`N` は秘密の記号ではないので `noLeak` には効かない。
-- 設計 5.3 の 4 の「切れる所をまたぐ出現」と、5.10 の強制の切りの後の接頭辞の持ち越し（実行の秘密と既知の値）。
+- 実行の秘密の伏せ、5.10 の強制の切りの後の接頭辞の持ち越し、既知の値。モデルの秘密は切れる所の保留にだけ使う。
 - 変更前の流れの保留（設計の `shadow`）。モデルの `HOLD_UNION` は「窓の頭から読んだ e626 の読みが外にいる」で切れる所を決める近似である。設計 5.5 の「凍った読みの carry を `shadow` の保留から取る」は、モデルでは `RESUME_PREV = true`（強制の切りで凍った読みの状態も引き継ぐ）になる。変更前の流れ自身の強制の切りは無い。
 - 強制の切りの「末尾近くの開いた構文は保留に残す」と「何も開いていなければ最後の語を残す」。モデルの強制の切りは窓を全部確定する。
 - flush の後の write。モデルは flush で終わる。
