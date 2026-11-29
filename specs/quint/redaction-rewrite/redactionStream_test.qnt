@@ -63,6 +63,16 @@ module holdNewOnly {
   // The hold-back asks the new reading only: M1 is cut after line 2 and line 3 is read afresh.
   import redactionStream(HOLD_UNION = false, EMIT_UNION = true, RESUME = true, RESUME_PREV = true, PREVIEW_UNION = true,
     ESCAPE_PARITY = true, PREV_CLOSERS = true, FROM_LAST_SCAN = true, SKIP_NEW_ONLY = true, PV_SMALL = 1, PV_HIDE_ALL = true, NEXT_WORD = true, HOLD_NEXT_WORD = true, CAP = 4).* from "./redactionStream"
+
+  /// `password='\⏎--password='` is cut by force (the new reading has closed its quote, the previous
+  /// reading has one open). The next line terminator ends the window in the new reading only, so the
+  /// hold-back cuts there and the previous reading starts afresh: the `V` after it is shown.
+  run cutWhilePreviousOpenLeaksTest =
+    init
+      .then(write([K, Q])).then(write([E, N])).then(write([K, Q]))
+      .then(write([N])).then(write([V]))
+      .then(flush)
+      .expect(ref.forced == 1 and not(noLeak))
 }
 
 module holdNewOnlyWide {
@@ -81,6 +91,15 @@ module emitNewOnly {
   // Emitted ranges come from the new reading only (the prototype 1808528bf).
   import redactionStream(HOLD_UNION = true, EMIT_UNION = false, RESUME = true, RESUME_PREV = true, PREVIEW_UNION = true,
     ESCAPE_PARITY = true, PREV_CLOSERS = true, FROM_LAST_SCAN = true, SKIP_NEW_ONLY = true, PV_SMALL = 1, PV_HIDE_ALL = true, NEXT_WORD = true, HOLD_NEXT_WORD = true, CAP = 4).* from "./redactionStream"
+
+  /// After the same forced cut, the separator is inside the previous reading's quote: the display hides
+  /// it, the new reading does not.
+  run previousOnlyLeaksTest =
+    init
+      .then(write([K, Q])).then(write([E, N])).then(write([K, Q]))
+      .then(write([P]))
+      .then(flush)
+      .expect(ref.forced == 1 and not(noLeak))
 }
 
 module noResume {
@@ -100,6 +119,13 @@ module previewNewOnly {
   // The preview reads with the new reading only.
   import redactionStream(HOLD_UNION = true, EMIT_UNION = true, RESUME = true, RESUME_PREV = true, PREVIEW_UNION = false,
     ESCAPE_PARITY = true, PREV_CLOSERS = true, FROM_LAST_SCAN = true, SKIP_NEW_ONLY = true, PV_SMALL = 1, PV_HIDE_ALL = true, NEXT_WORD = true, HOLD_NEXT_WORD = true, CAP = 4).* from "./redactionStream"
+
+  /// The same shape without the flush: a flush now would hide the separator, the preview does not.
+  run previewMissesPreviousTest =
+    init
+      .then(write([K, Q])).then(write([E, N])).then(write([K, Q]))
+      .then(write([P]))
+      .expect(ref.forced == 1 and not(previewCovers))
 }
 
 module escapeAny {
@@ -137,6 +163,15 @@ module fromLastWrite {
   // line terminator is missed: the model found this while it was being written).
   import redactionStream(HOLD_UNION = true, EMIT_UNION = true, RESUME = true, RESUME_PREV = true, PREVIEW_UNION = true,
     ESCAPE_PARITY = true, PREV_CLOSERS = true, FROM_LAST_SCAN = false, SKIP_NEW_ONLY = true, PV_SMALL = 1, PV_HIDE_ALL = true, NEXT_WORD = true, HOLD_NEXT_WORD = true, CAP = 4).* from "./redactionStream"
+
+  /// A forced cut leaves a quote open; `⏎` is read with the quote open, `"` closes it in a write without a
+  /// line terminator, and the next `⏎` ends the line. The skipping stream searches only that last write,
+  /// misses the closer and keeps the line pending; the reference stream commits it.
+  run closerInEarlierWriteMissedTest =
+    init
+      .then(write([K, Q])).then(write([V, V])).then(write([V]))
+      .then(write([N])).then(write([Q])).then(write([N]))
+      .expect(ref.forced == 1 and skip.skipped and not(skipSound))
 }
 
 module skipUnion {
@@ -152,12 +187,30 @@ module resumeNewOnly {
   import redactionStream(HOLD_UNION = true, EMIT_UNION = true, RESUME = true, RESUME_PREV = false, PREVIEW_UNION = true,
     ESCAPE_PARITY = true, PREV_CLOSERS = true, FROM_LAST_SCAN = true, SKIP_NEW_ONLY = true,
     PV_SMALL = 1, PV_HIDE_ALL = true, NEXT_WORD = true, HOLD_NEXT_WORD = true, CAP = 4).* from "./redactionStream"
+
+  /// The forced cut of `emitNewOnly`'s shape: the frozen reading's open quote is dropped, so the
+  /// separator after the cut is shown.
+  run frozenStateDroppedLeaksTest =
+    init
+      .then(write([K, Q])).then(write([E, N])).then(write([K, Q]))
+      .then(write([P]))
+      .then(flush)
+      .expect(ref.forced == 1 and not(noLeak))
 }
 
 module resumeNewOnlyWide {
   import redactionStream(HOLD_UNION = true, EMIT_UNION = true, RESUME = true, RESUME_PREV = false, PREVIEW_UNION = true,
     ESCAPE_PARITY = true, PREV_CLOSERS = true, FROM_LAST_SCAN = true, SKIP_NEW_ONLY = true,
     PV_SMALL = 1, PV_HIDE_ALL = true, NEXT_WORD = true, HOLD_NEXT_WORD = true, CAP = 8).* from "./redactionStream"
+
+  /// The same with a window long enough to hold the value: the forced cut comes three value characters later.
+  run frozenStateDroppedLeaksTest =
+    init
+      .then(write([K, Q])).then(write([E, N])).then(write([K, Q]))
+      .then(write([V, V])).then(write([V]))
+      .then(write([P]))
+      .then(flush)
+      .expect(ref.forced == 1 and not(noLeak))
 }
 
 module previewStale {

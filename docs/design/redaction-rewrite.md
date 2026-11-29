@@ -5,6 +5,7 @@
 - 比べの表：`/Users/j5ik2o/.orca/bots/sub-marshal/.tmp-proto-compare/report.md`（以下「表」）
 - Quint：`specs/quint/redaction-rewrite/`
 - この文書の測りの台：比べの台 `rig/` を作業ツリーの `.tmp-design/`（コミットしない）に写して流した。写しで変えたのは、ESM で動かない `require` 1か所、乱択の生成器の直し（8.2）、測りのための候補の実装（`rwU`・`rwU2`、2.3）だけである
+- 根拠の置き場：表、`.tmp-design/`、読みの記録（`/Users/j5ik2o/.orca/bots/sub-marshal/audit/takt-redaction-rewrite/READ-1.md`〜`READ-3.md` と隣の `READ-*-files/`）は、どれもリポジトリの外にあり、コミットしない。この文書の数（117,817 入力、速さの倍率、P10-cap の赤の数など）はそこでの測りで、リポジトリを取得しただけでは再現できない。関門の数は、PR 2 の台（`tools/redaction-gate/`、12 節）をリポジトリに置いてから測り直し、PR 4 の門はその台で測った数で決める。この文書の数は、設計の判断の根拠であり、門の結果ではない
 
 ## 結論
 
@@ -765,17 +766,19 @@ DeepSeek の応答（`deepseek-harness/client.ts`）と OpenCode の応答（`Op
 |---|---|---|---|---|
 | `design`（CAP 4） | なし | `safety` | 違反なし（12 steps・20,000・seed 1/2/3、16 steps・50,000・seed 4） | `forcedCutResumesTest` 通る |
 | `designWide`（CAP 16） | なし | `safety` | 違反なし（16 steps・30,000・seed 1/2） | `m1HiddenTest`・`escapedQuotesSkippedTest`・`previewHeldTest`（読み直さない preview が flush を覆う）・`nextWordHiddenTest`（3.5）通る |
-| `holdNewOnly` | 保留を新しい読みだけで決める | `noLeak` | **違反** | `holdNewOnlyWide.m1LeaksTest`（M1 で漏れる）通る |
-| `emitNewOnly` | 確定の範囲を新しい読みだけにする（試作の流れ） | `noLeak` | **違反** | — |
+| `holdNewOnly` | 保留を新しい読みだけで決める | `noLeak` | **違反** | `holdNewOnlyWide.m1LeaksTest`（M1 で漏れる）・`holdNewOnly.cutWhilePreviousOpenLeaksTest`（PR 1 のレビューで足した）通る |
+| `emitNewOnly` | 確定の範囲を新しい読みだけにする（試作の流れ） | `noLeak` | **違反** | `previousOnlyLeaksTest`（PR 1 のレビューで足した）通る |
 | `noResume` | 強制の切りの後を新しく読む | `noLeak` | **違反** | `forcedCutLeaksTest` 通る |
-| `resumeNewOnly`（CAP 4）・`resumeNewOnlyWide`（CAP 8）（新） | 強制の切りで走査器だけを引き継ぎ、凍った読みは文脈なしで読む（前の版の 5.5、READ-1 の中1） | `noLeak` | **違反**（両方） | — |
-| `previewNewOnly` | preview を新しい読みだけにする | `previewCovers` | **違反** | — |
+| `resumeNewOnly`（CAP 4）・`resumeNewOnlyWide`（CAP 8）（新） | 強制の切りで走査器だけを引き継ぎ、凍った読みは文脈なしで読む（前の版の 5.5、READ-1 の中1） | `noLeak` | **違反**（両方） | 両方の `frozenStateDroppedLeaksTest`（PR 1 のレビューで足した）通る |
+| `previewNewOnly` | preview を新しい読みだけにする | `previewCovers` | **違反** | `previewMissesPreviousTest`（PR 1 のレビューで足した）通る |
 | `previewStale`（CAP 16、新） | 読み直さない preview が、前の読み直しの範囲を使い回し、新しい末尾は新しい読みだけで伏せる（5.6 が採らない形） | `previewCovers` | **違反** | `previewStaleLeaksTest` 通る |
 | `nextWordNoHold`（CAP 8、新） | 3.5 の続きの中の改行で切る（次の窓を新しく読む） | `noLeak` | **違反** | `nextWordLeaksTest` 通る |
 | `escapeAny`（CAP 8） | `\` が1つでもあれば引用符をエスケープとみなす | `skipSound` | **違反** | `doubleBackslashQuoteTest`（`\\"` で閉じる）通る |
 | `skipUnion`（CAP 8） | 省く判断に e626 の読みの開いた引用も使い、閉じも両方の読みで探す（`SKIP_NEW_ONLY = false`、設計でない別の正しい形） | `safety` | 違反なし | — |
 | `newClosersOnly`（CAP 16） | 省く判断に e626 の読みの開いた引用を使うのに、閉じは新しい読みのものしか探さない | `skipSound` | **違反**（前の版は届かなかった。モードが増えて届いた） | `previousCloserMissedTest`（M1 の2行目の後の `\`⏎）通る |
-| `fromLastWrite` | 閉じの文字を最後の write の頭から探す | `skipSound` | **違反** | — |
+| `fromLastWrite` | 閉じの文字を最後の write の頭から探す | `skipSound` | **違反** | `closerInEarlierWriteMissedTest`（PR 1 のレビューで足した）通る |
+
+壊した版は、`skipUnion`（壊していない別の形）を除いてどれも、違反を決まった道で再現する場面の試験を1本以上持つ（PR 1 の CodeRabbit の指摘で、`holdNewOnly`・`emitNewOnly`・`previewNewOnly`・`fromLastWrite`・`resumeNewOnly`・`resumeNewOnlyWide` の6本を足した。乱択の `quint run` が違反に届かなくなっても、場面の試験で気づける）。足した6本の道を設計の版（同じ CAP）に流すと、どれも `safety` を満たす（2026-11-30、quint 0.32.0）。
 
 ### (b) 届く状態（witness）
 

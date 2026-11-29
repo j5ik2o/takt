@@ -43,7 +43,9 @@ quint typecheck redactionStream.qnt
 quint typecheck redactionStream_test.qnt
 
 # 場面の試験
-for m in design designWide holdNewOnlyWide noResume escapeAny newClosersOnly previewStale nextWordNoHold; do
+# 壊した版は、skipUnion（壊していない別の形）を除いて、違反を決まった道で再現する試験を持つ
+for m in design designWide holdNewOnly holdNewOnlyWide emitNewOnly noResume resumeNewOnly resumeNewOnlyWide \
+    previewNewOnly previewStale nextWordNoHold escapeAny newClosersOnly fromLastWrite; do
   quint test --main=$m redactionStream_test.qnt
 done
 
