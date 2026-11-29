@@ -188,3 +188,52 @@ G1 の16条件は削除や meta の書き換えを1つでも戻すとディレ�
 - `npm run build` と `npx tsc -p tsconfig.tests.json --noEmit` は終了コード0。`npm test -- src/__tests__/releaseVerificationWiring.test.ts` は単独で98件実行、失敗0件。
 - 最終判定に採用した対象は、同じケースの再実行を1件と数えて1,505件。228件が失敗し、1,277件が成功した。このうち98件は分類の確認。最終コミットで確かめ直した分は798件に上記の2件・9件と分類98件を加えた907件で、失敗80件。
 - PR-1 の G1〜G6・G10・G11、T1〜T13、R1〜R23 に試験を置いた。新しい関数と lint 規則はこの基点に存在せず、それらを実装した後の green は未検証。
+
+## PR #300 の CI で見つかった既存試験（PR-1）
+
+基点 `ece56c17f`、CI run `46290309050`。表の行番号は移行前の試験を指す。
+
+| 試験と行 | ケース | 元の期待・モック → 新しい期待・モック | 根拠 |
+|---|---|---|---|
+| goal-task-retry-operations.test.ts:63 | removes stopped failed work without a saved result and records the reason | 削除モックの true → deleteTaskResourcesWithRetirement の成功と retirement.outcome が none。操作結果の期待は維持 | 決め (A)、§2.3・2.5。呼び出し先と戻り値の移行 |
+| goal-task-retry-operations.test.ts:63 | removes stopped exceeded work without a saved result and records the reason | 削除モックの true → deleteTaskResourcesWithRetirement の成功と retirement.outcome が none。操作結果の期待は維持 | 決め (A)、§2.3・2.5。呼び出し先と戻り値の移行 |
+| goal-task-retry-operations.test.ts:78 | checks Git containment before cleaning up a saved completed result | 削除モックの true → deleteTaskResourcesWithRetirement の成功と retirement.outcome が none。操作結果の期待は維持 | 決め (A)、§2.3・2.5。呼び出し先と戻り値の移行 |
+| goal-task-retry-operations.test.ts:78 | checks Git containment before cleaning up a saved pr_failed result | 削除モックの true → deleteTaskResourcesWithRetirement の成功と retirement.outcome が none。操作結果の期待は維持 | 決め (A)、§2.3・2.5。呼び出し先と戻り値の移行 |
+| goal-task-retry-operations.test.ts:78 | checks Git containment before cleaning up a saved failed result | 削除モックの true → deleteTaskResourcesWithRetirement の成功と retirement.outcome が none。操作結果の期待は維持 | 決め (A)、§2.3・2.5。呼び出し先と戻り値の移行 |
+| goal-task-retry-operations.test.ts:78 | checks Git containment before cleaning up a saved exceeded result | 削除モックの true → deleteTaskResourcesWithRetirement の成功と retirement.outcome が none。操作結果の期待は維持 | 決め (A)、§2.3・2.5。呼び出し先と戻り値の移行 |
+| goal-task-retry-operations.test.ts:88 | cancels pending work while its goal is paused and records the reason | 削除モックの true → deleteTaskResourcesWithRetirement の成功と retirement.outcome が none。操作結果の期待は維持 | 決め (A)、§2.3・2.5。呼び出し先と戻り値の移行 |
+| goal-task-retry-operations.test.ts:101 | discards an unintegrated completed result only with an explicit discard flag | 削除モックの true → deleteTaskResourcesWithRetirement の成功と retirement.outcome が none。操作結果の期待は維持 | 決め (A)、§2.3・2.5。呼び出し先と戻り値の移行 |
+| goal-task-retry-operations.test.ts:101 | discards an unintegrated pr_failed result only with an explicit discard flag | 削除モックの true → deleteTaskResourcesWithRetirement の成功と retirement.outcome が none。操作結果の期待は維持 | 決め (A)、§2.3・2.5。呼び出し先と戻り値の移行 |
+| goal-task-retry-operations.test.ts:101 | discards an unintegrated failed result only with an explicit discard flag | 削除モックの true → deleteTaskResourcesWithRetirement の成功と retirement.outcome が none。操作結果の期待は維持 | 決め (A)、§2.3・2.5。呼び出し先と戻り値の移行 |
+| goal-task-retry-operations.test.ts:101 | discards an unintegrated exceeded result only with an explicit discard flag | 削除モックの true → deleteTaskResourcesWithRetirement の成功と retirement.outcome が none。操作結果の期待は維持 | 決め (A)、§2.3・2.5。呼び出し先と戻り値の移行 |
+| goal-task-retry-operations.test.ts:117 | requires explicit discard for a completed result without a saved SHA (workflow: undefined) | 削除モックの true → deleteTaskResourcesWithRetirement の成功と retirement.outcome が none。操作結果の期待は維持 | 決め (A)、§2.3・2.5。呼び出し先と戻り値の移行 |
+| goal-task-retry-operations.test.ts:117 | requires explicit discard for a pr_failed result without a saved SHA (workflow: undefined) | 削除モックの true → deleteTaskResourcesWithRetirement の成功と retirement.outcome が none。操作結果の期待は維持 | 決め (A)、§2.3・2.5。呼び出し先と戻り値の移行 |
+| goal-task-retry-operations.test.ts:117 | requires explicit discard for a failed result without a saved SHA (workflow: completed) | 削除モックの true → deleteTaskResourcesWithRetirement の成功と retirement.outcome が none。操作結果の期待は維持 | 決め (A)、§2.3・2.5。呼び出し先と戻り値の移行 |
+| goal-task-retry-operations.test.ts:149 | removes a pending PR merge task without treating it as unintegrated goal work | 削除モックの true → deleteTaskResourcesWithRetirement の成功と retirement.outcome が none。操作結果の期待は維持 | 決め (A)、§2.3・2.5。呼び出し先と戻り値の移行 |
+| goal-task-retry-operations.test.ts:149 | removes a completed PR merge task without treating it as unintegrated goal work | 削除モックの true → deleteTaskResourcesWithRetirement の成功と retirement.outcome が none。操作結果の期待は維持 | 決め (A)、§2.3・2.5。呼び出し先と戻り値の移行 |
+| goal-task-retry-operations.test.ts:168 | requires explicit discard for unpublished work in a pending PR merge clone | 削除モックの true → deleteTaskResourcesWithRetirement の成功と retirement.outcome が none。操作結果の期待は維持 | 決め (A)、§2.3・2.5。呼び出し先と戻り値の移行 |
+| goal-task-retry-operations.test.ts:168 | requires explicit discard for unpublished work in a completed PR merge clone | 削除モックの true → deleteTaskResourcesWithRetirement の成功と retirement.outcome が none。操作結果の期待は維持 | 決め (A)、§2.3・2.5。呼び出し先と戻り値の移行 |
+| goal-task-retry-operations.test.ts:168 | requires explicit discard for unpublished work in a failed PR merge clone | 削除モックの true → deleteTaskResourcesWithRetirement の成功と retirement.outcome が none。操作結果の期待は維持 | 決め (A)、§2.3・2.5。呼び出し先と戻り値の移行 |
+| goal-task-retry-operations.test.ts:168 | requires explicit discard for unpublished work in a exceeded PR merge clone | 削除モックの true → deleteTaskResourcesWithRetirement の成功と retirement.outcome が none。操作結果の期待は維持 | 決め (A)、§2.3・2.5。呼び出し先と戻り値の移行 |
+| goal-task-retry-operations.test.ts:168 | requires explicit discard for unpublished work in a pr_failed PR merge clone | 削除モックの true → deleteTaskResourcesWithRetirement の成功と retirement.outcome が none。操作結果の期待は維持 | 決め (A)、§2.3・2.5。呼び出し先と戻り値の移行 |
+| goal-task-retry-operations.test.ts:182 | handles a PR merge clone with published before removal | 削除モックの true → deleteTaskResourcesWithRetirement の成功と retirement.outcome が none。操作結果の期待は維持 | 決め (A)、§2.3・2.5。呼び出し先と戻り値の移行 |
+| goal-task-retry-operations.test.ts:182 | handles a PR merge clone with missing before removal | 削除モックの true → deleteTaskResourcesWithRetirement の成功と retirement.outcome が none。操作結果の期待は維持 | 決め (A)、§2.3・2.5。呼び出し先と戻り値の移行 |
+| taskDeleteOperations.test.ts:89 | delegates each selected task to deleteTaskResources and returns results without CLI effects | 通常復帰の結果に retirement.outcome が none を追加。例外の結果は従来どおり | 決め (A)、§2.3。場所を持たない記録の結果 |
+| taskDeleteOperations.test.ts:104 | returns false and thrown failures per task and continues to subsequent tasks | 通常復帰の結果に retirement.outcome が none を追加。例外の結果は従来どおり | 決め (A)、§2.3。場所を持たない記録の結果 |
+| merge-caccia.test.ts:328 | paused → active で再実行に成功 | 公開状態を調べて clone が消える → 調べずにディレクトリと再試行前の目印のバイト列を保持 | 決め (A)、§1・2.5。マージ成功後も保持 |
+| it-task-list-terminal-output.test.ts:190 | 通常の名前、記録がない場合の single | 例外を含むため名前が2回 → 固定の失敗文に安全な名前が1回 | §7.1。端末に例外文を出さない |
+| it-task-list-terminal-output.test.ts:190 | 通常の名前、記録がない場合の all | 例外を含むため名前が2回 → 固定の失敗文に安全な名前が1回 | §7.1。端末に例外文を出さない |
+| it-task-list-terminal-output.test.ts:202 | 通常の名前、一括片付け失敗 | Failed to cleanup → Failed to delete task と安全な名前。対象の記録は保持 | §7.1。失敗文の統一 |
+| it-task-list-terminal-output.test.ts:190 | 端末制御文字を含む名前、記録がない場合の single | 例外を含むため名前が2回 → 固定の失敗文に安全な名前が1回 | §7.1。端末に例外文を出さない |
+| it-task-list-terminal-output.test.ts:190 | 端末制御文字を含む名前、記録がない場合の all | 例外を含むため名前が2回 → 固定の失敗文に安全な名前が1回 | §7.1。端末に例外文を出さない |
+| it-task-list-terminal-output.test.ts:202 | 端末制御文字を含む名前、一括片付け失敗 | Failed to cleanup → Failed to delete task と安全な名前。対象の記録は保持 | §7.1。失敗文の統一 |
+| merge-method-propagation.integration.test.ts:190 | rebase | 成功後に clone が消える → ディレクトリが残り、Provider 呼び出し時と終了後の code.txt がバイト単位で一致 | 決め (A)、§1・2.5。方式・引数も検証 |
+| merge-method-propagation.integration.test.ts:190 | merge | 成功後に clone が消える → ディレクトリが残り、Provider 呼び出し時と終了後の code.txt がバイト単位で一致 | 決め (A)、§1・2.5。方式・引数も検証 |
+
+goal-task-retry-operations の cleanup failure も同じモックを通るため、false を返す形から success が false の結果を返す形に移した。失敗時の期待は従来どおり。
+
+**（ロ）本番の不具合 1件。** `goal-task-retry-operations.test.ts:131` の拒否の期待を維持した。クローンが無く、理由が128 KiBのとき、接頭辞を含む作業記録が上限を超えるため、タスクを外す前に拒否する必要がある。現行の `src/features/mcp/goalTaskRemovalOperations.ts:110` は先にタスクを外し、125行から呼ぶ `removalSummary`（42行）が、保持の一文が空でも理由を短縮して成功を返す。#272 §3.3 と R6 の短縮は保持の一文を足して上限を超えた場合に適用する。この不具合は旧モックが削除処理で例外を起こしていたために見えなかった。
+
+指定の5ファイルは移行前に164件中34件失敗。移行後は163件成功、上記の本番不具合だけが失敗した。全 unit は700ファイルで15,537件成功、同じ1件が失敗、1件スキップ。releaseVerificationWiring は単独で98件全件成功した。
+
+light IT 全体は257ファイルで6,460件成功、1件失敗。削除の設計とは別に、`private-file-lock-orphan.pbt.test.ts:193` で非同期ロックが30 ms以内に取得できず、モデルの「処理を実行して解放時に readError」と実測の「処理を実行せず timeout」が食い違った（seed `-485375732`、path `30`）。単独で再実行した別のランダム入力では1件成功した。ロックとその試験はこの移行の対象外。端末表示の最終版も単独で63件全件成功した。

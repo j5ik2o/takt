@@ -7,7 +7,7 @@ import { goalRecord } from './helpers/goal-fixtures.js';
 const doubles = vi.hoisted(() => ({ get: vi.fn(), update: vi.fn(), states: vi.fn(), tasks: vi.fn(), exceeded: vi.fn(), ensure: vi.fn(), remove: vi.fn(), included: vi.fn(), sha: vi.fn(), unpublished: vi.fn(), lstat: vi.fn(), assertWorktree: vi.fn() }));
 vi.mock('../infra/goals/store.js', () => ({ GoalStore: class { get = doubles.get; update = doubles.update; } }));
 vi.mock('../infra/task/runner.js', () => ({ TaskRunner: class { listTaskStateItems = doubles.states; listAllTaskItems = doubles.tasks; listFailedTasks = doubles.tasks; requeueExceededTask = doubles.exceeded; } }));
-vi.mock('../features/tasks/list/taskDeleteActions.js', () => ({ deleteTaskResources: doubles.remove }));
+vi.mock('../features/tasks/list/taskDeleteActions.js', () => ({ deleteTaskResourcesWithRetirement: doubles.remove }));
 vi.mock('../infra/goals/git-command.js', () => ({ resolveGoalBranchSha: doubles.sha, isGoalCommitIncluded: doubles.included, hasUnpublishedPrWork: doubles.unpublished }));
 vi.mock('../shared/utils/pathBoundary.js', async (original) => ({ ...await original<typeof import('../shared/utils/pathBoundary.js')>(), lstatIfExists: doubles.lstat }));
 vi.mock('../features/tasks/execute/reusedWorktree.js', () => ({ assertReusableWorktreePath: doubles.assertWorktree }));
@@ -27,7 +27,7 @@ beforeEach(() => {
   doubles.states.mockImplementation(() => [state]);
   doubles.tasks.mockImplementation(() => [{ ...state, content: '元の指示', data: { task: '元の指示', start_step: 'implement', retry_note: '以前の注意' } }]);
   doubles.exceeded.mockImplementation(() => { state = { ...state, kind: 'pending', status: 'pending' }; });
-  doubles.remove.mockReturnValue(true); doubles.included.mockResolvedValue(true); doubles.sha.mockResolvedValue('b'.repeat(40));
+  doubles.remove.mockReturnValue({ success: true, retirement: { outcome: 'none' } }); doubles.included.mockResolvedValue(true); doubles.sha.mockResolvedValue('b'.repeat(40));
 });
 it('resumes exceeded work using its saved stop and does nothing on a repeated request', async () => {
   expect((await requeueTaktGoalTask({ ...input, retryNote: '追加の注意' }, {}, signal)).isError).toBeUndefined();
@@ -122,7 +122,7 @@ it.each([
 it.each(['running', 'other goal', 'cleanup failure'] as const)('does not bypass %s with the discard flag', async (condition) => {
   if (condition === 'running') state = { ...state, kind: 'running', status: 'running' };
   if (condition === 'other goal') state = { ...state, goalId: 'other' };
-  if (condition === 'cleanup failure') doubles.remove.mockReturnValue(false);
+  if (condition === 'cleanup failure') doubles.remove.mockReturnValue({ success: false, retirement: { outcome: 'none' } });
   expect((await removeTaktGoalTask({ ...input, reason: '片付け', discardUnmerged: true }, {}, signal)).isError).toBe(true);
   expect(goal.workLog).toHaveLength(0);
   if (condition !== 'cleanup failure') expect(doubles.remove).not.toHaveBeenCalled();
