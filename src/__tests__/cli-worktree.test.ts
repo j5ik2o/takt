@@ -3,6 +3,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { mockFreshClone } from './helpers/fresh-clone.js';
 
 // Mock dependencies before importing the module under test
 vi.mock('../shared/prompt/index.js', () => ({
@@ -120,10 +121,10 @@ describe('confirmAndCreateWorktree', () => {
   it('should display clone info when created', async () => {
     // Given
     mockSummarizeTaskName.mockResolvedValue('my-task');
-    mockCreateSharedClone.mockReturnValue({
+    mockCreateSharedClone.mockReturnValue(mockFreshClone({
       path: '/project/../20260128T0504-my-task',
       branch: 'takt/20260128T0504-my-task',
-    });
+    }));
 
     // When
     await confirmAndCreateWorktree('/project', 'my-task', true);
@@ -137,10 +138,10 @@ describe('confirmAndCreateWorktree', () => {
   it('should summarize Japanese task name to English slug', async () => {
     // Given: Japanese task name, AI summarizes to English
     mockSummarizeTaskName.mockResolvedValue('add-auth');
-    mockCreateSharedClone.mockReturnValue({
+    mockCreateSharedClone.mockReturnValue(mockFreshClone({
       path: '/project/../20260128T0504-add-auth',
       branch: 'takt/20260128T0504-add-auth',
-    });
+    }));
 
     // When
     await confirmAndCreateWorktree('/project', '認証機能を追加する', true);
@@ -167,10 +168,10 @@ describe('confirmAndCreateWorktree', () => {
 
   it('should skip prompt when override is true and still create clone', async () => {
     mockSummarizeTaskName.mockResolvedValue('task');
-    mockCreateSharedClone.mockReturnValue({
+    mockCreateSharedClone.mockReturnValue(mockFreshClone({
       path: '/project/../20260128T0504-task',
       branch: 'takt/20260128T0504-task',
-    });
+    }));
 
     const result = await confirmAndCreateWorktree('/project', 'task', true);
 
@@ -187,10 +188,10 @@ describe('confirmAndCreateWorktree', () => {
   it('should pass branchOverride to createSharedClone', async () => {
     // Given: branchOverride provided (e.g., PR head branch)
     mockSummarizeTaskName.mockResolvedValue('fix-auth');
-    mockCreateSharedClone.mockReturnValue({
+    mockCreateSharedClone.mockReturnValue(mockFreshClone({
       path: '/project/../20260128T0504-fix-auth',
       branch: 'fix/pr-branch',
-    });
+    }));
 
     // When
     await confirmAndCreateWorktree('/project', 'fix auth', true, 'fix/pr-branch');
@@ -203,12 +204,12 @@ describe('confirmAndCreateWorktree', () => {
 
   it('should pass a remote-only PR base to clone before general base validation', async () => {
     mockSummarizeTaskName.mockResolvedValue('fix-auth');
-    mockCreateSharedClone.mockReturnValue({
+    mockCreateSharedClone.mockReturnValue(mockFreshClone({
       path: '/project/../20260128T0504-fix-auth',
       branch: 'fix/pr-branch',
       pullRequestBaseRef: 'refs/takt/pr-base/release/custom',
       pullRequestHeadRef: 'refs/heads/fix/pr-branch',
-    });
+    }));
 
     const result = await confirmAndCreateWorktree(
       '/project',
@@ -234,10 +235,10 @@ describe('confirmAndCreateWorktree', () => {
   it('should not pass branch to createSharedClone when branchOverride is omitted', async () => {
     // Given: no branchOverride
     mockSummarizeTaskName.mockResolvedValue('fix-auth');
-    mockCreateSharedClone.mockReturnValue({
+    mockCreateSharedClone.mockReturnValue(mockFreshClone({
       path: '/project/../20260128T0504-fix-auth',
       branch: 'takt/20260128T0504-fix-auth',
-    });
+    }));
 
     // When
     await confirmAndCreateWorktree('/project', 'fix auth', true);

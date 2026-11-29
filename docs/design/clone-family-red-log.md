@@ -172,6 +172,10 @@ R13 の失敗側は、実 CLI に削除できない記録を混ぜて終了コ�
 | goal-integration-state:442 | Git の例外で orphan を呼ばない | 保持の判定も呼ばない | 2.5・6.1 M2 |
 | goal-integration-state:454 | 途中で再開したタスクでは orphan を呼ばない | 保持の判定も呼ばない | 2.5・6.1 M2 |
 | goal-integration-state:847 | failed の成果を取り込んだ後に orphan を呼ぶ | 取り込んだ記録を保持の判定に一度渡す | (A)、2.5・6.1 M2 |
+| goal-integration-operations.test.ts:111（false） | preserveGoalWorktree=false を第8引数に渡す | 呼び出しは1回、既存の7引数が順序・値ともに一致 | 3.4節。取り込みの引数から保持設定を外す |
+| goal-integration-operations.test.ts:111（true） | preserveGoalWorktree=true を第8引数に渡す | false と同じ7引数で1回呼び出す | 3.4節。設定によらず同じ SHA、通知方針、取消シグナルを渡す |
+
+goal-integration-operations の34件中、移行した2件だけが現行実装から第8引数を受け取って失敗した。FreshClone のモックを移した4ファイルは、変更前後とも同じ121件が成功した。
 
 PR 同期用の一時クローンの試験では、元の公開関数で観測していた削除先と呼び出し回数を、移設後の fs.rmSync でも同じ期待で確認する。作成の失敗で消える3経路は G6 の守りの試験で、削除を止めると失敗する。いずれも一時ディレクトリで Git の file プロトコルを使って実行した。
 

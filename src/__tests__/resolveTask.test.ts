@@ -1,4 +1,5 @@
 import { describe, it, expect, afterEach, vi, beforeEach } from 'vitest';
+import { mockFreshClone } from './helpers/fresh-clone.js';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -914,10 +915,10 @@ describe('resolveTaskExecution', () => {
     const mockResolveBaseBranch = vi.spyOn(infraTask, 'resolveBaseBranch').mockReturnValue({
       branch: 'main',
     });
-    const mockCreateSharedClone = vi.spyOn(infraTask, 'createSharedCloneAbortable').mockResolvedValue({
+    const mockCreateSharedClone = vi.spyOn(infraTask, 'createSharedCloneAbortable').mockResolvedValue(mockFreshClone({
       path: worktreePath,
       branch: 'feature/worktree-task-123',
-    });
+    }));
 
     const result = await resolveTaskExecutionStrict(task, root);
     const stagedOrderPath = path.join(worktreePath, '.takt', 'runs', result.reportDirName, 'context', 'task', 'order.md');
@@ -980,10 +981,10 @@ describe('resolveTaskExecution', () => {
     const mockResolveBaseBranch = vi.spyOn(infraTask, 'resolveBaseBranch').mockReturnValue({
       branch: 'main',
     });
-    const mockCreateSharedClone = vi.spyOn(infraTask, 'createSharedCloneAbortable').mockResolvedValue({
+    const mockCreateSharedClone = vi.spyOn(infraTask, 'createSharedCloneAbortable').mockResolvedValue(mockFreshClone({
       path: worktreePath,
       branch: 'feature/worktree-collision-task',
-    });
+    }));
 
     const result = await resolveTaskExecutionStrict(task, root);
 
@@ -1059,10 +1060,10 @@ describe('resolveTaskExecution', () => {
     const mockResolveBaseBranch = vi.spyOn(infraTask, 'resolveBaseBranch').mockReturnValue({
       branch: 'release/main',
     });
-    const mockCreateSharedClone = vi.spyOn(infraTask, 'createSharedCloneAbortable').mockResolvedValue({
+    const mockCreateSharedClone = vi.spyOn(infraTask, 'createSharedCloneAbortable').mockResolvedValue(mockFreshClone({
       path: '/tmp/shared-clone',
       branch: 'feature/base-branch',
-    });
+    }));
 
     const result = await resolveTaskExecutionStrict(task, root);
 
@@ -1100,12 +1101,12 @@ describe('resolveTaskExecution', () => {
     const mockResolveBaseBranch = vi.spyOn(infraTask, 'resolveBaseBranch').mockReturnValue({
       branch: 'release/2026.07',
     });
-    const mockCreateSharedClone = vi.spyOn(infraTask, 'createSharedCloneAbortable').mockResolvedValue({
+    const mockCreateSharedClone = vi.spyOn(infraTask, 'createSharedCloneAbortable').mockResolvedValue(mockFreshClone({
       path: worktreePath,
       branch: 'feature/pr-context',
       pullRequestBaseRef: 'refs/takt/pr-base/release/2026.07',
       pullRequestHeadRef: 'refs/heads/feature/pr-context',
-    });
+    }));
 
     const result = await resolveTaskExecutionStrict(task, root);
 
@@ -1224,10 +1225,10 @@ describe('resolveTaskExecution', () => {
       status: 'pending',
     });
 
-    const mockCreateSharedClone = vi.spyOn(infraTask, 'createSharedCloneAbortable').mockResolvedValue({
+    const mockCreateSharedClone = vi.spyOn(infraTask, 'createSharedCloneAbortable').mockResolvedValue(mockFreshClone({
       path: '/tmp/shared-clone',
       branch: 'takt/938/add-mcp',
-    });
+    }));
 
     await expect(resolveTaskExecution(task, root, undefined, {
       taskContext,
@@ -1416,7 +1417,7 @@ describe('resolveTaskExecution', () => {
     const metaPath = getCloneMetaPath(root, branch);
     expect(fs.existsSync(metaPath)).toBe(true);
     vi.spyOn(infraTask, 'resolveBaseBranch').mockReturnValue({ branch: 'main' });
-    vi.spyOn(infraTask, 'createSharedCloneAbortable').mockResolvedValue({ path: clonePath, branch });
+    vi.spyOn(infraTask, 'createSharedCloneAbortable').mockResolvedValue(mockFreshClone({ path: clonePath, branch }));
     const task = createTask({ slug: 'save-failure', data: { task: 'Run task', workflow: 'default', worktree: true, branch } });
     const error = new Error('Task record could not be saved');
     const onCloneCreated = vi.fn(() => { throw error; });
@@ -1492,10 +1493,10 @@ describe('resolveTaskExecution', () => {
     const mockResolveBaseBranch = vi.spyOn(infraTask, 'resolveBaseBranch').mockReturnValue({
       branch: 'main',
     });
-    const mockCreateSharedClone = vi.spyOn(infraTask, 'createSharedCloneAbortable').mockResolvedValue({
+    const mockCreateSharedClone = vi.spyOn(infraTask, 'createSharedCloneAbortable').mockResolvedValue(mockFreshClone({
       path: '/tmp/shared-clone',
       branch: 'feature/abortable-clone',
-    });
+    }));
 
     await resolveTaskExecution(task, root, abortController.signal);
 
@@ -1531,10 +1532,10 @@ describe('resolveTaskExecution', () => {
     const mockResolveBaseBranch = vi.spyOn(infraTask, 'resolveBaseBranch').mockReturnValue({
       branch: 'release/main',
     });
-    const mockCreateSharedClone = vi.spyOn(infraTask, 'createSharedCloneAbortable').mockResolvedValue({
+    const mockCreateSharedClone = vi.spyOn(infraTask, 'createSharedCloneAbortable').mockResolvedValue(mockFreshClone({
       path: '/tmp/shared-clone',
       branch: 'feature/base-branch',
-    });
+    }));
 
     const result = await resolveTaskExecutionStrict(task, root);
     const cloneOptions = mockCreateSharedClone.mock.calls[0]?.[1] as Record<string, unknown> | undefined;
@@ -1571,10 +1572,10 @@ describe('resolveTaskExecution', () => {
     const mockResolveBaseBranch = vi.spyOn(infraTask, 'resolveBaseBranch').mockReturnValue({
       branch: 'develop',
     });
-    const mockCreateSharedClone = vi.spyOn(infraTask, 'createSharedCloneAbortable').mockResolvedValue({
+    const mockCreateSharedClone = vi.spyOn(infraTask, 'createSharedCloneAbortable').mockResolvedValue(mockFreshClone({
       path: '/tmp/shared-clone',
       branch: 'feature/base-branch',
-    });
+    }));
 
     const result = await resolveTaskExecutionStrict(task, root);
     const cloneOptions = mockCreateSharedClone.mock.calls[0]?.[1] as Record<string, unknown> | undefined;
@@ -1612,10 +1613,10 @@ describe('resolveTaskExecution', () => {
     const mockResolveBaseBranch = vi.spyOn(infraTask, 'resolveBaseBranch').mockReturnValue({
       branch: 'release/main',
     });
-    const mockCreateSharedClone = vi.spyOn(infraTask, 'createSharedCloneAbortable').mockResolvedValue({
+    const mockCreateSharedClone = vi.spyOn(infraTask, 'createSharedCloneAbortable').mockResolvedValue(mockFreshClone({
       path: worktreePath,
       branch: 'feature/base-branch',
-    });
+    }));
 
     const result = await resolveTaskExecutionStrict(task, root);
 
@@ -1644,10 +1645,10 @@ describe('resolveTaskExecution', () => {
     });
 
     const branchExistsSpy = vi.spyOn(infraTask, 'branchExists').mockReturnValue(true);
-    const mockCreateSharedClone = vi.spyOn(infraTask, 'createSharedCloneAbortable').mockResolvedValue({
+    const mockCreateSharedClone = vi.spyOn(infraTask, 'createSharedCloneAbortable').mockResolvedValue(mockFreshClone({
       path: '/tmp/new-clone',
       branch: 'takt/938/add-mcp',
-    });
+    }));
 
     const result = await resolveTaskExecution(task, root, undefined, {
       taskContext: {
@@ -1681,10 +1682,10 @@ describe('resolveTaskExecution', () => {
     });
 
     const branchExistsSpy = vi.spyOn(infraTask, 'branchExists').mockReturnValue(true);
-    const mockCreateSharedClone = vi.spyOn(infraTask, 'createSharedCloneAbortable').mockResolvedValue({
+    const mockCreateSharedClone = vi.spyOn(infraTask, 'createSharedCloneAbortable').mockResolvedValue(mockFreshClone({
       path: '/tmp/new-clone',
       branch: 'takt/938/add-mcp',
-    });
+    }));
 
     await expect(resolveTaskExecution(task, root, undefined, {
       taskContext: {
@@ -1716,10 +1717,10 @@ describe('resolveTaskExecution', () => {
     });
 
     const branchExistsSpy = vi.spyOn(infraTask, 'branchExists').mockReturnValue(true);
-    const mockCreateSharedClone = vi.spyOn(infraTask, 'createSharedCloneAbortable').mockResolvedValue({
+    const mockCreateSharedClone = vi.spyOn(infraTask, 'createSharedCloneAbortable').mockResolvedValue(mockFreshClone({
       path: '/tmp/new-clone',
       branch: 'feature/saved-branch',
-    });
+    }));
 
     await expect(resolveTaskExecution(task, root, undefined, {
       taskContext: {
@@ -1751,10 +1752,10 @@ describe('resolveTaskExecution', () => {
     });
 
     const branchExistsSpy = vi.spyOn(infraTask, 'branchExists').mockReturnValue(true);
-    const mockCreateSharedClone = vi.spyOn(infraTask, 'createSharedCloneAbortable').mockResolvedValue({
+    const mockCreateSharedClone = vi.spyOn(infraTask, 'createSharedCloneAbortable').mockResolvedValue(mockFreshClone({
       path: '/tmp/new-clone',
       branch: 'feature/saved-branch',
-    });
+    }));
 
     const result = await resolveTaskExecution(task, root, undefined, {
       taskContext: {
@@ -1791,10 +1792,10 @@ describe('resolveTaskExecution', () => {
     const mockResolveBaseBranch = vi.spyOn(infraTask, 'resolveBaseBranch').mockReturnValue({
       branch: 'release/main',
     });
-    const mockCreateSharedClone = vi.spyOn(infraTask, 'createSharedCloneAbortable').mockResolvedValue({
+    const mockCreateSharedClone = vi.spyOn(infraTask, 'createSharedCloneAbortable').mockResolvedValue(mockFreshClone({
       path: worktreePath,
       branch: 'feature/base-branch',
-    });
+    }));
 
     const result = await resolveTaskExecutionStrict(task, root);
 
@@ -1827,10 +1828,10 @@ describe('resolveTaskExecution', () => {
     const mockResolveBaseBranch = vi.spyOn(infraTask, 'resolveBaseBranch').mockReturnValue({
       branch: 'develop',
     });
-    const mockCreateSharedClone = vi.spyOn(infraTask, 'createSharedCloneAbortable').mockResolvedValue({
+    const mockCreateSharedClone = vi.spyOn(infraTask, 'createSharedCloneAbortable').mockResolvedValue(mockFreshClone({
       path: worktreePath,
       branch: 'feature/base-branch',
-    });
+    }));
 
     const result = await resolveTaskExecutionStrict(task, root);
 
@@ -1863,10 +1864,10 @@ describe('resolveTaskExecution', () => {
     const mockResolveBaseBranch = vi.spyOn(infraTask, 'resolveBaseBranch').mockReturnValue({
       branch: 'main',
     });
-    const mockCreateSharedClone = vi.spyOn(infraTask, 'createSharedCloneAbortable').mockResolvedValue({
+    const mockCreateSharedClone = vi.spyOn(infraTask, 'createSharedCloneAbortable').mockResolvedValue(mockFreshClone({
       path: safeClonePath,
       branch: 'feature/outside-worktree',
-    });
+    }));
 
     const result = await resolveTaskExecutionStrict(task, root);
 
@@ -1901,10 +1902,10 @@ describe('resolveTaskExecution', () => {
     const mockResolveBaseBranch = vi.spyOn(infraTask, 'resolveBaseBranch').mockReturnValue({
       branch: 'main',
     });
-    const mockCreateSharedClone = vi.spyOn(infraTask, 'createSharedCloneAbortable').mockResolvedValue({
+    const mockCreateSharedClone = vi.spyOn(infraTask, 'createSharedCloneAbortable').mockResolvedValue(mockFreshClone({
       path: safeClonePath,
       branch: 'feature/symlink-worktree',
-    });
+    }));
 
     const result = await resolveTaskExecutionStrict(task, root);
 
@@ -1935,10 +1936,10 @@ describe('resolveTaskExecution', () => {
     const mockResolveBaseBranch = vi.spyOn(infraTask, 'resolveBaseBranch').mockReturnValue({
       branch: 'main',
     });
-    const mockCreateSharedClone = vi.spyOn(infraTask, 'createSharedCloneAbortable').mockResolvedValue({
+    const mockCreateSharedClone = vi.spyOn(infraTask, 'createSharedCloneAbortable').mockResolvedValue(mockFreshClone({
       path: worktreePath,
       branch: 'feature/safe-worktree',
-    });
+    }));
 
     const result = await resolveTaskExecutionStrict(task, root);
 
