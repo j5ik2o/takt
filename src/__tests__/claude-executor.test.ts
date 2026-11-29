@@ -10,7 +10,8 @@ vi.mock('../infra/managed-providers/loader.js', () => import('./helpers/managed-
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { delimiter, dirname } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { ClaudeSpawnOptions, StreamEvent } from '../infra/claude/types.js';
 import type { HookInput, Options, SDKUserMessage, SDKSystemMessage } from '@anthropic-ai/claude-agent-sdk';
 
@@ -530,22 +531,71 @@ describe('SdkOptionsBuilder — outputFormat 変換', () => {
     expect(sdkOptions).not.toHaveProperty('outputFormat');
   });
 
-  it('現在の Node.js 実行ディレクトリを PATH の先頭に追加する', () => {
+  // The `bin` of this TAKT package, as docs/design/daemon-child-path.md (410, M5) derives it.
+  const ownBin = fileURLToPath(new URL('../../bin', import.meta.url));
+
+  function sdkPathEntries(pathValue: string | undefined): string[] {
     const originalPath = process.env.PATH;
     try {
-      process.env.PATH = ['/usr/bin', '/bin'].join(delimiter);
+      if (pathValue === undefined) delete process.env.PATH;
+      else process.env.PATH = pathValue;
 
       const sdkOptions = buildSdkOptions({
         cwd: '/tmp',
         pathToClaudeCodeExecutable: '/tmp/test-bin/claude',
       });
 
-      const pathEntries = sdkOptions.env?.PATH?.split(delimiter) ?? [];
-      expect(pathEntries[0]).toBe(dirname(process.execPath));
-      expect(pathEntries).toContain('/usr/bin');
-      expect(pathEntries).toContain(dirname(process.execPath));
+      return sdkOptions.env?.PATH?.split(delimiter) ?? [];
     } finally {
       process.env.PATH = originalPath;
+    }
+  }
+
+  it('現在の Node.js 実行ディレクトリを PATH の先頭に追加する', () => {
+    const nodeDirectory = dirname(process.execPath);
+    expect(nodeDirectory).not.toBe(ownBin);
+
+    // `/tmp/prepared-bin` is at the head, as a runtime.prepare script that printed PATH leaves it.
+    const pathEntries = sdkPathEntries(
+      ['/tmp/prepared-bin', '/usr/bin', ownBin, nodeDirectory, '/bin', ownBin].join(delimiter),
+    );
+
+    if (process.platform === 'win32') {
+      expect(pathEntries[0]).toBe(nodeDirectory);
+      expect(pathEntries).toContain('/usr/bin');
+      expect(pathEntries).toContain(nodeDirectory);
+      return;
+    }
+    expect(pathEntries).toEqual([ownBin, nodeDirectory, '/tmp/prepared-bin', '/usr/bin', '/bin']);
+  });
+
+  it.skipIf(process.platform === 'win32').each([
+    { label: 'unset', pathValue: undefined },
+    { label: 'empty', pathValue: '' },
+  ])('puts this install\'s bin and then the Node.js directory on an $label PATH', ({ pathValue }) => {
+    expect(sdkPathEntries(pathValue)).toEqual([ownBin, dirname(process.execPath)]);
+  });
+
+  it.skipIf(process.platform === 'win32')('lists the directory once when the Node.js directory is this install\'s bin', () => {
+    const originalExecPath = process.execPath;
+    try {
+      process.execPath = join(ownBin, 'node');
+
+      expect(sdkPathEntries(['/usr/bin', ownBin].join(delimiter))).toEqual([ownBin, '/usr/bin']);
+    } finally {
+      process.execPath = originalExecPath;
+    }
+  });
+
+  it('keeps the Node.js directory first and adds no TAKT bin on win32', () => {
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    try {
+      Object.defineProperty(process, 'platform', { ...originalPlatform, value: 'win32' });
+
+      expect(sdkPathEntries(['/usr/bin', '/bin'].join(delimiter)))
+        .toEqual([dirname(process.execPath), '/usr/bin', '/bin']);
+    } finally {
+      Object.defineProperty(process, 'platform', originalPlatform);
     }
   });
 

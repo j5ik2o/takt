@@ -680,6 +680,8 @@
     "src/__tests__/opencode-v2-transport.test.ts",
     "src/__tests__/operationFeedback.test.ts",
     "src/__tests__/options-builder.test.ts",
+    "src/__tests__/own-bin-path.pbt.test.ts",
+    "src/__tests__/own-bin-path.test.ts",
     "src/__tests__/owned-process-tree.integration.test.ts",
     "src/__tests__/owned-process.test.ts",
     "src/__tests__/parallel-logger.test.ts",
