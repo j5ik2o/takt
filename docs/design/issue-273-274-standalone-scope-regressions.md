@@ -5,6 +5,7 @@
 - 木：統合ブランチ integration/takt-mcp の `512929bff`（512929bffb6e1f96c4327349e8f95610ab8f007a）。行番号はこの木のもの。本家の main は `1b1e6bb7c`
 - 材料：#268 の重い穴を実行で確かめた記録 `~/.orca/bots/takt/memory/handoff/268-heavy-repro-run.md` の1と2、マージ後の点検 `247-postmerge-check.md`、#247 の設計への読み `247-adversarial-read.md` と `247-adversarial-read2.md`、この設計の初版（`d2e9c01b4`）への敵対的な読み `273-274-adversarial-read.md`（重1・中3・軽2と、既知の重2）、2版（`5425dd7fb`）への読み `273-274-adversarial-read2.md`（重1・中4・軽1）
 - 版：3版。2版は、初版への読みを受けて、根の例外に許可範囲からの Git の確認を足し（読みの重1）、試験を足し（中2・中3）、説明の文と拒むときのエラーの文を決め直した（軽1、上げる点1）。「読みの重1」などは、初版への読みの番号である。3版は、2版への読み（以下「2回目の読み」）を受けて、Git の出力の読み方を直し、改行を含むパスでは根の例外を使わないと範囲を狭めた（2回目の読みの重1）。あわせて、既存の試験の移行、Git の照会が失敗したときと管理ディレクトリを別に置いたときの試験、stdio での受け入れの確認、拒むときの案内の分け方、R7b の分類を直した（中1〜中4、軽1）。この後に読みは挟まず、実装に渡す
+- 3版の後の直し：red の記録（`docs/design/273-274-red-log.md`）の「設計の表との違い」1 と依頼元の決めを受けて、範囲の外のメンバーで拒むときのエラーの文からパスを外した。MCP のエラー応答は絶対パスを `[path]` に置き換えるので、パスを入れても利用者に届かないためである。2 の「狭めたことの利用者から見た差」の英日の文と、「説明の文」の cli-reference の文を、この形に直した。日本語の文は、red の記録の表の「根」でなく、同じ文の前半にそろえて「ルート」と書いた
 - この文書は、#247 の設計の2節（根の例外が成り立つ条件）と4節（`resolveStandaloneInquiryScope` の擬似コード、`withdraw` の読み込みと絞り込みの順）を置き換える。ほかの節は変えない
 - Quint：使わない。質問の状態遷移も保存の順も変えず、判定の順と応答の文だけを変えるため
 
@@ -255,33 +256,33 @@ async function currentMemberDirectory(directory: string): Promise<string> {
 - cwd を D そのもの（または D の中の Git でないサブディレクトリ）に替えても、一覧と取り下げは workspace 全体を扱える。ただし登録は元に戻らない。登録の cwd が D になると、記録の登録元（`operation.cwd`）と、通知の設定を読む根が repoA から D に替わる（`server.ts:378`、`standaloneInquiryOperations.ts:14–17`）。repoA の通知の設定を保って登録するには、repoA のルートで起動し直すしかない（2回目の読みの上げる点1）。外部のクライアントが中央の takt-mcp を共用していて起動し直せない運用では、この直しの後は従来の使い方を保てない
 - D のパスが改行を含むときは、cwd が D でも、どこで起動し直しても根の例外は使えない。workspace に D の外のメンバーがあれば3つの道具が拒まれ、すべて中なら登録元で絞られる。workspace 全体を扱うには、リポジトリを改行の無いパスに移して登録し直す
 
-拒むときのエラーの文は、`src/features/mcp/standaloneInquiryScope.ts` の `outsideMemberMessage(name, repositoryDirectory, startedAtRoot)` で作る。`startedAtRoot` は、投げる時点の `repositoryDirectory === allowedRoot` である。今の文を先頭に残すので、既存の試験の `OUTSIDE_MEMBER_ERROR`（`it-goal-mcp-stdio.test.ts:63`、`stringContaining` で比べる）は書き換えない。範囲の外のメンバーのパスは入れない。`repositoryDirectory` は許可範囲の中にあることを先に確かめているので、入れてよい。
+拒むときのエラーの文は、`src/features/mcp/standaloneInquiryScope.ts` の `outsideMemberMessage(name, repositoryDirectory, startedAtRoot)` で作る。`startedAtRoot` は、投げる時点の `repositoryDirectory === allowedRoot` である。今の文を先頭に残すので、既存の試験の `OUTSIDE_MEMBER_ERROR`（`it-goal-mcp-stdio.test.ts:63`、`stringContaining` で比べる）は書き換えない。文にはパスを1つも入れない。範囲の外のメンバーのパスだけでなく、許可範囲の中にある `repositoryDirectory` も入れない。MCP のエラー応答は `errorResult` の `safeExternalErrorMessage` が絶対パスを `[path]` に置き換えるので、パスを入れても利用者には届かないからである。依頼元は、サニタイザを変えずに文からパスを外すと決めた（red の記録の「設計の表との違い」1）。起動する場所は、パスの代わりに「cwd を含む Git リポジトリの根」と言葉で示す。`outsideMemberMessage` は `repositoryDirectory` を引数に残すが、文には使わない。
 
 文は2つに分ける（2回目の読みの中4）。根が許可範囲と違うときは、起動し直せば通るので、起動する場所を案内する。根が許可範囲と同じなのに確かめられなかったときは、同じ場所で起動し直しても通らないので、起動し直せとは書かない。後者には、許可範囲の Git の失敗、管理ディレクトリの食い違い、改行を含むパスのどれもが当たるので、どれにも当てはまる言い方にする。
 
 英語（エラーの文そのもの。テンプレートリテラルで書く。`${…}` の前後にバッククォートは入れない）。根が許可範囲と違うとき（`startedAtRoot` が false）：
 
 ```ts
-`Workspace of cwd has repositories outside the allowed project root: ${name}. The workspace registry lists a member outside the directory where takt-mcp was started, so this server handles the workspace only when that directory is the root of the Git repository that contains cwd, and Git run in that directory finds the same work tree and Git directory. To handle this workspace, start takt-mcp at ${repositoryDirectory}.`
+`Workspace of cwd has repositories outside the allowed project root: ${name}. The workspace registry lists a member outside the directory where takt-mcp was started, so this server handles the workspace only when that directory is the root of the Git repository that contains cwd, and Git run in that directory finds the same work tree and Git directory. To handle this workspace, start takt-mcp at the root of the Git repository that contains cwd.`
 ```
 
 根が許可範囲と同じとき（`startedAtRoot` が true）：
 
 ```ts
-`Workspace of cwd has repositories outside the allowed project root: ${name}. The workspace registry lists a member outside the directory where takt-mcp was started. That directory is the root of the Git repository that contains cwd, but Git run there could not confirm the same work tree and Git directory as Git run in cwd, so this server does not handle the workspace. This happens when Git fails in that directory, when it finds another Git directory, or when the repository path contains a line break. Starting takt-mcp again at ${repositoryDirectory} does not change this.`
+`Workspace of cwd has repositories outside the allowed project root: ${name}. The workspace registry lists a member outside the directory where takt-mcp was started. That directory is the root of the Git repository that contains cwd, but Git run there could not confirm the same work tree and Git directory as Git run in cwd, so this server does not handle the workspace. This happens when Git fails in that directory, when it finds another Git directory, or when the repository path contains a line break. Starting takt-mcp again at that root does not change this.`
 ```
 
 日本語（cli-reference.ja.md でこのエラーを説明するときの文）。根が許可範囲と違うとき：
 
-> cwd の workspace に、許可 project root の外のリポジトリがあります: ${name}。workspace の台帳に、takt-mcp を起動したディレクトリの外のメンバーがあります。このサーバーが workspace を扱えるのは、起動したディレクトリが cwd を含む Git リポジトリのルートで、そのディレクトリで Git を実行しても同じ作業ツリーと Git の管理ディレクトリが見つかるときだけです。この workspace を扱うには、${repositoryDirectory} で takt-mcp を起動してください。
+> cwd の workspace に、許可 project root の外のリポジトリがあります: ${name}。workspace の台帳に、takt-mcp を起動したディレクトリの外のメンバーがあります。このサーバーが workspace を扱えるのは、起動したディレクトリが cwd を含む Git リポジトリのルートで、そのディレクトリで Git を実行しても同じ作業ツリーと Git の管理ディレクトリが見つかるときだけです。この workspace を扱うには、cwd を含む Git リポジトリのルートで takt-mcp を起動してください。
 
 根が許可範囲と同じとき：
 
-> cwd の workspace に、許可 project root の外のリポジトリがあります: ${name}。workspace の台帳に、takt-mcp を起動したディレクトリの外のメンバーがあります。起動したディレクトリは cwd を含む Git リポジトリのルートですが、そこで Git を実行しても、cwd で実行したときと同じ作業ツリーと Git の管理ディレクトリを確かめられなかったので、このサーバーは workspace を扱いません。そのディレクトリで Git が失敗するとき、別の Git の管理ディレクトリが見つかるとき、リポジトリのパスが改行を含むときに起きます。${repositoryDirectory} で takt-mcp を起動し直しても変わりません。
+> cwd の workspace に、許可 project root の外のリポジトリがあります: ${name}。workspace の台帳に、takt-mcp を起動したディレクトリの外のメンバーがあります。起動したディレクトリは cwd を含む Git リポジトリのルートですが、そこで Git を実行しても、cwd で実行したときと同じ作業ツリーと Git の管理ディレクトリを確かめられなかったので、このサーバーは workspace を扱いません。そのディレクトリで Git が失敗するとき、別の Git の管理ディレクトリが見つかるとき、リポジトリのパスが改行を含むときに起きます。そのルートで takt-mcp を起動し直しても、この結果は変わりません。
 
-前者の `${repositoryDirectory}` で起動すると、許可範囲が repoA のルートになり、cwd＝repoA の根と同じで、repoA で起動した Git も同じリポジトリを見つけるので、根の例外に当たって通る。ただし repoA のパスが改行を含むときは、起動し直しても後者の文になる。この形は、案内のパスに改行が入るので読めば分かると見て、前者の文に条件を足さない。
+前者の案内どおり、cwd を含む Git リポジトリ（repoA）の根で起動すると、許可範囲が repoA のルートになり、cwd＝repoA の根と同じで、repoA で起動した Git も同じリポジトリを見つけるので、根の例外に当たって通る。ただし repoA のパスが改行を含むときは、起動し直しても後者の文になる。後者の文は改行を含むパスを原因の1つに挙げるので、前者の文に条件を足さない。
 
-cli-reference（英日）の文は、この直しの PR で Opus が書く。文案は次の「説明の文」の節に置く。
+cli-reference（英日）の文は、この直しの PR で Opus が書いた。その文は次の「説明の文」の節にある。
 
 ### 説明の文
 
@@ -311,27 +312,27 @@ Withdraw an obsolete pending standalone inquiry by id and required reason. The G
 
 > Absolute path to a repository in the MCP scope. On a non-manager server, the Git repository that contains cwd selects the standalone inquiry owner, and that repository root must be inside the allowed project root, which is the directory where takt-mcp was started; the tool description states which workspace inquiries are handled. On a manager server, cwd is the absolute path to a repository in the manager assignment, and the assignment is selected by the manager conversation.
 
-**`docs/cli-reference.md:378–384`**。箇条書きと、その後の段落を次にする。
+**`docs/cli-reference.md:378–384`**。箇条書きと、その後の段落を次にした。拒むときのエラーの文はパスを含まないので、起動する場所は「`cwd` を含む Git リポジトリのルート」と書く。#278 への1文を最後に置いた。
 
 > - The Git repository that contains `cwd` selects the standalone inquiry owner, and its root must be inside the allowed project root.
 > - When that repository root is the allowed project root itself, and Git run in the allowed project root finds the same work tree and Git directory, all inquiries of the workspace that the repository belongs to are handled. A linked worktree or a repository whose Git directory is stored elsewhere passes this check. A repository whose path contains a line break never passes it.
-> - Otherwise, when the repository belongs to a workspace, every workspace member must be inside the allowed project root, and listing and withdrawal handle only inquiries registered from inside the allowed project root. When a member is outside, all three tools are refused with an error. When `takt-mcp` was started at another directory, the error names the repository root where `takt-mcp` should be started. When it was already started at that repository root, the error says that Git there could not confirm the same repository, and starting it again there does not help.
+> - Otherwise, when the repository belongs to a workspace, every workspace member must be inside the allowed project root, and listing and withdrawal handle only inquiries registered from inside the allowed project root. When a member is outside, all three tools are refused with an error. When `takt-mcp` was started at another directory, the error tells you to start `takt-mcp` at the root of the Git repository that contains `cwd`. When it was already started at that root, the error says that Git there could not confirm the same work tree and Git directory, and that starting `takt-mcp` again at that root does not change this. The error does not include the repository path.
 > - Asking is refused when the repository's `.takt/config.yaml` points outside the allowed project root through a link on the file or on the `.takt` directory.
 >
 > Because the allowed project root is the directory where `takt-mcp` was started, start `takt-mcp` at the root of the repository you pass as `cwd`. A server started at the root of one workspace member handles the whole workspace only for a `cwd` in that same repository.
 >
-> This is narrower than before this change. Before it, a server started at the root of a workspace member handled the whole workspace for every `cwd` below it, including another member repository nested under it. With such a nested `cwd`, the tools are now refused when the workspace has a member outside the allowed project root, and otherwise list and withdraw only inquiries registered from inside the allowed project root. Saved inquiries are kept and stay with the same owner; start `takt-mcp` at the root of the repository that contains `cwd` to handle the whole workspace again. Changing `cwd` to the root where `takt-mcp` runs also handles the whole workspace for listing and withdrawal, but inquiries asked with that `cwd` record that root as their origin and use its notification settings. A repository whose root path contains a line break no longer handles the whole workspace from any `cwd`.
+> This rule is narrower than in earlier versions. Earlier, a server started at the root of a workspace member handled the whole workspace for every `cwd` below it, including another member repository nested under it. With such a nested `cwd`, the tools are now refused when the workspace has a member outside the allowed project root, and otherwise list and withdraw only inquiries registered from inside the allowed project root. Saved inquiries are kept and stay with the same owner. To handle the whole workspace again, start `takt-mcp` at the root of the repository that contains `cwd`. Changing `cwd` to the root where `takt-mcp` runs also handles the whole workspace for listing and withdrawal, but inquiries asked with that `cwd` record that root as their origin and use its notification settings. A repository whose root path contains a line break no longer handles the whole workspace from any `cwd`. Handling the whole workspace from a nested `cwd` without restarting `takt-mcp` is tracked in [#278](https://github.com/j5ik2o/takt/issues/278).
 
 **`docs/cli-reference.ja.md:378–384`**。
 
 > - `cwd` を含む Git リポジトリが単独の質問の担当を決め、そのルートは許可 project root の中にある必要があります。
 > - そのリポジトリのルートが許可 project root そのもので、許可 project root で Git を実行しても同じ作業ツリーと Git の管理ディレクトリが見つかる場合は、そのリポジトリが属す workspace の質問をすべて扱います。linked worktree と、Git の管理ディレクトリを別の場所に置いたリポジトリも、この確認を通ります。パスに改行を含むリポジトリは、この確認を通りません。
-> - それ以外で、リポジトリが workspace に属す場合は、workspace のメンバーすべてが許可 project root の中にある必要があり、一覧と取り下げは許可 project root の中から登録した質問だけを扱います。外にメンバーがあると、3つのツールはエラーで拒まれます。`takt-mcp` を別のディレクトリで起動していたときは、エラーに `takt-mcp` を起動すべきリポジトリのルートが入ります。すでにそのルートで起動していたときは、そこで Git が同じリポジトリを確かめられなかったことと、そこで起動し直しても変わらないことがエラーに入ります。
+> - それ以外で、リポジトリが workspace に属す場合は、workspace のメンバーすべてが許可 project root の中にある必要があり、一覧と取り下げは許可 project root の中から登録した質問だけを扱います。外にメンバーがあると、3つのツールはエラーで拒まれます。`takt-mcp` を別のディレクトリで起動していたときは、`cwd` を含む Git リポジトリのルートで `takt-mcp` を起動するよう、エラーが案内します。すでにそのルートで起動していたときは、そこで Git が同じ作業ツリーと Git の管理ディレクトリを確かめられなかったことと、そのルートで起動し直しても変わらないことがエラーに入ります。エラーにリポジトリのパスは入りません。
 > - リポジトリの `.takt/config.yaml` が、ファイルか `.takt` ディレクトリのリンクで許可 project root の外を指す場合は、質問の登録を拒みます。
 >
 > 許可 project root は `takt-mcp` を起動したディレクトリなので、`cwd` に渡すリポジトリのルートで `takt-mcp` を起動してください。workspace のメンバーのルートで起動したサーバーが workspace 全体を扱うのは、同じリポジトリの中の `cwd` を渡したときだけです。
 >
-> これは、この変更の前より狭くなっています。この変更の前は、workspace のメンバーのルートで起動したサーバーは、その下のどの `cwd` でも、下に入れ子になった別のメンバーのリポジトリでも、workspace 全体を扱いました。今は、そのような入れ子の `cwd` では、workspace に許可 project root の外のメンバーがあればツールが拒まれ、そうでなければ一覧と取り下げは許可 project root の中から登録した質問だけを扱います。保存した質問は消えず、担当も変わりません。workspace 全体を扱うには、`cwd` を含むリポジトリのルートで `takt-mcp` を起動し直してください。`cwd` を `takt-mcp` を起動したルートに替えても、一覧と取り下げは workspace 全体を扱います。ただし、その `cwd` で登録した質問は、そのルートを登録元として記録し、そのルートの通知の設定を使います。ルートのパスが改行を含むリポジトリは、どの `cwd` からも workspace 全体を扱わなくなりました。
+> この決まりは、以前の版より狭くなっています。以前は、workspace のメンバーのルートで起動したサーバーは、その下のどの `cwd` でも workspace 全体を扱いました。下に入れ子になった別のメンバーのリポジトリを `cwd` にしたときも同じです。今は、そのような入れ子の `cwd` では、workspace に許可 project root の外のメンバーがあればツールが拒まれ、そうでなければ一覧と取り下げは許可 project root の中から登録した質問だけを扱います。保存した質問は消えず、担当も変わりません。workspace 全体を扱うには、`cwd` を含むリポジトリのルートで `takt-mcp` を起動し直してください。`cwd` を `takt-mcp` を起動したルートに替えても、一覧と取り下げは workspace 全体を扱います。ただし、その `cwd` で登録した質問は、そのルートを登録元として記録し、そのルートの通知の設定を使います。ルートのパスが改行を含むリポジトリは、どの `cwd` からも workspace 全体を扱わなくなりました。入れ子の `cwd` から、`takt-mcp` を起動し直さずに workspace 全体を扱えるようにすることは、[#278](https://github.com/j5ik2o/takt/issues/278) で扱います。
 
 ### この直しの外に置くもの
 
@@ -401,7 +402,7 @@ Withdraw an obsolete pending standalone inquiry by id and required reason. The G
 | R8a | `does not grant the root exception when the allowed root is only the work tree of another Git directory` | W＝{D、範囲の外のリポジトリ} を作り、範囲の外から登録した1件を置く。`D/.git` を消し、`D/x` を Git にして `core.worktree` を D にする。許可範囲＝D、cwd＝`D/x` の3つの道具が `OUTSIDE_MEMBER_ERROR` で止まる。W の保存先は前と同じ | 赤 | M4 の `isSameWorkTree`。外すと cwd の根が D なので例外に当たり、一覧が1件を返し、取り下げが通る |
 | R8b | `does not grant the root exception when the allowed root holds a different Git directory` | R8a と同じ形で `D/.git` を消さない。D の Git の管理ディレクトリは `D/.git`、cwd＝`D/x` の管理ディレクトリは `D/x/.git`。3つの道具が `OUTSIDE_MEMBER_ERROR` で止まり、W の保存先は前と同じ | 赤 | M4 の `isSameWorkTree` で、管理ディレクトリを比べず作業ツリーの根だけを比べる実装 |
 | R8c | `filters by origin when Git cannot run in the allowed root` | W＝{D、D/repoA} とし、メンバーはすべて D の中に置く。repoA から登録した1件と、登録元の無い1件（`registeredFrom` を渡さずに `store.create` で作る）を置く。`D/x` を Git にして `core.worktree` を D にし、`D/.git` を無い管理ディレクトリを指す gitfile に置き換える。許可範囲＝D、cwd＝`D/x` の一覧は repoA の1件だけを返し、その ID が repoA から登録した ID と同じで、totalCount＝1。登録元の無い1件の取り下げの結果全体は知らない ID と同じで、pending のまま | 赤 | M4 の `isSameWorkTree` の `catch`。許可範囲の Git の失敗をそのまま投げる実装は、一覧も取り下げもエラーになって落ちる。失敗を例外の成立として扱う実装は、一覧が2件を返して落ちる。今の本番も例外に当たって2件を返す |
-| R9 | `tells how to handle a workspace refused for an outside member` | R5 の配置の一覧のエラーの文が、`To handle this workspace, start takt-mcp at ${repoA}.` と `The workspace registry lists a member outside the directory where takt-mcp was started` を含む（`${repoA}` は repoA の実パス）。R8a の配置の一覧のエラーの文が、`could not confirm the same work tree and Git directory as Git run in cwd` と `Starting takt-mcp again at ${D} does not change this.` を含み、`To handle this workspace` を含まない。どちらの文も範囲の外のメンバーのパスを含まない | 赤 | M5。今の文のままだと案内が無い。2つの形を同じ文にする実装は、R8a の側で `To handle this workspace` を含んで落ちるか、R5 の側で案内が無くて落ちる |
+| R9 | `tells how to handle a workspace refused for an outside member` | R5 の配置の一覧のエラーの文が、`To handle this workspace, start takt-mcp at the root of the Git repository that contains cwd.` と `The workspace registry lists a member outside the directory where takt-mcp was started` を含む。R8a の配置の一覧のエラーの文が、`could not confirm the same work tree and Git directory as Git run in cwd` と `Starting takt-mcp again at that root does not change this.` を含み、`To handle this workspace` を含まない。どちらの文も `[path]` を含まず、起動した場所・cwd・範囲の外のメンバーのパスも含まない（red の記録の「設計の表との違い」1 で、パスを入れない文に替えた） | 赤 | M5。今の文のままだと案内が無い。2つの形を同じ文にする実装は、R8a の側で `To handle this workspace` を含んで落ちるか、R5 の側で案内が無くて落ちる |
 | R10 | `does not grant the root exception to a repository path that contains a line break` | Windows では飛ばす。改行を含む D を Git の根にし、W＝{D、範囲の外のリポジトリ} を作り、範囲の外から登録した1件を置く。許可範囲＝D、cwd＝D の3つの道具が `OUTSIDE_MEMBER_ERROR` で止まる。W の保存先は前と同じ | 赤 | M3 の `gitPath` の改行の確認。外すと、2つの照会を分けていれば値は正しく読めて例外に当たり、一覧が1件を返す |
 | R10b | `checks the root exception with separate Git queries from cwd and the allowed root` | 普通のパスの対照。D を Git の根にし、W＝{D、範囲の外のリポジトリ}、範囲の外から登録した1件。許可範囲＝D、cwd＝`D/sub` の一覧を1回呼ぶと、範囲の外から登録した1件の ID を返す。その間に `resolveGitRepositoryDirectory` は1回、`resolveGitWorkTree` は2回呼ばれ、引数は順に `D/sub` と D である | 赤（`resolveGitWorkTree` が無いので `vi.spyOn` が投げる。一覧の結果は今も成り立つ） | M4 で cwd の根を `resolveGitWorkTree` に替える実装（`resolveGitRepositoryDirectory` が0回）と、許可範囲の側だけを照会する実装（`resolveGitWorkTree` が1回） |
 | R11 | `keeps the refusal and the list when reporting an unreadable inquiry fails` | R1 の配置で、repoA から登録した正しい記録を1件置き、一覧の結果全体を残す。壊れた記録 X と Y を足し、`Skipped invalid inquiry file` を含む書き込みで投げる見張りを付ける。X の取り下げの結果全体が知らない ID の結果全体と同じ。続けて呼んだ一覧の結果全体が、最初に残した結果と同じ。X と Y のバイト列は前後で同じ | 赤 | M9 の `onError` の `try`。外すと、取り下げは見張りが投げた文を返し、一覧は Y の報告で失敗する |
@@ -432,7 +433,7 @@ red は21件である。R1a〜R1f の6件、R2、R3、R4、R5、R6、R7a、R7c�
 | M5 | `src/features/mcp/standaloneInquiryScope.ts:39` | 範囲の外のメンバーで拒むときの文を、2 の「狭めたことの利用者から見た差」の2つの英文にする（`outsideMemberMessage(name, repositoryDirectory, startedAtRoot)`） | R9 |
 | M6 | `src/features/mcp/server.ts:361`、`:364`、`:367` | 2 の「説明の文」の英文にする | なし（説明の文字列） |
 | M7 | `src/features/mcp/schemas.ts:140` | `standaloneCwdDescription` を 2 の「説明の文」の英文にする | なし（説明の文字列） |
-| M8 | `docs/cli-reference.md:378–384`、`docs/cli-reference.ja.md:378–384` | 2 の「説明の文」の英日の文案をもとに、Opus が書く。狭めたことの段落と、改行を含むパスの1文と、拒むときの2つの案内を含む | なし |
+| M8 | `docs/cli-reference.md:378–384`、`docs/cli-reference.ja.md:378–384` | 2 の「説明の文」の英日の文案をもとに、Opus が書いた。狭めたことの段落と、改行を含むパスの1文と、拒むときの2つの案内（パスを含まない）と、#278 への1文を含む | なし |
 | M9 | `src/infra/goals/inquiry-files.ts:57` | `InvalidInquiryFileReports.invalid` の `this.onError(...)` を `try` で包み、投げても読み書きの結果を変えない（2 の「#273：登録元で絞る取り下げは…」） | R11 |
 
 M1〜M5 と M9 を入れたら、`it-goal-mcp-stdio.test.ts` と `standalone-inquiries.test.ts` を絞って流し、`releaseVerificationWiring.test.ts` を単独で流してから、`npm run lint` と `npm test` を通す。
