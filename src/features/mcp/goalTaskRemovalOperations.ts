@@ -43,12 +43,16 @@ function removalSummary(taskName: string, discardUnmerged: boolean, reason: stri
   const prefix = `Removed ${taskName}${discardUnmerged ? ' (discardUnmerged: true)' : ''}: `;
   if (Buffer.byteLength(prefix + reason + suffix) <= WORK_LOG_SUMMARY_MAX_BYTES) return prefix + reason + suffix;
   const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
-  let kept = '';
-  for (const { segment } of segmenter.segment(reason)) {
-    if (Buffer.byteLength(prefix + kept + segment + '…' + suffix) > WORK_LOG_SUMMARY_MAX_BYTES) break;
-    kept += segment;
+  const budget = WORK_LOG_SUMMARY_MAX_BYTES - Buffer.byteLength(prefix + '…' + suffix);
+  let bytes = 0;
+  let end = 0;
+  for (const { segment, index } of segmenter.segment(reason)) {
+    const segmentBytes = Buffer.byteLength(segment);
+    if (bytes + segmentBytes > budget) break;
+    bytes += segmentBytes;
+    end = index + segment.length;
   }
-  return prefix + kept + '…' + suffix;
+  return prefix + reason.slice(0, end) + '…' + suffix;
 }
 
 export function removeTaktGoalTask(input: RemoveGoalTaskInput, deps: McpOperationDependencies, signal: AbortSignal) {
