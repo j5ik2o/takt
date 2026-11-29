@@ -39,6 +39,8 @@ import { TaskRunner, type TaskInfo, type TaskState } from '../infra/task/index.j
 import { PrivateFileLockAcquisitionError, PrivateFileLockTimeoutError } from '../shared/utils/private-file-lock.js';
 import { invalidateAllResolvedConfigCache } from '../infra/config/index.js';
 import { goalId, goalRecord } from './helpers/goal-fixtures.js';
+import type { TaskRecord } from '../infra/task/schema.js';
+import { randomUUID } from 'node:crypto';
 
 const dirs: string[] = [];
 const TASKS_LOCK_TIMEOUT = 'File lock: timed out waiting for lock: /project/.takt/tasks.yaml.lock';
@@ -412,5 +414,77 @@ describe('claim combinations of two processes', () => {
       expect(outcome.result).toBeUndefined();
     }
     if (fault === 'goal-execution.lock times out') expect(outcomes.A.error).toBeInstanceOf(TaskClaimLockUnavailableError);
+  });
+});
+
+// #235 R6 (docs/design/issue-235-runtime-assignment-claim.md): the daemon claims save a pending goal task
+// whose runtime assignment cannot be selected through failGoalTaskSetup, in the same shape as an unreadable
+// goal task. failGoalTaskSetup is added by the fix (P1, P2); the cast keeps this file type-checked before and after it.
+type GoalTaskSetupFailing = {
+  failGoalTaskSetup(taskName: string, setupFailureReason: (task: TaskRecord) => string | undefined): TaskState | undefined;
+};
+const failGoalTaskSetup = (runner: TaskRunner, taskName: string, reason: (task: TaskRecord) => string | undefined) =>
+  (runner as unknown as GoalTaskSetupFailing).failGoalTaskSetup(taskName, reason);
+const UNAVAILABLE = 'Cannot select runtime assignment "gone". No assignments are defined.';
+
+describe('saving a pending goal task as a setup failure (#235)', () => {
+  it('saves the failure with the completion mark, returns its state, and warns once', () => {
+    const dir = project();
+    const seen: string[] = [];
+    const runner = new TaskRunner(dir, { onWarning: (warning) => seen.push(warning) });
+    const broken = addBroken(runner);
+    const reason = vi.fn((_task: TaskRecord): string | undefined => UNAVAILABLE);
+
+    const state = failGoalTaskSetup(runner, broken.name, reason);
+
+    expect(reason).toHaveBeenCalledOnce();
+    expect(reason.mock.calls[0]![0]).toMatchObject({ name: broken.name, status: 'pending', runtime_assignment: 'gone' });
+    const saved = new TaskStore(dir).read().tasks.find((task) => task.name === broken.name)!;
+    expect(saved).toMatchObject({
+      status: 'failed', started_at: expect.any(String), completed_at: expect.any(String),
+      failure: { error: UNAVAILABLE }, run_slug: expect.stringMatching(/^setup-/), completion_publication_pending: true,
+      completion: { success: false, interrupted: false, workflowResult: 'error', failureReason: UNAVAILABLE,
+        shaUnavailableReason: 'Workflow execution did not start' },
+    });
+    expect(state).toMatchObject({ name: broken.name, status: 'failed', runSlug: saved.run_slug });
+    expect(seen).toEqual([`Task ${broken.name} cannot run: ${UNAVAILABLE}`]);
+  });
+
+  it.each(['the reason is undefined', 'the task is not pending', 'the task has a deletion reservation', 'the task has no goal'] as const)(
+    'writes nothing and returns undefined when %s', (condition) => {
+      const dir = project();
+      const seen: string[] = [];
+      const runner = new TaskRunner(dir, { onWarning: (warning) => seen.push(warning) });
+      const name = condition === 'the task has no goal'
+        ? runner.addTask('Goalless work', { workflow: 'default', runtime_assignment: 'gone' }).name
+        : condition === 'the task is not pending' ? addRunnable(runner).name : addBroken(runner).name;
+      if (condition === 'the task is not pending') expect(runner.claimTask(name, 'builtin').kind).toBe('claimed');
+      if (condition === 'the task has a deletion reservation') {
+        new TaskStore(dir).update((current) => ({ tasks: current.tasks.map((task) => task.name === name
+          ? { ...task, deletion: { id: randomUUID(), owner_pid: process.pid } } : task) }));
+      }
+      const before = readFileSync(runner.getTasksFilePath(), 'utf8');
+      const reason = vi.fn((_task: TaskRecord): string | undefined => condition === 'the reason is undefined' ? undefined : UNAVAILABLE);
+
+      expect(failGoalTaskSetup(runner, name, reason)).toBeUndefined();
+
+      if (condition === 'the reason is undefined') expect(reason).toHaveBeenCalledOnce();
+      expect(readFileSync(runner.getTasksFilePath(), 'utf8')).toBe(before);
+      expect(seen).toEqual([]);
+    });
+
+  it('lets a goal-execution.lock timeout out as it is, without reading the reason or changing tasks.yaml', () => {
+    const dir = project();
+    const runner = new TaskRunner(dir);
+    const broken = addBroken(runner);
+    const before = readFileSync(runner.getTasksFilePath(), 'utf8');
+    const timeout = new PrivateFileLockTimeoutError(join(dir, '.takt', 'goal-execution.lock'));
+    goalLock.before = () => { throw timeout; };
+    const reason = vi.fn((_task: TaskRecord): string | undefined => UNAVAILABLE);
+
+    expect(thrown(() => failGoalTaskSetup(runner, broken.name, reason))).toBe(timeout);
+
+    expect(reason).not.toHaveBeenCalled();
+    expect(readFileSync(runner.getTasksFilePath(), 'utf8')).toBe(before);
   });
 });

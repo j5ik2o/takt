@@ -11,9 +11,12 @@ const save = vi.hoisted(() => vi.fn());
 vi.mock('../infra/goals/events.js', () => ({ saveManagerEvent: save }));
 
 import { claimTasksWithGoalCompletions } from '../features/tasks/execute/claimTasks.js';
-import { checkPendingTaskProviders } from '../features/tasks/execute/providerPreflight.js';
+import { checkPendingTaskProviders, checkQueuedTaskProviders } from '../features/tasks/execute/providerPreflight.js';
 import { runAllTasks } from '../features/tasks/index.js';
 import { invalidateAllResolvedConfigCache, invalidateGlobalConfigCache } from '../infra/config/index.js';
+import { RuntimeAssignmentSelectionError } from '../infra/config/runtime-provider/loader.js';
+import { TaskStore } from '../infra/task/store.js';
+import { toTaskInfo } from '../infra/task/mapper.js';
 
 const VANISHED = 'vanished';
 const EXPECTED = `Cannot select runtime assignment "${VANISHED}"`;
@@ -181,4 +184,28 @@ describe('IT: runtime assignment removed from runtime.yaml', () => {
     const saved = runner.listAllTaskItems().find((task) => task.name === goalTask);
     expect(saved?.failure?.error).toContain(EXPECTED);
   });
+
+  // #235 R9 (guard, docs/design/issue-235-runtime-assignment-claim.md): the builtin worker of the daemon tells
+  // an unavailable task assignment from other preparation failures by the error the real preflight throws.
+  // checkQueuedTaskProviders must let RuntimeAssignmentSelectionError out unwrapped, naming the task's assignment.
+  it.each(['assignment removed from runtime.yaml', 'runtime.yaml removed'] as const)(
+    'lets the selection error of a goal task out of the queued task preflight unwrapped: %s', async (condition) => {
+      const runner = new TaskRunner(projectDir);
+      const assignment = condition === 'runtime.yaml removed' ? 'keep' : VANISHED;
+      const name = addTask(runner, 'goal task', { goal_id: goalId, runtime_assignment: assignment });
+      if (condition === 'runtime.yaml removed') rmSync(join(projectDir, '.takt', 'runtime.yaml'));
+      const record = new TaskStore(projectDir).read().tasks.find((task) => task.name === name)!;
+      const info = toTaskInfo(projectDir, runner.getTasksFilePath(), record);
+
+      let error: unknown;
+      try {
+        await checkQueuedTaskProviders(projectDir, info, {}, undefined);
+      } catch (thrown) {
+        error = thrown;
+      }
+
+      expect(error).toBeInstanceOf(RuntimeAssignmentSelectionError);
+      expect((error as RuntimeAssignmentSelectionError).assignmentName).toBe(assignment);
+      expect((error as RuntimeAssignmentSelectionError).message).toContain(`Cannot select runtime assignment "${assignment}"`);
+    });
 });

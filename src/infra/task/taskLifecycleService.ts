@@ -334,15 +334,38 @@ export class TaskLifecycleService {
         }
         if (isGoalPaused(goal) || goal.executionStatus === 'aborted') return task;
         try { resolveTaskContent(this.projectDir, task); return task; }
-        catch (error) { failed = true; return this.buildUnreadableGoalTask(task, error); }
+        catch (error) { failed = true; return this.buildGoalTaskSetupFailure(task, sanitizeSensitiveText(getErrorMessage(error))); }
       });
       return failed ? { tasks } : undefined;
     }));
     return failed ? toTaskState(this.tasksFile, saved.tasks.find((task) => task.name === taskName)!) : undefined;
   }
 
-  private buildUnreadableGoalTask(task: TaskRecord, error: unknown, record = task): TaskRecord {
-    const reason = sanitizeSensitiveText(getErrorMessage(error));
+  failGoalTaskSetup(taskName: string, setupFailureReason: (task: TaskRecord) => string | undefined): TaskState | undefined {
+    let failed = false;
+    const saved = withGoalExecutionLock(this.projectDir, () => this.store.update((current) => {
+      const tasks = current.tasks.map((task) => {
+        if (task.name !== taskName || task.status !== 'pending' || task.deletion !== undefined || task.goal_id === undefined) return task;
+        let goal: Goal;
+        try { goal = new GoalStore(this.projectDir).getSync(task.goal_id); }
+        catch (error) {
+          this.onWarning?.(`Cannot read goal for task ${task.name}: ${sanitizeSensitiveText(getErrorMessage(error))}`);
+          return task;
+        }
+        if (isGoalPaused(goal) || goal.executionStatus === 'aborted') return task;
+        const rawReason = setupFailureReason(task);
+        if (rawReason === undefined) return task;
+        const reason = sanitizeSensitiveText(rawReason);
+        this.onWarning?.(`Task ${task.name} cannot run: ${reason}`);
+        failed = true;
+        return this.buildGoalTaskSetupFailure(task, reason);
+      });
+      return failed ? { tasks } : undefined;
+    }));
+    return failed ? toTaskState(this.tasksFile, saved.tasks.find((task) => task.name === taskName)!) : undefined;
+  }
+
+  private buildGoalTaskSetupFailure(task: TaskRecord, reason: string, record = task): TaskRecord {
     return buildTerminalTaskRecord(record, {
       status: 'failed', started_at: record.started_at ?? nowIso(), completed_at: nowIso(), owner_pid: null,
       failure: { error: reason }, run_slug: `setup-${randomUUID()}`,

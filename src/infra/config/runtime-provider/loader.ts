@@ -253,6 +253,15 @@ export class RuntimeAssignmentSelectionError extends Error {
   }
 }
 
+export function isRuntimeAssignmentSelectionErrorFor(
+  error: unknown,
+  assignmentName: string | undefined,
+): error is RuntimeAssignmentSelectionError {
+  return assignmentName !== undefined
+    && error instanceof RuntimeAssignmentSelectionError
+    && error.assignmentName === assignmentName;
+}
+
 function selectRuntimeAssignment(
   file: RuntimeProviderFile | undefined,
   input: ResolveRuntimeProviderInput,

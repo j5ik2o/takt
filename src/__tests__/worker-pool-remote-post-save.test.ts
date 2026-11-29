@@ -73,6 +73,7 @@ function fixture() {
       remote: async (request: RemoteProjectRequest) => {
         const result = await lifecycle.request(request, 1);
         if (result.kind === 'unreadable') throw new Error('Unexpected unreadable remote input');
+        if (result.kind === 'setup_failed') return { kind: 'claim' as const, assignment: null };
         return result;
       },
       start: async () => ({ kind: 'declined' as const }), setWaitingReasons: async () => ({ kind: 'updated' as const }), close: async () => {} }) : undefined),
