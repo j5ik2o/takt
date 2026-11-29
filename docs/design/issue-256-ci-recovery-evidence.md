@@ -81,12 +81,12 @@ check の項目に、指していない job を足さないのは、(c) を守�
 
 ### 2-2. 開始前の取り消しは、確かめられたときだけ認める（形2）
 
-`conclusion` が `cancelled` で `steps` が空の job は、次の順で扱う。どの手順でも、読めない・形が違う場合は止める側に倒す。
+`conclusion` が `cancelled` で `steps` が空の job は、次の順で扱う。開始前と確かめられなかった job は、どの手順でも、実行した job として手順4でログを読む。ログが空なら不足になるので、止める側に倒れる。
 
-1. **runner の欄を読む。** `gh api repos/<owner>/<repo>/actions/jobs/<job id> --hostname <host>` を1回呼び、`id`・`runner_id`・`runner_name` を読む。3つとも欄が必要で、欄が無い、`id` が違う、取得に失敗した、のどれかなら、その job を不足にする。`unavailable` の理由には取得の失敗の文をそのまま入れ、空のログと区別する
+1. **runner の欄を読む。** `gh api repos/<owner>/<repo>/actions/jobs/<job id> --hostname <host>` を1回呼び、`id`・`runner_id`・`runner_name` を読む。3つとも欄が必要で、欄が無い、`id` が違う、取得に失敗した、のどれかなら、確かめられなかったとして手順4に進む。取得の失敗の文は覚えておき、手順4でログが空だったときに `unavailable` の理由に足す
 2. **runner が割り当てられていないかを見る。** `runner_id` が `null` か `0` で、かつ `runner_name` が `null` か空文字なら、割り当てられていない。どちらか一方でも値があれば、実行した job として手順4に進む
-3. **注釈を読む。** `readJobAnnotations`（`pr-ci.ts:104`。キャッシュは今の `annotations`）。読めなければ不足にする。`annotation_level` が `failure` の注釈のうち、fail-fast の注釈（`hasFailFastCancellationAnnotation` と同じ条件。`path` が `.github`、文を trim して `FAIL_FAST_ANNOTATION_PATTERN` に合う）でないものが1つでもあれば、手順4に進む。1つも無ければ notStarted にし、ログは読まない
-4. **実行した job として扱う。** ほかの job と同じくログを読む。本文があれば証拠にし、空なら不足にする。`steps` が空なので、fail-fast の除外（2-3）にも入らない
+3. **注釈を読む。** `readJobAnnotations`（`pr-ci.ts:104`。キャッシュは今の `annotations`）。読めなければ、確かめられなかったとして手順4に進み、取得の失敗の文を手順1と同じく覚えておく。`annotation_level` が `failure` の注釈のうち、fail-fast の注釈（`hasFailFastCancellationAnnotation` と同じ条件。`path` が `.github`、文を trim して `FAIL_FAST_ANNOTATION_PATTERN` に合う）でないものが1つでもあれば、手順4に進む。1つも無ければ notStarted にし、ログは読まない
+4. **実行した job として扱う。** ほかの job と同じくログを読む。本文があれば証拠にし、空なら不足にする。不足にするとき、手順1か3の取得の失敗があれば、`unavailable` の理由に「ログが空」と並べてその文を入れ、権限の不足と空のログを区別できるようにする（読みの中3）。`steps` が空なので、fail-fast の除外（2-3）にも入らない
 
 runner の欄を根拠にしたのは、runner が割り当てられていない job はコードを1行も実行できないからである。読みの重1は、注釈が空であることを開始前の証明に使えないと指摘した。注釈が空なのは「実行した形跡が見えない」だけで、開始前の肯定的な根拠にはならない。そこで、runner の確認を加え、注釈の確認も残した。runner が空でも `exit code 2` の注釈がある job（2d）は、根拠どうしが食い違うので、ログを読み、空なら止める。
 
@@ -231,7 +231,7 @@ policy `merge-ci-recovery.md`（en・ja）の notStarted の段落には、runne
 
 旧コピーは f6c0d505b の `builtins/ja/workflows/merge-prepare.yaml`、先端の頃のコピーは 512929bff の同じファイル、直した YAML は 2-6 の形である。最新の CI が同じ HEAD で失敗済みで、修正・再実行とも初回とする。行き先は、直した後の証拠を rules に当てて読んだもので、この版では流していない（R17・R23 で確かめる）。
 
-「job API の応答なし」は、再現の vitest のように、runner の欄を返さない入力である。直した後は、runner を確かめられないので不足になる。
+「job API の応答なし」は、再現の vitest のように、runner の欄を返さない入力である。直した後は、runner を確かめられないのでログを読み、空なら不足になる。2b のようにログがあれば、そのログが証拠になる。
 
 | # | 入力 | 直した後の証拠 | defect：旧コピー / 先端の頃 / 直した YAML | external：旧コピー / 先端の頃 / 直した YAML |
 |---|---|---|---|---|
@@ -270,9 +270,9 @@ policy `merge-ci-recovery.md`（en・ja）の notStarted の段落には、runne
 | 試験 | 変える入力 | 理由 |
 |---|---|---|
 | F1 `pr-status.test.ts:452`（G2） | job 21 に、runner が空の job API の応答を足す | 開始前と認める根拠が要るようになった。根拠の無い同じ入力（再現の付録の 2c）は R24 で不足になる |
-| F2 `pr-status.test.ts:385` の `failFastAnnotations` | 名前を `"test.unit"` から `"unit"` に替える。使う試験は G4〜G8 | 名前の照合（2-3）を入れたので、そのままでは G4〜G7 は名前違いで落ちる。G8 の各行も名前違いで止まり、行ごとの条件（run の結論、時刻、注釈の種類、ログの取得）を確かめなくなる。名前違いの対照は R29 に足す |
+| F2 `pr-status.test.ts:385` の `failFastAnnotations` | 名前を `"test.unit"` から `"unit"` に替える。使う試験は G4〜G8 | 名前の照合（2-3）を入れたので、そのままでは G4〜G6 は名前違いで落ちる（G7 はログに本文があり、照合に入らない）。G8 の各行も名前違いで止まり、行ごとの条件（run の結論、時刻、注釈の種類、ログの取得）を確かめなくなる。名前違いの対照は R29 に足す |
 
-`install`（`pr-status.test.ts:398`）は、`gh api` の呼び出しをすべて注釈の応答として返す。job API の呼び出しにも `[]` が返るので、形が合わず不足になる。応答を渡さない job は止まる側に倒れる。G3 と G8 の各行には `cancelled` で `steps: []` の job が無いので、job API を呼ばず、入力を変えずにそのまま止まる。red は `install` に、job ごとの job API の応答を渡す6番目の引数を足す。
+`install`（`pr-status.test.ts:398`）は、`gh api` の呼び出しをすべて注釈の応答として返す。job API の呼び出しにも `[]` が返るので、形が合わず、runner を確かめられない。その job はログを読み、空なら不足になるので、応答を渡さない job は止まる側に倒れる。G3 と G8 の各行には `cancelled` で `steps: []` の job が無いので、job API を呼ばず、入力を変えずにそのまま止まる。red は `install` に、job ごとの job API の応答を渡す6番目の引数を足す。
 
 ### 2-9. 別の issue に切るもの
 
@@ -291,10 +291,10 @@ policy `merge-ci-recovery.md`（en・ja）の notStarted の段落には、runne
 
 | 手元の YAML | 見分け方 | 3′ の external で、今 | 直した後 |
 |---|---|---|---|
-| 旧コピー（f6c0d505b の形） | defect の行に `logCount` が無い | ci_stopped（今は `complete: true` で、defect なら fix_ci に進んでいた） | ci_stopped |
+| 旧コピー（f6c0d505b の形） | defect の行に `logCount` が無い | rerun_ci（今は `complete: true` なので止める行を通り抜ける。defect なら fix_ci） | ci_stopped |
 | 先端の頃のコピー（512929bff の形） | defect の行に `logCount > 0` がある | rerun_ci | ci_stopped |
 
-先端の頃のコピーで再実行できていた利用者には、動きの後退になる。旧コピーの YAML を変えずに 3 の修正を止める手段は `complete` しか無く、`complete` を true に戻すと同じコピーの欠陥の修正まで許すので、止める側を選んだ。`logCount` は 2-4 で残すので、どちらのコピーも参照のエラーにはならない。
+どちらのコピーも、今は 3′ を再実行できているので、今の動きからは後退になる。旧コピーの直した後の止まり方は、前の版 f6c0d505b と同じである。旧コピーの YAML を変えずに 3 の修正を止める手段は `complete` しか無く、`complete` を true に戻すと同じコピーの欠陥の修正まで許すので、止める側を選んだ。`logCount` は 2-4 で残すので、どちらのコピーも参照のエラーにはならない。
 
 移行の案内は `docs/workflows*.md` の `pr_ci_failure` の段落に書く（M7）。どちらの形のコピーも、`refresh_ci` の rules を 2-6 の形に写し直せば、3′ の再実行が戻ること、写し直すのは `complete == false` の行と defect の行の2か所であること、止まる理由（ログが1件も無い証拠は `complete` が false になる）を書く。
 
@@ -320,7 +320,7 @@ policy `merge-ci-recovery.md`（en・ja）の notStarted の段落には、runne
 | R4 | 同上 | 2a の2行。(1) job API が runner あり（`runner_id: 7`、`runner_name: 'GitHub Actions 7'`）、注釈 `Process completed with exit code 2.`、ログが空。(2) job API が `runner_id: null` と `runner_name: 'GitHub Actions 7'` を返す（片方だけ空）。どちらも `complete: false`、`evidence: 'insufficient'`、87 に `notStarted` が無く、`unavailable` に 87、`logReads()` に 87 | 落ちる | 2-2 の手順2 |
 | R5 | 同上 | 2b：R4 の (1) でログがある。job 87 がログを持ち、`notStarted` が無い。`complete: true` | 落ちる | 2-2 の手順2・4 |
 | R6 | 同上 | 2c（注釈あり）：R4 の (1) の job 87 の横に、ログのある job 20。`complete: false` | 落ちる | 2-2 の手順2 |
-| R7 | 同上 | 取得の失敗の2行。(1) runner が空で、注釈の取得が `HTTP 403` で失敗する。(2) job API の取得が `HTTP 403` で失敗する。どちらも job が不足になり、`unavailable` の理由に `HTTP 403` が入り、`complete: false` | 落ちる | (1) は 2-2 の手順3 の「読めなければ不足」。(2) は手順1。`unavailable` の理由を見るので、取得の失敗を空の注釈と同じに扱う変更も落ちる |
+| R7 | 同上 | 取得の失敗の3行。(1) runner が空で、注釈の取得が `HTTP 403` で失敗し、ログが空。(2) job API の取得が `HTTP 403` で失敗し、ログが空。どちらも job が不足になり、`unavailable` の理由に `HTTP 403` が入り、`complete: false`、`logReads()` に job がある。(3) job API の取得が `HTTP 403` で失敗し、ログに本文がある。job がログを持ち、`complete: true` | 落ちる | (1) は 2-2 の手順3、(2) は手順1 の「確かめられなければ手順4」。`unavailable` の理由を見るので、取得の失敗を空の注釈や runner の空と同じに扱う変更も落ちる。(3) は、確かめられない job を読まずに不足にする変更で落ちる |
 | R8 | 同上 | runner が空で、注釈が fail-fast の文言だけ（queue の中で fail-fast に取り消された matrix の job）。notStarted になり、ログを読まない | 通る | 手順3 で fail-fast の注釈を除かないと落ちる |
 | R9 | 同上 | 3′：job 21・23 がどちらも `cancelled`・`steps: []`・runner が空・注釈なし。`complete: false`、`evidence: 'rerunnable'`、`unavailable` は空、両方 notStarted、`logReads()` は `[]` | 落ちる | 2-4 の `pr-ci.ts:299` |
 | R10 | 同上 | 4a：再現の 4a の入力。`complete: false`、`unavailable` に job 30 と 32、`build` の項目が job 30 を持つ。32 に `cancelledBySibling` が無い | 落ちる | 2-1、2-3 の手順4 |
@@ -411,9 +411,9 @@ G9（`:683`）は自分で応答を組み立て、注釈を返さないので、
 
 1. **注釈の無い 2c も止めるように直した（読みの重1）。** 初版は、注釈の無い 2c を 45a55b83b の試験 `pr-status.test.ts:452` と同じ形とみなし、修正に進めていた。注釈が空なのは開始前の根拠にならないので、runner が割り当てられていないと確かめられた job だけを notStarted にする。`:452` は、入力に runner が空の応答を足して期待を保つ（F1）。本物の GitHub が開始前の取り消しで runner の欄を空にするかは確かめていない。空にしないなら、notStarted は出ず、(a) と (f) の形はどちらも通らない。そのときの動きは前の版 f6c0d505b と同じである
 2. **`complete` の意味を「修正できる」に絞った。** 45a55b83b の `pr-status.test.ts:429` は、開始前の取り消しだけで `complete: true` を期待していた。これを `complete: false`・`evidence: 'rerunnable'` に変える（E1）。不足に数えないこと (a) と、外部要因なら再実行すること (f) は保つ。旧コピーの YAML を変えずに 3 を止める手段は、`complete` しか無い（3）
-3. **旧コピーでも先端の頃のコピーでも、開始前の取り消しだけの再実行が無くなる（読みの中2）。** 旧コピーでは前の版と同じ動きである。先端の頃のコピーでは、今は再実行できているので後退になる。どちらも rules を写し直せば戻り、移行の案内に両方を書く
+3. **旧コピーでも先端の頃のコピーでも、開始前の取り消しだけの再実行が無くなる（読みの中2）。** どちらも今は再実行できているので、今の動きからは後退になる。旧コピーでの止まり方は前の版と同じである。どちらも rules を写し直せば戻り、移行の案内に両方を書く
 4. **fail-fast の除外は、注釈の名前と job の名前の完全一致で照らし合わせる（読みの重2）。** 本物の注釈が job の表示名を書くかは確かめていない。書かないなら、fail-fast の除外は認められず止まる。前の版と同じ動きである
-5. **開始前の取り消しごとに、job API と注釈の API を1回ずつ呼ぶ。** どちらかを読めなければ不足になる。注釈の権限が無い環境では、開始前の取り消しが混じる失敗はすべて止まる（読みの中3）。止まる側なので、権限を広げる理由にはしない。読めなかった理由は `unavailable` に残る
+5. **開始前の取り消しごとに、job API と注釈の API を1回ずつ呼ぶ。** どちらかを読めなければログを読み、空なら不足になる。注釈の権限が無い環境では、開始前の取り消しが混じる失敗はすべて止まる（読みの中3）。止まる側なので、権限を広げる理由にはしない。読めなかった理由は `unavailable` に残る
 6. **どの check も指さない失敗 job は、job の名前の項目として足す（2-1）。** 実在の check の名前と同じになることがある。`unavailable` は名前と URL で区別するので、重なっても別の行になる
 7. **2a で判断が `external` のときも止まる。** 先端は `rerun_ci` に進んでいた（再現の「残り」）。実行した形跡があってログが無いので、前の版と同じく止めた
 8. **Provider の `complete: false` は、中身から取り消さない（読みの重4）。** `evidence` の無い `complete: true` は、中身で下げる。先端の頃の意味で `complete: true` を返す Provider は、開始前の取り消しだけの証拠で `rerunnable` に下がる。`fetchPrCiFailure` を持つ Provider は、今は組み込みの GitHub だけである
