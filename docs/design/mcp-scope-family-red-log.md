@@ -255,3 +255,39 @@ PR-1 の本番の直し（枝 j5ik2o/takt-mcp-scope-family-prod の 53b3da97d）
 - 設計の「PR-1 の red が固定する契約と、後続で確かめる範囲」は、型アサーションの負例を PR-2 で足すと書いている。この追加は、読みの重-2 に従って PR-1 の red に前倒しした。設計の文書は変えていない
 - 「拒まれた呼出しは承認イベントが0件」は、設計では「無条件に Approved を発行しない」と add_manager の準備の記述だけである。この試験が、上の8件について明示の契約にする
 - fs の動的 import、角括弧の型アサーション、`issueToolApproval` の import、台帳の reader を中継する関数と値を返す writer は、負例を足していない
+
+## 追加の red：修正の確認で残った重2件
+
+直しの後の本番 2d26d1d4b（枝 j5ik2o/takt-mcp-scope-family-prod）を確かめて残った、重-1（照合より先に承認が出る道）と重-2（lint が見ない依存）を落とす試験である。この枝の基点は 1932a72a1 で、このコミットは `src/__tests__/` とこの記録だけを変える。2d26d1d4b は使い捨ての clone に取り出し、この枝の試験を載せて流した。件数は前の節と同じファイルの全体の数である。
+
+| ファイル | 走った件数 | 2d26d1d4b：失敗／成功 | この枝の本番：失敗／成功 |
+|---|---|---|---|
+| `src/__tests__/mcp-scope-rejections.integration.test.ts`（10件を足して26件） | 26 | 6／20 | 12／14 |
+| `src/__tests__/mcp-scope-lint.integration.test.ts`（3件を足して15件） | 15 | 3／12 | 15／0 |
+
+足した試験は13件で、2d26d1d4b では9件が落ち、4件（通る呼出しの守り）が通る。落ちるのは足した試験だけである。
+
+| 試験（拒まれた呼出しは承認イベントが0件） | 拒否の理由 | 2d26d1d4b |
+|---|---|---|
+| director の `takt_fire_manager`（daemon の担当に含まれない managerId） | `Manager is outside the daemon assignment` | 落ちる（1件出る） |
+| director の `takt_set_goal_question_route`（director 自身を指示元にする入力） | `A current human instruction is required to change the question route` | 落ちる |
+| director の `takt_set_goal_question_route`（人の指示でない巡回のターン） | 同上 | 落ちる |
+| manager の `takt_rename_workspace`（workspace に属さない担当） | `Manager does not belong to a workspace` | 落ちる |
+| manager の `takt_remove_workspace_repository`（workspace に属さない担当） | 同上 | 落ちる |
+| manager の `takt_remove_workspace_repository`（担当の外の削除対象） | `Repository is not assigned to this manager` | 落ちる |
+
+| lint の負例（`takt/mcp-approved-readers-only` の診断が1件以上） | fixture | 2d26d1d4b |
+|---|---|---|
+| 承認モジュールと登録アダプターの外の `runApprovalRequest` の import | `run-approval-request-import.ts` | 落ちる（診断0件） |
+| `node:fs/promises` の動的 import | `dynamic-import-fs-promises.ts` | 落ちる |
+| `fs` の動的 import | `dynamic-import-fs.ts` | 落ちる |
+
+- director の2つの道は、`createTurnBusiness` が作る本物の状態の操作を使う。差し替えるのは実行環境と会話の処理で、daemon への fire の要求には、担当に含まれる managerId なら成功、それ以外は担当外の失敗を返す。本番が `DirectorStateActions` に照合の操作を足しても、試験の差し替えは要らない。daemon への新しい種類の要求で照合する直しは、この差し替えに種類を足す必要がある
+- `takt_list_managers` は全件の列挙なので、拒否の試験に入れていない
+- 2d26d1d4b の clone に仮の直し（fire と workspace の2道は照合の後に、質問の経路は操作の成功の後に発行し、lint に `runApprovalRequest` の import と fs の動的 import を足す）を入れると、PR-1 の96件（heavy 77、軽い 19）がすべて通った。仮の直しは実装の案ではなく、どの枝にも入れていない
+
+### 書かなかったもの、後で確かめること
+
+- 担当の外の削除対象で0件を求めるので、この照合の前に担当の workspace の台帳の承認も出せない。PR-3 で台帳を読む承認を足すときに、この試験との順序を決める必要がある
+- `takt_add_workspace_repository` の拒否と、未完了の goal がある repository の削除の拒否は書いていない
+- fs 以外の module の動的 import は正例にしていない。設計は、動的 import の追加を落とすと書いている

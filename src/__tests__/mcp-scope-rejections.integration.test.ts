@@ -1,6 +1,7 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createTurnBusiness } from '../features/daemonTurn/turnBusiness.js';
 import type { DirectorStateActions } from '../features/director/mcp.js';
 import type { ManagerAssignmentIdentity } from '../features/manager/assignment.js';
 import { startLocalMcpConnection } from '../features/mcp/localConnection.js';
@@ -11,6 +12,7 @@ import { getGlobalConfigDir } from '../infra/config/paths.js';
 import { conversationId } from '../infra/conversations/identity.js';
 import { addGoalQuestion } from '../infra/goals/questions.js';
 import { GoalSchema } from '../infra/goals/schema.js';
+import { turnStart } from './helpers/daemon-turn.js';
 import { goalId, goalRecord } from './helpers/goal-fixtures.js';
 import {
   connectInMemory, createObservedDirectorServer, createObservedTaktServer, createScopeSandbox, resultText, saveGoal,
@@ -23,6 +25,28 @@ import {
  * 呼出しはどれも入力の検証を通る形にして、拒否の理由で照合まで届いたことを確かめる。
  */
 vi.mock('../features/manager/autoRun.js', () => ({ ensureManagerRun: vi.fn(async () => {}) }));
+
+// 状態の操作は daemon のターンが作る本物を使う。ターンの中で動かすために、実行環境と会話の処理だけを差し替える。
+const directorTurn = vi.hoisted(() => ({
+  actions: undefined as unknown,
+  run: undefined as (() => Promise<void>) | undefined,
+}));
+vi.mock('../features/director/conversationRuntime.js', async (original) => ({
+  ...await original<typeof import('../features/director/conversationRuntime.js')>(),
+  createDaemonConversationRuntime: (_configDirectory: string, actions: unknown) => {
+    directorTurn.actions = actions;
+    return { close: async () => {} };
+  },
+}));
+vi.mock('../features/manager/conversationService.js', async (original) => ({
+  ...await original<typeof import('../features/manager/conversationService.js')>(),
+  createConversationTurnService: () => ({
+    execute: async () => {
+      await directorTurn.run!();
+      return { kind: 'completed', result: { kind: 'notice', message: '' } };
+    },
+  }),
+}));
 
 let sandbox: ScopeSandbox;
 let project: string;
@@ -72,15 +96,44 @@ async function callTakt(
   finally { await connection.close(); }
 }
 
-async function workspaceAssignment(): Promise<ManagerAssignmentIdentity> {
+async function workspaceAssignment(...others: string[]): Promise<ManagerAssignmentIdentity> {
   const workspace = await createWorkspace({
-    globalConfigDirectory: getGlobalConfigDir(), name: 'scope', repositoryDirectories: [project],
+    globalConfigDirectory: getGlobalConfigDir(), name: 'scope', repositoryDirectories: [project, ...others],
   });
   return { kind: 'workspace', workspaceId: workspace.id };
 }
 
+/**
+ * daemon のターンの中で、本物の状態の操作を持つ director を1回呼ぶ。
+ * daemon への fire の要求には、担当に含まれる manager なら成功を、それ以外は担当外の失敗を返す。
+ */
+async function callDirectorInTurn(
+  name: string, input: Record<string, unknown>, turnKind: 'human' | 'patrol' = 'human',
+): Promise<Observation> {
+  const business = await createTurnBusiness(getGlobalConfigDir(), { kind: 'daemon' });
+  const turn = turnStart();
+  turn.state.assignment = { kind: 'daemon' };
+  turn.turn.conversationId = conversationId(turn.state.assignment);
+  turn.event.conversationId = turn.turn.conversationId;
+  if (turnKind === 'patrol') turn.event = { ...turn.event, source: 'watcher', event: { kind: 'patrol', goalIds: [] } };
+  const request = async (message: { kind: string; managerId?: string }) => {
+    if (message.kind !== 'fire_director_manager') throw new Error(`Unexpected daemon request: ${message.kind}`);
+    return message.managerId === managerId
+      ? { kind: 'director_manager_fired', managerId }
+      : { kind: 'error', message: UNKNOWN_MANAGER };
+  };
+  let observed: Observation | undefined;
+  directorTurn.run = async () => {
+    observed = await callDirector(name, input, directorTurn.actions as DirectorStateActions);
+  };
+  await business.execute(turn, {
+    signal: new AbortController().signal, request, progress: vi.fn(),
+  } as unknown as Parameters<typeof business.execute>[1]);
+  return observed!;
+}
+
 /** 本番と同じ HTTP の接続で director を1回呼び、状態の操作が呼ばれた回数も返す。 */
-async function callDirector(name: string, input: Record<string, unknown>) {
+async function callDirector(name: string, input: Record<string, unknown>, turnActions?: DirectorStateActions) {
   const events: ObservedApproval[] = [];
   const tellManager = vi.fn(async () => ({ managerId }));
   const unused = async (): Promise<never> => { throw new Error(`Unexpected director action for ${name}`); };
@@ -89,7 +142,7 @@ async function callDirector(name: string, input: Record<string, unknown>) {
     notifyHuman: unused,
   };
   const connection = await startLocalMcpConnection((_request, _connection, resources) => createObservedDirectorServer(
-    getGlobalConfigDir(), actions, new AbortController().signal, resources, undefined,
+    getGlobalConfigDir(), turnActions ?? actions, new AbortController().signal, resources, undefined,
     (event) => { events.push(event); },
   ));
   const client = new Client({ name: 'mcp-scope-rejections', version: '1' });
@@ -112,6 +165,25 @@ interface Pair {
   rejected: () => Promise<Observation>;
   accepted: () => Promise<Observation>;
 }
+
+const questionRoute = (origin: 'human' | 'director') => ({ managerId, cwd: project, goalId, questionRoute: 'human', origin });
+const NOT_A_HUMAN_INSTRUCTION = 'A current human instruction is required to change the question route';
+const NOT_IN_A_WORKSPACE = 'Manager does not belong to a workspace';
+
+/** 通る呼出しの守りを、下の PAIRS の同じ道具と共有する拒否。 */
+const REJECTIONS_SHARING_A_GUARD: Record<string, Omit<Pair, 'accepted'>> = {
+  'director の takt_set_goal_question_route': {
+    tool: 'takt_set_goal_question_route', condition: '人の指示でない巡回のターン',
+    reason: NOT_A_HUMAN_INSTRUCTION,
+    rejected: () => callDirectorInTurn('takt_set_goal_question_route', questionRoute('human'), 'patrol'),
+  },
+  'manager の takt_remove_workspace_repository': {
+    tool: 'takt_remove_workspace_repository', condition: '担当の外の削除対象',
+    reason: 'Repository is not assigned to this manager',
+    rejected: async () => callTakt('manager', 'takt_remove_workspace_repository',
+      { repositoryDirectory: outside }, await workspaceAssignment()),
+  },
+};
 
 const OUTSIDE_ROOT = 'MCP cwd is outside the allowed project root';
 const UNKNOWN_MANAGER = 'Manager is outside the daemon assignment';
@@ -169,10 +241,39 @@ const PAIRS: Record<string, Pair> = {
     },
     accepted: () => callDirector('takt_tell_manager', { managerId, text: 'message', origin: 'director' }),
   },
+  'director の takt_fire_manager': {
+    tool: 'takt_fire_manager', condition: 'daemon の担当に含まれない managerId',
+    reason: UNKNOWN_MANAGER,
+    rejected: () => callDirectorInTurn('takt_fire_manager', { managerId: unknownManagerId }),
+    accepted: () => callDirectorInTurn('takt_fire_manager', { managerId }),
+  },
+  'director の takt_set_goal_question_route': {
+    tool: 'takt_set_goal_question_route', condition: 'director 自身を指示元にする入力',
+    reason: NOT_A_HUMAN_INSTRUCTION,
+    rejected: () => callDirectorInTurn('takt_set_goal_question_route', questionRoute('director')),
+    accepted: () => callDirectorInTurn('takt_set_goal_question_route', questionRoute('human')),
+  },
+  'manager の takt_rename_workspace': {
+    tool: 'takt_rename_workspace', condition: 'workspace に属さない担当',
+    reason: NOT_IN_A_WORKSPACE,
+    rejected: () => callTakt('manager', 'takt_rename_workspace', { name: 'renamed' }),
+    accepted: async () => callTakt('manager', 'takt_rename_workspace', { name: 'renamed' }, await workspaceAssignment()),
+  },
+  'manager の takt_remove_workspace_repository': {
+    tool: 'takt_remove_workspace_repository', condition: 'workspace に属さない担当',
+    reason: NOT_IN_A_WORKSPACE,
+    rejected: () => callTakt('manager', 'takt_remove_workspace_repository', { repositoryDirectory: outside }),
+    accepted: async () => {
+      const second = sandbox.repository('second');
+      return callTakt('manager', 'takt_remove_workspace_repository',
+        { repositoryDirectory: second }, await workspaceAssignment(second));
+    },
+  },
 };
 
 describe('拒まれた呼出しでは承認のイベントを出さない', () => {
-  it.each(Object.entries(PAIRS).map(([name, pair]) => [`${name}（${pair.condition}）`, pair] as const))(
+  it.each([...Object.entries(PAIRS), ...Object.entries(REJECTIONS_SHARING_A_GUARD)]
+    .map(([name, pair]) => [`${name}（${pair.condition}）`, pair] as const))(
     '拒まれた呼出しは承認イベントが0件: %s', async (_title, pair) => {
       const observed = await pair.rejected();
       expect(observed.isError, observed.text).toBe(true);

@@ -49,6 +49,9 @@ describe('生の reader に届く新しい依存を lint で拒む', () => {
     ['承認モジュールの外の Approved への型アサーション', 'approval-brand-assertion.ts'],
     ['承認モジュールと登録アダプターの外の issueApproval の import', 'issue-approval-import.ts'],
     ['2段の再 export を経た台帳の reader の呼出し', 'two-level-reexport-call.ts'],
+    ['承認モジュールと登録アダプターの外の runApprovalRequest の import', 'run-approval-request-import.ts'],
+    ['node:fs/promises の動的 import', 'dynamic-import-fs-promises.ts'],
+    ['fs の動的 import', 'dynamic-import-fs.ts'],
   ])('%s を takt/mcp-approved-readers-only が診断する', async (_name, file) => {
     const outcome = await applyRule(file);
     expect(outcome).toMatchObject({ failure: undefined, linted: true, fatal: [] });
