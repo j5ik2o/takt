@@ -6,7 +6,8 @@ import { ConversationCommandSchema } from '../../features/manager/conversationCo
 import { ApprovalSchema, DirectorMessageOriginSchema, ConversationActorSchema, ConversationAgentOverridesSchema, ConversationAssignmentSchema, PendingSummarySchema } from '../../infra/conversations/schema.js';
 import { GoalAnswerSchema, GoalExecutionOriginSchema, GoalSchema, GoalTaskResultSchema } from '../../infra/goals/schema.js';
 import type { AcceptedEvent, WatchObservation, HumanCommand, TurnEvent } from './events.js';
-import type { ConversationChange, ConversationTurnState, TurnIdentity, TurnOutcome, TurnStart } from './messages.js';
+import { MAX_DIRECTOR_MANAGER_REPLIES, MAX_DIRECTOR_MANAGER_REPLY_CONTEXT_BYTES,
+  type ConversationChange, type ConversationTurnState, type TurnIdentity, type TurnOutcome, type TurnStart } from './messages.js';
 
 export const TURN_PROTOCOL_VERSION = 1;
 /**
@@ -85,10 +86,18 @@ const outcome = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('failed'), message: text, change: change.optional() }).strict(),
   z.object({ kind: z.literal('interrupted'), message: text.optional(), change: change.optional() }).strict(),
 ]) satisfies z.ZodType<TurnOutcome>;
-const start = z.object({ event: acceptedEvent, turn: TurnIdentitySchema, state }).strict().refine((value) =>
-  value.event.conversationId === value.turn.conversationId && value.event.operationId === value.turn.operationId) satisfies z.ZodType<TurnStart>;
+const directorManagerReply = z.object({ managerId: id, operationId: id, requestedAt: z.iso.datetime(), request: text, reply: text }).strict();
+const start = z.object({ event: acceptedEvent, turn: TurnIdentitySchema, state,
+  directorManagerReplies: z.array(directorManagerReply).max(MAX_DIRECTOR_MANAGER_REPLIES).refine((replies) =>
+    Buffer.byteLength(JSON.stringify(replies)) <= MAX_DIRECTOR_MANAGER_REPLY_CONTEXT_BYTES).readonly().optional(),
+}).strict().refine((value) =>
+  value.event.conversationId === value.turn.conversationId && value.event.operationId === value.turn.operationId
+  && (value.directorManagerReplies === undefined || value.state.assignment.kind === 'daemon'
+    && value.event.event.kind === 'human_command' && value.event.event.command.kind === 'message')) satisfies z.ZodType<TurnStart>;
 
 const stateRequest = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('add_director_manager'), repositoryDirectory: z.string().min(1) }).strict(),
+  z.object({ kind: z.literal('fire_director_manager'), managerId: z.string().regex(/^manager-[a-f0-9]{64}$/) }).strict(),
   z.object({ kind: z.literal('publish_epic_events'), workspaceId: z.uuid(), epicId: z.uuid(), reason: z.string().trim().min(1) }).strict(),
   WaitCommandInputSchema.extend({ kind: z.literal('wait_command') }).strict(),
   z.object({ kind: z.literal('publish_workspace_inquiry_answer'), questionId: z.uuid() }).strict(),
@@ -103,6 +112,7 @@ const admission = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('rejected'), reason: z.enum(['capacity', 'storage', 'stopping']) }).strict(),
 ]);
 const stateReply = z.discriminatedUnion('kind', [
+  z.object({ kind: z.enum(['director_manager_added', 'director_manager_fired']), managerId: z.string().regex(/^manager-[a-f0-9]{64}$/) }).strict(),
   z.object({ kind: z.literal('epic_events_published') }).strict(),
   z.object({ kind: z.literal('wait_command_registered'), id: z.uuid() }).strict(),
   z.object({ kind: z.literal('state_saved'), version, duplicate: z.boolean() }).strict(),
@@ -131,6 +141,7 @@ const childMessage = z.discriminatedUnion('kind', [
   z.object({ ...common, kind: z.literal('turn_finished'), turn: TurnIdentitySchema, outcome }).strict(),
   z.object({ ...common, kind: z.literal('shutdown_complete') }).strict(),
   z.object({ ...common, kind: z.literal('daemon_request'), turn: TurnIdentitySchema, requestId: id, request: stateRequest }).strict(),
+  z.object({ ...common, kind: z.literal('cancel_daemon_request'), turn: TurnIdentitySchema, requestId: id }).strict(),
 ]);
 export type DaemonProcessMessage = z.infer<typeof daemonMessage>;
 export type TurnProcessMessage = z.infer<typeof childMessage>;
