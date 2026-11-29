@@ -23,6 +23,7 @@ import { DaemonLogger } from '../../infra/daemon/logger.js';
 import { conversationId } from '../../infra/conversations/identity.js';
 import { ManagerImageAttachments, managerImageDirectory } from '../manager/imageAttachments.js';
 import { createDaemonConversationInput } from '../manager/daemonConversationPort.js';
+import { CLEAR_COMMAND } from '../manager/conversationCommands.js';
 import { createConversationIpcServer } from './conversationIpcServer.js';
 import { createDaemonSlackPorts, type SlackRepositoryConfig } from './slackPorts.js';
 import { DaemonDispatcher } from './dispatcher.js';
@@ -82,14 +83,22 @@ export async function startDaemon(options: {
   const stopped = new Promise<void>((resolve) => { markStopped = resolve; });
   const conversations = new DaemonConversations(store, routing, notifications, async (id, output, version, signal) => {
     await input.deliver(id, output, version, signal);
-    if (output.kind === 'inquiry') await (await slackReady)?.delivery.deliver(id, output, version);
-    if (output.kind === 'result' && id === conversationId({ kind: 'daemon' })) {
-      const batch = [];
-      for await (const notice of notifications.iterate()) if (notice.turnOperationId === output.operationId) batch.push(notice);
-      await (await slackReady)?.notifications.deliver(batch);
-    }
-    if (output.kind === 'notice' && id === conversationId({ kind: 'daemon' }) && (version.operationId === null || output.id.startsWith('result-'))) {
-      await (await slackReady)?.notifications.deliver([{ id: output.id, message: output.message }]);
+    const director = id === conversationId({ kind: 'daemon' });
+    try {
+      if (output.kind === 'inquiry' || director && (output.kind === 'pending'
+        || output.kind === 'result' && output.result.kind === 'goal_registered')) {
+        const result = await (await slackReady)?.delivery.deliver(id, output, version);
+        if (result?.kind === 'unavailable') throw new Error(result.reason);
+      }
+    } finally {
+      if (output.kind === 'result' && director) {
+        const batch = [];
+        for await (const notice of notifications.iterate()) if (notice.turnOperationId === output.operationId) batch.push(notice);
+        await (await slackReady)?.notifications.deliver(batch);
+      }
+      if (output.kind === 'notice' && director && (version.operationId === null || output.id.startsWith('result-'))) {
+        await (await slackReady)?.notifications.deliver([{ id: output.id, message: output.message }]);
+      }
     }
   }, reportDaemonError, eventStore);
   const bus: DaemonBus = { post: (message) => dispatcher.post(message), request: (turn, request, signal) => dispatcher.request(turn, request, signal) };
@@ -115,7 +124,17 @@ export async function startDaemon(options: {
   } };
   const dispatcher: DaemonDispatcher = new DaemonDispatcher({ store: eventStore, conversations, stateRequests: createDaemonStateRequests({ conversations, waitCommands,
     ingress: { accept: (event) => dispatcher.accept(event) }, connectedPorts: (id) => input.connectedPorts(id) }),
-  runner: { async start(value, signal) { await conversations.started(value); runner.start(value, signal); },
+  runner: { async start(value, signal) {
+    await conversations.started(value);
+    const { event, state } = value;
+    const command = event.event.kind === 'human_command' ? event.event.command : undefined;
+    if (state.assignment.kind === 'daemon' && command?.kind === 'message' && command.text.trim() !== CLEAR_COMMAND) {
+      const replies = await eventStore.readDirectorManagerReplies(notifications);
+      signal.throwIfAborted();
+      if (replies.length > 0) value = { ...value, directorManagerReplies: replies };
+    }
+    runner.start(value, signal);
+  },
     interrupt: (turn) => runner.interrupt(turn), resultCommitted: (turn) => runner.resultCommitted(turn), close: () => closeResource(runner) },
   resources, limits: { maxPendingEvents, maxPendingBytes: 1024 * 1024 },
   onFailure: ({ phase, error }) => {
