@@ -19,6 +19,7 @@ import type { RemoveGoalTaskInput } from './goalTaskRemovalSchemas.js';
 
 const REMOVAL_FAILED_MESSAGE = 'The task could not be removed. Check its state with takt_list_tasks before retrying.';
 const WORK_LOG_ERROR_MESSAGE = 'The task record was removed and its work clone is kept, but the goal work log could not be saved.';
+const WORK_LOG_ERROR_MESSAGE_NO_CLONE = 'The task record was removed, but the goal work log could not be saved.';
 const WORK_LOG_SUMMARY_MAX_BYTES = 128 * 1024;
 
 type KeptClone = { path: string } | { pathUnverified: true; ownershipUnverified?: true };
@@ -137,11 +138,15 @@ export function removeTaktGoalTask(input: RemoveGoalTaskInput, deps: McpOperatio
     try {
       await store.update(goal.id, (current) => appendGoalWorkLog(current, workLog));
     } catch {
-      if (kept === undefined) return { ...result, workLogError: WORK_LOG_ERROR_MESSAGE };
+      if (kept === undefined) return { ...result, workLogError: WORK_LOG_ERROR_MESSAGE_NO_CLONE };
+      const hiddenKept: KeptClone = 'path' in kept ? { pathUnverified: true } : kept;
+      const firstLineRetirement: CloneRetirement = retirement.outcome === 'kept' && retirement.location.verified
+        ? { outcome: 'kept', location: { verified: false } }
+        : retirement;
       return {
         taskName: input.taskName, tasksFile: result.tasksFile, status: 'removed',
-        worktreeKept: { pathUnverified: true },
-        keptCloneNotes: [keptCloneFirstLine({ outcome: 'kept', location: { verified: false } }, language) ?? '', ...keptCloneCheckLines(language)],
+        worktreeKept: hiddenKept,
+        keptCloneNotes: [keptCloneFirstLine(firstLineRetirement, language) ?? '', ...keptCloneCheckLines(language)],
         workLogError: WORK_LOG_ERROR_MESSAGE,
       };
     }

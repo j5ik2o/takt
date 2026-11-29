@@ -650,6 +650,22 @@ describe('Merge PR persistent clone ownership', () => {
     expect(limits).toEqual([4, 4]);
     expect(mocks.workflow.mock.calls[1]![0].cwd).toBe(failed.worktreePath);
   });
+  it.each(['verified', 'unknown ownership'] as const)('runs retirement without printing the %s notice in silent mode', async shape => {
+    const taskModule = await import('../infra/task/index.js');
+    const retire = vi.spyOn(taskModule, 'retireClone');
+    if (shape === 'unknown ownership') retire.mockReturnValue({ outcome: 'kept-ownership-unknown' });
+    const info = vi.spyOn(await import('../shared/ui/index.js'), 'info');
+    mocks.workflow.mockResolvedValueOnce({ success: true });
+    mocks.status.mockResolvedValue({ merged: true });
+    const result = await executePrWorkflow({ projectCwd: project, prNumber: 123,
+      workflow: 'merge-review-fix-simple', settings: resolveMergeSettings(undefined), display: { outputMode: 'silent' } });
+    expect(result.success).toBe(true);
+    expect(retire).toHaveBeenCalledOnce();
+    expect(retire.mock.results[0]?.value).toMatchObject(shape === 'verified'
+      ? { outcome: 'kept', location: { verified: true } } : { outcome: 'kept-ownership-unknown' });
+    expect(info).not.toHaveBeenCalledWith(expect.stringMatching(/kept|残し|保持/i));
+  });
+
   it('relays only child warning progress during a silent linked merge and preserves the merge result', async () => {
     mkdirSync(join(project, '.takt'), { recursive: true });
     writeFileSync(join(project, '.takt', 'config.yaml'), 'merge:\n  auto_start: true\n  workflow: merge-review-fix-simple\n');

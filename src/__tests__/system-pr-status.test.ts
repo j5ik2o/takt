@@ -3,12 +3,14 @@ import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join, relative, sep } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { parse as parseYaml } from 'yaml';
 import { createDefaultSystemStepServices } from '../infra/workflow/system/DefaultSystemStepServices.js';
 import type { WorkflowEffect, WorkflowSystemInput } from '../core/models/types.js';
 import type { PrCiFailure } from '../core/workflow/system/pr-ci.js';
 import { normalizeWorkflowConfig } from '../infra/config/loaders/workflowParser.js';
 import { createInitialState } from '../core/workflow/engine/state-manager.js';
 import { buildRunPaths } from '../core/workflow/run/run-paths.js';
+import { evaluateWhenExpression } from '../core/workflow/evaluation/when-evaluator.js';
 
 let failFirstEvidenceWrite = false;
 vi.mock('node:fs/promises', async (importOriginal) => {
@@ -89,19 +91,49 @@ describe('PR status system input target ownership', () => {
   });
 });
 
-describe('CI failure evidence in shipped and project merge workflows', () => {
-  const root = join(import.meta.dirname, '..', '..');
-  const workflows = ['builtins/en/workflows', 'builtins/ja/workflows', '.takt/workflows']
-    .flatMap((directory) => readdirSync(join(root, directory)).filter((name) => name.endsWith('.yaml'))
-      .map((name) => join(directory, name)))
-    .filter((path) => readFileSync(join(root, path), 'utf8').includes('type: pr_ci_failure'));
+const repositoryRoot = join(import.meta.dirname, '..', '..');
+const ciRecoveryWorkflows = ['builtins/en/workflows', 'builtins/ja/workflows', '.takt/workflows']
+  .flatMap((directory) => readdirSync(join(repositoryRoot, directory)).filter((name) => name.endsWith('.yaml'))
+    .map((name) => join(directory, name)))
+  .filter((path) => readFileSync(join(repositoryRoot, path), 'utf8').includes('type: pr_ci_failure'));
 
+interface RouteRule { condition: string; next: string }
+
+// The `refresh_ci` rules of builtins/ja/workflows/merge-prepare.yaml at f6c0d505b, as users copied them before
+// the shipped workflows required a saved log (`logCount > 0`). Kept here so that the copy never follows builtins/.
+const oldCopyRefreshCiRules = parseYaml(`
+- condition: when(context.refresh_ci.status.headSha == effect.caccia.caccia.headSha && context.refresh_ci.status.ci.passed == true)
+  next: wait_ci
+- condition: when(context.refresh_ci.status.headSha == effect.caccia.caccia.headSha && context.refresh_ci.status.ci.finished == false)
+  next: wait_ci
+- condition: when(context.collect_ci_failure.failure.complete == false)
+  next: ci_stopped
+- condition: when(context.collect_ci_failure.failure.rerunCount > 0)
+  next: ci_stopped
+- condition: when(structured.investigate_ci.verdict == "defect" && context.collect_ci_failure.failure.fixRounds < 2)
+  next: fix_ci
+- condition: when(structured.investigate_ci.verdict == "external")
+  next: rerun_ci
+- condition: when(true)
+  next: ci_stopped
+`) as RouteRule[];
+
+function shippedRefreshCiRules(path: string): RouteRule[] {
+  const workflow = parseYaml(readFileSync(join(repositoryRoot, path), 'utf8')) as {
+    steps: Array<{ name: string; rules?: RouteRule[] }>;
+  };
+  const rules = workflow.steps.find((step) => step.name === 'refresh_ci')?.rules;
+  if (!rules) throw new Error(`Missing refresh_ci rules: ${path}`);
+  return rules;
+}
+
+describe('CI failure evidence in shipped and project merge workflows', () => {
   it('pr_ci_failureを使うworkflowを見つけている', () => {
-    expect(workflows.length).toBeGreaterThanOrEqual(6);
+    expect(ciRecoveryWorkflows.length).toBeGreaterThanOrEqual(6);
   });
 
-  it.each(workflows)('%s は保存したjobログがあるときだけ欠陥の修正へ進む', (path) => {
-    const defectRules = readFileSync(join(root, path), 'utf8').split('\n')
+  it.each(ciRecoveryWorkflows)('%s は保存したjobログがあるときだけ欠陥の修正へ進む', (path) => {
+    const defectRules = readFileSync(join(repositoryRoot, path), 'utf8').split('\n')
       .filter((line) => line.includes('investigate_ci.verdict == "defect"'));
     expect(defectRules.length).toBeGreaterThan(0);
     for (const rule of defectRules) expect(rule).toContain('collect_ci_failure.failure.logCount > 0');
@@ -347,32 +379,36 @@ describe('CI failure system input and rerun effect', () => {
     const mixedWithFailFast = (): PrCiFailure => ({ ...failure(),
       checks: [...failure().checks, { name: 'e2e', run, jobs: [cancelledBySiblingJob] }] });
 
-    it('診断できるjobのログだけを保存し、未開始jobと外部チェックを不足証拠にせず索引と調査promptへ区別して渡す', async () => {
+    it('診断できるjobのログだけを保存し、外部チェックは区別して渡し、ログの無いjobは印があっても不足証拠にする', async () => {
       const h = fixture();
       h.fetchPrCiFailure.mockResolvedValue(mixed());
 
       const result = await h.service.resolveSystemInput(input, h.state) as PrCiFailure & {
         promptEvidence: string; details: string;
       };
-      expect(result).toMatchObject({ complete: true, unavailable: [], external });
+      const missing = [{ name: 'macos', url: `${run.url}/job/21`, reason: 'Failed job log is missing' }];
+      expect(result).toMatchObject({ complete: false, unavailable: missing, external });
       const [summary, ...notes] = result.promptEvidence.split('\n').slice(0, -1);
-      for (const count of ['complete=true', 'unique job logs=1', 'not started jobs=1', 'external checks=1', 'unavailable=0']) {
+      for (const count of ['complete=false', 'unique job logs=1', 'external checks=1', 'unavailable=1']) {
         expect(summary).toContain(count);
       }
-      // The index marks these with `notStarted` and `external`; the prompt must say what each field means.
-      expect(notes.some((note) => note.includes('notStarted'))).toBe(true);
+      expect(result.promptEvidence).not.toContain('not started');
+      expect(notes.some((note) => note.includes('notStarted'))).toBe(false);
+      // The index marks these with `external`; the prompt must say what the field means.
       expect(notes.some((note) => note.includes('external'))).toBe(true);
       const index = JSON.parse(readFileSync(/^Evidence index: (.+)$/m.exec(result.promptEvidence)![1]!, 'utf8')) as {
         complete: boolean; external: typeof external; unavailable: unknown[];
         checks: Array<{ jobs: Array<{ id: number; logPath: string | null; notStarted?: boolean }> }>;
       };
-      expect(index).toMatchObject({ complete: true, external, unavailable: [] });
+      expect(index).toMatchObject({ complete: false, external, unavailable: missing });
       expect(index.checks.map(({ jobs }) => jobs)).toEqual([
         [{ id: 20, name: 'unit', url: `${run.url}/job/20`, logPath: expect.any(String) }],
-        [{ id: 21, name: 'macos', url: `${run.url}/job/21`, logPath: null, notStarted: true }],
+        [{ id: 21, name: 'macos', url: `${run.url}/job/21`, logPath: null }],
       ]);
-      expect(JSON.parse(result.details)).toMatchObject({ external, unavailable: [],
-        checks: [{ jobs: [{ id: 20 }] }, { jobs: [{ id: 21, notStarted: true }] }] });
+      const details = JSON.parse(result.details) as { checks: Array<{ jobs: unknown[] }> };
+      expect(details).toMatchObject({ external, unavailable: missing,
+        checks: [{ jobs: [{ id: 20 }] }, { jobs: [{ id: 21 }] }] });
+      expect(details.checks[1]!.jobs[0]).not.toHaveProperty('notStarted');
     });
 
     it.each([
@@ -381,15 +417,15 @@ describe('CI failure system input and rerun effect', () => {
     ] satisfies Array<[string, PrCiFailure, number]>)('%s証拠は、修正へ進めるかの判断に使う保存ログ件数を返す', async (_label, evidence, logCount) => {
       const h = fixture();
       h.fetchPrCiFailure.mockResolvedValue(evidence);
-      expect(await h.service.resolveSystemInput(input, h.state)).toMatchObject({ complete: true, logCount });
+      expect(await h.service.resolveSystemInput(input, h.state)).toMatchObject({ complete: false, logCount });
     });
 
-    it('未開始jobと外部チェックがない証拠のpromptには区別の注記を足さない', async () => {
+    it('外部チェックがない証拠のpromptには区別の注記を足さない', async () => {
       const h = fixture();
       const result = await h.service.resolveSystemInput(input, h.state) as { promptEvidence: string };
-      expect(result.promptEvidence).toContain('not started jobs=0');
-      expect(result.promptEvidence).toContain('cancelled by sibling jobs=0');
       expect(result.promptEvidence).toContain('external checks=0');
+      expect(result.promptEvidence).not.toContain('not started jobs');
+      expect(result.promptEvidence).not.toContain('cancelled by sibling jobs');
       expect(result.promptEvidence).not.toContain('notStarted');
       expect(result.promptEvidence).not.toContain('cancelledBySibling');
     });
@@ -397,7 +433,7 @@ describe('CI failure system input and rerun effect', () => {
     it.each([
       ['診断できる失敗と混在', mixed()],
       ['未開始jobだけ', { ...failure(), checks: [{ name: 'macos', run, jobs: [notStartedJob] }] }],
-    ])('外部要因と判断された%sの証拠は再実行できる', async (_label, evidence) => {
+    ])('外部要因と判断されても、%sの証拠は再実行しない', async (_label, evidence) => {
       const h = fixture();
       h.fetchPrCiFailure.mockResolvedValue(evidence);
       const collected = await h.service.resolveSystemInput(input, h.state) as PrCiFailure;
@@ -407,8 +443,8 @@ describe('CI failure system input and rerun effect', () => {
       h.state.currentStep = 'rerun_ci';
 
       expect(await h.service.executeEffect(effect, { type: 'rerun_ci', pr: 123, failure: collected }, h.state))
-        .toMatchObject({ success: true });
-      expect(h.rerunPrCi).toHaveBeenCalledOnce();
+        .toMatchObject({ success: false });
+      expect(h.rerunPrCi).not.toHaveBeenCalled();
     });
 
     it('実行されたjobのログが欠けていれば、未開始jobが隣にあっても不完全のまま再実行しない', async () => {
@@ -418,8 +454,10 @@ describe('CI failure system input and rerun effect', () => {
         { name: 'macos', run, jobs: [notStartedJob] },
       ] });
       const collected = await h.service.resolveSystemInput(input, h.state) as PrCiFailure;
-      expect(collected).toMatchObject({ complete: false,
-        unavailable: [{ name: 'unit', url: `${run.url}/job/20`, reason: 'Failed job log is missing' }] });
+      expect(collected).toMatchObject({ complete: false, unavailable: [
+        { name: 'unit', url: `${run.url}/job/20`, reason: 'Failed job log is missing' },
+        { name: 'macos', url: `${run.url}/job/21`, reason: 'Failed job log is missing' },
+      ] });
       h.state.systemContexts.set('wait_ci', { status: { headSha } });
       h.state.structuredOutputs.set('investigate_ci', { verdict: 'external', summary: 'Runner outage' });
       h.state.currentStep = 'rerun_ci';
@@ -431,38 +469,42 @@ describe('CI failure system input and rerun effect', () => {
       expect(h.rerunPrCi).not.toHaveBeenCalled();
     });
 
-    it('兄弟jobの失敗で取り消されたjobを不足証拠にせず索引と調査promptへ区別して渡し再実行も許可する', async () => {
+    it('兄弟jobの失敗で取り消されたjobも、ログが無ければ不足証拠にして再実行しない', async () => {
       const h = fixture();
       h.fetchPrCiFailure.mockResolvedValue(mixedWithFailFast());
 
       const result = await h.service.resolveSystemInput(input, h.state) as PrCiFailure & {
         promptEvidence: string; details: string; logCount: number;
       };
-      expect(result).toMatchObject({ complete: true, unavailable: [], logCount: 1 });
+      const missing = [{ name: 'e2e', url: `${run.url}/job/22`, reason: 'Failed job log is missing' }];
+      expect(result).toMatchObject({ complete: false, unavailable: missing, logCount: 1 });
       const [summary, ...notes] = result.promptEvidence.split('\n').slice(0, -1);
-      for (const count of ['complete=true', 'unique job logs=1', 'cancelled by sibling jobs=1', 'unavailable=0']) {
+      for (const count of ['complete=false', 'unique job logs=1', 'unavailable=1']) {
         expect(summary).toContain(count);
       }
-      expect(notes.some((note) => note.includes('cancelledBySibling'))).toBe(true);
+      expect(result.promptEvidence).not.toContain('cancelled by sibling');
+      expect(notes.some((note) => note.includes('cancelledBySibling'))).toBe(false);
       const index = JSON.parse(readFileSync(/^Evidence index: (.+)$/m.exec(result.promptEvidence)![1]!, 'utf8')) as {
         complete: boolean; unavailable: unknown[];
         checks: Array<{ jobs: Array<{ id: number; logPath: string | null; cancelledBySibling?: boolean }> }>;
       };
-      expect(index).toMatchObject({ complete: true, unavailable: [] });
+      expect(index).toMatchObject({ complete: false, unavailable: missing });
       expect(index.checks.map(({ jobs }) => jobs)).toEqual([
         [{ id: 20, name: 'unit', url: `${run.url}/job/20`, logPath: expect.any(String) }],
-        [{ id: 22, name: 'e2e', url: `${run.url}/job/22`, logPath: null, cancelledBySibling: true }],
+        [{ id: 22, name: 'e2e', url: `${run.url}/job/22`, logPath: null }],
       ]);
-      expect(JSON.parse(result.details)).toMatchObject({ unavailable: [],
-        checks: [{ jobs: [{ id: 20 }] }, { jobs: [{ id: 22, cancelledBySibling: true }] }] });
+      const details = JSON.parse(result.details) as { checks: Array<{ jobs: unknown[] }> };
+      expect(details).toMatchObject({ unavailable: missing,
+        checks: [{ jobs: [{ id: 20 }] }, { jobs: [{ id: 22 }] }] });
+      expect(details.checks[1]!.jobs[0]).not.toHaveProperty('cancelledBySibling');
 
       h.state.systemContexts.set('wait_ci', { status: { headSha } });
       h.state.systemContexts.set('collect_ci_failure', { failure: result });
       h.state.structuredOutputs.set('investigate_ci', { verdict: 'external', summary: 'Transient runner failure' });
       h.state.currentStep = 'rerun_ci';
       expect(await h.service.executeEffect(effect, { type: 'rerun_ci', pr: 123, failure: result }, h.state))
-        .toMatchObject({ success: true });
-      expect(h.rerunPrCi).toHaveBeenCalledOnce();
+        .toMatchObject({ success: false });
+      expect(h.rerunPrCi).not.toHaveBeenCalled();
     });
 
     it('同じrunに兄弟失敗ログがないcancelledBySiblingだけの証拠は不完全のまま再実行しない', async () => {
@@ -482,6 +524,128 @@ describe('CI failure system input and rerun effect', () => {
           .toMatchObject({ success: false });
       }
       expect(h.rerunPrCi).not.toHaveBeenCalled();
+    });
+
+    const notStartedOnly = (): PrCiFailure => ({ ...failure(),
+      checks: [{ name: 'macos', run, jobs: [notStartedJob] }] });
+    const loggedWithNotStartedMark = { id: 21, name: 'macos', url: `${run.url}/job/21`, notStarted: true,
+      log: 'make: *** [test] Error 2' };
+    const loggedWithStaleMark = (): PrCiFailure => ({ ...failure(),
+      checks: [{ name: 'macos', run, jobs: [loggedWithNotStartedMark] }] });
+
+    /** The canonical index of the run and the view index the prompt points at. */
+    function savedIndexes(promptEvidence: string) {
+      const canonicalDirectory = join(runDirectory, '.takt', 'runs', 'run', 'ci-evidence');
+      const manifests = readdirSync(canonicalDirectory).filter((name) => name.endsWith('.json'));
+      expect(manifests).toHaveLength(1);
+      const canonicalPath = join(canonicalDirectory, manifests[0]!);
+      const viewPath = /^Evidence index: (.+)$/m.exec(promptEvidence)![1]!;
+      expect(viewPath).not.toBe(canonicalPath);
+      return [canonicalPath, viewPath].map((path) => JSON.parse(readFileSync(path, 'utf8')) as {
+        complete: boolean; checks: Array<{ name: string; jobs: Array<{ id: number; logPath: string | null }> }>;
+      });
+    }
+
+    type Collected = PrCiFailure & { promptEvidence: string; details: string; logCount: number };
+
+    it('Providerが完全と返しても、notStartedの印だけでログの無いjobは不足証拠にし、印を索引にもpromptにも残さない', async () => {
+      const h = fixture();
+      h.fetchPrCiFailure.mockResolvedValue(notStartedOnly());
+
+      const result = await h.service.resolveSystemInput(input, h.state) as Collected;
+
+      expect(result).toMatchObject({ complete: false, logCount: 0,
+        unavailable: [{ name: 'macos', url: `${run.url}/job/21`, reason: 'Failed job log is missing' }] });
+      for (const index of savedIndexes(result.promptEvidence)) {
+        expect(index.complete).toBe(false);
+        expect(index.checks[0]!.jobs[0]).toMatchObject({ id: 21, logPath: null });
+        expect(index.checks[0]!.jobs[0]).not.toHaveProperty('notStarted');
+      }
+      expect(result.details).not.toContain('notStarted');
+      expect(result.promptEvidence).not.toContain('notStarted');
+      expect(result.promptEvidence).not.toContain('not started');
+    });
+
+    it('Providerが完全と返しても、cancelledBySiblingの印を持つログの無いjobは兄弟のログがあっても不足証拠にする', async () => {
+      const h = fixture();
+      h.fetchPrCiFailure.mockResolvedValue(mixedWithFailFast());
+
+      const result = await h.service.resolveSystemInput(input, h.state) as Collected;
+
+      expect(result).toMatchObject({ complete: false, logCount: 1,
+        unavailable: [{ name: 'e2e', url: `${run.url}/job/22`, reason: 'Failed job log is missing' }] });
+      for (const index of savedIndexes(result.promptEvidence)) {
+        expect(index.complete).toBe(false);
+        expect(index.checks[1]!.jobs[0]).toMatchObject({ id: 22, logPath: null });
+        expect(index.checks[1]!.jobs[0]).not.toHaveProperty('cancelledBySibling');
+      }
+      expect(result.details).not.toContain('cancelledBySibling');
+      expect(result.promptEvidence).not.toContain('cancelledBySibling');
+      expect(result.promptEvidence).not.toContain('cancelled by sibling');
+    });
+
+    it.each([
+      ['notStartedの印を持つjobだけ', notStartedOnly()],
+      ['ログのあるjobとcancelledBySiblingの印を持つjob', mixedWithFailFast()],
+    ] satisfies Array<[string, PrCiFailure]>)(
+      '完全と書かれた%sの証拠を直に渡しても、ログの無いjobがあれば再実行しない', async (_label, evidence) => {
+        const h = fixture();
+        h.state.currentStep = 'rerun_ci';
+
+        expect(await h.service.executeEffect(effect, { type: 'rerun_ci', pr: 123, failure: evidence }, h.state))
+          .toMatchObject({ success: false, error: 'CI rerun requires complete failure evidence' });
+        expect(h.rerunPrCi).not.toHaveBeenCalled();
+      });
+
+    it('本文のあるlogを持つjobは、notStartedの印があっても印を捨ててログを保存し完全にする', async () => {
+      const h = fixture();
+      h.fetchPrCiFailure.mockResolvedValue(loggedWithStaleMark());
+
+      const result = await h.service.resolveSystemInput(input, h.state) as Collected;
+
+      expect(result).toMatchObject({ complete: true, logCount: 1, unavailable: [] });
+      for (const index of savedIndexes(result.promptEvidence)) {
+        const job = index.checks[0]!.jobs[0]!;
+        expect(job).toMatchObject({ id: 21, logPath: expect.any(String) });
+        expect(job).not.toHaveProperty('notStarted');
+        expect(readFileSync(job.logPath!, 'utf8')).toBe(loggedWithNotStartedMark.log);
+      }
+    });
+
+    const stopped = { defect: 'ci_stopped', external: 'ci_stopped' } as const;
+    const recovers = { defect: 'fix_ci', external: 'rerun_ci' } as const;
+    const routes = ([
+      ['notStartedの印だけでログの無い', notStartedOnly(), stopped],
+      ['ログのあるjobとログの無いcancelledBySiblingのjobの', mixedWithFailFast(), stopped],
+      ['notStartedの印と本文のあるlogを持つjobの', loggedWithStaleMark(), recovers],
+      ['印の無いログ1件の', failure(), recovers],
+    ] satisfies Array<[string, PrCiFailure, Record<'defect' | 'external', string>]>)
+      .flatMap(([label, evidence, expected]) => (['defect', 'external'] as const)
+        .flatMap((verdict) => (['旧コピー', '配布するYAML'] as const)
+          .map((copy) => [label, verdict, copy, expected[verdict], evidence] as const)));
+
+    it.each(routes)('%s証拠は、判断が%sなら%sのrefresh_ciで%sへ進む', async (_label, verdict, copy, destination, evidence) => {
+      const h = fixture();
+      h.fetchPrCiFailure.mockResolvedValue(evidence);
+      const collected = await h.service.resolveSystemInput(input, h.state);
+      h.state.systemContexts.set('refresh_ci', { status: { headSha, ci: { finished: true, passed: false } } });
+      h.state.systemContexts.set('collect_ci_failure', { failure: collected });
+      h.state.structuredOutputs.set('investigate_ci', { verdict, summary: 'Investigated' });
+      h.state.effectResults.set('caccia', { caccia: { headSha } });
+      const matchedRule = (rules: readonly RouteRule[]) => rules.find(({ condition }) =>
+        evaluateWhenExpression(/^when\((.*)\)$/.exec(condition)![1]!, h.state))!;
+
+      if (copy === '旧コピー') {
+        const matched = matchedRule(oldCopyRefreshCiRules);
+        expect(matched.next).toBe(destination);
+        // The old copy has no `logCount` gate, so `complete` alone has to stop it.
+        if (destination === 'ci_stopped') {
+          expect(matched.condition).toBe('when(context.collect_ci_failure.failure.complete == false)');
+        }
+        return;
+      }
+      expect(Object.fromEntries(ciRecoveryWorkflows.map((path) => [path, matchedRule(shippedRefreshCiRules(path)).next])))
+        .toEqual(Object.fromEntries(ciRecoveryWorkflows.map((path) => [path, destination])));
     });
   });
 

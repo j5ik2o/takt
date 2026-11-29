@@ -103,6 +103,7 @@ const recursiveRemovalThroughGate = {
     const fsFunctions = new Map();
     const childProcessNamespaces = new Set();
     const childProcessFunctions = new Map();
+    const metaRemovalLocals = new Set();
     const functionStack = [];
     const functionNodes = new Map();
     const candidates = [];
@@ -233,6 +234,12 @@ const recursiveRemovalThroughGate = {
         }
         const isFs = FS_MODULES.has(source);
         const isChildProcess = CHILD_PROCESS_MODULES.has(source);
+        for (const specifier of node.specifiers) {
+          if (specifier.type !== 'ImportSpecifier') continue;
+          const imported = specifier.imported.type === 'Identifier'
+            ? specifier.imported.name : literalString(specifier.imported);
+          if (imported === 'removeCloneMeta') metaRemovalLocals.add(specifier.local.name);
+        }
         if (!isFs && !isChildProcess) return;
         for (const specifier of node.specifiers) {
           if (specifier.type === 'ImportNamespaceSpecifier' || specifier.type === 'ImportDefaultSpecifier') {
@@ -283,7 +290,7 @@ const recursiveRemovalThroughGate = {
           const isGateViolation = functionName !== null && GATE_FUNCTIONS.has(functionName)
             && (gateCall !== undefined
               || node.callee.type === 'Identifier'
-                && (node.callee.name === 'removeCloneMeta' || node.callee.name === 'removeFreshCloneTree')
+                && (node.callee.name === 'removeCloneMeta' || metaRemovalLocals.has(node.callee.name) || node.callee.name === 'removeFreshCloneTree')
               || node.callee.type === 'MemberExpression'
                 && memberPropertyName(node.callee) === 'removeCloneMeta');
           const isFreshCallViolation = node.callee.type === 'Identifier'

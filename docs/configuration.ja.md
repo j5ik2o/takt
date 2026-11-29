@@ -213,7 +213,7 @@ dynamic parallel と `dynamic_facets` の selector は読み取り専用で、`R
 | `ignore_exceed` | boolean | `false` | `takt run` / `takt watch` の iteration 上限無視を設定します。CLI で `--ignore-exceed` を指定した場合は CLI 指定が優先されます |
 | `sync_project_local_takt_on_retry` | boolean | `true` | 既存 worktree の再試行位置を選ぶ前、または SDK を確認する前にルートの project-local `.takt` を同期します。SDK 導入を断った場合や選択を中止した場合も同期済みのファイルは残ります。`false` では worktree 側のコピーを維持します。 |
 | `worktree_dir` | string | - | 共有クローンのディレクトリ（デフォルトは `../{clone-name}`） |
-| `manager.preserve_goal_worktree` | boolean | `false` | manager がゴールタスクの成果を取り込んだ後も worktree と run 証跡を保持します。[ゴールタスクの worktree 保持](#ゴールタスクの-worktree-保持)を参照。 |
+| `manager.preserve_goal_worktree` | boolean | `false` | 互換性のために受け付けます。`false` を明示すると警告が出ます。クローンは残ります。 [ゴールタスクの worktree 保持](#ゴールタスクの-worktree-保持) |
 | `manager.verify_on_register` | boolean | `false` | ゴール登録の完了前に Quint・Alloy を自動検証します。[ゴール登録時の検証](#ゴール登録時の検証)を参照。 |
 | `allow_git_hooks` | boolean | `false` | TAKT 管理の auto-commit 時に git hooks を許可 |
 | `allow_git_filters` | boolean | `false` | TAKT 管理の auto-commit 時に git filter を許可 |
@@ -610,7 +610,7 @@ task_finish_hook:
 - **コマンドから時間のかかる処理を起動するときは、コマンドの出力を開いたままにしないでください。** TAKT は、コマンドの標準出力と標準エラーが閉じるまで待ちます。これらを受け継いだバックグラウンドの処理があると、コマンドが終了した後も「実行中」とみなします。`[sh, -c, 'sleep 5 & exit 0']` をタイムアウト 1.5 秒で実行したところ、TAKT は 2.6 秒後にタイムアウトと判定し、バックグラウンドの `sleep` もプロセスグループごと終了させました。バックグラウンドの処理の出力は、`[sh, -c, 'long-job >/dev/null 2>&1 &']` のようにリダイレクトします。同じ確認で、31 ミリ秒で戻り、処理は動き続けました。
 - **中断しても、コマンドは止まりません。** コマンドは別のプロセスグループで動くので、Ctrl+C は届きません。TAKT は終了の途中でも、コマンドの終了を（タイムアウトまで）待ちます。TAKT 自体が強制終了されると、実行中のコマンドは残ります。
 - **Windows では、`.cmd` と `.bat` を直接起動できません。** `[cmd, /c, notify.cmd]` のように、実行するプログラムを指定します。
-- **`TAKT_FINISH_RUN_DIR` は、コマンドのために残しません。** clone で実行したタスクでは、このディレクトリは clone の中にあり、タスクの削除やゴールの clone の片付けで clone と一緒に消えます。成功した PR マージのタスクは、コマンドを始める前に clone を消すので、この変数は未設定になることがあります。必要なものはコマンドの実行中にコピーしてください。
+- PR のマージ用タスクでは、準備やマージが成功した後も作業用クローンが残ります。終了フックの開始時にクローン内の run ディレクトリがあれば、フックは `TAKT_FINISH_RUN_DIR` を使ってその中身を読めます。
 
 ## 環境変数上書き
 
@@ -626,14 +626,21 @@ task_finish_hook:
 
 ## ゴールタスクの worktree 保持
 
-プロジェクトの `.takt/config.yaml` またはグローバルの `~/.takt/config.yaml` で `manager.preserve_goal_worktree: true` を指定すると、manager が `takt_merge_goal_task` でゴールタスクの成果を正常に取り込んだ後も worktree を保持します。project の値が global より優先されます。確認済みの成果が既に取り込み済みだった場合と、その操作で新たにマージした場合の両方に適用されます。
+`takt_merge_goal_task` でゴールタスクの成果を取り込むと、手元の作業用クローンが残ります。Git の管理対象から除外した成果物、未コミットの変更、`.takt/runs` のレポートやログも残ります。成果がすでに取り込み済みの場合も同じです。PR のマージ用タスクが成功した後もクローンが残り、終了フックから参照できます。
 
-```yaml
-manager:
-  preserve_goal_worktree: true
+`takt_remove_goal_task`、`takt_cleanup_tasks`、`takt list` の削除とマージでは、タスクの記録だけを外し、手元の作業用クローンを残します。
+
+設定ファイルに `manager.preserve_goal_worktree: false` を明示すると、TAKT は読み込み時に英語の警告 `TAKT_INEFFECTIVE_CONFIG` を出します。同じプロセスではファイルごとに1回だけです。
+
+```text
+TAKT ignores manager.preserve_goal_worktree: false in <source> and keeps goal task work clones after integration. Check the contents before deleting a clone manually. A safe deletion command is planned in #279.
 ```
 
-worktree、clone metadata、worktree 内の `.takt/runs` の reports・logs はそのまま残ります。completed タスク記録も従来どおり残し、タスク履歴の自動削除は行いません。既定の `false` では、従来の worktree・clone metadata の cleanup と `cleanupWarning` の挙動を維持します。この設定は、通常の `completeTask`、List Tasks からの手動 merge・delete、PR merge タスク、未取り込みタスクには影響しません。
+`<source>` には `the project .takt/config.yaml`（プロジェクトの .takt/config.yaml）か `the global config file`（グローバルの設定ファイル）が入ります。daemon がプロジェクトの設定に警告を出したときは、各プロジェクトの `.takt/config.yaml` を確認してください。
+
+```text
+<設定元> の manager.preserve_goal_worktree: false は効きません。取り込み後も作業用クローンは残ります。手で削除する前に中身を確認してください。安全に削除するコマンドは #279 で計画中です。
+```
 
 ## ゴール登録時の検証
 
@@ -714,7 +721,7 @@ manager は `takt_list_runtime_assignments` で候補と使い分けの説明を
 
 上記3の方法でゴールが一時停止中（`executionStatus` が `paused`）の場合は、積み直す前にゴールを再開してください。`takt_enqueue_goal_task` と retry・requeue は、一時停止中のゴールを拒否します。`takt_resume_goal` を使うか、TUI で Ctrl+G を押してゴールを選ぶと再開できます。
 
-`takt_remove_goal_task` は、merge タスクと未取り込みの完了成果の経路を除き、worktree の未保存の変更を確認せずに worktree を削除します。取り除く前に worktree を確認し、必要な変更を退避してください。積み直しても削除した変更は戻りません。
+`takt_remove_goal_task` はタスクの記録を外し、手元の作業用クローンとそのメタ情報を残します。クローンを手で消す前に、中身を確認してください。遠隔の worker に割り当てたタスクを外すと、worker 側の作業場所はクローンごと消えます。この動作は PR-2 で変更する予定です（#271）。
 
 `pending` タスクを取り除けるのは goal の状態が `created` のときだけです。PR の merge タスクは `awaiting_merge` のときにも取り除けます。`running` のタスクは取り除けません。
 

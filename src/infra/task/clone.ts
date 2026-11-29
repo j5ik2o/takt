@@ -91,8 +91,9 @@ export function retireClone(request: CloneRetirementRequest): CloneRetirement {
       try {
         fs.lstatSync(meta.clonePath);
         return { outcome: 'kept-ownership-unknown' };
-      } catch {
-        return { outcome: 'none' };
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { outcome: 'none' };
+        return { outcome: 'kept-ownership-unknown' };
       }
     }
     return { outcome: 'none' };

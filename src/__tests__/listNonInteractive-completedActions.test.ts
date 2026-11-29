@@ -1,3 +1,4 @@
+import { scaledMs } from '../../scripts/test-time-factor.mjs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { TaskListItem } from '../infra/task/types.js';
 
@@ -332,7 +333,7 @@ describe('completed task actions through the CLI', () => {
       const args = ['list', '--non-interactive', ...(action === 'list' ? [] : ['--branch', branch, '--action', action === 'preview' ? 'delete' : action]),
         ...(action === 'delete' ? ['--yes'] : [])];
       const result = spawnSync(process.execPath, [join(process.cwd(), 'dist/app/cli/index.js'), ...args], {
-        cwd: project, encoding: 'utf8', timeout: 30000,
+        cwd: project, encoding: 'utf8', timeout: scaledMs(30000),
         env: { ...process.env, TAKT_CONFIG_DIR: global, NO_UPDATE_NOTIFIER: '1', GIT_ALLOW_PROTOCOL: 'file' },
       });
       const output = result.stdout + result.stderr;

@@ -64,6 +64,20 @@ it('enables the rule for production sources and matches every allowed removal co
   expect(results.flatMap(result => result.messages.filter(message => message.ruleId === id))).toEqual([]);
 });
 
+it.each([
+  ['removeCloneMeta as removeCloneMetaFile', 'removeCloneMetaFile', true],
+  ['loadCloneMeta', 'loadCloneMeta', false],
+] as const)('checks the %s import in retireClone', async (binding, local, forbidden) => {
+  const source = [
+    "import fs from 'node:fs';",
+    `import { ${binding} } from './clone-meta.js';`,
+    'function removeFreshCloneTree(p) { fs.rmSync(p, {recursive: true}) }',
+    `function retireClone(p, branch) { ${local}(p, branch) }`,
+  ].join('\n');
+  const messages = await reports(source, clone);
+  expect(messages.map(message => message.line)).toEqual(forbidden ? [4] : []);
+});
+
 it('rejects a stale allowance after the only removal in the fresh clone helper disappears', async () => {
   const code = "import fs from 'node:fs'; function removeFreshCloneTree(p) { fs.statSync(p) }";
   expect(await reports(code, clone)).not.toHaveLength(0);

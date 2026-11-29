@@ -1,5 +1,6 @@
 import { dirname } from 'node:path';
 import { getLabel } from '../../../shared/i18n/index.js';
+import { sanitizeTerminalText } from '../../../shared/utils/text.js';
 import { info } from '../../../shared/ui/index.js';
 import { retireClone, type CloneRetirement } from '../../../infra/task/clone.js';
 import type { TaskListItem } from '../../../infra/task/types.js';
@@ -23,7 +24,7 @@ export function keptCloneFirstLine(retirement: CloneRetirement, language: KeptCl
     return getLabel('taskDeletion.worktreeKeptOwnershipUnverified', language);
   }
   if (retirement.location.verified) {
-    return getLabel('taskDeletion.worktreeKept', language, { path: retirement.location.path });
+    return getLabel('taskDeletion.worktreeKept', language, { path: sanitizeTerminalText(retirement.location.path) });
   }
   return getLabel('taskDeletion.worktreeKeptUnverified', language);
 }
