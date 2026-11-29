@@ -552,8 +552,6 @@ isolatedWorkerTest('executes daemon-only assets through the public worker CLI an
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createServer as createHttpServer, request } from 'node:http';
-import { RemoteTaskLifecycle } from '../infra/task/remoteTaskLifecycle.js';
-import { runRemoteWorker } from '../features/workerPool/remoteWorker.js';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { MockProvider } from ${JSON.stringify(pathToFileURL(join(process.cwd(), 'dist/infra/providers/mock.js')).href)};
@@ -1324,8 +1322,6 @@ async function configuredRealWorker(f: Awaited<ReturnType<typeof fixture>>, opti
 import { appendFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createServer as createHttpServer, request } from 'node:http';
-import { RemoteTaskLifecycle } from '../infra/task/remoteTaskLifecycle.js';
-import { runRemoteWorker } from '../features/workerPool/remoteWorker.js';
 import { randomUUID } from 'node:crypto';
 import { MockProvider } from ${JSON.stringify(pathToFileURL(join(process.cwd(), 'dist/infra/providers/mock.js')).href)};
 import { GitHubProvider } from ${JSON.stringify(pathToFileURL(join(process.cwd(), 'dist/infra/github/GitHubProvider.js')).href)};

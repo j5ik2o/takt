@@ -232,11 +232,13 @@ export async function executePersistedPrMergeTask(
         task: completed ?? { name: task.name, branch: data.branch, worktreePath: task.worktreePath },
       });
       const language = resolveConfigValue(projectCwd, 'language');
-      if (retirement.outcome === 'kept' && retirement.location.verified) {
-        info(getLabel('merge.prClonePreserved', language, { path: task.worktreePath }));
-      } else {
-        const line = keptCloneFirstLine(retirement, language);
-        if (line !== undefined) info(line);
+      if (display?.outputMode !== 'silent') {
+        if (retirement.outcome === 'kept' && retirement.location.verified) {
+          info(getLabel('merge.prClonePreserved', language, { path: task.worktreePath }));
+        } else {
+          const line = keptCloneFirstLine(retirement, language);
+          if (line !== undefined) info(line);
+        }
       }
     } catch (cleanupError) {
       log.error('PR workflow clone retirement failed; the completed task retains its clone path', {

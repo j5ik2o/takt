@@ -9,6 +9,7 @@ import { getWorkflowReference } from '../workflow-reference.js';
 import { resumeWorkflowMatches } from './resume-point.js';
 import { parseWorkflowCallInvocationIdentity, type WorkflowExecutionCallIdentity } from '../workflow-execution-identity-codec.js';
 import { parseWorkflowCallNamespaceSegment } from '../workflow-call-namespace.js';
+import { invalidateRestoredCiFailure } from '../system/pr-ci.js';
 
 const RESULTS_FILE = 'workflow-results.json';
 const OCCURRENCES_DIRECTORY = 'workflow-results';
@@ -66,7 +67,9 @@ export class WorkflowResultsStore {
           if (restore) {
             const snapshot = selected?.latest;
             if (snapshot !== undefined && snapshot !== null) {
-              for (const [scope, value] of Object.entries(snapshot.context)) this.state.systemContexts.set(scope, value);
+              for (const [scope, value] of Object.entries(snapshot.context)) {
+                this.state.systemContexts.set(scope, this.restoreContextValue(scope, value));
+              }
               for (const [scope, value] of Object.entries(snapshot.effect)) this.state.effectResults.set(scope, value);
               for (const [scope, value] of Object.entries(snapshot.structured)) this.state.structuredOutputs.set(scope, value);
             } else this.warnUnavailable(path);
@@ -77,6 +80,21 @@ export class WorkflowResultsStore {
       } else if (restore) this.warnUnavailable(path);
     }
     this.save();
+  }
+
+  private restoreContextValue(scope: string, value: Record<string, unknown>): Record<string, unknown> {
+    const step = this.config.steps.find((candidate) => candidate.name === scope);
+    if (step === undefined || !('systemInputs' in step) || step.systemInputs === undefined) return value;
+    const inputs = step.systemInputs.filter((input) => input.type === 'pr_ci_failure');
+    if (inputs.length === 0) return value;
+    const restored: Record<string, unknown> = { ...value };
+    for (const input of inputs) {
+      if (!(input.as in restored)) continue;
+      const replaced = invalidateRestoredCiFailure(restored[input.as]);
+      if (replaced === undefined) delete restored[input.as];
+      else restored[input.as] = replaced;
+    }
+    return restored;
   }
 
   private load(path: string): z.infer<typeof resultsSchema> | undefined {

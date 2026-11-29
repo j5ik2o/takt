@@ -1,5 +1,6 @@
 import * as fs from 'node:fs';
 import type { SystemStepRuntimeState } from '../../../core/workflow/system/system-step-services.js';
+import { createLogger, getErrorMessage } from '../../../shared/utils/index.js';
 import { cloneAndIsolate } from '../../task/clone-exec.js';
 import { createPrSyncWorktreePath } from '../../task/clone-path.js';
 import { resolveCloneBaseDir } from '../../task/index.js';
@@ -14,8 +15,14 @@ export interface PrSyncSession {
   readonly worktreePath: string;
 }
 
+const log = createLogger('system-pr-sync-worktree');
+
 function removePrSyncClone(worktreePath: string): void {
-  fs.rmSync(worktreePath, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+  try {
+    fs.rmSync(worktreePath, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+  } catch (error) {
+    log.warn('Failed to remove the PR sync clone; leaving it in place', { worktreePath, error: getErrorMessage(error) });
+  }
 }
 
 function buildWorktreePath(projectCwd: string): string {
