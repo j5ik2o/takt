@@ -3,6 +3,9 @@ import tseslint from 'typescript-eslint';
 import { daemonEntries, daemonReachability } from './scripts/daemon-reachability.mjs';
 import { daemonRules } from './scripts/daemon-lint-rules.mjs';
 import { catchLintPlugin, catchRules } from './scripts/catch-lint-rules.mjs';
+import { mcpScopeLintPlugin } from './scripts/mcp-approved-readers-lint-rules.mjs';
+
+const taktLintPlugin = { rules: { ...catchLintPlugin.rules, ...mcpScopeLintPlugin.rules } };
 
 const root = import.meta.dirname;
 const graph = await daemonReachability({ root, entries: await daemonEntries(root) });
@@ -93,7 +96,7 @@ export default tseslint.config(
   ...daemonOverrides,
   {
     files: ['src/**/*.{ts,tsx}'],
-    plugins: { takt: catchLintPlugin },
+    plugins: { takt: taktLintPlugin },
     rules: catchRules,
   },
   {
