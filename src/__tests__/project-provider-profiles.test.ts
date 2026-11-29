@@ -148,7 +148,7 @@ describe('project provider_profiles', () => {
       'utf-8',
     );
 
-    expect(() => loadProjectConfig(testDir)).toThrow(/Map keys must be unique/i);
+    expect(() => loadProjectConfig(testDir)).toThrow(/DUPLICATE_KEY/);
   });
 
   it('rejects duplicate step_permission_overrides keys before custom validation', () => {
@@ -168,7 +168,7 @@ describe('project provider_profiles', () => {
       'utf-8',
     );
 
-    expect(() => loadProjectConfig(testDir)).toThrow(/Map keys must be unique/i);
+    expect(() => loadProjectConfig(testDir)).toThrow(/DUPLICATE_KEY/);
   });
 
   it('saves providerProfiles as provider_profiles', () => {

@@ -98,3 +98,36 @@ G1 と G2 は既存の試験で、変えていない（上の 94 件に含まれ
 - 設計の M10 の「元のエラーを `cause` に付けない」に合わせ、`error.cause` が無いことも見る。今の本番にも `cause` は無いので、これは守りの assert である（外せば落ちる場所：`new Error(…, { cause: error })` にする）。
 
 `releaseVerificationWiring.test.ts` を単独で流して 98 件が通った。`npx tsc -p tsconfig.tests.json --noEmit` は通った。
+
+## 3 コミット目：書き換える既存の試験（W1、W2）
+
+どれも設計の表が指定した所だけを書き換えた。
+
+### W1：`manager-notifications.test.ts`（単体）
+
+M5 で `sendSavedStandaloneQuestionNotification` を消して `resolveStandaloneQuestionNotification` と `sendStandaloneQuestionNotification` に分けるので、2 つの試験を 2 つの関数を呼ぶ形にした。直す前も `tsc` が通るように、消える関数の import を外し、新しい 2 つは namespace の import を構造の型にキャストして呼ぶ。
+
+流し方：`npx vitest run --config vitest.config.unit.parallel.ts src/__tests__/manager-notifications.test.ts`。結果：**27 件が走り、3 件が落ち、24 件が通った。** 書き換える前は 27 件が通った。落ちた 3 件は、どれも `TypeError: standalone.resolveStandaloneQuestionNotification is not a function` である。
+
+| 試験 | 元の assert | 新しい assert | 理由 |
+|---|---|---|---|
+| `awaits standalone question delivery using the policy and language of its repository` | `sendSavedStandaloneQuestionNotification('/work/selected', question)` を呼んだ後、`resolveManagerConfig` と言語の読み込みがそれぞれ `/work/selected` で 1 回、`sendSlackNotification` が正確な URL と本文（言語 `ja`、プロジェクト名 `selected`）で 1 回、送り終わるまで解決しない | 元の assert をすべて残した。呼び方は `resolveStandaloneQuestionNotification('/work/selected')` → `sendStandaloneQuestionNotification(値, question)` にした。足した assert：解決の値が `{ webhookUrl, language: 'ja', project: 'selected' }`、解決しただけでは送らない。方針と言語が 1 回の assert は送った後に置くので、送信が読み直すと落ちる | M5 の分割。設定の読み込みを保存の前に移すので、読むことと送ることが別の関数になる |
+| `skips standalone notification delivery when disabled` / `when no webhook`（`it.each` の 2 行） | `sendSavedStandaloneQuestionNotification('/project', …)` の後、`sendSlackNotification` が呼ばれない | `resolveStandaloneQuestionNotification('/project')` が `undefined`、言語を読まない、`sendSlackNotification` が呼ばれない | M5 の分割と、2 回目の中4（送らない設定のときに言語の読み込みで失敗する道を増やさない）。送るかどうかは、返る値が `undefined` かで決まる |
+
+- 元の試験は 1 つの関数が送らないことを見ていた。分けた後は、`undefined` を受けた `askTaktStandaloneQuestion` が送らないことを、この単体の試験は見ない。方針が無効な場合は、`it-goal-mcp-stdio.test.ts` の G8 が登録の道具を通して送信が呼ばれないことを見る。webhook が無い場合は、送る先の URL が無い。
+- 登録の側（保存した後に送る、送り終わるまで道具の結果が返らない）は、1 コミット目の `saves the inquiry before sending its notification and answers only after the delivery finished` が見る。
+
+### W2：yaml の説明の文を見ていた 6 件
+
+`/Map keys must be unique/i` を `/DUPLICATE_KEY/` にした。M10 でエラー文から yaml の説明の文を外し、種類と位置にするためである。どれも「重複キーの設定を読むと投げる」ことは同じで、何の誤りかは yaml のエラーの種類で見る。文字列の一部一致なので、assert の強さは同じである。`projectConfig.test.ts` の `/failed to parse/` はそのまま通る形なので変えていない。
+
+| ファイルと試験 | 元の assert | 新しい assert |
+|---|---|---|
+| `project-provider-profiles.test.ts` の `rejects duplicate step_permission_overrides keys in project config` | `toThrow(/Map keys must be unique/i)` | `toThrow(/DUPLICATE_KEY/)` |
+| 同 `rejects duplicate step_permission_overrides keys before custom validation` | 同上 | 同上 |
+| `globalConfig.test.ts` の `should fail fast when %s are duplicated`（`it.each` の 3 行） | 同上 | 同上 |
+| `global-provider-profiles.test.ts` の `rejects duplicate step_permission_overrides keys at YAML parse time` | 同上 | 同上 |
+
+流し方：heavy の IT（`scripts/test-classification.mjs` の `auditedIntegrationBoundaryTestFiles`）。結果：**3 ファイルで 67 件が走り、6 件が落ち、61 件が通った。** 書き換える前は 67 件が通った。落ちた 6 件は上の表の 6 件で、どれも `Map keys must be unique at line …` が返って `/DUPLICATE_KEY/` に合わない。
+
+`project-provider-profiles.test.ts` と `global-provider-profiles.test.ts` は `tsconfig.tests.json` に載っていなかったので足した。型の誤りは無かった。`npx tsc -p tsconfig.tests.json --noEmit` は通った。
