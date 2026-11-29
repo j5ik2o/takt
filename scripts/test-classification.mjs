@@ -149,6 +149,7 @@ export const auditedIntegrationBoundaryTestFiles = Object.freeze([
   'src/__tests__/mcp-scope-director.integration.test.ts',
   'src/__tests__/mcp-scope-ledger-access.integration.test.ts',
   'src/__tests__/mcp-scope-registration.integration.test.ts',
+  'src/__tests__/mcp-scope-rejections.integration.test.ts',
   'src/__tests__/mock-call-log.test.ts',
   'src/__tests__/opencode-client-cleanup.test.ts',
   'src/__tests__/opencode-client-compaction.test.ts',

@@ -644,6 +644,7 @@
     "src/__tests__/mcp-scope-ledger-access.integration.test.ts",
     "src/__tests__/mcp-scope-lint.integration.test.ts",
     "src/__tests__/mcp-scope-registration.integration.test.ts",
+    "src/__tests__/mcp-scope-rejections.integration.test.ts",
     "src/__tests__/mcp-scope-types.integration.test.ts",
     "src/__tests__/mcp-workflow.test.ts",
     "src/__tests__/mcpOperations.test.ts",

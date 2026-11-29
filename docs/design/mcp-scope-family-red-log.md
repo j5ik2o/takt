@@ -184,3 +184,74 @@ PR-1 の7行で60件を走らせ、31件が落ち、29件が通る。軽い IT �
 - 18行目：view=workspace の要求が `ledger` の承認を出し、manager の `takt_list_goals` の要求が `ledger` 以外の承認も出し、通知は要求の `AsyncLocalStorage` の中で同期に呼ぶ
 - 19行目：`takt_notify_human` は `target` を付けた呼出しで承認を出す。`target` の無い呼出しは見ない
 - 25行目：規則は `takt` という名前の plugin に登録し、option を指定しなくても診断する
+
+## 追加の red：PR を開く前の読みの重2件
+
+PR-1 の本番の直し（枝 j5ik2o/takt-mcp-scope-family-prod の 53b3da97d）を読んで出た重-1（拒まれる呼出しにも承認が出る）と重-2（lint が見ない依存）を落とす試験である。ここの件数は、上の「まとめ」の60件には入れない。
+
+- この枝の基点は 00ec93783（62ed552f0 に設計の直しを足したもの。本番のコードは fecfb9b77 と同じ）。このコミットは、`src/__tests__/`、`scripts/test-classification.mjs`、`tsconfig.tests.json`、この記録だけを変える
+- 直す前の本番は、53b3da97d を使い捨ての clone に取り出し、この枝の試験を載せて流した。clone の中で試験と分類と型検査の一覧のほかは変えていない
+
+### 件数
+
+| ファイル | 層 | 走った件数 | 53b3da97d：失敗／成功 | この枝の本番：失敗／成功 |
+|---|---|---|---|---|
+| `src/__tests__/mcp-scope-rejections.integration.test.ts`（新しい） | heavy | 16 | 8／8 | 8／8 |
+| `src/__tests__/mcp-scope-lint.integration.test.ts`（7件を足して12件） | 軽い | 12 | 6／6 | 12／0 |
+
+足した試験は23件（rejections が16件、lint が7件）で、53b3da97d では14件が落ち、9件が通る。
+
+この枝の本番には観測口と lint の規則が無い。rejections は、拒まれる8件が観測口の無いために通り、守りの8件が落ちる。lint は規則が無いので12件すべて落ちる。
+
+### 重-1：拒まれた呼出しは承認イベントが0件
+
+53b3da97d での落ち方は、8件とも、拒否の理由の照合は通り、承認イベントの一覧が `[]` → 1件になる。
+
+| 試験の名前（拒まれた呼出しは承認イベントが0件） | 拒否の理由 | 53b3da97d |
+|---|---|---|
+| all の `takt_get_goal`（起動根の外の cwd） | `MCP cwd is outside the allowed project root` | 落ちる |
+| all の `takt_list_goals`（起動根の外の cwd） | 同上 | 落ちる |
+| manager の `takt_list_goals`（担当の外の repository） | `Git repository is not assigned to this manager` | 落ちる |
+| manager の `takt_list_tasks view=workspace`（workspace に属さない担当） | `Manager does not belong to a workspace` | 落ちる |
+| manager の `takt_list_epics`（workspace に属さない担当） | `An assigned workspace is required for Epic operations` | 落ちる |
+| director の `takt_list_goals`（存在しない managerId） | `Manager is outside the daemon assignment` | 落ちる |
+| director の `takt_get_goal_question`（存在しない managerId） | 同上 | 落ちる |
+| director の `takt_tell_manager`（存在しない managerId。`tellManager` は0回） | 同上 | 落ちる |
+
+- 呼出しはどれも入力の検証を通る形である。入力の検証で止まる呼出しは handler に届かず、直す前でもイベントが0件になる
+- manager の拒否は、repository 担当の manager で起こす。workspace 担当の manager では、担当の台帳の承認が cwd の拒否より先に出てよいかを設計が決めていない
+- director は本番と同じ HTTP の接続で呼ぶ
+- 守り「同じ道具の通る呼出しは承認イベントを出す」8件は、同じ道具を通る引数と担当で呼び、イベントが1件以上で道具名がそろうことを見る。53b3da97d では8件とも通る
+
+| 壊し方（53b3da97d の clone） | 落ちた守り |
+|---|---|
+| `server.ts` の登録の包みが承認を出さない | all の2件と manager の `takt_list_goals` |
+| 同じ壊し方に加えて、view=workspace の台帳の承認も出さない | 上の3件と view=workspace |
+| `epicOperations.ts` が承認を出さない | `takt_list_epics` |
+| `director/mcp.ts` が承認を出さない | director の3件 |
+
+### 重-2：lint が落とす負例
+
+どれも `takt/mcp-approved-readers-only` の診断が1件以上あることを見る。fixture は違反を1つだけ含む。53b3da97d では、6件とも lint は失敗せず解析の誤りも無く、同じ規則の診断が0件で落ちる。
+
+| 試験の名前 | fixture |
+|---|---|
+| 名前空間の import の fs の読取り | `namespace-fs-read.ts` |
+| 名前空間の import の台帳の reader の呼出し | `namespace-ledger-read.ts` |
+| 既定の import の fs の読取り | `default-fs-read.ts` |
+| 承認モジュールの外の Approved への型アサーション | `approval-brand-assertion.ts` |
+| 承認モジュールと登録アダプターの外の issueApproval の import | `issue-approval-import.ts` |
+| 2段の再 export を経た台帳の reader の呼出し | `two-level-reexport-call.ts`（`two-level-reexport-relay.ts` の本文には元の module の名前を書かない） |
+
+正例を1件足した。`unrelated-namespace-and-assertion.ts`（`node:path` の名前空間の import と `as string`）は診断しない。53b3da97d で通る。
+
+### 緑になれることの確認
+
+53b3da97d の clone に、承認を呼出しが成功した後にだけ出す仮の直しと、lint の規則への仮の追加を入れると、PR-1 の試験は83件（heavy 67、軽い 16）すべて通った。仮の直しは実装の案ではなく、どの枝にも入れていない。承認を handler の後に出すので、読み手へ承認を渡す形にはならない。
+
+### 書かなかったもの、設計との差
+
+- Epic の拒否は、workspace に属さない担当の1件だけである。担当の外の cwd や、担当の外の member の拒否で0件になるべきか（承認を出す位置）は、設計が決めていない
+- 設計の「PR-1 の red が固定する契約と、後続で確かめる範囲」は、型アサーションの負例を PR-2 で足すと書いている。この追加は、読みの重-2 に従って PR-1 の red に前倒しした。設計の文書は変えていない
+- 「拒まれた呼出しは承認イベントが0件」は、設計では「無条件に Approved を発行しない」と add_manager の準備の記述だけである。この試験が、上の8件について明示の契約にする
+- fs の動的 import、角括弧の型アサーション、`issueToolApproval` の import、台帳の reader を中継する関数と値を返す writer は、負例を足していない
