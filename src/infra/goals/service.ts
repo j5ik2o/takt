@@ -1,5 +1,6 @@
 import { createGoalBranch, prepareGoalBranch, removeGoalBranch } from './git.js';
-import { GoalCreateInputSchema, GoalIdSchema, GoalSchema, type Goal, type GoalCreateInput } from './schema.js';
+import { z } from 'zod/v4';
+import { GoalCreateInputSchema, GoalIdSchema, GoalRecordObjectSchema, GoalSchema, type Goal, type GoalCreateInput } from './schema.js';
 import { GoalStore } from './store.js';
 import { readManagerEvents, saveManagerEvent } from './events.js';
 import { runGoalGit } from './git-command.js';
@@ -12,10 +13,24 @@ import {
   reverifyRegisteredGoal, verifyGoalSpecificationsForRegistration,
 } from './registrationVerification.js';
 import { appendGoalWorkLog } from './workLog.js';
+import { initialQuestionRoute } from './question-routing.js';
+
+const reservedGoalInputSchema = z.union([
+  GoalCreateInputSchema,
+  GoalCreateInputSchema.extend({
+    creationOrigin: z.literal('director'),
+    directorProposal: GoalRecordObjectSchema.shape.directorProposal.unwrap(),
+  }),
+]);
+type ReservedGoalInput = z.input<typeof reservedGoalInputSchema>;
 
 export async function createGoal(input: GoalCreateInput, signal?: AbortSignal): Promise<Goal> {
   signal?.throwIfAborted();
-  input = GoalCreateInputSchema.parse(input);
+  return createRegisteredGoal(GoalCreateInputSchema.parse(input), signal);
+}
+
+async function createRegisteredGoal(input: z.output<typeof reservedGoalInputSchema>, signal: AbortSignal | undefined): Promise<Goal> {
+  signal?.throwIfAborted();
   const store = new GoalStore(input.cwd);
   store.assertAbsent(input.id);
   const registrationVerification = initialRegistrationVerification(input.cwd, input.specifications);
@@ -29,6 +44,8 @@ export async function createGoal(input: GoalCreateInput, signal?: AbortSignal): 
   const { commit, ...branches } = await prepareGoalBranch(input.cwd, input.id, input.startBranch, input.integrationBranch, signal);
   signal?.throwIfAborted();
   let goal = GoalSchema.parse({
+    ...(input.creationOrigin === 'director' ? { directorProposal: input.directorProposal } : {}),
+    creationOrigin: input.creationOrigin, questionRoute: initialQuestionRoute(input.creationOrigin),
     id: input.id, createdAt: new Date().toISOString(), objective: input.objective, outOfScope: input.outOfScope,
     acceptanceCriteria: input.acceptanceCriteria, constraints: input.constraints,
     ...(input.specifications === undefined ? {} : { specifications: input.specifications }),
@@ -67,23 +84,24 @@ export async function hasGoalRegistrationArtifacts(cwd: string, id: string): Pro
 }
 
 /** Retries a reserved registration. It never runs the verifier for a goal that is already saved. */
-export function registerReservedGoal(input: GoalCreateInput, signal?: AbortSignal): Promise<Goal> {
-  return recoverReservedGoal(input, signal, false);
+export function registerReservedGoal(request: ReservedGoalInput, signal?: AbortSignal): Promise<Goal> {
+  return recoverReservedGoal(request, signal, false);
 }
 
 /** The explicit recovery: also re-runs an interrupted or unpassed verification of the saved goal. */
-export function reverifyReservedGoal(input: GoalCreateInput, signal?: AbortSignal): Promise<Goal> {
-  return recoverReservedGoal(input, signal, true);
+export function reverifyReservedGoal(request: ReservedGoalInput, signal?: AbortSignal): Promise<Goal> {
+  return recoverReservedGoal(request, signal, true);
 }
 
-async function recoverReservedGoal(input: GoalCreateInput, signal: AbortSignal | undefined, reverify: boolean): Promise<Goal> {
+async function recoverReservedGoal(request: ReservedGoalInput, signal: AbortSignal | undefined, reverify: boolean): Promise<Goal> {
   signal?.throwIfAborted();
-  input = GoalCreateInputSchema.parse(input);
+  const input = reservedGoalInputSchema.parse(request);
   const store = new GoalStore(input.cwd);
   const existing = store.find(input.id);
   if (existing !== undefined) {
     const assertMatchingReservation = (existing: Goal): void => {
-      if (existing.objective !== input.objective
+      if (existing.creationOrigin !== input.creationOrigin || existing.objective !== input.objective
+        || JSON.stringify(existing.directorProposal) !== JSON.stringify(input.creationOrigin === 'director' ? input.directorProposal : undefined)
         || JSON.stringify(existing.outOfScope) !== JSON.stringify(input.outOfScope)
         || JSON.stringify(existing.acceptanceCriteria) !== JSON.stringify(input.acceptanceCriteria)
         || JSON.stringify(existing.specifications) !== JSON.stringify(input.specifications)
@@ -114,5 +132,5 @@ async function recoverReservedGoal(input: GoalCreateInput, signal: AbortSignal |
   }
   // Re-verification recovers a saved goal. Creating one stays with the plain approval.
   if (reverify) throw new GoalRegistrationRecoveryError('Reserved goal does not exist, so there is nothing to verify again');
-  return createGoal(input, signal);
+  return createRegisteredGoal(input, signal);
 }
