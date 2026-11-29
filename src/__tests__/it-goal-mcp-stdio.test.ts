@@ -6,7 +6,9 @@ import { cleanup,render } from 'ink-testing-library';
 import { execFileSync } from 'node:child_process';
 import * as crypto from 'node:crypto';
 import { chmodSync,existsSync,mkdirSync,mkdtempSync,readdirSync,readFileSync,realpathSync,renameSync,rmSync,symlinkSync,writeFileSync } from 'node:fs';
+import { realpath } from 'node:fs/promises';
 import { createServer,type Server } from 'node:http';
+import { tmpdir } from 'node:os';
 import { basename,join } from 'node:path';
 import { createElement } from 'react';
 import { stringify as stringifyYaml } from 'yaml';
@@ -67,6 +69,10 @@ const OUTSIDE_CONFIG_ERROR = 'Project configuration of the repository is outside
 const CONFIG_LINE_MARKER = ['Zq24Zq', 'fake', 'fake', 'fake'].join('');
 const DUPLICATE_KEY_CONFIG = `note: ${CONFIG_LINE_MARKER}-1\nnote: ${CONFIG_LINE_MARKER}-2\n`;
 const caseInsensitiveFileSystem = existsSync(join(process.cwd(), 'PACKAGE.JSON'));
+/** The repository directory module, with the work tree lookup that the root exception of standalone inquiries uses. */
+const gitWorkTreeModule = gitRepositoryDirectory as typeof gitRepositoryDirectory & {
+  resolveGitWorkTree(directory: string): Promise<{ root: string; gitDirectory: string } | undefined>;
+};
 /** A made-up fragment of an unreadable inquiry, short enough to appear whole in a JSON parse error. */
 const UNREADABLE_INQUIRY_MARKER = ['Zq', '24', 'Zq'].join('');
 const UNREADABLE_INQUIRY_SHAPES = [
@@ -2000,6 +2006,7 @@ describe('standalone inquiries through a shared non-manager MCP server', () => {
     await connectAllowing(projectA);
     expect((await listInquiries(subdirectory)).map(({ id }) => id)).toEqual([seeded.id]);
     const resolveRoot = vi.spyOn(gitRepositoryDirectory, 'resolveGitRepositoryDirectory');
+    const resolveWorkTree = vi.spyOn(gitWorkTreeModule, 'resolveGitWorkTree');
     const resolveConfig = vi.spyOn(managerConfig, 'resolveManagerConfig');
 
     const questionId = await askForId(subdirectory, '下の階層からの相談');
@@ -2007,6 +2014,7 @@ describe('standalone inquiries through a shared non-manager MCP server', () => {
     expect(await store.get(questionId)).toMatchObject({ status: 'pending', operation: { cwd: projectA } });
     expect(resolveRoot).toHaveBeenCalledTimes(1);
     expect([...new Set(resolveConfig.mock.calls.map(([directory]) => directory))]).toEqual([projectA]);
+    expect(resolveWorkTree).not.toHaveBeenCalled();
   });
 
   it('keeps serving a workspace whose repositories are all inside the allowed root', async () => {
@@ -2266,5 +2274,293 @@ describe('standalone inquiries through a shared non-manager MCP server', () => {
     expect(readFileSync(second.path)).toEqual(second.bytes);
     // Both reports must really have been attempted, otherwise nothing failed in this test.
     expect(refused).toEqual([expect.stringContaining(`${first.id}.json`), expect.stringContaining(`${second.id}.json`)]);
+  });
+
+  const runGit = (cwd: string, ...args: string[]) => execFileSync('git', args, {
+    cwd, encoding: 'utf8', stdio: 'pipe', env: { ...process.env, GIT_ALLOW_PROTOCOL: 'file' },
+  }).trim();
+
+  /** A fresh directory under the system temporary directory, for repository paths that contain a line break. */
+  function createTemporaryDirectory(): string {
+    const directory = realpathSync(mkdtempSync(join(tmpdir(), 'takt-line-break-')));
+    onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
+    return directory;
+  }
+
+  /** A repository whose Git directory is stored outside every allowed root used here. */
+  function createRepositoryWithSeparateGitDirectory(directory: string): string {
+    const gitDirectory = join(createOutsideDirectory(), 'store.git');
+    mkdirSync(directory);
+    runGit(directory, 'init', '--quiet', `--separate-git-dir=${gitDirectory}`);
+    return gitDirectory;
+  }
+
+  /** Makes a repository below the directory whose core.worktree names the directory, so its cwd resolves that root. */
+  function createForeignWorkTree(directory: string): string {
+    const nested = join(directory, 'x');
+    mkdirSync(nested);
+    runGit(nested, 'init', '--quiet');
+    runGit(nested, 'config', 'core.worktree', directory);
+    expect(runGit(nested, 'rev-parse', '--show-toplevel')).toBe(directory);
+    return nested;
+  }
+
+  /** A workspace of the given repositories and one outside every allowed root here, with an inquiry from the latter. */
+  async function createWorkspaceWithOutsideMember(members: readonly string[]) {
+    const outside = createRepository(createOutsideDirectory());
+    const { workspace, store } = await createWorkspaceStore([...members, outside]);
+    expect(workspace.repositoryDirectories).toEqual([...members, outside]);
+    const fromOutside = await store.create({ body: '範囲の外のメンバーからの相談', ...registeredFrom(outside) });
+    return { outside, workspace, store, fromOutside };
+  }
+
+  /** A member repository with another member repository nested in it. */
+  function createNestedMembers() {
+    const memberRoot = createRepository(join(root, 'member-root'));
+    return { memberRoot, repoA: createRepository(join(memberRoot, 'repo-a')) };
+  }
+
+  /** A workspace whose third member lies under a parent of its own outside the member root. */
+  async function createWorkspaceWithMemberUnderAnotherParent() {
+    const { memberRoot, repoA } = createNestedMembers();
+    const otherParent = createOutsideDirectory();
+    const other = createRepository(join(otherParent, 'repo'));
+    const { store } = await createWorkspaceStore([memberRoot, repoA, other]);
+    const fromOther = await store.create({ body: '別の親のメンバーからの相談', ...registeredFrom(other) });
+    return { memberRoot, repoA, otherParent, store, fromOther };
+  }
+
+  async function withoutPermission(directory: string, action: () => Promise<void>) {
+    chmodSync(directory, 0o000);
+    try { await action(); }
+    finally { chmodSync(directory, 0o700); }
+  }
+
+  async function listPage(cwd: string) {
+    const result = await listResult(cwd);
+    expect(result.isError, firstTextContent(result.content)).not.toBe(true);
+    const value: Record<string, unknown> = JSON.parse(firstTextContent(result.content));
+    return { ids: z.array(standaloneItemSchema).parse(value.inquiries).map(({ id }) => id), totalCount: value.totalCount };
+  }
+
+  async function expectNestedListAndWithdrawalDenied(cwd: string, id: string) {
+    const denied = { isError: true, text: expect.stringContaining('permission denied') };
+    expect(await callStandaloneTool('takt_list_standalone_inquiries', { cwd })).toEqual(denied);
+    expect(await callStandaloneTool('takt_withdraw_standalone_inquiry', { cwd, id, reason: '不要です' })).toEqual(denied);
+  }
+
+  it('does not grant the root exception to a member path that is no longer a Git repository', async () => {
+    const { memberRoot, repoA } = createNestedMembers();
+    const { store, fromOutside } = await createWorkspaceWithOutsideMember([memberRoot, repoA]);
+    rmSync(join(memberRoot, '.git'), { recursive: true });
+    const before = await store.list();
+    await connectAllowing(memberRoot);
+
+    await expectEveryStandaloneToolRefused(repoA, fromOutside.id, OUTSIDE_MEMBER_ERROR);
+
+    expect(await store.list()).toEqual(before);
+  });
+
+  it('does not grant the root exception to another member nested under the allowed root', async () => {
+    const { memberRoot, repoA } = createNestedMembers();
+    const { store, fromOutside } = await createWorkspaceWithOutsideMember([memberRoot, repoA]);
+    const before = await store.list();
+    await connectAllowing(memberRoot);
+
+    await expectEveryStandaloneToolRefused(repoA, fromOutside.id, OUTSIDE_MEMBER_ERROR);
+
+    expect(await store.list()).toEqual(before);
+  });
+
+  it('filters by origin when the allowed root is a former Git member path', async () => {
+    const { memberRoot, repoA } = createNestedMembers();
+    const { outside, workspace, store, fromOutside } = await createWorkspaceWithOutsideMember([memberRoot, repoA]);
+    const fromRepoA = await store.create({ body: 'repoA からの相談', ...registeredFrom(repoA) });
+    await removeWorkspaceRepository(configDirectory, workspace.id, outside);
+    rmSync(join(memberRoot, '.git'), { recursive: true });
+    await connectAllowing(memberRoot);
+
+    expect(await listPage(repoA)).toEqual({ ids: [fromRepoA.id], totalCount: 1 });
+
+    const unknown = await withdrawResult(repoA, crypto.webcrypto.randomUUID());
+    expect(unknown.isError).toBe(true);
+    expect(await withdrawResult(repoA, fromOutside.id)).toEqual(unknown);
+    expect(await store.get(fromOutside.id)).toEqual(fromOutside);
+  });
+
+  it.skipIf(process.getuid?.() === 0)('keeps the root exception when a member outside the allowed root cannot be resolved', async () => {
+    const { memberRoot, otherParent, fromOther } = await createWorkspaceWithMemberUnderAnotherParent();
+    await connectAllowing(memberRoot);
+
+    await withoutPermission(otherParent, async () => {
+      expect(await listPage(memberRoot)).toEqual({ ids: [fromOther.id], totalCount: 1 });
+    });
+  });
+
+  it.skipIf(process.getuid?.() === 0)('refuses a nested cwd when a member outside the allowed root cannot be resolved', async () => {
+    const { memberRoot, repoA, otherParent, store, fromOther } = await createWorkspaceWithMemberUnderAnotherParent();
+    const before = await store.list();
+    await connectAllowing(memberRoot);
+
+    await withoutPermission(otherParent, () => expectNestedListAndWithdrawalDenied(repoA, fromOther.id));
+
+    expect(await store.list()).toEqual(before);
+  });
+
+  it.skipIf(process.getuid?.() === 0)('refuses a nested cwd when a member registered inside the allowed root cannot be resolved', async () => {
+    const { memberRoot, repoA } = createNestedMembers();
+    const lockedParent = join(memberRoot, 'locked');
+    const locked = createRepository(join(lockedParent, 'repo-l'));
+    const { store } = await createWorkspaceStore([memberRoot, repoA, locked]);
+    const fromLocked = await store.create({ body: 'repoL からの相談', ...registeredFrom(locked) });
+    const before = await store.list();
+    await connectAllowing(memberRoot);
+
+    await withoutPermission(lockedParent, async () => {
+      await expect(realpath(locked)).rejects.toMatchObject({ code: 'EACCES' });
+      await expectNestedListAndWithdrawalDenied(repoA, fromLocked.id);
+      expect(await store.list()).toEqual(before);
+      expect(await listPage(memberRoot)).toEqual({ ids: [fromLocked.id], totalCount: 1 });
+    });
+  });
+
+  it('does not grant the root exception when the allowed root is only the work tree of another Git directory', async () => {
+    const memberRoot = createRepository(join(root, 'member-root'));
+    const { store, fromOutside } = await createWorkspaceWithOutsideMember([memberRoot]);
+    rmSync(join(memberRoot, '.git'), { recursive: true });
+    const nested = createForeignWorkTree(memberRoot);
+    // Git run in the member root finds the enclosing repository instead.
+    expect(runGit(memberRoot, 'rev-parse', '--show-toplevel')).not.toBe(memberRoot);
+    const before = await store.list();
+    await connectAllowing(memberRoot);
+
+    await expectEveryStandaloneToolRefused(nested, fromOutside.id, OUTSIDE_MEMBER_ERROR);
+
+    expect(await store.list()).toEqual(before);
+  });
+
+  it('does not grant the root exception when the allowed root holds a different Git directory', async () => {
+    const memberRoot = createRepository(join(root, 'member-root'));
+    const { store, fromOutside } = await createWorkspaceWithOutsideMember([memberRoot]);
+    const nested = createForeignWorkTree(memberRoot);
+    expect(runGit(memberRoot, 'rev-parse', '--show-toplevel')).toBe(memberRoot);
+    expect(runGit(memberRoot, 'rev-parse', '--absolute-git-dir')).toBe(join(memberRoot, '.git'));
+    expect(runGit(nested, 'rev-parse', '--absolute-git-dir')).toBe(join(nested, '.git'));
+    const before = await store.list();
+    await connectAllowing(memberRoot);
+
+    await expectEveryStandaloneToolRefused(nested, fromOutside.id, OUTSIDE_MEMBER_ERROR);
+
+    expect(await store.list()).toEqual(before);
+  });
+
+  it('filters by origin when Git cannot run in the allowed root', async () => {
+    const { memberRoot, repoA } = createNestedMembers();
+    const { store } = await createWorkspaceStore([memberRoot, repoA]);
+    const fromRepoA = await store.create({ body: 'repoA からの相談', ...registeredFrom(repoA) });
+    const withoutOrigin = await store.create({ body: '登録元の無い相談' });
+    const nested = createForeignWorkTree(memberRoot);
+    rmSync(join(memberRoot, '.git'), { recursive: true });
+    writeFileSync(join(memberRoot, '.git'), `gitdir: ${join(root, 'missing.git')}\n`);
+    expect(() => runGit(memberRoot, 'rev-parse', '--show-toplevel')).toThrow();
+    await connectAllowing(memberRoot);
+
+    expect(await listPage(nested)).toEqual({ ids: [fromRepoA.id], totalCount: 1 });
+
+    const unknown = await withdrawResult(nested, crypto.webcrypto.randomUUID());
+    expect(unknown.isError).toBe(true);
+    expect(await withdrawResult(nested, withoutOrigin.id)).toEqual(unknown);
+    expect(await store.get(withoutOrigin.id)).toEqual(withoutOrigin);
+  });
+
+  it.skipIf(process.platform === 'win32')('does not grant the root exception to a repository path that contains a line break', async () => {
+    const memberRoot = createRepository(join(createTemporaryDirectory(), 'line\nbreak'));
+    const { store, fromOutside } = await createWorkspaceWithOutsideMember([memberRoot]);
+    const before = await store.list();
+    await connectAllowing(memberRoot);
+
+    await expectEveryStandaloneToolRefused(memberRoot, fromOutside.id, OUTSIDE_MEMBER_ERROR);
+
+    expect(await store.list()).toEqual(before);
+  });
+
+  it('checks the root exception with separate Git queries from cwd and the allowed root', async () => {
+    const memberRoot = createRepository(join(root, 'member-root'));
+    const subdirectory = join(memberRoot, 'sub');
+    mkdirSync(subdirectory);
+    const { fromOutside } = await createWorkspaceWithOutsideMember([memberRoot]);
+    await connectAllowing(memberRoot);
+    expect(await listPage(subdirectory)).toEqual({ ids: [fromOutside.id], totalCount: 1 });
+    const resolveRoot = vi.spyOn(gitRepositoryDirectory, 'resolveGitRepositoryDirectory');
+    const resolveWorkTree = vi.spyOn(gitWorkTreeModule, 'resolveGitWorkTree');
+
+    expect(await listPage(subdirectory)).toEqual({ ids: [fromOutside.id], totalCount: 1 });
+
+    expect(resolveRoot).toHaveBeenCalledTimes(1);
+    expect(resolveWorkTree.mock.calls).toEqual([[subdirectory], [memberRoot]]);
+  });
+
+  it('reads the work tree and Git directory from separate Git queries', async () => {
+    const ordinary = createRepository(join(root, 'ordinary'));
+    mkdirSync(join(ordinary, 'sub'));
+    const separated = join(root, 'separated');
+    const storedElsewhere = createRepositoryWithSeparateGitDirectory(separated);
+    mkdirSync(join(separated, 'sub'));
+
+    expect(await gitWorkTreeModule.resolveGitWorkTree(join(ordinary, 'sub')))
+      .toEqual({ root: ordinary, gitDirectory: join(ordinary, '.git') });
+    expect(await gitWorkTreeModule.resolveGitWorkTree(join(separated, 'sub')))
+      .toEqual({ root: separated, gitDirectory: storedElsewhere });
+
+    if (process.platform === 'win32') return;
+    const temporary = createTemporaryDirectory();
+    const lineBreak = createRepository(join(temporary, 'line\nbreak'));
+    expect(await gitWorkTreeModule.resolveGitWorkTree(lineBreak)).toBeUndefined();
+    // The part before the line break now exists as a directory of its own.
+    mkdirSync(join(temporary, 'line'));
+    expect(await gitWorkTreeModule.resolveGitWorkTree(lineBreak)).toBeUndefined();
+  });
+
+  it('keeps the root exception for a cwd below the root that is not a repository', async () => {
+    const memberRoot = createRepository(join(root, 'member-root'));
+    const subdirectory = join(memberRoot, 'sub');
+    mkdirSync(subdirectory);
+    const { fromOutside } = await createWorkspaceWithOutsideMember([memberRoot]);
+    await connectAllowing(memberRoot);
+
+    expect(await listPage(subdirectory)).toEqual({ ids: [fromOutside.id], totalCount: 1 });
+  });
+
+  it('keeps the root exception for a linked worktree', async () => {
+    const main = createRepository(createOutsideDirectory());
+    const linked = join(root, 'linked');
+    runGit(main, 'worktree', 'add', '--quiet', linked);
+    mkdirSync(join(linked, 'sub'));
+    const { fromOutside } = await createWorkspaceWithOutsideMember([linked]);
+    await connectAllowing(linked);
+
+    expect(await listPage(join(linked, 'sub'))).toEqual({ ids: [fromOutside.id], totalCount: 1 });
+  });
+
+  it('keeps the root exception for a repository whose Git directory is stored elsewhere', async () => {
+    const separated = join(root, 'separated');
+    createRepositoryWithSeparateGitDirectory(separated);
+    mkdirSync(join(separated, 'sub'));
+    const { fromOutside } = await createWorkspaceWithOutsideMember([separated]);
+    await connectAllowing(separated);
+
+    expect(await listPage(join(separated, 'sub'))).toEqual({ ids: [fromOutside.id], totalCount: 1 });
+  });
+
+  it.skipIf(process.platform === 'win32')('keeps the repository root of a cwd whose path contains a line break', async () => {
+    const memberRoot = createRepository(join(createTemporaryDirectory(), 'line\nbreak'));
+    const repoA = createRepository(join(memberRoot, 'repo-a'));
+    const { store } = await createWorkspaceStore([memberRoot, repoA]);
+    await connectAllowing(memberRoot);
+
+    const questionId = await askForId(memberRoot, '改行を含むパスからの相談');
+
+    expect((await store.get(questionId)).operation?.cwd).toBe(memberRoot);
+    expect(await listPage(memberRoot)).toEqual({ ids: [questionId], totalCount: 1 });
   });
 });
