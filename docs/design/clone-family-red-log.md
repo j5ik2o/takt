@@ -237,3 +237,24 @@ G7 の互換性試験では、版1の接続フレームを本番のサーバー�
 | it-manager-conversation-plan.test.ts:462（en） | 手元に残した場所を worktreeKept で返すと英語で案内する | 日本語と同じ条件を英語の指定文で照合し、組み立てたプロンプトにも両方の案内が入ることを確かめる。 |
 
 基点 `9860703f0` の本番で、mcp-entrypoint は114件中1件失敗（説明の遠隔部分）、it-manager-conversation-plan は78件中2件失敗（ja・en とも instructions と knowledge に指定文がない）。releaseVerificationWiring は単独で98件すべて成功し、試験の型検査も通った。
+
+## PR-3　Web UI の delete と merge（#282）
+
+G9 では同じ中央台帳に別々の run のタスクを2つ作った。対象の操作が成功したこと、対象の記録だけが外れたことをまず確認する。delete・merge の両方で対象のクローン、コミットした change.txt、中央の meta、対象と隣の run の reports/review.md を照合する。merge では root の HEAD に取り込まれたファイルも照合する。
+
+| ファイル（src/__tests__ 内） | 実行 | 失敗 | 観測 |
+|---|---:|---:|---|
+| web-ui.integration.test.ts | 4 | 3 | delete・merge は記録を外すが、対象のクローン・meta・レポートも消す。worktree=false でも対象のレポートが消える。未コミット変更・誤ったベース枝などを拒否する守りのケースは通る |
+| it-web-ui-retry-dom.test.ts | 4 | 4 | 本番 app.js のアクションをテスト用 DOM から呼び、window.confirm の引数を全文照合。delete・merge と日本語・英語の4組で旧文面を受け取った |
+| 計 | 8 | 7 | G9 の7件がすべて red |
+
+| 基点のファイル・行 | 元の期待 | 新しい期待 | 理由 |
+|---|---|---|---|
+| web-ui.integration.test.ts:2758 | クローンの lstat が ENOENT | コミットした change.txt が削除前のバイト列と一致する | (A)、2.7・G9 |
+| web-ui.integration.test.ts:2759 | 中央の meta の lstat が ENOENT | meta が削除前のバイト列と一致する | (A)、中央に残るクローンの索引を保つ |
+| web-ui.integration.test.ts:2760 | 対象の run が ENOENT | その run の reports/review.md が元の内容と一致する。対象の記録は外れる | 2.7・G9 |
+| web-ui.integration.test.ts:2815 | worktree=false の run が ENOENT | 同じ run の reports/review.md が元の内容と一致する。プロジェクト保持と記録削除の比較も維持 | 2.7。run はクローンの外にあり、中央台帳の deleteTask で残す |
+
+PR-2・PR-3 の確認では npm run build が成功し、releaseVerificationWiring.test.ts は npm test で単独実行して98件中98件成功した。どちらの PR も既存の分類済みファイルに試験を追加した。
+
+最終ツリーの npx tsc -p tsconfig.tests.json --noEmit は終了コード0。対象の判定は2つの PR を合わせて202件中20件失敗で、独立した配線試験98件を加えると300件中20件失敗だった。
