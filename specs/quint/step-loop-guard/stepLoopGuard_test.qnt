@@ -91,3 +91,16 @@ module firstVersionTest {
       .then(enter(false)).then(enter(true)).then(enter(true))
       .expect(status == StoppedAtLimit and completedVisits == 0 and not(retriesFree))
 }
+
+module mutantEntryOffByOneTest {
+  import stepLoopGuard(CODE = "mutantEntryOffByOne", MAX_VISITS = 2, STOP_ON_REPEATED_VERDICT = true).* from "./stepLoopGuard"
+
+  // The off-by-one entry check lets a third visit start with MAX_VISITS = 2. visitsBounded rejects
+  // it; the #164 form (visitsBoundedLoose) does not.
+  run offByOneThirdVisitStartsTest =
+    init
+      .then(enter(false)).then(complete(0))
+      .then(enter(false)).then(complete(1))
+      .then(enter(false))
+      .expect(status == Running and startedVisits == 3 and not(visitsBounded) and visitsBoundedLoose)
+}
