@@ -49,13 +49,13 @@ builtin はどちらも `{ kind: 'declined' }` を返し、remote はどちら�
 
 `failGoalTaskSetup` は、ロックの中で見つけた今の記録について条件を全部確かめ直す（`taskLifecycleService.ts:348–357`）。pending であること、削除の予約が無いこと、ゴールが一時停止でも中止でもないことを見る。理由の文も、最初の記録ではなく今の記録の `runtime_assignment` から作る（`:356`、`runtimeAssignmentUnavailableReason(this.cwd, task)`）。そのため、古い claim が failed にするのは、その時点で自分の割り当てを選べない、まだ動いていないゴールタスクだけである。同じ時点でその記録自身の claim が来れば、同じ処理で同じ形の failed を書く。場面 3 の比べ方は、このことを示している。
 
-failed にしたときに消えるものも無い。
+failed にしたときに消えるものも、記録自身の claim が消すものと同じである。
 
-- 記録は `buildTerminalTaskRecord` で元の記録を広げて作る。そのため、ゴール、文面、ブランチ、`remote_assignment`、作業場所は残る（場面 2・3）。
-- pending の記録には `run_slug` が無い。そのため、`readTerminalRetryMetadata`（`taskLifecycleService.ts:658–660`）は `hasInheritedRetryCheckpoint` のとき `preserveExisting` を返し、`start_step` や `resume_point` のような再開の位置も消さない。
+- 記録は `buildTerminalTaskRecord` で元の記録を広げて作る。そのため、`remote_assignment`（持ち主、作業場所、予約）は残る（場面 2・3 で確かめた）。ゴール、文面、ブランチも、同じ作りなので残る（コードを読んで判断した）。
+- 再開の位置（`start_step`、`resume_point`、`restart_point` など）は、残る場合と消える場合がある。pending の記録には `run_slug` が無いので、`readTerminalRetryMetadata`（`taskLifecycleService.ts:658–660`）は `hasInheritedRetryCheckpoint`（`:933–940`）だけで決める。`resume_mode` があり、再開の位置のどれかがあれば残す。それ以外は `clearRetryMetadata`（`taskRecordMutations.ts:204–216`）が消す。この扱いは #235 の setup の失敗の経路すべてに共通で、古い claim でも記録自身の claim でも、同じ記録には同じ結果になる。古い claim のせいで余分に消えるものは無い。
 - failed の記録は `requeueTask` で pending に戻せる。予約も残る（場面 2）。remote の作業場所を消すのは削除の予約（`cleanupId`）だけで（`src/features/workerPool/remoteWorkerRuntime.ts:76–83`）、failed にしただけでは消さない。
 
-残る違いは時機と、claim の持ち主の取り違えである。builtin の通常の claim は `remote_assignment` のある記録を取らない（`taskLifecycleService.ts:421`）。それでも、w2 の予約が付いた記録を builtin が failed にしうる（場面 2）。また、利用者が runtime.yaml を直す前に、その記録が本来の claim より早く failed になりうる。どちらも、記録自身の claim でいずれ起きる結果が早まるだけで、戻せない形で何かを失うものではない。よって中とする。
+残る違いは時機と、claim の持ち主の取り違えである。builtin の通常の claim は `remote_assignment` のある記録を取らない（`taskLifecycleService.ts:421`）。それでも、w2 の予約が付いた記録を builtin が failed にしうる（場面 2）。また、利用者が runtime.yaml を直す前に、その記録が本来の claim より早く failed になりうる。どちらも、記録自身の claim でいずれ起きる結果が早まるだけで、古い claim のために戻せない形で何かを失うものではない。よって中とする。
 
 ## 3. 直しの設計は書かない。Quint も足さない
 
