@@ -16,7 +16,9 @@ import { existsSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,symli
 import * as fs from 'node:fs';
 import * as fsPromises from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { basename,dirname,join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { stringify as stringifyYaml } from 'yaml';
 import type { ManagerRuntimeAssignmentsConfig } from '../core/models/config-types.js';
@@ -40,6 +42,8 @@ import { LiveInterventionFileStore } from '../infra/workflow/live-intervention-s
 import { goalId, goalRecord } from './helpers/goal-fixtures.js';
 import { TaskStore } from '../infra/task/store.js';
 import { getCloneMetaPath,saveCloneMeta } from '../infra/task/clone-meta.js';
+import { createSharedClone } from '../infra/task/clone.js';
+import { createTaskClonePath } from '../infra/task/clone-path.js';
 import type { TaskRecord } from '../infra/task/schema.js';
 import { firstTextContent } from './helpers/mcp-content.js';
 import { registerFixtureGoal } from './helpers/registered-goal.js';
@@ -1010,10 +1014,11 @@ describe('local goal integration and inspection through manager MCP', () => {
     });
   });
 
-  function configure(mode: 'auto' | 'approve' | undefined, target?: string, preserveGoalWorktree = false) {
+  function configure(mode: 'auto' | 'approve' | undefined, target?: string, preserveGoalWorktree: boolean | 'unset' = false) {
     writeFileSync(join(cwd, '.takt', 'config.yaml'), [
       'provider: mock', 'branch_name_strategy: romaji', ...(target === undefined ? [] : [`base_branch: ${target}`]),
-      'manager:', '  workflows: all', '  auto_run: false', `  preserve_goal_worktree: ${preserveGoalWorktree}`,
+      'manager:', '  workflows: all', '  auto_run: false',
+      ...(preserveGoalWorktree === 'unset' ? [] : [`  preserve_goal_worktree: ${preserveGoalWorktree}`]),
       ...(mode === undefined ? [] : [`  main_merge: ${mode}`]),
     ].join('\n'));
   }
@@ -1037,12 +1042,13 @@ describe('local goal integration and inspection through manager MCP', () => {
     } finally { rmSync(index, { force: true }); }
   }
 
-  async function saveResult(files: Record<string, string | Buffer>, owner: string | null = goalId, success = true, sourceOverride?: string) {
+  async function saveResult(files: Record<string, string | Buffer>, owner: string | null = goalId, success = true, sourceOverride?: string,
+    purpose = 'fixture result') {
     const sha = await commitFiles(branch, files);
     const source = sourceOverride ?? `takt/task-${sha.slice(0, 12)}`;
     git(cwd, ['update-ref', `refs/heads/${source}`, sha]);
     const runner = new TaskRunner(cwd);
-    const added = runner.addTask('fixture result', { workflow: 'safe', worktree: false, ...(owner === null ? {} : { goal_id: owner, goal_purpose: 'fixture result' }), branch: source });
+    const added = runner.addTask('fixture result', { workflow: 'safe', worktree: false, ...(owner === null ? {} : { goal_id: owner, goal_purpose: purpose }), branch: source });
     const claimed = runner.claimNextTasks(1)[0]!;
     const task = runner.updateRunningTaskExecution(claimed.name, { runSlug: `run-${sha}`, branch: source });
     const result = { task, success, branch: source, completion: { success, interrupted: false, branch: source, sha },
@@ -1075,9 +1081,10 @@ describe('local goal integration and inspection through manager MCP', () => {
       metadata: readFileSync(clone.metadataPath, 'utf8') };
   }
 
-  it.each([false, true])('[SCN-TL-CLEAN-P1] removes the integrated task clone and metadata with already included=%s', async (included) => {
+  it.each([false, true])('[SCN-TL-CLEAN-P1] preserves the integrated task clone and metadata with already included=%s', async (included) => {
     const task = await saveResult({ 'result.txt': 'integrated work\n' });
     const clone = saveTaskClone(task);
+    const before = cloneSnapshot(clone);
     expect(existsSync(clone.path)).toBe(true);
     expect(existsSync(clone.metadataPath)).toBe(true);
     if (included) git(cwd, ['update-ref', `refs/heads/${branch}`, task.sha]);
@@ -1089,8 +1096,8 @@ describe('local goal integration and inspection through manager MCP', () => {
       expect(result.isError).toBeUndefined();
       expect(JSON.parse(firstTextContent(result.content))).toMatchObject({ status: 'merged' });
       expectIncluded(task.sha, branch);
-      expect(existsSync(clone.path)).toBe(false);
-      expect(existsSync(clone.metadataPath)).toBe(false);
+      expect(cloneSnapshot(clone)).toEqual(before);
+      expect(JSON.parse(firstTextContent(result.content))).not.toHaveProperty('cleanupWarning');
       expect(new TaskRunner(cwd).listTaskStateItems()).toEqual(expect.arrayContaining([
         expect.objectContaining({ name: task.taskName, status: 'completed' }),
       ]));
@@ -1143,9 +1150,10 @@ describe('local goal integration and inspection through manager MCP', () => {
     });
   });
 
-  it('[SCN-TL-CLEAN-N2] removes only the integrated clone while preserving running and unintegrated task clones', async () => {
+  it('[SCN-TL-CLEAN-N2] preserves integrated, running and unintegrated task clones', async () => {
     const task = await saveResult({ 'result.txt': 'integrate this\n' });
     const clone = saveTaskClone(task);
+    const before = cloneSnapshot(clone);
     const waiting = await saveResult({ 'waiting.txt': 'not integrated\n' });
     const waitingClone = saveTaskClone(waiting);
     const runner = new TaskRunner(cwd);
@@ -1170,12 +1178,12 @@ describe('local goal integration and inspection through manager MCP', () => {
         expect.objectContaining({ name: running.name, status: 'running' }),
         expect.objectContaining({ name: waiting.taskName, status: 'completed' }),
       ]));
-      expect(existsSync(clone.path)).toBe(false);
-      expect(existsSync(clone.metadataPath)).toBe(false);
+      expect(cloneSnapshot(clone)).toEqual(before);
+      expect(JSON.parse(firstTextContent(result.content))).not.toHaveProperty('cleanupWarning');
     });
   });
 
-  it('[SCN-TL-CLEAN-P2] returns the failed cleanup path and reason while keeping the task integration successful', async () => {
+  it('[SCN-TL-CLEAN-P2] records the verified clone without attempting removal while keeping the task integration successful', async () => {
     const task = await saveResult({ 'result.txt': 'integrated despite cleanup failure\n' });
     const clone = saveTaskClone(task);
     const before = cloneSnapshot(clone);
@@ -1193,11 +1201,15 @@ describe('local goal integration and inspection through manager MCP', () => {
       const result = await call(client, mergeTool, { taskName: task.taskName, expectedSha: task.sha });
 
       expect(result.isError).toBeUndefined();
-      expect(JSON.parse(firstTextContent(result.content))).toMatchObject({ status: 'merged',
-        cleanupWarning: { path: clone.path, reason: expect.stringMatching(/permission denied/i) } });
+      const reply = JSON.parse(firstTextContent(result.content));
+      expect(reply).toMatchObject({ status: 'merged', worktreeKept: { path: realpathSync(clone.path) } });
+      expect(reply).not.toHaveProperty('cleanupWarning');
+      const saved = await new GoalStore(cwd).get(goalId);
+      expect(saved.workLog.at(-1)?.summary).toBe(`Integrated ${task.taskName} (${task.sha}) into ${branch}: fixture result Kept its work clone ${basename(clone.path)} in the worktree directory; check its contents before deleting it.`);
+      expect(saved.notifications?.at(-1)?.body).toBe(`「fixture result」の作業を取り込みました。\n作業用クローンは、置き場の ${basename(clone.path)} に残しています。中身を確かめてから消してかまいません。`);
       expectIncluded(task.sha, branch);
       expect(cloneSnapshot(clone)).toEqual(before);
-      expect(failedRemovals).toBeGreaterThan(0);
+      expect(failedRemovals).toBe(0);
     });
   });
 
@@ -1216,12 +1228,398 @@ describe('local goal integration and inspection through manager MCP', () => {
       const result = await call(client, mergeTool, { taskName: task.taskName, expectedSha: task.sha });
 
       expect(result.isError).toBeUndefined();
-      expect(JSON.parse(firstTextContent(result.content))).toMatchObject({ status: 'merged',
-        cleanupWarning: { path: referencedClonePath, reason: expect.stringMatching(/\S/) } });
+      const reply = JSON.parse(firstTextContent(result.content));
+      expect(reply).toMatchObject({ status: 'merged', worktreeKept: { pathUnverified: true } });
+      expect(reply).not.toHaveProperty('cleanupWarning');
+      const saved = await new GoalStore(cwd).get(goalId);
+      expect(saved.workLog.at(-1)?.summary).toBe(`Integrated ${task.taskName} (${task.sha}) into ${branch}: fixture result Kept its work clone, but could not verify its location, so the location is not recorded.`);
+      expect(saved.notifications?.at(-1)?.body).toBe('「fixture result」の作業を取り込みました。\n作業用クローンの場所を確かめられなかったので、場所は書かずに、消さずに残したまま記録しました。');
       expectIncluded(task.sha, branch);
       expect(cloneSnapshot(clone)).toEqual(before);
       expect(existsSync(referencedClonePath)).toBe(true);
     });
+  });
+
+  describe('keeping integrated work clones by default (#230)', () => {
+    const purpose = 'fixture result';
+    const keptNote = (name: string) => `作業用クローンは、置き場の ${name} に残しています。中身を確かめてから消してかまいません。`;
+    const unverifiedNote = '作業用クローンの場所を確かめられなかったので、場所は書かずに、消さずに残したまま記録しました。';
+    const integratedBody = (text: string) => `「${text}」の作業を取り込みました。`;
+    const integratedSummary = (task: { taskName: string; sha: string }, text: string) =>
+      `Integrated ${task.taskName} (${task.sha}) into ${branch}: ${text}`;
+    const keptSummarySuffix = (name: string) => ` Kept its work clone ${name} in the worktree directory; check its contents before deleting it.`;
+    const unverifiedSummarySuffix = ' Kept its work clone, but could not verify its location, so the location is not recorded.';
+    const unknownSuffix = ' Kept a work clone, but could not confirm that it belongs to this task, so the location is not recorded.';
+    const unknownNote = '作業用クローンがこのタスクの物だと確かめられなかったので、場所は書かずに、消さずに残したまま記録しました。';
+    const slackHeading = () => `[${basename(cwd)}] 進捗をお知らせします（ゴール: ローカルのゴールを管理する）`;
+    const worktreeBase = () => join(cwd, '.takt', 'takt-worktrees');
+
+    beforeEach(() => {
+      vi.stubEnv('GIT_ALLOW_PROTOCOL', 'file');
+      configure('approve', undefined, 'unset');
+    });
+
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
+    /** A clone named as TAKT names task clones, so the directory name ends in random hex. */
+    function saveNamedTaskClone(task: { taskName: string; source: string; sha: string }) {
+      const clone = saveTaskClone(task, createTaskClonePath(worktreeBase(), '20261129T0933', undefined, purpose));
+      const realPath = realpathSync(clone.path);
+      return { ...clone, realPath, name: basename(realPath) };
+    }
+
+    /** Adds an ignored video and the run records, which exist only inside the clone. */
+    function addIgnoredArtifacts(clonePath: string, sha: string) {
+      mkdirSync(join(clonePath, '.git', 'info'), { recursive: true });
+      writeFileSync(join(clonePath, '.git', 'info', 'exclude'), '/.takt/runs/\nepisodes/*/render/\n');
+      const video = join(clonePath, 'episodes', '0003', 'render', 'final.mp4');
+      const report = join(clonePath, '.takt', 'runs', `run-${sha}`, 'reports', 'summary.md');
+      for (const [path, content] of [[video, 'fake'.repeat(4)], [report, 'fake run report\n']] as const) {
+        mkdirSync(dirname(path), { recursive: true });
+        writeFileSync(path, content);
+      }
+      const status = git(clonePath, ['status', '--porcelain=v1', '--ignored', '--untracked-files=all']);
+      expect(status.split('\n')).toEqual(expect.arrayContaining([
+        `!! .takt/runs/run-${sha}/reports/summary.md`, '!! episodes/0003/render/final.mp4',
+      ]));
+      return { video, report };
+    }
+
+    function expectArtifactsKept(artifacts: { video: string; report: string }) {
+      expect(readFileSync(artifacts.video, 'utf8')).toBe('fake'.repeat(4));
+      expect(readFileSync(artifacts.report, 'utf8')).toBe('fake run report\n');
+    }
+
+    async function goalRecords() {
+      const goal = await new GoalStore(cwd).get(goalId);
+      return { workLog: goal.workLog, notifications: goal.notifications ?? [] };
+    }
+
+    async function integrate(client: Client, task: { taskName: string; sha: string }) {
+      const result = await call(client, mergeTool, { taskName: task.taskName, expectedSha: task.sha });
+      expect(result.isError, firstTextContent(result.content)).toBeUndefined();
+      const response = JSON.parse(firstTextContent(result.content)) as Record<string, unknown>;
+      expect(response).toMatchObject({ status: 'merged' });
+      return response;
+    }
+
+    /** The integration saves exactly one work log entry and one progress notification. */
+    async function expectOneIntegrationRecord(previous: Awaited<ReturnType<typeof goalRecords>>, summaryText: string, body: string) {
+      const saved = await goalRecords();
+      expect(saved.workLog.slice(0, previous.workLog.length)).toEqual(previous.workLog);
+      expect(saved.workLog.slice(previous.workLog.length).map((entry) => entry.summary)).toEqual([summaryText]);
+      expect(saved.notifications.slice(0, previous.notifications.length)).toEqual(previous.notifications);
+      expect(saved.notifications.slice(previous.notifications.length).map(({ kind, body: text }) => ({ kind, body: text })))
+        .toEqual([{ kind: 'progress', body }]);
+    }
+
+    async function expectKeptIntegration(task: { taskName: string; source: string; sha: string },
+      clone: { path: string; metadataPath: string; name: string; realPath: string }) {
+      const metadata = readFileSync(clone.metadataPath, 'utf8');
+      const previous = await goalRecords();
+      await withServer(cwd, 'manager', async (client) => {
+        const response = await integrate(client, task);
+
+        expectIncluded(task.sha, branch);
+        expect(existsSync(clone.path)).toBe(true);
+        expect(readFileSync(clone.metadataPath, 'utf8')).toBe(metadata);
+        expect(git(cwd, ['rev-parse', task.source])).toBe(task.sha);
+        expect(response.worktreeKept).toEqual({ path: clone.realPath });
+        expect(response).not.toHaveProperty('cleanupWarning');
+        await expectOneIntegrationRecord(previous, integratedSummary(task, purpose) + keptSummarySuffix(clone.name),
+          `${integratedBody(purpose)}\n${keptNote(clone.name)}`);
+      });
+    }
+
+    it('keeps the clone with its ignored video and run records and records where it is', async () => {
+      const task = await saveResult({ 'result.txt': 'integrated work\n' });
+      const clone = saveNamedTaskClone(task);
+      const artifacts = addIgnoredArtifacts(clone.path, task.sha);
+
+      await expectKeptIntegration(task, clone);
+
+      expectArtifactsKept(artifacts);
+      expect(readFileSync(join(clone.path, 'task-owned.txt'), 'utf8')).toBe(task.taskName);
+    });
+
+    it('sends the webhook only the directory name of the kept clone', async () => {
+      const task = await saveResult({ 'result.txt': 'integrated work\n' });
+      const clone = saveNamedTaskClone(task);
+      addIgnoredArtifacts(clone.path, task.sha);
+
+      await withFakeWebhook(async (texts) => {
+        await withServer(cwd, 'manager', (client) => integrate(client, task));
+
+        expect(texts).toEqual([`${slackHeading()}\n${integratedBody(purpose)}\n${keptNote(clone.name)}`]);
+        for (const forbidden of [cwd, 'final.mp4', 'episodes/', 'summary.md', '.takt/runs']) {
+          expect(texts[0]).not.toContain(forbidden);
+        }
+      });
+    });
+
+    it.each(['created', 'awaiting_merge'] as const)(
+      'keeps the clone of an already included SHA in a %s goal without adding records', async (status) => {
+        const task = await saveResult({ 'result.txt': 'integrated work\n' });
+        const clone = saveNamedTaskClone(task);
+        const artifacts = addIgnoredArtifacts(clone.path, task.sha);
+        git(cwd, ['update-ref', `refs/heads/${branch}`, task.sha]);
+        if (status === 'awaiting_merge') {
+          await new GoalStore(cwd).update(goalId, (goal) => ({ ...goal, status, completion: {
+            goalBranch: branch, goalSha: task.sha, targetBranch: 'main', summary, instructions: [],
+            changeSummary: { filesChanged: 0, additions: 0, deletions: 0, files: [], truncated: false, totalsTruncated: false },
+          } }));
+        }
+        const metadata = readFileSync(clone.metadataPath, 'utf8');
+        const previous = await goalRecords();
+
+        await withServer(cwd, 'manager', async (client) => {
+          for (const attempt of [1, 2]) {
+            const response = await integrate(client, task);
+
+            expect(existsSync(clone.path), `attempt ${attempt}`).toBe(true);
+            expect(response.worktreeKept, `attempt ${attempt}`).toEqual({ path: clone.realPath });
+            expect(response).not.toHaveProperty('cleanupWarning');
+            expect(readFileSync(clone.metadataPath, 'utf8')).toBe(metadata);
+            expect(await goalRecords()).toEqual(previous);
+          }
+        });
+        expectArtifactsKept(artifacts);
+        expect((await new GoalStore(cwd).get(goalId)).status).toBe(status);
+      });
+
+    it.each([
+      { setting: 'project', included: false }, { setting: 'project', included: true },
+      { setting: 'global', included: false }, { setting: 'global', included: true },
+    ] as const)('keeps the clone when the $setting setting is explicitly false with already included=$included', async ({ setting, included }) => {
+      const task = await saveResult({ 'result.txt': 'integrated work\n' });
+      const clone = saveNamedTaskClone(task);
+      const artifacts = addIgnoredArtifacts(clone.path, task.sha);
+      writeFileSync(join(clone.path, 'tracked.txt'), 'uncommitted change\n');
+      expect(git(clone.path, ['status', '--porcelain=v1', '--', 'tracked.txt'])).toBe('M tracked.txt');
+      if (setting === 'project') configure('approve', undefined, false);
+      else saveGlobalConfig({ language: 'ja', autoFetch: false, worktreeDir: worktreeBase(), manager: { preserveGoalWorktree: false } });
+      const metadata = readFileSync(clone.metadataPath, 'utf8');
+      if (included) git(cwd, ['update-ref', `refs/heads/${branch}`, task.sha]);
+      const previous = await goalRecords();
+
+      await withServer(cwd, 'manager', async (client) => {
+        const response = await integrate(client, task);
+
+        expect(response.worktreeKept).toEqual({ path: clone.realPath });
+        expect(response).not.toHaveProperty('cleanupWarning');
+        expectArtifactsKept(artifacts);
+        expect(readFileSync(join(clone.path, 'tracked.txt'), 'utf8')).toBe('uncommitted change\n');
+        expect(readFileSync(clone.metadataPath, 'utf8')).toBe(metadata);
+        expect(git(cwd, ['rev-parse', task.source])).toBe(task.sha);
+        if (included) expect(await goalRecords()).toEqual(previous);
+        else await expectOneIntegrationRecord(previous, integratedSummary(task, purpose) + keptSummarySuffix(clone.name),
+          `${integratedBody(purpose)}\n${keptNote(clone.name)}`);
+      });
+    });
+
+    it('keeps the clone with the same record when the setting is explicitly true', async () => {
+      const task = await saveResult({ 'result.txt': 'integrated work\n' });
+      const clone = saveNamedTaskClone(task);
+      const artifacts = addIgnoredArtifacts(clone.path, task.sha);
+      configure('approve', undefined, true);
+
+      await expectKeptIntegration(task, clone);
+
+      expectArtifactsKept(artifacts);
+    });
+
+    it('reports no kept clone after the user deletes its directory', async () => {
+      const task = await saveResult({ 'result.txt': 'integrated work\n' });
+      const clone = saveNamedTaskClone(task);
+
+      await withServer(cwd, 'manager', async (client) => {
+        expect((await integrate(client, task)).worktreeKept).toEqual({ path: clone.realPath });
+        const metadata = readFileSync(clone.metadataPath, 'utf8');
+        rmSync(clone.path, { recursive: true, force: true });
+        const previous = await goalRecords();
+
+        const response = await integrate(client, task);
+
+        expect(response).not.toHaveProperty('worktreeKept');
+        expect(response).not.toHaveProperty('cleanupWarning');
+        expect(await goalRecords()).toEqual(previous);
+        expect(readFileSync(clone.metadataPath, 'utf8')).toBe(metadata);
+        expect(existsSync(clone.path)).toBe(false);
+      });
+    });
+
+    it.each([
+      ['parent', false], ['file', false], ['link', false], ['name', false], ['nested', false], ['outside', false],
+      ['parent', true], ['file', true], ['link', true],
+    ] as const)('keeps the clone without publishing its location for %s, metadata only=%s', async (shape, metaOnly) => {
+      const task = await saveResult({ 'result.txt': 'integrated work\n' });
+      const outside = join(cwd, '.takt', 'outside-clone');
+      const clone = saveNamedTaskClone(task);
+      let recorded: string;
+      switch (shape) {
+        case 'parent': recorded = dirname(worktreeBase()); break;
+        case 'file':
+          recorded = join(worktreeBase(), 'plain-file');
+          writeFileSync(recorded, 'fake file\n');
+          break;
+        case 'link':
+          mkdirSync(outside);
+          recorded = join(worktreeBase(), 'linked-clone');
+          symlinkSync(outside, recorded, 'dir');
+          break;
+        default:
+          recorded = shape === 'outside' ? outside : join(worktreeBase(), shape === 'nested' ? 'parent/nested' : 'a<!here>');
+          mkdirSync(recorded, { recursive: true });
+      }
+      if (!metaOnly) new TaskStore(cwd).update(({ tasks }) => ({ tasks: tasks.map((record) =>
+        record.name === task.taskName ? { ...record, worktree_path: recorded } : record) }));
+      const suffix = metaOnly ? unknownSuffix : unverifiedSummarySuffix;
+      const note = metaOnly ? unknownNote : unverifiedNote;
+      saveCloneMeta(cwd, task.source, recorded);
+      const metadata = readFileSync(clone.metadataPath, 'utf8');
+      const previous = await goalRecords();
+
+      await withFakeWebhook(async (texts) => {
+        await withServer(cwd, 'manager', async (client) => {
+          const response = await integrate(client, task);
+
+          expectIncluded(task.sha, branch);
+          expect(existsSync(recorded)).toBe(true);
+          expect(readFileSync(join(clone.path, 'task-owned.txt'), 'utf8')).toBe(task.taskName);
+          if (shape === 'file') expect(readFileSync(recorded, 'utf8')).toBe('fake file\n');
+          expect(readFileSync(clone.metadataPath, 'utf8')).toBe(metadata);
+          expect(response.worktreeKept).toEqual(metaOnly ? { pathUnverified: true, ownershipUnverified: true } : { pathUnverified: true });
+          expect(response).not.toHaveProperty('cleanupWarning');
+          await expectOneIntegrationRecord(previous, integratedSummary(task, purpose) + suffix,
+            `${integratedBody(purpose)}\n${note}`);
+          expect(texts).toEqual([`${slackHeading()}\n${integratedBody(purpose)}\n${note}`]);
+          const saved = await goalRecords();
+          for (const text of [JSON.stringify(response), saved.workLog.at(-1)!.summary, saved.notifications.at(-1)!.body, texts[0]!]) {
+            expect(text).not.toContain(recorded);
+            expect(text).not.toContain('a<!here>');
+          }
+        });
+      });
+    });
+
+    it.each([
+      ['running', false], ['completed', false], ['running', 'unset'], ['completed', 'unset'],
+    ] as const)('keeps the successor clone and conceals its location for %s and setting %s', async (status, setting) => {
+      const task = await saveResult({ 'result.txt': 'reviewed work\n' });
+      const original = saveNamedTaskClone(task);
+      const successor = createSharedClone(cwd, { worktree: join(worktreeBase(), 'later-clone'), branch: task.source,
+        taskSlug: 'later', skipProjectLocalTaktSync: true });
+      const marker = join(successor.path, 'uncommitted.txt');
+      const contents = 'fake'.repeat(8);
+      writeFileSync(marker, contents);
+      const runner = new TaskRunner(cwd);
+      runner.addTask('successor', { worktree: true, worktree_path: successor.path, branch: successor.branch });
+      const claimed = runner.claimNextTasks(1)[0]!;
+      const running = runner.updateRunningTaskExecution(claimed.name, { runSlug: 'successor', worktreePath: successor.path, branch: successor.branch });
+      if (status === 'completed') runner.completeTask({ task: running, success: true, response: 'done',
+        branch: successor.branch, worktreePath: successor.path, executionLog: [],
+        startedAt: '2026-10-07T00:00:00Z', completedAt: '2026-10-07T00:01:00Z' });
+      expect(runner.listTaskStateItems()).toContainEqual(expect.objectContaining({ name: claimed.name, status }));
+      const metadata = readFileSync(original.metadataPath, 'utf8');
+      expect(JSON.parse(metadata)).toMatchObject({ clonePath: successor.path });
+      configure('approve', undefined, setting);
+      const previous = await goalRecords();
+      await withFakeWebhook(async (texts) => {
+        const response = await withServer(cwd, 'manager', client => integrate(client, task));
+        expect(readFileSync(join(original.path, 'task-owned.txt'), 'utf8')).toBe(task.taskName);
+        expect(readFileSync(marker, 'utf8')).toBe(contents);
+        expect(readFileSync(original.metadataPath, 'utf8')).toBe(metadata);
+        expect(response.worktreeKept).toEqual({ pathUnverified: true, ownershipUnverified: true });
+        expect(response).not.toHaveProperty('cleanupWarning');
+        const body = `${integratedBody(purpose)}\n${unknownNote}`;
+        await expectOneIntegrationRecord(previous, integratedSummary(task, purpose) + unknownSuffix, body);
+        expect(texts).toEqual([`${slackHeading()}\n${body}`]);
+        const saved = await goalRecords();
+        for (const output of [JSON.stringify(response), saved.workLog.at(-1)!.summary, saved.notifications.at(-1)!.body, texts[0]!]) {
+          for (const forbidden of [successor.path, basename(successor.path), claimed.name]) expect(output).not.toContain(forbidden);
+        }
+      });
+    });
+
+    it('keeps a clone that holds nothing unsaved', async () => {
+      const task = await saveResult({ 'result.txt': 'integrated work\n' });
+      const clone = saveNamedTaskClone(task);
+      rmSync(join(clone.path, 'task-owned.txt'));
+      expect(git(clone.path, ['status', '--porcelain=v1', '--ignored', '--untracked-files=all'])).toBe('');
+
+      await expectKeptIntegration(task, clone);
+    });
+
+    const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+    const graphemes = (text: string) => [...segmenter.segment(text)];
+    // One grapheme made of 11 UTF-16 code units, so a cut at a code unit or code point boundary is visible.
+    const family = '\u{1F468}\u200D\u{1F469}\u200D\u{1F467}\u200D\u{1F466}';
+    const workLogLimit = 128 * 1024;
+
+    function expectShortenedAtGrapheme(original: string, kept: string) {
+      expect(original.startsWith(kept)).toBe(true);
+      const boundaries = new Set([...graphemes(original).map(({ index }) => index), original.length]);
+      expect(boundaries.has(kept.length), 'the cut must fall between graphemes').toBe(true);
+    }
+
+    it.each(['600 graphemes', 'close to the 128 KiB work log limit', 'near limit with unknown ownership'] as const)(
+      'keeps the whole appended sentence with a purpose of %s', async (size) => {
+        const short = family.repeat(600);
+        const task = await saveResult({ 'result.txt': 'integrated work\n' }, goalId, true, undefined, short);
+        const clone = saveNamedTaskClone(task);
+        const prefix = integratedSummary(task, '');
+        const unknown = size === 'near limit with unknown ownership';
+        if (unknown) saveCloneMeta(cwd, task.source, worktreeBase());
+        const suffix = unknown ? unknownSuffix : keptSummarySuffix(clone.name);
+        const note = unknown ? unknownNote : keptNote(clone.name);
+        let text = short;
+        if (size !== '600 graphemes') {
+          // The record fits today's format and overflows only once the sentence is appended.
+          const available = workLogLimit - prefix.length;
+          const room = available - suffix.length - 1;
+          // Place the last code unit that fits in the middle of a grapheme.
+          const padding = ((room - 5) % family.length + family.length) % family.length;
+          text = 'a'.repeat(padding) + family.repeat(Math.floor((available - padding) / family.length));
+          expect((prefix + text).length).toBeLessThanOrEqual(workLogLimit);
+          expect((prefix + text + suffix).length).toBeGreaterThan(workLogLimit);
+          new TaskStore(cwd).update((current) => ({ tasks: current.tasks.map((record) => record.name === task.taskName
+            ? { ...record, goal_purpose: text } : record) }));
+        }
+        const previous = await goalRecords();
+
+        await withFakeWebhook(async (texts) => {
+          await withServer(cwd, 'manager', async (client) => {
+            const response = await integrate(client, task);
+            expect(response.worktreeKept).toEqual(unknown ? { pathUnverified: true, ownershipUnverified: true } : { path: clone.realPath });
+          });
+
+          expect(existsSync(clone.path)).toBe(true);
+          const saved = await goalRecords();
+          expect(saved.workLog).toHaveLength(previous.workLog.length + 1);
+          const record = saved.workLog.at(-1)!.summary;
+          expect(record.length).toBeLessThanOrEqual(workLogLimit);
+          if (size === '600 graphemes') {
+            expect(record).toBe(prefix + text + suffix);
+          } else {
+            const kept = record.slice(prefix.length, record.length - suffix.length - 1);
+            expect(record).toBe(`${prefix}${kept}…${suffix}`);
+            expectShortenedAtGrapheme(text, kept);
+            expect(kept.length).toBeGreaterThan(130_000);
+          }
+
+          expect(saved.notifications).toHaveLength(previous.notifications.length + 1);
+          const body = saved.notifications.at(-1)!.body;
+          const [opening, closing] = integratedBody('\u0000').split('\u0000') as [string, string];
+          const shortened = body.slice(opening.length, body.length - `…${closing}\n${note}`.length);
+          expect(body).toBe(`${integratedBody(`${shortened}…`)}\n${note}`);
+          expectShortenedAtGrapheme(text, shortened);
+          expect(graphemes(body).length).toBeLessThanOrEqual(600);
+          expect(graphemes(shortened).length).toBeGreaterThan(400);
+          expect(texts).toEqual([`${slackHeading()}\n${body}`]);
+        });
+      });
   });
 
   function humanSnapshot(directory = cwd) {
@@ -3226,6 +3624,28 @@ describe('goal creation through the standalone MCP', () => {
   });
 });
 
+
+/** Receives Slack webhook posts on a loopback server and records the message text of each. */
+async function withFakeWebhook<T>(action: (texts: string[]) => Promise<T>): Promise<T> {
+  const texts: string[] = [];
+  const server = createServer((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on('data', (chunk: Buffer) => chunks.push(chunk));
+    request.on('end', () => {
+      texts.push((JSON.parse(Buffer.concat(chunks).toString('utf8')) as { text: string }).text);
+      response.writeHead(200).end('ok');
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  vi.stubEnv('TAKT_NOTIFY_WEBHOOK', `http://127.0.0.1:${(server.address() as AddressInfo).port}/hook`);
+  try {
+    return await action(texts);
+  } finally {
+    vi.stubEnv('TAKT_NOTIFY_WEBHOOK', undefined);
+    server.closeAllConnections();
+    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  }
+}
 
 async function withServer<T>(
   cwd: string,

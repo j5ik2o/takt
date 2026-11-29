@@ -1,3 +1,4 @@
+// recursiveRemovalLint.test.ts exercises the ESLint rule in the default unit runner.
 export const parallelIntegrationTestGlobs = Object.freeze([
   'src/__tests__/it-*.test.ts',
   'src/__tests__/**/*.integration.test.ts',
@@ -229,6 +230,7 @@ export const auditedIntegrationBoundaryTestFiles = Object.freeze([
 // node:fs with a test double. File-level routing intentionally keeps mixed
 // files together so no filesystem case can leak back into the unit gate.
 export const fileSystemIntegrationTestFiles = Object.freeze([
+  'src/__tests__/clone-retirement.test.ts',
   'src/__tests__/allow-git-commit.test.ts',
   'src/__tests__/analytics-metrics.test.ts',
   'src/__tests__/analytics-purge.test.ts',
@@ -304,6 +306,7 @@ export const fileSystemIntegrationTestFiles = Object.freeze([
   'src/__tests__/lstatIfExists.test.ts',
   'src/__tests__/managed-provider-retry-preflight.test.ts',
   'src/__tests__/managed-sdk-version-alignment.test.ts',
+  'src/__tests__/manager-config.test.ts',
   'src/__tests__/manager-refresh-interval.test.ts',
   'src/__tests__/manager-workspace-access-realpath.test.ts',
   'src/__tests__/mcp-entrypoint.test.ts',
@@ -324,6 +327,7 @@ export const fileSystemIntegrationTestFiles = Object.freeze([
   'src/__tests__/pending-goal-completion-resend.test.ts',
   'src/__tests__/pi-client.test.ts',
   'src/__tests__/policy-persona.test.ts',
+  'src/__tests__/preserve-goal-worktree-warning.test.ts',
   'src/__tests__/private-file-lock-orphan.pbt.test.ts',
   'src/__tests__/probe-codex-reasoning-stream.test.ts',
   'src/__tests__/projectBoundaryError.test.ts',
