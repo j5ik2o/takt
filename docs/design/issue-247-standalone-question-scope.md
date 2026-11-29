@@ -218,6 +218,8 @@ const standaloneAllowedRoot = fs.realpathSync.native(operationDeps.allowedProjec
 
 `listTaktStandaloneInquiries` と `withdrawTaktStandaloneInquiry` は、受け取った `accepts` をそのまま渡す。manager の経路とほかの呼び手（`pending-inquiries.ts`、`notificationTarget.ts`、`conversationAnswers.ts`）は引数を渡さないので、変わらない。
 
+`accepts` を渡す一覧では、読めない記録を無いのと同じに扱い、応答を `isError` にしない。壊れた記録は登録元を読めないので、範囲の中から登録したものでも同じに扱う。`accepts` を渡さない一覧は今のままで、読めない記録があれば `skippedInquiryFiles` を入れて `isError` にする。`accepts` が `undefined` のときは、`listPendingPage` と `withdraw` に引数を足さずに呼ぶ（e3735647f の `server.ts` と `standaloneInquiryOperations.ts`）。
+
 一覧で範囲の外の質問をエラーにせずに省くのは、元メンバーの質問が1件でも残ると、範囲の中の質問まで扱えなくなるからである。取り下げを知らない ID と同じ `not found` にするのは、別の経路で ID を知った呼び手に、範囲の外の記録があることを教えないためである。2版では試験で見分けるために別の文にしたが、2回目の中1 を受けて変えた。試験は、文でなく保存先の中身で確認 3 を見分ける（R6）。
 
 登録元の無い記録（`operation` が無いもの）は、範囲の外として扱う。本番で単独の質問を作るのは `askTaktStandaloneQuestion`（`standaloneInquiryOperations.ts:14`）だけで、本家で道具を足したとき（7f9272897）から必ず `operation.cwd` に根を残している。登録元の無い記録は、試験が保存先へ直に入れたものだけと見る。
@@ -349,13 +351,13 @@ R・G のファイルは、U1・U2 を除いて `src/__tests__/it-goal-mcp-stdio
 | G8 | `accepts a project configuration linked inside the allowed root` | 共有のサーバー。`projectA/.takt/config.yaml` を `root/shared/config.yaml` へのリンクにする。リンク先は正しい YAML で、`manager.notifications.question: false` を書く。`vi.stubEnv` で `TAKT_NOTIFY_WEBHOOK` に使わない URL を入れ、`sendSlackNotification` を `vi.spyOn` で空にする。cwd＝projectA の登録が通り、A の保存先に入り、`sendSlackNotification` は呼ばれない | 確認 4 でリンクをすべて拒む実装と、範囲を根で見る実装。設定の中身を無視する実装は、送信が呼ばれるので落ちる（2回目の中3） |
 | U1 | `src/__tests__/standalone-inquiry-scope.test.ts` の `isInsideDirectory` | `path.posix` で、同じ、子、`..` で終わる親、同じ接頭辞の兄弟。`path.win32` で、別ドライブ（`D:\\x` と `C:\\root`）、別の UNC 共有（`\\\\host\\b\\x` と `\\\\host\\a`）、同じ共有の子。外と中を表で確かめる。大文字小文字だけ違う別の親は、2回目の重1 の issue で扱うので入れない | 包含の判定を、接頭辞や `startsWith` で書く実装 |
 
-書き換える既存の試験は、W1 と、10 の W2 である。
+書き換える既存の試験は、W1 と、10 の W2 である。設計の後で、`standalone-inquiries.test.ts` の3本も書き換えることになった（表の下の段落）。
 
 | # | 試験 | 何を書き換えるか |
 |---|---|---|
 | W1 | `src/__tests__/manager-notifications.test.ts` の `awaits standalone question delivery using the policy and language of its repository`（`:40`）と `skips standalone notification delivery when %s`（`:57`） | M5 で `sendSavedStandaloneQuestionNotification` を消すので、`resolveStandaloneQuestionNotification` と `sendStandaloneQuestionNotification` を続けて呼ぶ形に書き直す。今の試験が確かめている、指定のリポジトリの方針と言語を1回ずつ読むこと、正確な webhook の URL・言語・プロジェクト名・本文で送ること、送り終わるまで解決しないことは、すべて残す。方針が無効か webhook が無いときは、`undefined` を返し、言語を読まないことを足す。登録の側では、`it-goal-mcp-stdio.test.ts` の登録の試験に、送信を見張った時点で質問がもう保存されていることと、送信が終わるまで道具の結果が返らないことを足す（2回目の中4） |
 
-`src/__tests__` と `e2e` を、`sendSavedStandaloneQuestionNotification`・`askTaktStandaloneQuestion`・`listPendingPage` と3つの道具の名前で探した。ほかに当たったファイルは、道具の名前の一覧、入力の検査、manager のサーバー、保存先へ直に入れる記録だけで、消す関数を使うものも、設定が壊れても保存される順序を固めるものも無かった。manager 以外のサーバーから workspace の質問を扱う試験は、`it-goal-mcp-stdio.test.ts:311` だけである。`listPendingPage` に足す引数は省けるので、`standalone-inquiries.test.ts` の呼び方はそのまま通る。
+`src/__tests__` と `e2e` を、`sendSavedStandaloneQuestionNotification`・`askTaktStandaloneQuestion`・`listPendingPage` と3つの道具の名前で探した。ほかに当たったファイルは、道具の名前の一覧、入力の検査、manager のサーバー、保存先へ直に入れる記録で、設定が壊れても保存される順序を固めるものは無かった。消す関数を使うものも無いとしたが、誤りだった。単体の `standalone-inquiries.test.ts` は `notifications.js` を丸ごと mock して `sendSavedStandaloneQuestionNotification` を使っており、M5 の後は3本が落ちる。red の担当が W1 と同じ考えで書き換えた。記録は `docs/design/247-red-log.md` の「4 コミット目」にある。manager 以外のサーバーから workspace の質問を扱う試験は、`it-goal-mcp-stdio.test.ts:311` だけである。`listPendingPage` に足す引数は省けるので、`standalone-inquiries.test.ts` の呼び方はそのまま通る。
 
 P7 と P9 の今の動きを固める試験は足さない。今の動きを試験で固めると、known-gaps の行を直すときに試験を書き換えることになる。確かめた根を使い回すこと（読みの重3 の「値を1つにして渡す」）は、競合を作らない限り外から見える違いが無いので、試験にしない。コードの読み合わせで確かめる。
 
@@ -498,7 +500,7 @@ R9 と R11 は `it-goal-mcp-stdio.test.ts` の、許可範囲＝projectA の `al
 - 「大文字小文字の違う表記の cwd を拒む」の行を足し、2回目の軽2 に合わせて、macOS で許可範囲に当たる部分の表記を変えたときに絞った
 - 2回目の中2 の「登録したメンバーの場所が後から別の場所を指すと、担当がずれる」の行を足した
 - 10 の範囲の外にした「ワークフローの YAML の解析のエラーが行を返す」の行を足した
-- 「設定を読めないと登録が重なる」の行は、直しと同じ変更で消す（M9）。直すまでは穴が残るので、今は残す
+- 「設定を読めないと登録が重なる」の行は、e3735647f で直したので、M9 で消した
 
 ## 上げる点
 
