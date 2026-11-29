@@ -97,7 +97,7 @@ export default tseslint.config(
   {
     files: ['src/**/*.{ts,tsx}'],
     plugins: { takt: taktLintPlugin },
-    rules: catchRules,
+    rules: { ...catchRules, 'takt/mcp-approved-readers-only': 'error' },
   },
   {
     ignores: ['dist/', 'node_modules/', '*.config.js', 'src/__tests__/'],

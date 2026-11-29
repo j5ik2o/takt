@@ -1,54 +1,95 @@
 import { readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { dirname, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
+import { MCP_APPROVED_READER_ALLOWLIST } from './mcp-approved-readers-allowlist.mjs';
 
 // takt-mcp の許可範囲の関所を迂回する依存を落とす規則（docs/design/mcp-scope-family.md、PR-1 の red 25）。
 // 台帳の生の reader への直接 import、別名の再 export を経た呼出し、動的 import、fs の直接読取りを診断する。
+// 既存の呼出辺は、許可一覧（mcp-approved-readers-allowlist.mjs）の
+// 呼出元・呼出先・symbol の完全一致でだけ通す。ディレクトリ単位の例外は無い。
 // 承認済みの reader（scope/readers.ts の readLedger など）への依存は診断しない。
 
-const LEDGER_MODULE = 'infra/config/global/workspaceRegistry';
-const LEDGER_READER = 'readWorkspaceRegistry';
-const FS_MODULES = new Set(['node:fs', 'node:fs/promises', 'fs', 'fs/promises']);
+const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const LEDGER_MODULE = 'src/infra/config/global/workspaceRegistry.ts';
+const LEDGER_READERS = new Set(['readWorkspaceRegistry', 'readWorkspace', 'findWorkspaceForRepository']);
+const FS_MODULES = new Map([
+  ['node:fs', 'node:fs'], ['fs', 'node:fs'],
+  ['node:fs/promises', 'node:fs/promises'], ['fs/promises', 'node:fs/promises'],
+]);
 const FS_READERS = new Set([
   'readFile', 'readFileSync', 'createReadStream', 'readdir', 'readdirSync',
   'opendir', 'opendirSync', 'readlink', 'readlinkSync', 'realpath', 'realpathSync',
 ]);
+const DYNAMIC_IMPORT_SYMBOL = '(dynamic import)';
 
-function isLedgerModule(source) {
-  return typeof source === 'string' && source.replaceAll('\\', '/').includes(LEDGER_MODULE);
+const allowlist = new Set(MCP_APPROVED_READER_ALLOWLIST.map(
+  ({ caller, callee, symbol }) => `${caller}\0${callee}\0${symbol}`,
+));
+
+function callerOf(context) {
+  return relative(repositoryRoot, context.filename).replaceAll('\\', '/');
+}
+
+function isAllowed(context, callee, symbol) {
+  return allowlist.has(`${callerOf(context)}\0${callee}\0${symbol}`);
+}
+
+/** import の指定子を、リポジトリ相対の呼出先（.ts）と組み立て直す。相対でない指定子はそのまま返す。 */
+function resolveCallee(context, source) {
+  if (typeof source !== 'string') return undefined;
+  if (!source.startsWith('.')) return FS_MODULES.get(source) ?? source;
+  const resolved = relative(repositoryRoot, resolve(dirname(context.filename), source)).replaceAll('\\', '/');
+  return resolved.replace(/\.js$/, '.ts');
+}
+
+function isLedgerModule(context, source) {
+  return resolveCallee(context, source) === LEDGER_MODULE;
+}
+
+/** 再 export 先に台帳 reader への言及がある場合だけ、重い照合へ進むための門。 */
+function targetMentionsLedger(context, source) {
+  if (typeof source !== 'string' || !source.startsWith('.')) return false;
+  const base = resolve(dirname(context.filename), source.replace(/\.js$/, '.ts'));
+  try {
+    return readFileSync(base, 'utf8').includes('workspaceRegistry');
+  } catch {
+    return false;
+  }
 }
 
 function aliasedLedgerSymbol(context, localNode) {
   const services = context.sourceCode.parserServices;
   const checker = services?.program?.getTypeChecker();
-  if (checker === undefined || services.esTreeNodeToTSNodeMap === undefined) return false;
+  if (checker === undefined || services.esTreeNodeToTSNodeMap === undefined) return undefined;
   try {
     const tsNode = services.esTreeNodeToTSNodeMap.get(localNode);
     const symbol = checker.getSymbolAtLocation(tsNode);
-    if (symbol === undefined) return false;
+    if (symbol === undefined) return undefined;
     const target = (symbol.flags & ts.SymbolFlags.Alias) !== 0 ? checker.getAliasedSymbol(symbol) : symbol;
-    if (target.name !== LEDGER_READER) return false;
-    return (target.declarations ?? []).some((declaration) =>
-      declaration.getSourceFile().fileName.replaceAll('\\', '/').includes(LEDGER_MODULE));
+    if (!LEDGER_READERS.has(target.name)) return undefined;
+    const onLedger = (target.declarations ?? []).some((declaration) =>
+      relative(repositoryRoot, declaration.getSourceFile().fileName).replaceAll('\\', '/') === LEDGER_MODULE);
+    return onLedger ? target.name : undefined;
   } catch {
-    return false;
+    return undefined;
   }
 }
 
 // 型情報が無い場合の予備経路: 再 export 先のファイルを読み、台帳 reader の別名再 export かを見る。
 function reexportedLedgerName(context, source, importedName) {
-  if (typeof source !== 'string' || !source.startsWith('.')) return false;
+  if (typeof source !== 'string' || !source.startsWith('.')) return undefined;
   const base = resolve(dirname(context.filename), source.replace(/\.js$/, '.ts'));
   let text;
   try {
     text = readFileSync(base, 'utf8');
   } catch {
-    return false;
+    return undefined;
   }
   const pattern = new RegExp(
-    `export\\s*\\{[^}]*\\b${LEDGER_READER}\\s+as\\s+${importedName}\\b[^}]*\\}\\s*from\\s*['"][^'"]*workspaceRegistry[^'"]*['"]`,
+    `export\\s*\\{[^}]*\\b(${[...LEDGER_READERS].join('|')})\\s+as\\s+${importedName}\\b[^}]*\\}\\s*from\\s*['"][^'"]*workspaceRegistry[^'"]*['"]`,
   );
-  return pattern.test(text);
+  return pattern.exec(text)?.[1];
 }
 
 const mcpApprovedReadersOnly = {
@@ -69,32 +110,42 @@ const mcpApprovedReadersOnly = {
     return {
       ImportDeclaration(node) {
         const source = node.source.value;
-        if (isLedgerModule(source)) {
-          if (node.specifiers.some((specifier) =>
-            specifier.type === 'ImportSpecifier' && specifier.imported.name === LEDGER_READER)) {
-            context.report({ node, messageId: 'ledgerImport' });
+        if (isLedgerModule(context, source)) {
+          for (const specifier of node.specifiers) {
+            if (specifier.type !== 'ImportSpecifier') continue;
+            const name = specifier.imported.name;
+            if (LEDGER_READERS.has(name) && !isAllowed(context, LEDGER_MODULE, name)) {
+              context.report({ node, messageId: 'ledgerImport' });
+            }
           }
           return;
         }
-        if (FS_MODULES.has(source)) {
-          if (node.specifiers.some((specifier) =>
-            specifier.type === 'ImportSpecifier' && FS_READERS.has(specifier.imported.name))) {
-            context.report({ node, messageId: 'fsRead' });
+        const fsCallee = FS_MODULES.get(source);
+        if (fsCallee !== undefined) {
+          for (const specifier of node.specifiers) {
+            if (specifier.type !== 'ImportSpecifier') continue;
+            const name = specifier.imported.name;
+            if (FS_READERS.has(name) && !isAllowed(context, fsCallee, name)) {
+              context.report({ node, messageId: 'fsRead' });
+            }
           }
           return;
         }
+        if (!targetMentionsLedger(context, source)) return;
         for (const specifier of node.specifiers) {
           if (specifier.type !== 'ImportSpecifier') continue;
           const importedName = specifier.imported.name;
-          if (aliasedLedgerSymbol(context, specifier.local)
-            || reexportedLedgerName(context, source, importedName)) {
+          const original = aliasedLedgerSymbol(context, specifier.local)
+            ?? reexportedLedgerName(context, source, importedName);
+          if (original !== undefined && !isAllowed(context, LEDGER_MODULE, original)) {
             context.report({ node, messageId: 'ledgerCall' });
             return;
           }
         }
       },
       ImportExpression(node) {
-        if (node.source.type === 'Literal' && isLedgerModule(node.source.value)) {
+        if (node.source.type === 'Literal' && isLedgerModule(context, node.source.value)
+          && !isAllowed(context, LEDGER_MODULE, DYNAMIC_IMPORT_SYMBOL)) {
           context.report({ node, messageId: 'ledgerDynamicImport' });
         }
       },
