@@ -96,6 +96,8 @@ export function createDirectorMcpServer(configDirectory: string, actions: Direct
   registerGuarded('takt_fire_manager', { description: 'Remove a manager from the director list only on a human request. Refuse when any assigned goal is unfinished. Preserve repositories, goals, branches, and conversations.',
     inputSchema: z.object({ managerId }).strict() },
   async (value: { managerId: string }, active, _requestId, issuer) => {
+    // 指定 manager が daemon の担当に含まれることを確かめてから発行する（担当外はここで拒む）。
+    await resolveDirectorManager(configDirectory, value.managerId);
     issuer.issueForTool();
     return jsonResult(await actions.fireManager(value.managerId, active));
   });
@@ -176,6 +178,9 @@ export function createDirectorMcpServer(configDirectory: string, actions: Direct
   registerGuarded('takt_set_goal_question_route', { description: 'Change the goal question route only to relay a current human instruction. Autonomous director decisions are rejected.', inputSchema: routeInput },
     async (value: z.infer<typeof routeInput>, _active, _requestId, issuer) => {
     await assertDirectorGoalTarget(configDirectory, value);
+    // 今の人の指示であることを確かめてから発行する（指示の残りの照合は受理側の
+    // changeDirectorGoalQuestionRoute が行い、ここを通らない呼出しは受理側でも拒まれる）。
+    if (value.origin !== 'human') throw new Error('A current human instruction is required to change the question route');
     issuer.issueForTool();
     return jsonResult(await actions.setQuestionRoute(value, value.questionRoute, value.origin));
   });

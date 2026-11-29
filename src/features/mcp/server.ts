@@ -359,16 +359,18 @@ export function createTaktMcpServer(
       inputSchema: { repositoryDirectory: z.string().min(1) },
     }, (input) => workspaceOperation(async () => {
       const assignment = await currentAssignment();
-      approvalIssuerStorage.getStore()?.issueForTool();
-      return removeManagerRepository(assignment, input.repositoryDirectory, globalConfigDirectory);
+      // 発行は、所属と削除対象の照合が通った後に removeManagerRepository から受ける。
+      return removeManagerRepository(assignment, input.repositoryDirectory, globalConfigDirectory,
+        () => { approvalIssuerStorage.getStore()?.issueForTool(); });
     }));
     registerTool('takt_rename_workspace', {
       title: 'Rename the assigned workspace', description: `Change the saved name of the manager workspace. ${workspaceRetrieval}`,
       inputSchema: { name: z.string().trim().min(1) },
     }, (input) => workspaceOperation(async () => {
       const assignment = await currentAssignment();
-      approvalIssuerStorage.getStore()?.issueForTool();
-      return renameManagerWorkspace(assignment, input.name, globalConfigDirectory);
+      // 発行は、所属の照合が通った後に renameManagerWorkspace から受ける。
+      return renameManagerWorkspace(assignment, input.name, globalConfigDirectory,
+        () => { approvalIssuerStorage.getStore()?.issueForTool(); });
     }));
     registerTool('takt_verify_goal_specification', {
       title: 'Verify a goal formal specification',
