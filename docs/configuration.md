@@ -653,6 +653,8 @@ assistant:
 
 The default for `manager.verify_on_register` is `false`. Precedence is `TAKT_MANAGER_VERIFY_ON_REGISTER` (a boolean), project configuration, global configuration, then the default. An explicit `false` overrides a lower-priority `true`.
 
+When it is enabled, a long formal verification can make removing (firing) the manager of the same repository, and creating a goal in it, fail after 5 seconds ([#249](https://github.com/j5ik2o/takt/issues/249)). Do not enable it until this is fixed.
+
 Before `takt_create_goal` or approval of a registration proposal (including the manager TUI dialog) completes a registration, the Quint and Alloy fields are verified together once, before the goal is saved. Both this setting and the non-interactive value of `assistant.formal_spec.mode` must be enabled (`true` or `"Y/n"`). Goals with neither language, including Gherkin-only goals, register normally without verification. This does not generate specifications or verify task registrations.
 
 Verification uses the existing verifier and `assistant.formal_spec.model_check_timeout_seconds`. Registration only completes when the verdict is `passed`; the verdict is then stored in the goal's `registrationVerification`, and the verdict and language results are recorded in its work log. A `failed` verdict (the specifications did not pass) or an `error` verdict (verification could not be completed) rejects the registration: no goal and no goal branch are created, and the error reports the verdict and language results. The registration proposal is kept, so the specifications can be fixed and registered again. Cancellation before the goal is saved also rejects the registration.

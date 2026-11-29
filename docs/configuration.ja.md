@@ -649,6 +649,8 @@ assistant:
 
 `manager.verify_on_register` の既定値は `false` です。優先順位は boolean の環境変数 `TAKT_MANAGER_VERIFY_ON_REGISTER`、project、global、既定値の順です。上位の明示的な `false` は下位の `true` に優先します。
 
+有効にすると、形式検証に時間がかかったとき、同じリポジトリの manager を外す操作（fire）とゴールの作成が5秒で失敗することがあります（[#249](https://github.com/j5ik2o/takt/issues/249)）。直るまでは有効にしないでください。
+
 `takt_create_goal` または登録案の承認（manager の TUI ダイアログを含む）による登録が完了する前に、Quint・Alloy の本文をまとめて一度検証します。検証はゴールを保存する前に実行します。この設定と、非対話で解決した `assistant.formal_spec.mode` の両方が有効（`true` または `"Y/n"`）な場合だけ動作します。両言語を持たないゴールや Gherkin 単独のゴールは、検証せず通常どおり登録します。仕様の生成やタスク登録時の検証は行いません。
 
 既存の検証器と `assistant.formal_spec.model_check_timeout_seconds` を使います。登録が完了するのは、総合判定が `passed` の場合だけです。合格した場合は、判定をゴールの `registrationVerification` に保存し、総合判定と言語別の結果を同じゴールの作業記録に記録します。`failed`（仕様が検証を通らなかった場合）と `error`（検証を完了できなかった場合）はどちらも登録を失敗させ、ゴールもゴールブランチも作りません。エラーには総合判定と言語別の結果が含まれます。登録案は残るため、仕様を直して登録し直せます。ゴールを保存する前の中断も、登録を失敗させます。
