@@ -99,9 +99,7 @@ export type IntegratedKeptCloneNotice = { name: string } | { pathUnverified: tru
 const INTEGRATED_NOTIFICATION_LIMIT = 600;
 
 function graphemeCount(text: string, language: Language): number {
-  let count = 0;
-  for (const _segment of new Intl.Segmenter(language, { granularity: 'grapheme' }).segment(text)) count += 1;
-  return count;
+  return [...new Intl.Segmenter(language, { granularity: 'grapheme' }).segment(text)].length;
 }
 
 function shortenToGraphemes(text: string, language: Language, maxGraphemes: number): string {

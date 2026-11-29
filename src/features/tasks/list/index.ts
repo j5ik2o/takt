@@ -364,6 +364,7 @@ export async function listTasks(
           tryMergeBranch(cwd, task);
           break;
         case 'merge': {
+          const lang = resolveConfigValues(cwd, ['language']).language === 'ja' ? 'ja' : 'en';
           const retirement = retireTaskClone(task);
           if (mergeBranch(cwd, task)) {
             runner.deleteTask(task.name, 'completed');
@@ -433,6 +434,7 @@ export async function listTasks(
           tryMergeBranch(cwd, task);
           break;
         case 'merge': {
+          const lang = resolveConfigValues(cwd, ['language']).language === 'ja' ? 'ja' : 'en';
           const retirement = retireTaskClone(task);
           if (mergeBranch(cwd, task)) {
             runner.deleteTask(task.name, 'pr_failed');

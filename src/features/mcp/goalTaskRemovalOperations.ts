@@ -6,7 +6,7 @@ import { hasUnpublishedPrWork, isGoalCommitIncluded, resolveGoalBranchSha } from
 import { TaskRunner } from '../../infra/task/runner.js';
 import { TaskDeletionService } from '../../infra/task/taskDeletionService.js';
 import { TaskStore } from '../../infra/task/store.js';
-import { retireClone, type CloneRetirement } from '../../infra/task/clone.js';
+import type { CloneRetirement } from '../../infra/task/clone.js';
 import { resolveConfigValue } from '../../infra/config/index.js';
 import { lstatIfExists } from '../../shared/utils/pathBoundary.js';
 import { assertReusableWorktreePath } from '../tasks/execute/reusedWorktree.js';
