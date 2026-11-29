@@ -19,7 +19,7 @@
 | # | 先端の該当箇所 | 何をしているか |
 |---|---|---|
 | 1 | `builtins/ja/workflows/development-core.yaml:218-219`、`builtins/en/workflows/development-core.yaml:207-208`、`src/core/workflow/engine/cycle-detector.ts:99-104` | `[replan, peer-review]` の monitor に `min_trigger_visits: 2` を付けた。`CycleDetector` は、cycle の最後の step（`peer-review`）がこの engine で2回完了するまで発火しない。完了の数（`completedCounts`）は judge の後の `reset()` でも消えない。 |
-| 2 | `src/core/workflow/engine/WorkflowRunLoop.ts:1214` | `stepVisitRecordCompletion` の直後、`cycleDetectorRecordAndCheck` の前に、遷移先の `stepVisitCheckEntry` を見る。上限に達していれば、どの monitor の judge も呼ばず、次の反復の始めの `checkEntry`（`:862-864`）で `loop_detected` と `Visit limit reached` で止まる。 |
+| 2 | `src/core/workflow/engine/WorkflowRunLoop.ts:1214` | `stepVisitRecordCompletion` の直後、`cycleDetectorRecordAndCheck` の前に、遷移先の `stepVisitCheckEntry` を見る。上限に達していれば、どの monitor の judge も呼ばず、次の反復の始めの `checkEntry`（`:862-864`）で `loop_detected` と `Visit limit reached` で止まる。ただし、今の step が `stop_on_repeated_verdict` で前回と同じ rule に一致したときは、その前の `stepVisitRecordCompletion`（`:1208-1211`）が `No progress` の理由で先に止める。この場合は次の反復に進まず、理由は `Visit limit reached` にならない。 |
 | 3 | `src/core/workflow/engine/step-visit-guard.ts:39-42` | `matchedRuleIndex === undefined` なら `lastRuleIndex` を消してから返す。`system` の step の timeout は `SystemStepExecutor.ts:256,271` で `matchedRuleIndex` を `undefined` にし、`WorkflowEngineStepCoordinator.ts:448` で `wait.on_timeout` へ進む。 |
 | 4 | `specs/quint/step-loop-guard/stepLoopGuard.qnt:144` | `visitsBounded` は `completedVisits <= startedVisits and startedVisits <= MAX_VISITS`。`CycleDetector`・3つの `loop_monitors`・`LoopMonitorJudgeRunner` の `reset()` は `replanMonitor.qnt` がモデルに持つ。 |
 
@@ -43,11 +43,11 @@
 | P1（項目1） | `plan → write_tests → implement(need_replan) → replan → implement → peer-review → replan → …`。judge は毎回「同じ指摘の繰り返し → ABORT」 | judge は `peer-review` の2回目の完了の後に1回動き、そこで止まる | judge は `peer-review` の1回目の完了の後に動き、そこで止まる（誤発火） |
 | P2（項目1） | P1 の最初の `implement` を `ABORT → replan` にしたもの | 2回目の後に発火（P1 と同じ） | 1回目の後に発火（P1 と同じ） |
 | P3（項目1） | `initialStep: replan` から `replan → implement → peer-review → replan → …`。judge は ABORT | 2回目の後に発火 | 1回目の後に発火 |
-| P4a（項目2） | `.takt/config.yaml` で `workflow_overrides.steps.replan.max_visits: 1`。2回目の `peer-review → replan`。judge は ABORT | judge は0回。`kind: loop_detected`、理由は `Visit limit reached: step "replan" already completed 1 times (max_visits: 1)` | judge が1回動く。`kind: step_transition`、理由は `Workflow aborted by step transition`（上限の理由が消える） |
+| P4a（項目2） | `.takt/config.yaml` で `workflow_overrides.steps.replan.max_visits: 1`。2回目の `peer-review → replan`。judge は ABORT | judge は0回。`kind: loop_detected`、理由は `Visit limit reached: step "replan" already completed 1 times (max_visits: 1); stopping instead of another lap.`（`step-visit-guard.ts:28`） | judge が1回動く。`kind: step_transition`、理由は `Workflow aborted by step transition`（上限の理由が消える） |
 | P4b（項目2） | 既定の `max_visits: 4`。judge は毎回「新しい差分がある → replan」 | judge は3回（`peer-review` の完了 2・3・4 回目の後）。`iteration` は19 | judge は4回（2・3・4・5 回目の後）。`iteration` は20。最後の1回は上限で止まる直前の余分な呼び出し |
 | P5（項目3） | `poll` の結果を `rule 0 → timeout → rule 0 → rule 0` の順にする | `poll` の4回目（連続した2回目の rule 0）で `No progress` | `poll` の3回目（timeout を挟んだ rule 0）で `No progress`（誤停止） |
 
-P1〜P5 は日本語版と英語版の builtin の両方で流し、結果は同じだった。
+P1〜P4b は日本語版と英語版の builtin の `development-core.yaml` の両方で流し、結果は同じだった。P5 は builtin を使わず、1節の「Probe の作り」に書いた `poll` と `work` の2 step の workflow で流した。
 
 項目4は Quint の実行で確かめた（3節）。先端の `visitsBounded` は `<= MAX_VISITS` に締まっており、`checkEntry` に当たる比較を1つずらした壊した版を `visitsBounded` は違反として返す。#164 の形（`<= MAX_VISITS + 1`）は、その壊した版を通してしまう。
 
