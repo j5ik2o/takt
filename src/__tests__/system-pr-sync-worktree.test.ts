@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { DebugLogger } from '../shared/utils/debug.js';
+
 const {
   mockCheckoutWorktreeBranchFromOrigin,
   mockCloneAndIsolate,
@@ -13,6 +15,18 @@ const {
   mockRandomBytes: vi.fn(),
   mockResolveCloneBaseDir: vi.fn(),
 }));
+
+vi.mock('node:fs', async (importOriginal) => {
+  const fs = await importOriginal<typeof import('node:fs')>();
+  const rmSync: typeof fs.rmSync = (path, options) => {
+    if (options?.recursive && /\/pr-sync-[0-9]+-[a-f0-9]{16}$/.test(String(path))) {
+      mockRemoveClone(path);
+      return;
+    }
+    fs.rmSync(path, options);
+  };
+  return { ...fs, rmSync, default: { ...fs, rmSync } };
+});
 
 vi.mock('node:crypto', async (importOriginal) => ({
   ...(await importOriginal<typeof import('node:crypto')>()),
@@ -87,6 +101,31 @@ describe('PR sync worktree paths', () => {
 
     expect(store.has(816)).toBe(false);
     expect(mockRemoveClone).toHaveBeenCalledWith(session.worktreePath);
+  });
+
+  it('logs a failed removal and releases the session without throwing', () => {
+    const store = new Map<number, PrSyncSession>();
+    const session = acquirePrSyncSession(store, '/project', 42, 'feature');
+    const log = vi.spyOn(DebugLogger.getInstance(), 'writeLog');
+    mockRemoveClone.mockImplementationOnce(() => { throw new Error('cleanup denied'); });
+    try {
+      expect(() => releasePrSyncSession(store, 42)).not.toThrow();
+      expect(store.has(42)).toBe(false);
+      expect(mockRemoveClone).toHaveBeenCalledWith(session.worktreePath);
+      expect(log.mock.calls.some(call => /cleanup denied/.test(JSON.stringify(call)))).toBe(true);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it('preserves the checkout error when removing the incomplete session also fails', () => {
+    const checkout = new Error('original checkout failed');
+    mockCheckoutWorktreeBranchFromOrigin.mockImplementationOnce(() => { throw checkout; });
+    mockRemoveClone.mockImplementationOnce(() => { throw new Error('cleanup denied'); });
+    const store = new Map<number, PrSyncSession>();
+    expect(() => acquirePrSyncSession(store, '/project', 42, 'feature')).toThrow(checkout);
+    expect(mockRemoveClone).toHaveBeenCalledOnce();
+    expect(store.size).toBe(0);
   });
 
   it('should remove the generated path when PR session creation fails', () => {

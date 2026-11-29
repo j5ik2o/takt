@@ -281,7 +281,7 @@ manager はレポートと作業場所を確認し、既存タスクの再開、
 
 workflow は名前・scope reference・ファイルパスで指定できます。merge_pr / close_pr を含む workflow も投入でき、`autoPr` と `shouldPublishBranchToOrigin` は投入時に指定します。省略時は false のまま、worktree とゴールブランチ基点を維持します。
 
-`takt_remove_goal_task` は一時停止中の pending も取り消せます。未取り込みの完了成果を破棄するときは `discardUnmerged: true` と理由を渡します。実行中の拒否・所属・cleanup 成功の検査は残ります。merge タスクと未取り込みの完了成果の経路を除き、worktree の未保存の変更を確認せずに worktree を削除するため、取り除く前に worktree を確認し、必要な変更を退避してください。再投入しても削除した変更は戻りません。
+`takt_remove_goal_task` は一時停止中の pending も取り消せます。未取り込みの完了成果を破棄するときは `discardUnmerged: true` と理由を渡します。実行中の拒否・所属・cleanup 成功の検査は残ります。タスクを削除すると、記録を外して手元の作業用クローンとそのメタ情報を残します。クローンを手で消す前に、中身を確認してください。遠隔の worker に割り当てたタスクを外すと、worker 側の作業場所はクローンごと消えます。この動作は PR-2 で変更する予定です（#271）。
 
 `takt_merge_goal_pr` は必須の `cwd`、`goalId`、保存 PR と一致する `prNumber`、`until` を使い、会話 ID や director 限定の認可はありません。停止状態・保存 PR・head/base の検査は維持します。push や PR 作成の失敗は manager 自身が調べて復旧でき、`awaiting_merge` で PR 未保存なら `takt_complete_goal` の呼び直しで準備をやり直せます。最終確認の実行は委任できますが、対象 SHA・方法・結果の証拠は manager が確認します。
 

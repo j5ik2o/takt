@@ -1,7 +1,7 @@
 import { beforeEach, expect, it, vi } from 'vitest';
 import { goalRecord } from './helpers/goal-fixtures.js';
 import type { GoalQuestion } from '../infra/goals/schema.js';
-import { formatGoalNotification, formatGoalQuestionNotification, formatStandaloneQuestionNotification, managerTurnFailureNotification } from '../infra/goals/notifications.js';
+import { formatGoalNotification, formatGoalQuestionNotification, formatIntegratedWorkNotification, formatStandaloneQuestionNotification, managerTurnFailureNotification } from '../infra/goals/notifications.js';
 const doubles = vi.hoisted(() => ({ config: vi.fn(), language: vi.fn(), webhook: vi.fn(), send: vi.fn() }));
 vi.mock('../infra/config/managerConfig.js', () => ({ resolveManagerConfig: doubles.config }));
 vi.mock('../infra/config/resolveConfigValue.js', async (original) => ({
@@ -219,4 +219,33 @@ it.each([
   if (kind === 'custom') expect(guidance).toContain('TUI');
   expect(guidance).toContain('takt manager');
   if (kind === 'custom') expect(guidance).toContain('customer-export');
+});
+
+// The #230 fix adds the optional third argument. A two-parameter function is assignable to this type before it exists.
+const integratedWork: (purpose: string, language: 'ja' | 'en', keptClone?: { name: string } | { pathUnverified: true; ownershipUnverified?: true }) => string
+  = formatIntegratedWorkNotification;
+const keptCloneName = '20261129T0933-input-validation-0123456789abcdef';
+
+it.each([
+  { language: 'ja' as const, keptClone: { name: keptCloneName },
+    expected: `「入力 検証」の作業を取り込みました。\n作業用クローンは、置き場の ${keptCloneName} に残しています。中身を確かめてから消してかまいません。` },
+  { language: 'en' as const, keptClone: { name: keptCloneName },
+    expected: `Integrated the work on “入力 検証”.\nIts work clone is kept as ${keptCloneName} in the worktree directory. You may delete it after checking its contents.` },
+  { language: 'ja' as const, keptClone: { pathUnverified: true as const },
+    expected: '「入力 検証」の作業を取り込みました。\n作業用クローンの場所を確かめられなかったので、場所は書かずに、消さずに残したまま記録しました。' },
+  { language: 'en' as const, keptClone: { pathUnverified: true as const },
+    expected: 'Integrated the work on “入力 検証”.\nTAKT could not verify the work clone\'s location, so it kept the clone and recorded this without the location.' },
+  { language: 'ja' as const, keptClone: { pathUnverified: true as const, ownershipUnverified: true as const },
+    expected: '「入力 検証」の作業を取り込みました。\n作業用クローンがこのタスクの物だと確かめられなかったので、場所は書かずに、消さずに残したまま記録しました。' },
+  { language: 'en' as const, keptClone: { pathUnverified: true as const, ownershipUnverified: true as const },
+    expected: 'Integrated the work on “入力 検証”.\nTAKT could not confirm that the work clone belongs to this task, so it kept the clone and recorded this without the location.' },
+])('formats the integration notice with the kept work clone in $language: $keptClone', ({ language, keptClone, expected }) => {
+  expect(integratedWork('入力\n  検証', language, keptClone)).toBe(expected);
+});
+
+it.each([
+  { language: 'ja' as const, expected: '「入力 検証」の作業を取り込みました。' },
+  { language: 'en' as const, expected: 'Integrated the work on “入力 検証”.' },
+])('keeps the $language integration notice to one sentence when no work clone is kept', ({ language, expected }) => {
+  expect(integratedWork('入力\n  検証', language)).toBe(expected);
 });

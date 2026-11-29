@@ -86,7 +86,7 @@ describe('executeTaskDeletion', () => {
 
     const results = await executeTaskDeletion(targets);
 
-    expect(results).toEqual(targets.map((target) => ({ task: target, success: true })));
+    expect(results).toEqual(targets.map((target) => ({ task: target, success: true, retirement: { outcome: 'none' } })));
     expect(doubles.remove.mock.calls).toEqual(targets.map((target) => [target, { quiet: true }]));
     expect(log).not.toHaveBeenCalled();
     expect(stdout).not.toHaveBeenCalled();
@@ -102,9 +102,9 @@ describe('executeTaskDeletion', () => {
     const results = await executeTaskDeletion(targets);
 
     expect(results).toEqual([
-      { task: targets[0], success: false },
+      { task: targets[0], success: false, retirement: { outcome: 'none' } },
       { task: targets[1], success: false, error: failure },
-      { task: targets[2], success: true },
+      { task: targets[2], success: true, retirement: { outcome: 'none' } },
     ]);
     expect(doubles.remove).toHaveBeenCalledTimes(3);
   });

@@ -51,6 +51,7 @@ export async function goalWrite(
     if (tool !== 'publish_pr' || typeof result.workLogError !== 'string') {
       await sendSavedGoalNotifications(input.cwd, previous, await store.get(input.goalId), options.webhookUrl);
     }
-    return jsonResult(result, tool === 'complete' && typeof result.pullRequestBodyError === 'string');
+    return jsonResult(result, (tool === 'complete' && typeof result.pullRequestBodyError === 'string')
+      || (tool === 'remove' && typeof result.workLogError === 'string'));
   } catch (error) { return errorResult(errorContext, error); }
 }

@@ -4,8 +4,11 @@ import { daemonEntries, daemonReachability } from './scripts/daemon-reachability
 import { daemonRules } from './scripts/daemon-lint-rules.mjs';
 import { catchLintPlugin, catchRules } from './scripts/catch-lint-rules.mjs';
 import { mcpScopeLintPlugin } from './scripts/mcp-approved-readers-lint-rules.mjs';
+import { recursiveRemovalLintPlugin, recursiveRemovalRules } from './scripts/recursive-removal-lint-rules.mjs';
 
-const taktLintPlugin = { rules: { ...catchLintPlugin.rules, ...mcpScopeLintPlugin.rules } };
+const taktPlugin = {
+  rules: { ...catchLintPlugin.rules, ...mcpScopeLintPlugin.rules, ...recursiveRemovalLintPlugin.rules },
+};
 
 const root = import.meta.dirname;
 const graph = await daemonReachability({ root, entries: await daemonEntries(root) });
@@ -96,8 +99,13 @@ export default tseslint.config(
   ...daemonOverrides,
   {
     files: ['src/**/*.{ts,tsx}'],
-    plugins: { takt: taktLintPlugin },
+    plugins: { takt: taktPlugin },
     rules: { ...catchRules, 'takt/mcp-approved-readers-only': 'error' },
+  },
+  {
+    files: ['src/**/*.{ts,tsx,mts,mjs,js}'],
+    plugins: { takt: taktPlugin },
+    rules: recursiveRemovalRules,
   },
   {
     ignores: ['dist/', 'node_modules/', '*.config.js', 'src/__tests__/'],

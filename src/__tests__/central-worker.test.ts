@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
+import { mockFreshClone } from './helpers/fresh-clone.js';
 import { registerProject } from '../infra/config/global/projectRegistry.js';
 import { CentralTaskRepository } from '../infra/task/centralStateRepository.js';
 import { runCentralTask } from '../features/web-ui/central-worker.js';
@@ -180,10 +181,10 @@ describe('central Web UI worker', () => {
   it.each([false, true])('applies saved publication settings and the executed workflow Caccia decision (%s)', async (workflowHasCaccia) => {
     const { globalConfigDirectory, projectDirectory, project, repository } = await setupWorkerFixture();
     const worktreeDirectory = await mkdtemp(join(tmpdir(), 'takt-central-worker-worktree-'));
-    vi.mocked(createSharedCloneAbortable).mockResolvedValueOnce({
+    vi.mocked(createSharedCloneAbortable).mockResolvedValueOnce(mockFreshClone({
       path: worktreeDirectory,
       branch: 'feature/web-task',
-    });
+    }));
     vi.mocked(postExecutionFlow).mockImplementationOnce(async (options) => {
       await options.eventSink?.({ type: 'progress', level: 'warn', message: 'merge trace failed' });
       return { prUrl: 'https://example.test/pull/1' };
@@ -233,10 +234,10 @@ describe('central Web UI worker', () => {
 
   it('records pull-request publication failures as requeueable task failures', async () => {
     const { globalConfigDirectory, projectDirectory, project, repository } = await setupWorkerFixture();
-    vi.mocked(createSharedCloneAbortable).mockResolvedValueOnce({
+    vi.mocked(createSharedCloneAbortable).mockResolvedValueOnce(mockFreshClone({
       path: projectDirectory,
       branch: 'feature/pr-failure',
-    });
+    }));
     vi.mocked(postExecutionFlow).mockResolvedValueOnce({
       prFailed: true,
       prError: 'Pull request creation failed',

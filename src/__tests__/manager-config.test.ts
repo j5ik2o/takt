@@ -1,3 +1,6 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { beforeEach, expect, it, vi } from 'vitest';
 const doubles = vi.hoisted(() => ({ project: vi.fn(), global: vi.fn() }));
 vi.mock('../infra/config/project/projectConfig.js', () => ({ loadProjectConfig: doubles.project }));
@@ -101,8 +104,10 @@ it('tracks manager runtime assignments at both scopes', async () => {
   expect(Object.keys(getProjectTracedSchema())).toContain('manager.runtime_assignments');
   expect(Object.keys(getGlobalTracedSchema())).toContain('manager.runtime_assignments');
 });
-it('defaults to automatic execution, goal worktree cleanup, and approval for main merges', () => {
-  expect(resolveManagerConfig('/project')).toMatchObject({ permission: 'auto', autoRun: true, preserveGoalWorktree: false, mainMerge: 'approve' });
+it('defaults to automatic execution, and approval for main merges', () => {
+  const config = resolveManagerConfig('/project');
+  expect(config).toMatchObject({ permission: 'auto', autoRun: true, mainMerge: 'approve' });
+  expect(config).not.toHaveProperty('preserveGoalWorktree');
 });
 it.each([true, false])('accepts preserve_goal_worktree=%s at both scopes', (preserve_goal_worktree) => {
   for (const schema of [ProjectConfigSchema, GlobalConfigSchema]) {
@@ -114,11 +119,47 @@ it.each([null, 'true', 1])('rejects invalid preserve_goal_worktree=%j at both sc
     expect(schema.safeParse({ manager: { preserve_goal_worktree } }).success).toBe(false);
   }
 });
-it('resolves project goal worktree preservation before the global setting', () => {
+it('ignores goal worktree preservation at both scopes', () => {
   doubles.global.mockReturnValue({ manager: { preserveGoalWorktree: true } });
-  expect(resolveManagerConfig('/project').preserveGoalWorktree).toBe(true);
+  expect(resolveManagerConfig('/project')).not.toHaveProperty('preserveGoalWorktree');
   doubles.project.mockReturnValue({ manager: { preserveGoalWorktree: false } });
-  expect(resolveManagerConfig('/project').preserveGoalWorktree).toBe(false);
+  expect(resolveManagerConfig('/project')).not.toHaveProperty('preserveGoalWorktree');
+});
+it.each([
+  { project: undefined, global: undefined },
+  { project: undefined, global: true },
+  { project: undefined, global: false },
+  { project: true, global: false },
+  { project: false, global: true },
+])('reads both saved settings without exposing a cleanup switch: %j', async ({ project, global }) => {
+  const actualProject = await vi.importActual<typeof import('../infra/config/project/projectConfig.js')>('../infra/config/project/projectConfig.js');
+  const actualGlobal = await vi.importActual<typeof import('../infra/config/global/globalConfig.js')>('../infra/config/global/globalConfig.js');
+  doubles.project.mockImplementation(actualProject.loadProjectConfig);
+  doubles.global.mockImplementation(actualGlobal.loadGlobalConfig);
+  const manager = (value: boolean | undefined) => [
+    'manager:', '  auto_run: false', ...(value === undefined ? [] : [`  preserve_goal_worktree: ${value}`]), '',
+  ].join('\n');
+  const cwd = mkdtempSync(join(tmpdir(), 'takt-manager-config-'));
+  try {
+    mkdirSync(join(cwd, '.takt'));
+    writeFileSync(join(cwd, '.takt', 'config.yaml'), manager(project));
+    writeFileSync(join(process.env.TAKT_CONFIG_DIR!, 'config.yaml'), manager(global));
+    actualGlobal.invalidateGlobalConfigCache();
+
+    expect(actualProject.loadProjectConfig(cwd).manager?.preserveGoalWorktree).toBe(project);
+    expect(actualGlobal.loadGlobalConfig().manager?.preserveGoalWorktree).toBe(global);
+    expect(resolveManagerConfig(cwd)).not.toHaveProperty('preserveGoalWorktree');
+    expect(doubles.project).toHaveBeenCalledWith(cwd);
+    expect(doubles.global).toHaveBeenCalled();
+  } finally {
+    actualGlobal.invalidateGlobalConfigCache();
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+it.each([ProjectConfigSchema, GlobalConfigSchema])('leaves an omitted preserve_goal_worktree unspecified: %#', (schema) => {
+  const parsed = schema.parse({ manager: {} });
+  expect(parsed.manager).toBeDefined();
+  expect(parsed.manager!.preserve_goal_worktree).toBeUndefined();
 });
 it.each([
   { project: {}, global: {}, expected: 'auto' },

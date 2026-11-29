@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { writeFileSync } from 'node:fs';
+import { lstatSync, readdirSync, readFileSync, readlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 /** テスト用ディレクトリを本番同等の Git worktree にする。 */
@@ -21,4 +21,11 @@ export function initializeGitFixture(cwd: string, trackedPaths: readonly string[
     ],
     { cwd, stdio: 'pipe' },
   );
+}
+
+export function snapshotFixtureTree(path: string): unknown {
+  const stat = lstatSync(path);
+  if (stat.isSymbolicLink()) return { symlink: readlinkSync(path) };
+  if (stat.isFile()) return readFileSync(path);
+  return readdirSync(path).sort().map(name => [name, snapshotFixtureTree(join(path, name))]);
 }

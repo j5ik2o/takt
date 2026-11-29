@@ -1,6 +1,5 @@
 import fs from 'node:fs';
 import { join } from 'node:path';
-import { syncBuiltinESMExports } from 'node:module';
 
 const [project, signals, role] = process.argv.slice(2);
 if (!project || !signals || (role !== 'delete' && role !== 'claim')) throw new Error('Missing worker arguments');
@@ -14,19 +13,17 @@ function waitSync(name: string): void {
   }
 }
 
+const { TaskRunner } = await import('../../infra/task/runner.js');
 if (role === 'delete') {
-  const remove = fs.rmSync;
-  fs.rmSync = (file, options) => {
-    if (String(file) === join(project, '.takt', 'worktrees', 'race')) {
+  const original = TaskRunner.prototype.deleteTaskWithCleanup;
+  TaskRunner.prototype.deleteTaskWithCleanup = function (name, kind, cleanup) {
+    return original.call(this, name, kind, () => {
       fs.writeFileSync(marker('cleanup-started'), 'started');
       waitSync('release-cleanup');
-    }
-    return remove(file, options);
+      return cleanup();
+    });
   };
 }
-syncBuiltinESMExports();
-
-const { TaskRunner } = await import('../../infra/task/runner.js');
 const { deleteTaskResources } = await import('../../features/tasks/list/taskDeleteActions.js');
 const runner = new TaskRunner(project);
 const selected = role === 'delete' ? runner.listAllTaskItems().find((task) => task.name === 'race')! : undefined;

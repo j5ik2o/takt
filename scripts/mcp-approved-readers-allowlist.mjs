@@ -230,6 +230,8 @@ export const MCP_APPROVED_READER_ALLOWLIST = [
   { caller: "src/infra/task/centralWorktreeRecovery.ts", callee: "node:fs", symbol: "readdirSync" },
   { caller: "src/infra/task/clone-exec.ts", callee: "node:fs", symbol: "readdirSync" },
   { caller: "src/infra/task/clone-meta.ts", callee: "node:fs", symbol: "readFileSync" },
+  { caller: "src/infra/task/clone.ts", callee: "node:fs", symbol: "readFileSync" },
+  { caller: "src/infra/task/clone.ts", callee: "node:fs", symbol: "realpathSync" },
   { caller: "src/infra/task/companion-git-diff-reader.ts", callee: "node:fs/promises", symbol: "opendir" },
   { caller: "src/infra/task/enqueueService.ts", callee: "node:fs", symbol: "readdirSync" },
   { caller: "src/infra/task/gitRepositoryDirectory.ts", callee: "node:fs/promises", symbol: "realpath" },

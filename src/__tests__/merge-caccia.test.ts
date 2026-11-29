@@ -1,5 +1,5 @@
 vi.mock('../infra/goals/branch-sync.js', async (original) => ({ ...await original<typeof import('../infra/goals/branch-sync.js')>(), synchronizeGoalBranch: vi.fn(async () => ({ status: 'unchanged', localSha: 'a'.repeat(40) })) }));
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -324,9 +324,13 @@ describe('Merge workflows own Caccia execution', () => {
         runner.requeueTask(claimed.name, ['failed']);
         const retried = runner.claimNextTasks(1)[0]!;
         mocks.workflow.mockResolvedValueOnce({ success: true });
+        const marker = join(failed.worktreePath!, 'work.bin');
+        writeFileSync(marker, Buffer.from([0, 255, 10]));
+        const before = readFileSync(marker);
         expect(await executePersistedPrMergeTask(retried, runner, project)).toMatchObject({ success: true, merged: true, outcome: 'merged' });
-        expect(unpublished).toHaveBeenCalledExactlyOnceWith(failed.worktreePath, details.headBranch, undefined, undefined);
-        expect(existsSync(failed.worktreePath!)).toBe(false);
+        expect(unpublished).not.toHaveBeenCalled();
+        expect(existsSync(failed.worktreePath!)).toBe(true);
+        expect(readFileSync(marker)).toEqual(before);
         expect(stop).toHaveBeenCalledTimes(2);
       }
     } finally {

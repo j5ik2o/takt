@@ -1,3 +1,4 @@
+import { scaledMs } from '../../scripts/test-time-factor.mjs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { TaskListItem } from '../infra/task/types.js';
 
@@ -279,5 +280,84 @@ describe('listTasksNonInteractive completed actions', () => {
     } finally {
       exitSpy.mockRestore();
     }
+  });
+});
+
+describe('completed task actions through the CLI', () => {
+  it.each([
+    ['sync', true], ['try', true], ['merge', true], ['diff', true], ['list', true], ['preview', true], ['delete', true],
+    ['sync', false], ['try', false], ['merge', false], ['diff', false],
+  ] as const)('handles %s for merge_task=%s with saved clone and Git refs', async (action, pr) => {
+    const fs = await import('node:fs');
+    const { join } = await import('node:path');
+    const { tmpdir } = await import('node:os');
+    const { execFileSync, spawnSync } = await import('node:child_process');
+    const { stringify } = await import('yaml');
+    const { initializeGitFixture } = await import('./helpers/git-fixture.js');
+    const root = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), 'list-action-')));
+    const project = join(root, 'project');
+    const clone = join(root, 'worktrees', 'result');
+    const branch = 'feature/result';
+    const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: 'pipe' }).trim();
+    try {
+      fs.mkdirSync(project);
+      initializeGitFixture(project, []);
+      git(project, 'branch', '-M', 'main');
+      git(project, 'branch', branch);
+      const origin = join(root, 'origin.git');
+      git(root, 'clone', '--bare', '--', project, origin);
+      git(project, 'remote', 'add', 'origin', origin);
+      git(project, 'fetch', 'origin');
+      fs.mkdirSync(join(root, 'worktrees'));
+      git(project, 'clone', '--quiet', '-b', branch, '--', project, clone);
+      const marker = 'fake'.repeat(5);
+      if (pr) fs.writeFileSync(join(clone, 'output.mp4'), marker);
+      fs.mkdirSync(join(project, '.takt'));
+      const tasks = join(project, '.takt/tasks.yaml');
+      const global = join(root, 'global');
+      fs.mkdirSync(global);
+      fs.writeFileSync(join(global, 'config.yaml'), stringify({ worktree_dir: join(root, 'worktrees'), language: 'en' }));
+      fs.writeFileSync(tasks, stringify({ tasks: [{ name: 'result', status: 'completed', branch, content: 'work',
+        worktree: true, worktree_path: clone, created_at: '2026-01-01', started_at: '2026-01-01', completed_at: '2026-01-01',
+        ...(pr ? { base_branch: 'main', merge_task: true, source: 'pr_review', pr_number: 1, merge_method: 'merge',
+          merge_head_repository_url: project, merge_head_repository_push_urls: [project], merge_initial_head_sha: git(project, 'rev-parse', 'HEAD'),
+          merge_threat_check_max_diff_bytes: 1000, merge_clone_prepared: true } : {}) }] }));
+      const snapshot = (dir: string) => [git(dir, 'symbolic-ref', 'HEAD'), git(dir, 'rev-parse', 'HEAD'),
+        git(dir, 'show-ref'), git(dir, 'status', '--porcelain=v1', '--untracked-files=all')];
+      const before = [snapshot(project), snapshot(clone)];
+      const cloneMeta = join(project, '.takt/clone-meta/feature--result.json');
+      fs.mkdirSync(join(project, '.takt/clone-meta'));
+      const meta = JSON.stringify({ branch, clonePath: clone });
+      fs.writeFileSync(cloneMeta, meta);
+      const record = fs.readFileSync(tasks);
+      const args = ['list', '--non-interactive', ...(action === 'list' ? [] : ['--branch', branch, '--action', action === 'preview' ? 'delete' : action]),
+        ...(action === 'delete' ? ['--yes'] : [])];
+      const result = spawnSync(process.execPath, [join(process.cwd(), 'dist/app/cli/index.js'), ...args], {
+        cwd: project, encoding: 'utf8', timeout: scaledMs(30000),
+        env: { ...process.env, TAKT_CONFIG_DIR: global, NO_UPDATE_NOTIFIER: '1', GIT_ALLOW_PROTOCOL: 'file' },
+      });
+      const output = result.stdout + result.stderr;
+      const restricted = pr && ['sync','try','merge','diff'].includes(action);
+      expect(result.status, output).toBe(restricted ? 1 : 0);
+      if (restricted) expect(output.split(/\r?\n/).map(line => line.replace(/^\[INFO\]\s*/u, '').trim())).toContain('PR merge tasks support only --action delete.');
+      if (action === 'merge' && !pr) {
+        const { TaskStore } = await import('../infra/task/store.js');
+        expect(new TaskStore(project).read().tasks).toEqual([]);
+        expect(fs.readFileSync(join(clone, '.gitignore'), 'utf8')).toBe('.takt/\n');
+        expect(fs.readFileSync(cloneMeta, 'utf8')).toBe(meta);
+        expect(output).toContain(`Kept the work clone without deleting it: ${clone}`);
+        for (const command of ['status --short', 'stash list', 'status --short --ignored', 'branch --no-merged HEAD']) {
+          expect(output).toContain(`git -C <clone> ${command}`);
+        }
+      }
+      if (pr) {
+        expect([snapshot(project), snapshot(clone)]).toEqual(before);
+        expect(fs.readFileSync(join(clone, 'output.mp4'), 'utf8')).toBe(marker);
+        if (action === 'delete') {
+          const { TaskStore } = await import('../infra/task/store.js');
+          expect(new TaskStore(project).read().tasks).toEqual([]);
+        } else expect(fs.readFileSync(tasks)).toEqual(record);
+      }
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
   });
 });

@@ -1,6 +1,5 @@
 import { TaskRunner } from '../task/runner.js';
-import { cleanupOrphanedClone } from '../task/clone.js';
-import { loadCloneMeta } from '../task/clone-meta.js';
+import { retireClone, type CloneRetirement } from '../task/clone.js';
 import { buildSafeGitEnvironment } from '../task/git-environment.js';
 import { GoalStore } from './store.js';
 import type { Goal } from './schema.js';
@@ -11,7 +10,7 @@ import {
   fetchGoalIntegrationBranchSha, resolveGoalRemoteBranchShaSync,
 } from './git-command.js';
 import { GOAL_DIFF_MAX_FILES, readGoalDiffSummary } from './diff-summary.js';
-import { appendGoalNotification, formatIntegratedWorkNotification, type GoalNotificationPolicy } from './notifications.js';
+import { appendGoalNotification, formatIntegratedWorkNotification, type GoalNotificationPolicy, type IntegratedKeptCloneNotice } from './notifications.js';
 import { appendGoalWorkLog } from './workLog.js';
 import { withdrawPendingGoalQuestions } from './questions.js';
 import type { Language } from '../../core/models/types.js';
@@ -46,25 +45,58 @@ export async function assertReviewedGoalSha(
   if (actual !== expectedSha) throw new Error(`Reviewed SHA changed: expected ${expectedSha}, current ${actual}`);
 }
 
-function cleanupIntegratedTaskClone(
-  cwd: string, taskName: string, sourceBranch: string, preserveWorktree: boolean,
-): { cleanupWarning?: { path: string; reason: string } } {
-  if (preserveWorktree) return {};
-  const task = new TaskRunner(cwd).listTaskStateItems().find((item) => item.name === taskName);
-  if (task === undefined || task.status === 'pending' || task.status === 'running') return {};
-  const meta = loadCloneMeta(cwd, sourceBranch);
-  if (meta === null) return {};
-  try {
-    cleanupOrphanedClone(cwd, sourceBranch, { throwOnError: true });
-    return {};
-  } catch (error) {
-    return { cleanupWarning: { path: meta.clonePath, reason: safeExternalErrorMessage(error) } };
+interface KeptCloneOutcome {
+  readonly worktreeKept: { readonly path: string } | { readonly pathUnverified: true } | { readonly pathUnverified: true; readonly ownershipUnverified: true };
+  readonly summarySuffix: string;
+  readonly notice: IntegratedKeptCloneNotice;
+}
+
+const WORK_LOG_SUMMARY_LIMIT = 128 * 1024;
+
+function integratedSummaryText(prefix: string, purpose: string, suffix: string): string {
+  const full = `${prefix}${purpose}${suffix}`;
+  if (full.length <= WORK_LOG_SUMMARY_LIMIT) return full;
+  const budget = WORK_LOG_SUMMARY_LIMIT - prefix.length - suffix.length - 1;
+  // Cut at the last grapheme boundary that fits the budget.
+  let kept = '';
+  let used = 0;
+  for (const { segment } of new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(purpose)) {
+    if (used + segment.length > Math.max(0, budget)) break;
+    kept += segment;
+    used += segment.length;
   }
+  return `${prefix}${kept}…${suffix}`;
+}
+
+function keptCloneOutcome(cwd: string, taskName: string): KeptCloneOutcome | undefined {
+  const task = new TaskRunner(cwd).listTaskStateItems().find((item) => item.name === taskName);
+  if (task === undefined || task.status === 'pending' || task.status === 'running') return undefined;
+  const retirement: CloneRetirement = retireClone({ projectDir: cwd, task });
+  if (retirement.outcome === 'none') return undefined;
+  if (retirement.outcome === 'kept-ownership-unknown') {
+    return {
+      worktreeKept: { pathUnverified: true, ownershipUnverified: true },
+      summarySuffix: ' Kept a work clone, but could not confirm that it belongs to this task, so the location is not recorded.',
+      notice: { pathUnverified: true, ownershipUnverified: true },
+    };
+  }
+  if (retirement.location.verified) {
+    return {
+      worktreeKept: { path: retirement.location.path },
+      summarySuffix: ` Kept its work clone ${retirement.location.name} in the worktree directory; check its contents before deleting it.`,
+      notice: { name: retirement.location.name },
+    };
+  }
+  return {
+    worktreeKept: { pathUnverified: true },
+    summarySuffix: ' Kept its work clone, but could not verify its location, so the location is not recorded.',
+    notice: { pathUnverified: true },
+  };
 }
 
 export async function integrateGoalTask(
   cwd: string, goalId: string, taskName: string, expectedSha: string, signal: AbortSignal | undefined,
-  notifications: GoalNotificationPolicy, language: Language, preserveWorktree: boolean,
+  notifications: GoalNotificationPolicy, language: Language,
 ): Promise<Record<string, unknown>> {
   const store = new GoalStore(cwd);
   const goal = await store.get(goalId);
@@ -74,8 +106,9 @@ export async function integrateGoalTask(
   const targetSha = await resolveGoalBranchSha(cwd, goal.branch, signal);
   // 成果取り込みは内容一致だけで省略せず、厳密な到達性を維持する。
   if (await isGoalCommitIncluded(cwd, expectedSha, targetSha, signal)) {
+    const kept = keptCloneOutcome(cwd, taskName);
     return { status: 'merged', sha: targetSha, sourceBranch, expectedSha, targetBranch: goal.branch, goal,
-      ...cleanupIntegratedTaskClone(cwd, taskName, sourceBranch, preserveWorktree) };
+      ...(kept === undefined ? {} : { worktreeKept: kept.worktreeKept }) };
   }
   if (goal.status !== 'created') throw new Error('Goal cannot integrate new work');
   const task = new TaskRunner(cwd).listTaskStateItems().find((item) => item.name === taskName);
@@ -84,13 +117,18 @@ export async function integrateGoalTask(
   if (purpose === undefined) throw new Error('Task has no saved work purpose');
   const result = await mergeGoalBranch(cwd, expectedSha, goal.branch, signal);
   let saved = goal;
+  let kept: KeptCloneOutcome | undefined;
   if (result.status === 'merged') {
+    kept = keptCloneOutcome(cwd, taskName);
+    const summary = integratedSummaryText(
+      `Integrated ${taskName} (${expectedSha}) into ${goal.branch}: `, purpose, kept?.summarySuffix ?? '',
+    );
     saved = await store.update(goalId, (current) => appendGoalNotification(appendGoalWorkLog(current, {
-      summary: `Integrated ${taskName} (${expectedSha}) into ${goal.branch}: ${purpose}`,
-    }), { kind: 'progress', body: formatIntegratedWorkNotification(purpose, language) }, notifications));
+      summary,
+    }), { kind: 'progress', body: formatIntegratedWorkNotification(purpose, language, kept?.notice) }, notifications));
   }
   return { ...result, sourceBranch, expectedSha, targetBranch: goal.branch, goal: saved,
-    ...(result.status === 'merged' ? cleanupIntegratedTaskClone(cwd, taskName, sourceBranch, preserveWorktree) : {}) };
+    ...(kept === undefined ? {} : { worktreeKept: kept.worktreeKept }) };
 }
 
 const includedGoalCompletionGuidance = 'To correct evidence for an approved goal SHA already included in the target branch, use takt_complete_goal with the same expectedSha and corrected summary only if that SHA is still the current goal branch tip. If the goal branch tip has advanced, review the new tip again and resubmit takt_complete_goal with the new expectedSha, summary, and humanChecks. Without evidence corrections, use takt_check_goal_completion.';

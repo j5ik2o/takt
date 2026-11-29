@@ -1,9 +1,8 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { rmSync, existsSync, unlinkSync } from 'node:fs';
+import { existsSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
-import { cleanupOrphanedClone } from '../../../infra/task/index.js';
-import { getCloneMetaPath } from '../../../infra/task/clone-meta.js';
 import { encodeWorktreePath } from '../../../infra/config/project/sessionStore.js';
+import { getLabel } from '../../../shared/i18n/index.js';
 import { info, success, error as logError, warn } from '../../../shared/ui/index.js';
 import { createLogger, getErrorMessage } from '../../../shared/utils/index.js';
 import { lstatOrUndefined } from '../../../shared/utils/private-path-identity.js';
@@ -117,16 +116,12 @@ export function mergeBranch(projectDir: string, target: BranchActionTarget): boo
       });
     }
 
-    cleanupOrphanedClone(projectDir, branch);
-
-    success(`Merged & cleaned up ${branch}`);
-    log.info('Branch merged & cleaned up', { branch, alreadyMerged });
+    success(`Merged ${branch}`);
+    log.info('Branch merged', { branch, alreadyMerged });
     return true;
   } catch (err) {
-    const msg = getGitCommandErrorDetail(err);
-    logError(`Merge failed: ${msg}`);
-    logError('You may need to resolve conflicts manually.');
-    log.error('Merge & cleanup failed', { branch, error: msg });
+    logError(getLabel('taskDeletion.mergeFailed', undefined, { branch }));
+    log.error('Merge failed', { branch, error: getErrorMessage(err) });
     return false;
   }
 }
@@ -136,13 +131,14 @@ export interface DeleteBranchOptions { quiet?: boolean; resume?: boolean; requir
 export function deleteBranch(projectDir: string, target: BranchActionTarget, options?: DeleteBranchOptions): boolean {
   const branch = resolveTargetBranch(target);
   const worktreePath = resolveTargetWorktreePath(target);
-  const cleanupOptions: [] | [{ throwOnError: true }] = options?.requireCleanupSuccess === true ? [{ throwOnError: true }] : [];
 
   try {
     if (worktreePath) {
-      if (options?.resume === true ? lstatOrUndefined(worktreePath) !== undefined : existsSync(worktreePath)) {
-        rmSync(worktreePath, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
-        log.info('Removed worktree directory', { worktreePath });
+      // The work clone itself is kept. Only the session file and the branch are cleaned up.
+      if (options?.resume === true) {
+        lstatOrUndefined(worktreePath);
+      } else {
+        existsSync(worktreePath);
       }
 
       const encodedPath = encodeWorktreePath(worktreePath);
@@ -152,9 +148,6 @@ export function deleteBranch(projectDir: string, target: BranchActionTarget, opt
         log.info('Removed worktree-session file', { sessionFile });
       }
 
-      if (options?.resume !== true || lstatOrUndefined(getCloneMetaPath(projectDir, branch)) !== undefined) {
-        cleanupOrphanedClone(projectDir, branch, ...cleanupOptions);
-      }
       const branchExists = execFileSync('git', [
         'for-each-ref', '--format=%(refname)', `refs/heads/${branch}`,
       ], { cwd: projectDir, encoding: 'utf-8', stdio: 'pipe' }).split('\n').includes(`refs/heads/${branch}`);
@@ -173,8 +166,8 @@ export function deleteBranch(projectDir: string, target: BranchActionTarget, opt
           });
         }
       }
-      if (options?.quiet !== true) success(`Deleted worktree ${branch}`);
-      log.info('Worktree branch deleted', { branch, worktreePath });
+      if (options?.quiet !== true) success(`Cleaned up ${branch}`);
+      log.info('Worktree branch cleaned up', { branch, worktreePath });
       return true;
     }
 
@@ -193,10 +186,6 @@ export function deleteBranch(projectDir: string, target: BranchActionTarget, opt
       }
     }
 
-    if (options?.resume !== true || lstatOrUndefined(getCloneMetaPath(projectDir, branch)) !== undefined) {
-      cleanupOrphanedClone(projectDir, branch, ...cleanupOptions);
-    }
-
     if (options?.quiet !== true) {
       if (preserveRootBranch) info(`Preserved ${branch}: worktree task has no recorded worktree path.`);
       else success(`Deleted ${branch}`);
@@ -206,7 +195,7 @@ export function deleteBranch(projectDir: string, target: BranchActionTarget, opt
     return true;
   } catch (err) {
     const msg = getErrorMessage(err);
-    if (options?.quiet !== true) logError(`Delete failed: ${msg}`);
+    if (options?.quiet !== true) logError(getLabel('taskDeletion.branchCleanupFailed', undefined, { branch }));
     log.error('Delete failed', { branch, error: msg });
     return false;
   }

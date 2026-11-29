@@ -97,3 +97,22 @@ describe('getLabelObject', () => {
     expect(() => getLabelObject(missingKey)).toThrow(missingKey);
   });
 });
+
+it.each([
+  ["worktreeKept", "作業用クローンは消さずに残しました: {path}", "Kept the work clone without deleting it: {path}"],
+  ["worktreeKeptUnverified", "作業用クローンは消さずに残しました。置き場の中だと確かめられなかったので、場所は出していません。", "Kept the work clone without deleting it. Its location could not be verified inside the worktree directory, so it is not shown."],
+  ["keptCloneCheckStatus", "消す前に、コミットしていない変更と未追跡のファイルを確かめる: git -C <clone> status --short", "Before deleting it, check uncommitted changes and untracked files: git -C <clone> status --short"],
+  ["keptCloneCheckStash", "消す前に、stash に退避した変更を確かめる: git -C <clone> stash list", "Before deleting it, check stashed changes: git -C <clone> stash list"],
+  ["keptCloneCheckIgnored", "消す前に、ignore されたファイル（動画などの成果物）を確かめる: git -C <clone> status --short --ignored", "Before deleting it, check ignored files such as rendered videos: git -C <clone> status --short --ignored"],
+  ["keptCloneCheckBranches", "消す前に、HEAD に入っていないコミットを持つブランチを確かめる: git -C <clone> branch --no-merged HEAD", "Before deleting it, check branches with commits that HEAD does not contain: git -C <clone> branch --no-merged HEAD"],
+  ["branchCleanupFailed", "ブランチの片付けに失敗しました: {branch}", "Branch cleanup failed: {branch}"],
+  ["mergeFailed", "merge に失敗しました: {branch}。プロジェクトのディレクトリで git status を見て、競合を手で解いてください。", "Merge failed: {branch}. Run git status in the project directory and resolve any conflicts by hand."],
+  ["worktreeKeptOwnershipUnverified", "作業用クローンは消さずに残しました。このタスクの物だと確かめられなかったので、場所は出していません。", "Kept the work clone without deleting it. It could not be confirmed as this task's clone, so its location is not shown."],
+])('provides the exact cleanup label %s in Japanese and English', (key, ja, en) => {
+  expect(getLabel(`taskDeletion.${key}`, 'ja')).toBe(ja);
+  expect(getLabel(`taskDeletion.${key}`, 'en')).toBe(en);
+});
+
+it.each(['ja', 'en'] as const)('omits the raw cleanup error template in %s', language => {
+  expect(() => getLabel('taskDeletion.failedWithError', language)).toThrow('taskDeletion.failedWithError');
+});

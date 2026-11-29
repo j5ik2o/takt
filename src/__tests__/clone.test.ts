@@ -94,7 +94,6 @@ import {
   createSharedClone,
   createSharedCloneAbortable,
   createTempCloneForBranch,
-  cleanupOrphanedClone,
 } from '../infra/task/clone.js';
 import {
   cloneAndIsolate,
@@ -2622,75 +2621,40 @@ describe('shallow clone fallback', () => {
   });
 });
 
-describe('cleanupOrphanedClone path traversal protection', () => {
-  // projectDir = '/project' → resolveCloneBaseDir → path.join('/project', '..', 'takt-worktrees') = '/takt-worktrees'
-  const PROJECT_DIR = '/project';
-  const BRANCH = 'my-branch';
-
-  beforeEach(() => {
-    vi.clearAllMocks();
-  });
-
-  it('should refuse to remove clone path outside clone base directory', () => {
-    // clonePath points above the clone base directory (path traversal attempt)
-    vi.mocked(fs.readFileSync).mockReturnValueOnce(
-      JSON.stringify({ clonePath: '/etc/malicious' })
-    );
-    vi.mocked(fs.existsSync).mockReturnValueOnce(true);
-
-    cleanupOrphanedClone(PROJECT_DIR, BRANCH);
-
-    expect(mockLogError).toHaveBeenCalledWith(
-      expect.any(String),
-      expect.objectContaining({ branch: BRANCH })
-    );
-    expect(vi.mocked(fs.rmSync)).not.toHaveBeenCalled();
-  });
-
-  it('should remove clone when path is within clone base directory', () => {
-    // resolveCloneBaseDir('/project') = path.resolve('/project/../takt-worktrees') = '/takt-worktrees'
-    const validClonePath = '/takt-worktrees/20260101T0000-my-task';
-    vi.mocked(fs.readFileSync).mockReturnValueOnce(
-      JSON.stringify({ clonePath: validClonePath })
-    );
-    vi.mocked(fs.existsSync)
-      .mockReturnValueOnce(true)
-      .mockReturnValueOnce(true)
-      .mockReturnValueOnce(true)
-      .mockReturnValueOnce(true);
-
-    cleanupOrphanedClone(PROJECT_DIR, BRANCH);
-
-    expect(mockLogError).not.toHaveBeenCalled();
-    expect(vi.mocked(fs.rmSync)).toHaveBeenCalledWith(
-      validClonePath,
-      expect.objectContaining({ recursive: true })
-    );
-  });
-
-  it('should refuse to remove a symlinked clone whose real path escapes the clone base directory', () => {
-    const symlinkClonePath = '/takt-worktrees/linked-clone';
-    vi.mocked(fs.readFileSync).mockReturnValueOnce(
-      JSON.stringify({ clonePath: symlinkClonePath })
-    );
-    vi.mocked(fs.existsSync)
-      .mockReturnValueOnce(true)
-      .mockReturnValueOnce(true)
-      .mockReturnValueOnce(true);
-    vi.mocked(fs.realpathSync).mockImplementation((value: fs.PathLike) => {
-      if (value === symlinkClonePath) {
-        return '/outside/escaped-clone';
-      }
-      return String(value);
-    });
-
-    cleanupOrphanedClone(PROJECT_DIR, BRANCH);
-
-    expect(mockLogError).toHaveBeenCalledWith(
-      expect.any(String),
-      expect.objectContaining({ branch: BRANCH, clonePath: symlinkClonePath })
-    );
-    expect(vi.mocked(fs.rmSync)).not.toHaveBeenCalled();
+describe('retireClone path traversal protection', () => {
+  it.each(['outside', 'direct child', 'outward symlink'])('preserves both sides of the boundary for %s', async shape => {
+    const actual = await vi.importActual<typeof import('node:fs')>('node:fs');
+    const { tmpdir } = await import('node:os');
+    const root = actual.realpathSync(actual.mkdtempSync(path.join(tmpdir(), 'clone-boundary-')));
+    try {
+      const base = path.join(root, 'clones');
+      const metaDir = path.join(root, 'metadata');
+      const inside = path.join(base, '20260101T0000-my-task');
+      const outside = path.join(root, 'outside');
+      for (const dir of [inside, outside, metaDir]) actual.mkdirSync(dir, { recursive: true });
+      actual.writeFileSync(path.join(inside, 'marker'), 'fake'.repeat(3));
+      actual.writeFileSync(path.join(outside, 'marker'), 'fake'.repeat(4));
+      actual.symlinkSync(outside, path.join(base, 'linked-clone'));
+      const recorded = shape === 'outside' ? outside : shape === 'outward symlink' ? path.join(base, 'linked-clone') : inside;
+      const meta = path.join(metaDir, 'my-branch.json');
+      const bytes = Buffer.from(JSON.stringify({ branch: 'my-branch', clonePath: recorded }));
+      actual.writeFileSync(meta, bytes);
+      vi.mocked(fs.existsSync).mockImplementation(actual.existsSync);
+      vi.mocked(fs.lstatSync).mockImplementation(actual.lstatSync);
+      vi.mocked(fs.readFileSync).mockImplementation(actual.readFileSync);
+      vi.mocked(fs.realpathSync).mockImplementation(actual.realpathSync);
+      vi.mocked(fs.statSync).mockImplementation(actual.statSync);
+      const retireClone = Reflect.get(await import('../infra/task/clone.js'), 'retireClone');
+      const result = retireClone({ projectDir: root, task: { name: 'task', branch: 'my-branch', worktreePath: recorded },
+        placement: { cloneBaseDir: base, metadataDirectory: metaDir } });
+      expect(result).toEqual({ outcome: 'kept', location: shape === 'direct child'
+        ? { verified: true, name: path.basename(inside), path: inside } : { verified: false } });
+      expect(fs.rmSync).not.toHaveBeenCalled();
+      expect(fs.unlinkSync).not.toHaveBeenCalled();
+      expect(actual.readFileSync(path.join(inside, 'marker'), 'utf8')).toBe('fake'.repeat(3));
+      expect(actual.readFileSync(path.join(outside, 'marker'), 'utf8')).toBe('fake'.repeat(4));
+      expect(actual.readFileSync(meta)).toEqual(bytes);
+    } finally { actual.rmSync(root, { recursive: true, force: true }); }
   });
 });
 

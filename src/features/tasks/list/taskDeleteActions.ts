@@ -1,7 +1,9 @@
 import { dirname } from 'node:path';
-import { lstatSync, rmSync } from 'node:fs';
+import { lstatSync } from 'node:fs';
 import type { TaskListItem } from '../../../infra/task/index.js';
 import { TaskRunner } from '../../../infra/task/index.js';
+import { retireClone, type CloneRetirement } from '../../../infra/task/clone.js';
+import { resolveConfigValue } from '../../../infra/config/index.js';
 import { confirm, selectMultipleOptions } from '../../../shared/prompt/index.js';
 import { success, error as logError } from '../../../shared/ui/index.js';
 import { createLogger, getErrorMessage, sanitizeTerminalText } from '../../../shared/utils/index.js';
@@ -9,6 +11,7 @@ import { deleteBranch } from './taskActions.js';
 import type { DeleteBranchOptions } from './taskBranchLifecycleActions.js';
 import { assertReusableWorktreePath } from '../execute/reusedWorktree.js';
 import { formatTaskStatusLabel } from './taskStatusLabel.js';
+import { keptCloneCheckLines, keptCloneFirstLine } from './keptCloneNotice.js';
 
 const log = createLogger('list-tasks');
 
@@ -28,7 +31,6 @@ function cleanupBranchIfPresent(task: TaskListItem, projectDir: string, options?
       }
       if (exists) {
         assertReusableWorktreePath(projectDir, task.worktreePath);
-        rmSync(task.worktreePath, { recursive: true, force: true });
       }
     }
     return true;
@@ -40,12 +42,30 @@ function cleanupBranchIfPresent(task: TaskListItem, projectDir: string, options?
   return deleteBranch(projectDir, task, ...branchOptions);
 }
 
-export function deleteTaskResources(task: TaskListItem, options?: DeleteBranchOptions): boolean {
+export interface TaskResourceDeletion {
+  success: boolean;
+  retirement: CloneRetirement;
+}
+
+function deleteTaskResourcesCore(task: TaskListItem, options?: DeleteBranchOptions): boolean {
   if (task.kind === 'running') throw new Error(`Cannot delete running task "${task.name}"`);
   if (task.remoteAssignment !== undefined) throw new Error('Remove remote tasks through takt_remove_goal_task to acknowledge workspace cleanup');
   const projectDir = getProjectDir(task);
   return new TaskRunner(projectDir).deleteTaskWithCleanup(task.name, task.kind,
     () => cleanupBranchIfPresent(task, projectDir, options));
+}
+
+export function deleteTaskResources(task: TaskListItem, options?: DeleteBranchOptions): boolean {
+  return deleteTaskResourcesCore(task, options);
+}
+
+export function deleteTaskResourcesWithRetirement(task: TaskListItem, options?: DeleteBranchOptions): TaskResourceDeletion {
+  if (task.kind === 'running') throw new Error(`Cannot delete running task "${task.name}"`);
+  if (task.remoteAssignment !== undefined) throw new Error('Remove remote tasks through takt_remove_goal_task to acknowledge workspace cleanup');
+  const projectDir = getProjectDir(task);
+  const retirement = retireClone({ projectDir, task });
+  const success = deleteTaskResourcesCore(task, options);
+  return { success, retirement };
 }
 
 export async function deleteTaskByKind(task: TaskListItem): Promise<boolean> {
@@ -56,7 +76,7 @@ export async function deleteTaskByKind(task: TaskListItem): Promise<boolean> {
     if (!deleteTaskResources(task)) return false;
   } catch (err) {
     const msg = getErrorMessage(err);
-    logError(`Failed to delete ${task.kind} task "${sanitizeTerminalText(task.name)}": ${sanitizeTerminalText(msg)}`);
+    logError(`Failed to delete task: ${sanitizeTerminalText(task.name)}`);
     log.error('Failed to delete task', { name: task.name, kind: task.kind, filePath: task.filePath, error: msg });
     return false;
   }
@@ -104,20 +124,33 @@ export async function deleteSelectedTasks(tasks: TaskListItem[]): Promise<boolea
 
 function deleteConfirmedTasks(tasks: DeletableTask[]): number {
   let deletedCount = 0;
+  let keptCloneLanguage: 'en' | 'ja' | undefined;
+  let printedKeptClone = false;
   for (const task of tasks) {
     try {
-      if (!deleteTaskResources(task)) {
-        logError(`Failed to cleanup branch for task "${sanitizeTerminalText(task.name)}", skipping`);
+      const { success: deleted, retirement } = deleteTaskResourcesWithRetirement(task);
+      if (!deleted) {
+        logError(`Failed to delete task: ${sanitizeTerminalText(task.name)}`);
         log.error('Branch cleanup failed, skipping task', { name: task.name, kind: task.kind });
         continue;
       }
       deletedCount++;
+      const language = resolveConfigValue(getProjectDir(task), 'language');
+      const firstLine = keptCloneFirstLine(retirement, language);
+      if (firstLine !== undefined) {
+        success(firstLine);
+        printedKeptClone = true;
+        keptCloneLanguage = language;
+      }
       log.info('Deleted task in bulk delete', { name: task.name, kind: task.kind });
     } catch (err) {
       const msg = getErrorMessage(err);
-      logError(`Failed to delete task "${sanitizeTerminalText(task.name)}": ${sanitizeTerminalText(msg)}`);
+      logError(`Failed to delete task: ${sanitizeTerminalText(task.name)}`);
       log.error('Failed to delete task in bulk delete', { name: task.name, kind: task.kind, error: msg });
     }
+  }
+  if (printedKeptClone) {
+    for (const line of keptCloneCheckLines(keptCloneLanguage ?? 'en')) success(line);
   }
 
   return deletedCount;
