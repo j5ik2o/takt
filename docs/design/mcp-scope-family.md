@@ -1,6 +1,6 @@
 # takt-mcp がファイルを開く前に、誰にどの対象を許したかを決める
 
-対象は #285 のうち #260・#262・#263・#275・#278・#293。基点は integration/takt-mcp の `54b2f0c13f87b733c67ed69398b5b6ede836b31c`。stdio の実装案であり、以下の red はまだ実行していない。#285 の本文は取得せず、指定された因果の地図の該当行と、#268、#280 の取り込み後のソースを照合した。
+対象は #285 のうち #260・#262・#263・#275・#278・#293。基点は integration/takt-mcp の `54b2f0c13f87b733c67ed69398b5b6ede836b31c`。stdio、常駐 HTTP、内蔵 manager・director の実装案であり、以下の red はまだ実行していない。#285 の本文は取得せず、指定された因果の地図の該当行と、#268、#280 の取り込み後のソースを照合した。
 
 会話から明示的に workspace を委任された manager は、その担当の質問を扱える。通常のサーバーで利用者が渡す cwd は保存先を選ぶ手掛かりに限る。同じ workspace に属していても、起動根の外で登録した質問まで読める理由にはならない。
 
@@ -15,8 +15,8 @@
 | add_epic_member | E・委任先とメンバー | workspace の Epic ストア、操作に応じてメンバー goal | M |
 | add_workspace_repository | W・現在の担当 | workspace.json | M、重複確認でも全台帳 |
 | answer_goal_question | O・cwd | 対象 goal の作業記録または質問 | manager は M |
-| approve_goal_proposal | O・cwd | 会話の goal proposal | manager は M |
-| approve_goal_registration | O・cwd | 会話の goal proposal | manager は M |
+| approve_goal_proposal | O・cwd | 会話の goal proposal | 登録される全 toolSet で resolveProposalOwner が全台帳を解析 |
+| approve_goal_registration | O・cwd | 会話の goal proposal | 登録される全 toolSet で resolveProposalOwner が全台帳を解析 |
 | ask_goal_question | O・cwd | 対象 goal の作業記録または質問 | manager は M |
 | ask_standalone_question | O・manager 担当／通常は Git 根と workspace メンバー | 担当の質問 JSON、通知用 project config | M または全台帳 |
 | check_goal_completion | O・cwd | GoalStore の対象 goal | manager は M |
@@ -25,7 +25,7 @@
 | complete_goal | O・cwd | GoalStore の対象 goal | manager は M |
 | create_epic | E・委任先とメンバー | workspace の Epic ストア、操作に応じてメンバー goal | M |
 | create_goal | O・cwd | GoalStore の対象 goal | manager は M |
-| create_goal_proposal | O・cwd | 会話の goal proposal | manager は M |
+| create_goal_proposal | O・cwd | 会話の goal proposal | 登録される全 toolSet で resolveProposalOwner が全台帳を解析 |
 | enqueue_goal_task | O・cwd | タスクキュー・対象タスク、goal、runtime 割当設定、workflow 候補 | manager は M |
 | enqueue_task | O・cwd | タスクキュー・対象タスク | manager は M |
 | finish_goal | G・担当または起動根 | GoalStore の対象 goal | manager は M |
@@ -34,16 +34,16 @@
 | get_goal | O・cwd | GoalStore の対象 goal | manager は M |
 | get_goal_diff | O・cwd | GoalStore の対象 goal | manager は M |
 | get_goal_history | O・cwd | GoalStore の対象 goal | manager は M |
-| get_goal_proposal | O・cwd | 会話の goal proposal | manager は M |
+| get_goal_proposal | O・cwd | 会話の goal proposal | 登録される全 toolSet で resolveProposalOwner が全台帳を解析 |
 | get_goal_question | O・cwd | 対象 goal の作業記録または質問 | manager は M |
-| get_goal_registration_proposal | O・cwd | 会話の goal proposal | manager は M |
+| get_goal_registration_proposal | O・cwd | 会話の goal proposal | 登録される全 toolSet で resolveProposalOwner が全台帳を解析 |
 | get_goal_relation | O・cwd | GoalStore の対象 goal | manager は M |
 | get_run | O・cwd | TaskRunner、所有確認後の worktree の run 記録 | manager は M |
 | get_workflow | O・cwd | 親、callPath の各段、並列を含む表示対象の子 YAML | manager は M、実ファイルの承認なし |
 | list_epics | E・委任先とメンバー | workspace の Epic ストア、操作に応じてメンバー goal | M |
-| list_goal_proposals | O・cwd | 会話の goal proposal | manager は M |
+| list_goal_proposals | O・cwd | 会話の goal proposal | 登録される全 toolSet で resolveProposalOwner が全台帳を解析 |
 | list_goal_questions | O・cwd | 対象 goal の作業記録または質問 | manager は M |
-| list_goal_registration_proposals | O・cwd | 会話の goal proposal | manager は M |
+| list_goal_registration_proposals | O・cwd | 会話の goal proposal | 登録される全 toolSet で resolveProposalOwner が全台帳を解析 |
 | list_goal_work_log | O・cwd | 対象 goal の作業記録または質問 | manager は M |
 | list_goals | O・cwd | GoalStore の対象 goal | manager は M |
 | list_runtime_assignments | O・cwd | manager 設定、全体・project の runtime.yaml | manager は M、実ファイルの承認なし |
@@ -58,8 +58,8 @@
 | record_epic_verification_result | E・委任先とメンバー | workspace の Epic ストア、操作に応じてメンバー goal | M |
 | record_goal_work_log | O・cwd | 対象 goal の作業記録または質問 | manager は M |
 | refresh_epic_targets | E・委任先とメンバー | workspace の Epic ストア、操作に応じてメンバー goal | M |
-| reject_goal_proposal | O・cwd | 会話の goal proposal | manager は M |
-| reject_goal_registration | O・cwd | 会話の goal proposal | manager は M |
+| reject_goal_proposal | O・cwd | 会話の goal proposal | 登録される全 toolSet で resolveProposalOwner が全台帳を解析 |
+| reject_goal_registration | O・cwd | 会話の goal proposal | 登録される全 toolSet で resolveProposalOwner が全台帳を解析 |
 | remove_epic_member | E・委任先とメンバー | workspace の Epic ストア、操作に応じてメンバー goal | M |
 | remove_goal_task | O・cwd | タスクキュー・対象タスク | manager は M |
 | remove_workspace_repository | W・現在の担当 | workspace.json、GoalStore、Epic | M |
@@ -81,17 +81,35 @@
 | list_tasks (view=workspace) | W・manager 限定 | 担当 workspace.json | M |
 | tell_run (通常) | O・cwd | run への指示対象 | cwd 承認後 |
 
-調査では `registerTool|registerEpicTools|workspaceOperation|goalOperation` から登録先を、`allowedProjectRoot|resolveAssignedProjectRoot|isInsideDirectory|readWorkspaceRegistry|findWorkspaceForRepository` から逆向きに呼び元を追った。#293 の stdio 再現（789-candidates-repro.md 件2）は通常の質問3種類で、無関係な台帳があるだけで失敗する。manager の M、W、E と重複照合は同じ読取り関数に達することをソースで確認した。manager の起動時の選択画面や director の管理用全件列挙は MCP の委任ではない。自動起動の finally も project config・task・goal を読むため、拒否時に後始末として走らせない。
+director は別の MCP サーバーで13登録を持つ。以下の D は director/mcp.ts の guarded。起動した daemon が管理対象の一覧を委任し、個別の操作は manager・goal・宛先に応じて狭める。通常サーバーの70経路と合わせて83経路を扱う。
+
+| director の道具 | 入口と現在の対象 | 担当の選択・先読み |
+|---|---|---|
+| add_manager | D、指定 repo の準備 | 要求バッチの prepare も承認対象 |
+| fire_manager | D、指定 manager の解除 | manager の担当と未完了 goal |
+| list_managers | D、manager 一覧 | 管理用全台帳 |
+| list_goals | D、GoalStore | manager 解決後に cwd 所属照合 |
+| get_goal | D、GoalStore | 同上 |
+| list_manager_inquiries | D、担当の質問 | manager 解決後に質問を列挙 |
+| tell_manager | D、daemon IPC | manager 解決 |
+| notify_human | D、通知 | target 指定時に通知対象を解決 |
+| list_goal_questions | D、goal の質問 | assertDirectorGoalTarget |
+| get_goal_question | D、goal の質問 | 同上 |
+| answer_goal_question | D、director 宛の質問 | 回答対象と宛先を照合 |
+| set_goal_question_route | D、質問経路 | manager・goal と人の指示を照合 |
+| escalate_goal_question | D、質問 | manager・goal・質問を照合 |
+
+調査では `registerTool|registerEpicTools|workspaceOperation|goalOperation` から登録先を、`allowedProjectRoot|resolveAssignedProjectRoot|isInsideDirectory|readWorkspaceRegistry|findWorkspaceForRepository` から逆向きに呼び元を追った。#293 の stdio 再現（789-candidates-repro.md 件2）は通常の質問3種類で、無関係な台帳があるだけで失敗する。manager の M、W、E と重複照合は同じ読取り関数に達することをソースで確認した。proposal の一覧2名と作成で同じ断片が返ったのは一読目の stdio 記録による。取得・承認・棄却の6名はコードの照合まで。director の全件列挙には専用の管理委任を要求し、通常の MCP から発行できなくする。自動起動の finally も project config・task・goal を読むため、拒否時に後始末として走らせない。
 
 ## 操作中だけ有効な承認を読み手へ渡す
 
 server.ts の operation が withTurn 内で要求ごとに次の値を作る。W と E も同じ入口を通す。W の入力は cwd 任意の汎用操作にせず、担当自身の管理操作として区別する。追加だけは manager が明示した追加候補の Git 根照会と所属照会を許す。追加前にその goal や質問を読む権限は与えない。空 workspace の Epic は workspace 内の記録だけを扱わせる。
 
 ```ts
-type Subject = { kind: 'local' } | { kind: 'manager', identity: ManagerAssignmentIdentity }
+type Subject = { kind: 'local' } | { kind: 'manager', identity: ManagerAssignmentIdentity, issuer: 'conversation' | 'external' } | { kind: 'director', grant: DirectorGrant }
 type Scope = { subject: Subject, launch: LaunchDirectory, cwd?: CheckedCwd,
                owner?: VerifiedOwner, allowed: TargetPolicy }
-type Kind = 'ledger' | 'question' | 'questionStore' | 'workflow' | 'config' | 'project'
+type Kind = 'ledger' | 'question' | 'questionStore' | 'workflow' | 'config' | 'project' | 'proposal'
 interface Approved<K extends Kind> { readonly [approvalBrand]: K }
 readLedger(target: Approved<'ledger'>): Promise<Workspace>
 listPending(target: Approved<'questionStore'>, page: Page): Promise<QuestionPage>
@@ -99,21 +117,25 @@ withdraw(target: Approved<'question'>, reason: string): Promise<GoalQuestion>
 loadWorkflow(target: Approved<'workflow'>, scope: Scope): WorkflowConfig
 ```
 
-approvalBrand、発行関数、実体との対応は関所のモジュールに閉じる。承認には要求 ID、用途（列挙・取得・変更）、所有者、正規化した対象、開いたハンドルまたはストアキーを結び付ける。読み手は同じ要求と用途を確かめ、別引数のパスを受け取らない。必須引数とし、undefined を全許可とする旧 API は MCP から公開しない。
+approvalBrand、発行関数、実体との対応は関所のモジュールに閉じる。承認には要求 ID、用途（列挙・取得・変更）、所有者、正規化した対象、開いたハンドルまたはストアキーを結び付ける。発行したオブジェクトと属性をモジュール内の WeakMap に登録する。読み手は AsyncLocalStorage の現在の要求 ID、要求の有効期間、登録済みの実体、対象種別、用途を照合する。finally で要求を失効させる。any、as never、古い要求の承認も I/O 前に拒む。読み手はこの承認だけを受け取り、別引数のパスを受け取らない。必須引数とし、undefined を全許可とする旧 API は MCP から公開しない。
 
-**根と対象の比較。** 起動時に実パスと開いた根ディレクトリの識別情報を保持する。#256 が提供する根の契約を取り込んだ後、各操作で現在の根を保持中の実体と照合する。同名の別ディレクトリ、識別不能、消失は再起動まで承認しない。操作が新しい根を採用する分岐は作らない。ここでは操作の前提条件を規定し、起動・復旧の状態機械は #256 に置くため Quint は追加しない。
+**#263 の根はプロセス起動時に決める。** CLI は createServerOptions で一度だけ起動根を開き、実パス・fd・dev/ino を stdio と HTTP の serverOptions に渡す。createTaktMcpServer は必須の起動根を受け取り、HTTP の新規セッションでも process.cwd() から作り直さない。内蔵 manager と director は接続生成時に委任元の根を同様に一度だけ捕捉し、要求の prepare から handler まで照合する。fd はセッションより長く保持し、接続元の終了時に閉じる。各操作の条件は「現在の根と起動時の fd が同じ実体」である。異なる根への更新・自動復旧は提供しない。#256 は完了済みで、実装の依存先はない。根は不変の入力として扱い、状態遷移仕様・Quint は追加しない。
 
-実在する対象と許可した祖先の双方を同じ OS の実パスへ解決する。共通の compare が同一・子孫・範囲外のいずれかを返す。同一性は開いた実体の識別子（POSIX の dev/ino、Windows のボリュームと file ID）で照合する。子孫は実パス上の親をたどって同じ実体に達する場合に限る。文字列の小文字化、区切りの前方一致、ドライブ文字だけの一致を使わない。存在しない読み先には許可を発行しない。作成は承認済み親の下の検証済み単一名に限る。リンク先を再度パス名で開くと確認と読取りの間に差し替わる。固定した親からリンクを追わずに各成分を開いて同一性を照合し、最後に確認したハンドルから読む。この手段がない環境では、その対象の読取りを拒む。Git 根は照合済み cwd からだけ調べる。管理ディレクトリの信頼境界と Git 出力の厳密な復号は #256 の受け入れ条件に渡す。
+POSIX の共通比較は根・対象・祖先の dev/ino（bigint）で同一と包含を判定する。Git の出力はバイト列から厳密に復号し、パス末尾の CR を無条件に除かない。Git の報告した根が実際に cwd の祖先であることも同じ比較で確かめる。管理ディレクトリの位置だけで権限を広げない。復号不能や対応を証明できない linked worktree は拒否し、特殊な管理ディレクトリを許す条件は別 issue に置く。
 
-**台帳を選ぶ根拠。** workspace.json の中身から所属を探す限り、他人の一冊を開かずに済ませることはできない。全体設定領域に管理側が所有する逆引き索引を置く。キーは canonical repository root から projectRegistry と同じ規則で得る project ID。値には照合用の根と workspace UUID を持たせる。管理側が世代ごとにキー別ファイルを作り、全件がそろってから現在世代のポインタを atomic rename する。初回は MCP の外で管理者が旧台帳を読み、重複・破損は移行エラーにする。旧データがあるのに未移行なら MCP は固定の「所属未確定」で停止する。空の新規領域は初期化時に空世代を作る。全台帳へのフォールバックは禁止する。
+Node 標準 fs で通常ファイルを読むときは、候補の実パス・祖先と許可根を照合し、対象の dev/ino を控える。最終成分を O_NOFOLLOW と O_NONBLOCK で開き、fstat で通常ファイルかつ同じ dev/ino と確認する。open 後にも実パス・祖先・stat を照合し、一致した fd からだけ本文を読む。失敗時は読まずに fd を閉じる。試験用の I/O 境界で照合・open・fstat の間を止められるようにする。管理用のディレクトリと書込み先は管理プロセスだけが変更できることを前提とする。任意の親を別プロセスが繰り返し改名できる木には、複数回の stat で原子的な包含を証明できない。そのような木の競合下での列挙・更新は対応外とし、信頼する保存領域以外には書込み承認を発行しない。Windows は同等の実体照合を提供するまで対象の読取りを拒む。
 
-作成・追加・削除・改名と移行を共通の registry ロックで直列化する。索引と対応する workspace.json を同一世代に収め、読者はポインタが指す確定世代だけを参照する。中断して残った未公開世代は参照しない。旧形式への二重書きをやめ、CLI と manager を含む全 writer/reader を同時に切り替える。旧バイナリとの同時使用は移行条件で除く。workspace の質問や Epic データは従来の UUID の位置に残す。取得・更新中はロック下で所属を確かめ、副作用の確定まで削除・再割当と競合させない。
+**台帳を選ぶ根拠。** workspace.json の中身から所属を探す限り、他人の一冊を開かずに済ませることはできない。全体設定領域に管理側が所有する逆引き索引を置く。キーは canonical repository root から projectRegistry と同じ規則で得る project ID。値には照合用の根、登録時の dev/ino と workspace UUID を持たせる。管理側が世代ごとにキー別ファイルを作り、全件がそろってから現在世代のポインタを atomic rename する。初回は daemon または CLI の起動処理が移行を開始する。MCP 要求が旧台帳を走査することはない。移行は既存台帳を非公開の作業領域へコピーし、壊れた一冊は UUID ごとに隔離して件数と種類だけを報告する。重複した所属キーは未確定として記録し、正常な台帳で世代を公開する。隔離した UUID の委任・参照確認は拒む。壊れた台帳から所属を特定できない場合、索引未掲載の repo に旧 workspace の権限を与えない。隔離中は未掲載 repo を含む新規割当・再割当を保留し、欠落した所属を未所属の証明に使わない。修復と再公開を待つのは該当する管理操作だけである。初回公開まで待つのは所属が必要な操作だけで、通常サーバーの list_goals 等は独立して動く。空の新規領域は初期化時に空世代を作る。全台帳へのフォールバックは禁止する。
 
-通常の操作は起動根内と確認した Git 根のキー一つだけを読む。確定世代でそのキーが存在しない場合だけ repository 単独を選ぶ。EACCES、壊れたキー、根の不一致は「所属未確定」。キーから承認した一冊だけを開き、UUID とメンバーを相互照合する。明示された workspace ID はそれ自体を一冊の委任として扱う。repository 指定の manager は所属を知っても全 workspace 読取りには昇格させない。workspace 管理操作で担当を切り替える既存経路では、権限の発行元が明示委任を更新したときだけ全件を許す。候補の追加を呼ぶだけで自己昇格できないよう、repository 委任では workspace 作成・他 repo の追加を拒む。認可前に許すのは信頼する設定領域の世代ポインタ、当該キー、根と対象の同一性の確認だけ。台帳・設定・質問の本文は含めない。
+作成・追加・削除・改名と移行を共通の registry ロックで直列化する。索引と対応する workspace.json を同一世代に収め、読者はポインタが指す確定世代だけを参照する。中断して残った未公開世代は参照しない。旧形式への二重書きをやめ、CLI と manager を含む全 writer/reader を同時に切り替える。[共有版の切替手順](../shared-takt-switch.md) に従って古い常駐をすべて終了する。公開後に旧 workspace.json を退避名へ変更する。管理用 readWorkspaceRegistry 自体を新世代に切り替え、旧走査 API を残さない。workspace の質問や Epic データは従来の UUID の位置に残す。読取り専用の操作と世代の掃除も同じロックを取り、ポインタ選択から必要なデータ取得まで世代を保持する。未公開世代作成中・ポインタ切替直前の中断では旧世代、直後・旧台帳退避中・掃除中の中断では新世代を読む。初回の再実行は公開済みポインタで退避処理を再開する。ロックは承認と影響を受けるストア操作に限り、daemon の応答や人の入力を待つ間は保持しない。IPC を挟む場合は受理側で世代と権限を再確認する。各中断点で並行読者と再起動を組み合わせ、ロック待ち時間も計測する。更新時はロック下で所属を確かめ、副作用の確定まで削除・再割当と競合させない。
+
+通常の操作は起動根内と確認した Git 根のキー一つだけを読む。確定世代でそのキーが存在しない場合だけ repository 単独を選ぶ。世代消失、EACCES、壊れたキー、保存した dev/ino と根の不一致は「所属未確定」。キーから承認した一冊だけを開き、UUID とメンバーを相互照合する。会話の起動元（TUI・daemon）が渡した委任と、外部 manager の自己申告を区別する。内蔵 HTTP は接続作成時の assignment と各セッションのヘッダーを照合し、不一致は拒否する。ヘッダーや外部プロセスの環境変数だけでは会話委任を発行しない。会話から repository を委任された manager だけが、自分と名指しした未所属の一件で workspace を作れる。作成確定後、発行元が新しい workspace 委任で接続を更新する。更新前の要求には旧権限だけを認める。workspace 委任済みの manager は一件ずつ追加できる。外部 manager は作成・追加とも拒否する。認可前に許すのは信頼する設定領域の世代ポインタ、当該キー、根と対象の同一性の確認だけ。台帳・設定・質問の本文は含めない。
 
 **質問の保存元。** manager の明示 workspace 委任はその UUID の質問ストア全体、それ以外は「その担当」かつ「起動根内の現在の登録元」に限る。起動根内の別の登録メンバーを cwd にしても同じ可視集合を返す。外のメンバーが混じるだけで内側の質問まで拒まない。入れ子の独立 Git リポジトリは自身の担当を選び直す。同じ repo のサブディレクトリは同じ登録元になる。
 
-旧ストアは同じディレクトリに異なる登録元の JSON を置く。本文を開いてから operation.cwd を検査するだけでは前読みが残る。管理側が質問ロックの下で、担当・登録元 repo・質問 UUID の索引を作る。作成時は本文を atomic 作成してから索引を公開し、公開前の中断では限定読者から見えない。再試行は既存 ID・本文との一致を確認して登録を完了する。移行はローカルの管理操作で既存の operation.cwd を検証して同じ索引を生成する。元が欠落・不明・壊れた記録は全件委任でだけ扱う。限定一覧は承認した repo 別索引から ID を取り、本文・索引の owner、ID、登録元が一致するものだけを、従来の順序でページ化する。全件数もこの集合で数える。取り下げは同じ照合をロック下で行い、見えない ID と読めない限定記録には従来どおり not found を返す。更新で登録元を変えない。索引生成前の限定操作は拒否し、空一覧で成功させない。#280 の限定一覧の診断非表示、範囲外の記録を更新しない契約を保つ。
+旧ストアは同じディレクトリに異なる登録元の JSON を置く。本文を開いてから operation.cwd を検査するだけでは前読みが残る。管理側が質問ロックの下で、担当・登録元 repo・質問 UUID の索引を作る。作成時は本文を atomic 作成してから索引を公開し、公開前の中断では限定読者から見えない。再試行は既存 ID・本文との一致を確認して登録を完了する。移行はローカルの管理操作で既存の operation.cwd を検証して同じ索引を生成する。workspace に混在する出所不明の旧記録は全件委任に限る。repository 専用ストアでは固定した担当 repo 自体が出所を証明するので、正常に読める旧記録は operation.cwd がなくても扱う。限定一覧は承認した repo 別索引から ID を取り、本文・索引の owner、ID、登録元が一致するものだけを、従来の順序でページ化する。全件数もこの集合で数える。取り下げは同じ照合をロック下で行い、見えない ID と読めない限定記録には従来どおり not found を返す。更新で登録元を変えない。質問索引も CLI・daemon の起動移行で owner 単位に公開する。索引生成前はその workspace の限定操作に固定診断を返し、別の担当と repository 専用ストアは利用できる。#280 の限定一覧の診断非表示、範囲外の記録を更新しない契約を保つ。
+
+**登録案の9登録。** resolveProposalOwner の独自の全台帳照会を廃止する。作成は承認済み repo と会話に固定し、保存時に本文とは別の管理索引へ conversationId・revision・repositoryDirectory と実体識別を記録する。読取り・承認・棄却は索引から同じ担当と許可 repo を確認してから本文を開く。限定読者には出所不明を非公開とし、旧案は管理側が移行する。既存の会話 ID・revision の照合と IPC 受理側での更新直前の再検証を残す。作成で範囲外の既存案を書き換えることも拒む。本文と索引は同じロック・確定版で公開する。
 
 **workflow と設定。** 直指定の YAML は選んだ project 内、名前検索は既存の project → user workflows → 有効な builtin の優先順、scope ref は指定済み repertoire の owner/repo/workflows 内を許す。利用者設定全体を workflow の根にはしない。登録された配布元ディレクトリ自体の外向き symlink も拒否する。親が読めても子、孫、並列 step、callPath、契約検証で先に開く子、facet 等の参照先は各々の用途で改めて承認する。配布元内の相対参照は同じ配布元内に限る。プロジェクトから配布元へは名前または scope ref で解決する。ロード済みキャッシュは承認を代替しない。候補列挙、config snapshot、通知設定、runtime.yaml、manager 画像の取得にも対象別の許可を先に渡す。全体 config/runtime は設定用に固定したファイル名だけを許す。
 
@@ -123,13 +145,13 @@ approvalBrand、発行関数、実体との対応は関所のモジュールに�
 
 登録 API は tool 名、用途、handler の組を受け、Scope を組み立ててから handler を呼ぶ。SDK の registerTool を直接使えるのはこのアダプターだけ。TypeScript の負例で CheckedCwd を Approved に渡す、異種の Approved を渡す、引数を省略する、の3通りが型エラーになることを確認する。ESLint は MCP の依存先を再帰して、台帳・質問・workflow・設定の生の reader、fs、動的 import、brand の型アサーションを承認モジュールの外から追加したら落とす。CLI の reader を中継するだけの関数も到達可能性の対象にする。既存の対象外ストアにはファイルと呼出先の組を明記し、新しい経路を一括除外しない。
 
-stdio で tools/list の実名と登録表を toolSet 別に突き合わせる。条件付きの接続、alias、view、Epic の動的登録も含める。操作ごとに fs とストアの最下層の読取りを記録し、外の対象では open・一覧・parse・更新の回数がすべて 0 であることを確認する。公開エラーの比較だけでは、読んで握りつぶす変更を検出できない。
+stdio で tools/list の実名と登録表を toolSet 別に突き合わせる。一読目の stdio 観測は all 50名、read-only 6名、manager 54名、和集合67名。wait_command は stdio に出ず、manager の pause/resume/abort/finish も接続条件付きである。requestDaemon と goalExecutionConnection を渡したサーバーでも tools/list と handler 呼出しを検査する。alias、view、Epic、director は呼出し時の要求 ID と、関所から reader までの承認イベントを突き合わせ、W/E が登録だけ合わせる迂回も検出する。操作ごとに fs とストアの最下層の読取りを記録し、外と判明した候補では open・一覧・parse・更新がすべて 0、open 中に実体が変わった場合も本文 read・parse・更新が 0 であることを確認する。公開エラーの比較だけでは、読んで握りつぶす変更を検出できない。
 
 | issue | この設計の完了条件 |
 |---|---|
 | #260 | 起動根が登録メンバーでも、明示委任がない呼出しは登録元別の許可だけを得る。 |
 | #262 | cwd、台帳のメンバー、保存元、workflow の包含と同一性を一実装へ寄せる。Windows の完了判定は実機待ち。 |
-| #263 | #256 の後、全入口で起動時と同じ実体を要求し、操作時に根を差し替えない。 |
+| #263 | stdio・既存／新規 HTTP セッション・内蔵接続の全入口で起動時と同じ実体を要求し、操作時に根を差し替えない。 |
 | #275 | 親・子・候補・依存ファイルの読取りに個別の対象承認を要求する。 |
 | #278 | 同じ担当と起動根なら、根・サブディレクトリ・範囲内メンバーで同じ保存元集合を使う。 |
 | #293 | 承認した所属キーから一冊だけ開く。範囲内の破損も入力抜粋を返さない。 |
@@ -140,7 +162,7 @@ stdio で tools/list の実名と登録表を toolSet 別に突き合わせる�
 
 | 試験名 | 現状で落ちる理由／観測 | 外すと試験が落ちる本番箇所 |
 |---|---|---|
-| 登録名と読取り用途がそろう | W/E は O を通らない | 登録アダプターの W/E 接続 |
+| 登録名と読取り用途がそろう | W/E は O を通らない。条件付き登録を含め要求 ID と承認イベントを照合 | 登録アダプターの W/E 接続 |
 | cwd を台帳読取りに渡せない | 現 API が素のディレクトリを受ける | reader の非公開 brand |
 | 別 workspace の壊れた台帳を開かない | 質問3操作・repository manager・追加で全冊を読む | キー別の台帳選択 |
 | 自分の壊れた台帳は種類だけ返す | JSON/Zod 抜粋が届く。ask/withdraw は保存前に止める | ledger 公開エラー変換 |
@@ -148,12 +170,24 @@ stdio で tools/list の実名と登録表を toolSet 別に突き合わせる�
 | 割当変更を中断しても二重所属しない | 現行形式には索引と本文の一括公開がない | writer ロックと世代ポインタ |
 | 登録メンバーで起動しても他 repo の質問を開かない | 根例外は全件。一覧・件数・取り下げと保存不変を照合 | 限定索引の承認 |
 | 入れ子の Git 根でも同じ担当の可視集合を保つ | 外のメンバーを含むと一律拒否 | owner と保存元別の交差判定 |
-| 出所不明の旧記録は限定読者から見えない | 全件例外では見える。明示委任は従来どおり読める | 質問移行と委任種別 |
+| workspace の出所不明記録を隠し repository 専用の旧記録は返す | 全件例外では見える。明示委任は従来どおり読める | 質問移行と委任種別 |
 | 外の workflow を直接にも呼び先からも開かない | 外部 YAML を解析。正例は user/builtin/repertoire と project | 候補・契約検証・callPath の対象承認 |
 | runtime と子の診断は入力を含まない | runtime.yaml と子の部分エラーが parser message を返す | runtime loader と workflowCallSummary の公開診断 |
 | 起動根の実体を替えると次の操作が止まる | 起動根の文字列を再解決する。通常・質問・manager で観測 | 起動時の識別子照合 |
-| Windows の異なる実体を区別する | 相対パス比較だけでは大小文字を区別するディレクトリの識別を保証できない | OS の実体比較 |
-| 承認後のリンク差し替えで外を開かない | パス名で再度開く。台帳・質問・設定・workflow を観測 | ハンドルからの読取り |
+| 照合と open の間に対象を替えても本文を読まない | 台帳・質問・設定・workflow で決まった位置に差し替えを挟み、read 回数と返値を確認 | fstat・再照合と同じ fd からの読取り |
+| 承認前の snapshot と拒否時の autoRun を止める | 拒否で config reader・finally の起動回数がともに 0、成功時は従来回数 | server の snapshot と完了条件 |
+| 発行元が許した場合だけ workspace を作成・追加できる | 会話委任は作成後に新接続で追加成功。外部 manager と異なるヘッダーは拒否、保存不変 | 委任元照合と接続更新 |
+| proposal の9登録で別台帳と別 repo の案を読まない | 破損した他台帳と外の既存案を置き、全別名・read-only の該当名を通して read・更新 0 を確認 | proposal owner と revision 別の承認 |
+| 既存・新規 HTTP セッションで同じ起動根を要求する | 両方で元の根を確認し、差替え後は両方拒否。内蔵 manager でも listener とセッションの識別子を比較 | createServerOptions と内蔵接続の根捕捉 |
+| 偽造・失効した承認を実行時に拒否する | JSON.parse の any、as never、別要求、終了した要求、別用途で reader の I/O が 0 | WeakMap と要求寿命の照合 |
+| director の13登録は director の要求を通る | 通常サーバーから全件委任を得られず、director の個別読取りでは担当外 cwd を拒否 | director 登録と prepare の委任照合 |
+| 世代移行後も Epic 参照のある goal は削除できない | 旧台帳を退避した状態で deleteFinishedGoal を拒否。director 一覧と起動選択も新世代を返す | deletion・director・startup の世代読取り |
+| 所属不要の操作は各 PR で別台帳を開かない | all の list_goals は別台帳が壊れても成功する。既存の成功を固定し、余分な台帳 read を検出 | owner の遅延解決 |
+| 台帳破損を隔離して健全な担当を移行する | 起動移行を2回流しても正常な repo を扱え、隔離対象は固定診断。隔離が残る全件参照検査は削除を拒む | 移行時の隔離と参照検査 |
+| 同じパスの別 repo に所属を継承しない | キーが同じでも識別子が異なれば台帳・質問を開かない | 索引値の実体照合 |
+| 読取りと旧世代の掃除を競合させても所属が消えない | ポインタ読取り直後に掃除を挟み、待ち時間と owner を観測 | 読取りロックと掃除の排他 |
+
+Windows の大小文字を区別するディレクトリ、別ドライブ、UNC、junction は最終 PR の実機受け入れ項目とする。macOS の red 件数には含めない。
 
 後続試験は一時 HOME、TAKT_CONFIG_DIR、一時 Git repo、GIT_ALLOW_PROTOCOL=file で実施する。診断の印は実行時に部品を連結する。daemon、外部 provider、共有ストアには接続しない。
 
@@ -169,6 +203,13 @@ stdio で tools/list の実名と登録表を toolSet 別に突き合わせる�
 | features/manager/{workflowSelection,runtimeAssignmentSelection}.ts、infra/config/runtime-provider/loader.ts、MCP の config snapshot | 設定・画像の承認と公開用の固定診断を snapshot 構築前から適用する。 |
 | features/mcp の goal/task 各操作、features/manager/autoRun.ts | 生の cwd を受ける MCP 境界を CheckedCwd に替え、後段の対象別 reader に承認を渡す。既存の task worktree 所有確認を維持する。 |
 | eslint 設定と MCP 登録用アダプター | 型の負例と依存制約に対応する公開面だけを持たせる。 |
+| app/mcp/index.ts、features/manager/managerMcpConnection.ts、features/director/conversationRuntime.ts | 起動時または接続作成時に根を捕捉し、既存・新規 HTTP セッションに共有する。ヘッダーは接続の委任と照合する。 |
+| features/manager/workspaceOperations.ts、会話の接続生成元 | 発行元を識別して repository 委任からの作成を残す。新しい委任は発行元から渡す。 |
+| features/mcp/goalProposalOperations.ts、会話の proposal ストアと IPC 受理側 | 9登録に共通の承認を渡し、保存元索引と revision を更新時にも照合する。 |
+| features/director/mcp.ts、managers.ts | director の13登録とバッチの prepare を専用委任で共通アダプターにつなぐ。 |
+| infra/goals/deletion.ts、features/director/managers.ts、features/manager/startupResolution.ts、infra/epics/service.ts | 管理用全件照会を同じ世代に統一する。隔離台帳などで全件の Epic 参照を検証できなければ goal を削除しない。 |
+| 共通 scope の POSIX reader と Windows 分岐 | open と fstat 前後に試験から待機できる I/O 依存を渡す。Windows は実機項目合格まで固定診断で拒否する。 |
+| daemon・CLI の起動入口、workspaceRegistry.ts | 自動移行・破損隔離・旧台帳退避・掃除を実装し、読取りも同じロックを使う。 |
 
 ファイル名の起点は src/。muse の受け持ちは本番実装と lint 設定。試験は red の担当が持つ。
 
@@ -178,11 +219,15 @@ stdio で tools/list の実名と登録表を toolSet 別に突き合わせる�
 
 | 順 | 内容 | 大きさ | マージ時の境界 |
 |---|---|---:|---|
-| 1 | 登録と比較、Scope 型 | 3 | 全登録の棚卸しと型を通し、既存の委任を維持する。 |
-| 2 | #293 の台帳移行・所属確定 | 8 | 移行、読取り、更新、固定診断を一緒に出す。 |
-| 3 | #260・#278 の保存元別質問 | 8 | 質問の移行、索引を使う3操作、tool description を同時に切り替える。 |
-| 4 | #275 と runtime 設定、read 経路の lint | 5 | 親・子・依存先と部分エラーを一緒に通す。 |
-| 5 | #263 の起動時の実体照合 | 3 | #256 の後に適用。前4本を待たせない。 |
-| 6 | #262 の Windows 実機 | 2 | 最後に Windows の case-sensitive directory、別ドライブ、UNC、junction で確認する。 |
+| 1 | 全入口の登録・型・lint | 5 | director を含む。owner は用途に応じて遅延解決し、既存 reader への許容は現存する呼出辺だけ。無条件に Approved を発行しない。list_goals の対照試験を以後も必須にする。 |
+| 2 | #263 の起動根と POSIX 読取り | 5 | CLI の stdio・HTTP と内蔵接続を同時に切替え、新規セッションの根を固定する。Windows の未対応操作は拒否する。 |
+| 3 | #293 の台帳・発行元・proposal | 8 | 起動移行と全 reader/writer、作成・追加の委任更新、proposal の保存元を同時に切替える。 |
+| 4 | #260・#278 の質問 | 8 | 登録元別の索引、旧記録の移行、3操作、説明文をそろえる。 |
+| 5 | #275 と runtime 設定 | 5 | 親・子・依存先と部分エラーを同時に切替え、旧 reader の許容を削る。 |
+| 6 | #262 の Windows 実機 | 2 | まず拒否の確認と実体照合の受け入れ検証を行う。Windows 用 reader の開発は別見積もりとし、同等の保証を確認してから有効にする。 |
 
-レビューで判断を上げるのは、① repository 委任から workspace の作成・追加に進めた既存 manager の互換性、② 旧 writer の停止が必要な移行と、旧質問の登録元を証明できない場合の扱い、③ OS ごとの安全なファイルオープンを提供できない環境での機能制限。以上の判断は本案に織り込み済み。別会話での敵対的な読み、指摘反映後の二読目の順とし、二読目にも重い指摘が残る機能は承認を狭めて閉じる。
+初版からの見積もり変更は、director と依存制約を含む最初の PR と、HTTP の全セッション・POSIX の読取りを含む #263 を各3から5にしたこと。台帳と質問は移行を伴うため各8を維持する。
+
+**今回上げる互換性の判断。** 外部サーバーの root 例外を廃止する。#247 の G5 が固定した本家の挙動と異なり、takt-dash に見える質問が減る場合がある（実際の起動根は未確認）。workspace の出所不明の旧記録は限定読者から隠し、repository 専用の旧記録は引き続き見せる。
+
+次は別会話での二読目。重い指摘が残った機能は承認を狭めて閉じる。
