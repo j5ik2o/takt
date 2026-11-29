@@ -71,6 +71,7 @@ quint run redactionStream_test.qnt --main=design --invariant=safety --max-steps=
 - 読みの中身（鍵の種類、URL、ヘッダ、既知のトークン、PEM）。モデルの読みは引用と `\` と行の終わりだけである。
 - 後ろの文字で前の読みが変わる形（試作の D-9 族、J-2・J-3、外側の引用の偶奇）。モデルの読みは、位置 i の読みが i までの記号で決まる。そのため、設計 5.4 の 3（`ResumeState` から読み直す）はモデルでは自明に正しく、文脈を落とす誤り（試作の文字列の `resume` で daemonEsc の出力が変わった形）は出ない。これは PBT の P8 が見る。
 - 凍った e626 の (b) なぞりと (d) 合成（連なり）。
-- 既知の値、値の集め、`substringValues`、8KiB の切り詰め、preview の context（設計 5.6 の最後の項）、preview のキャッシュ。
+- 既知の値、値の集め、`substringValues`、8KiB の切り詰め、preview の変更前の項（設計 5.6 の最後の項）。
+- 変更前の流れの保留（設計の `shadow`）。モデルの `HOLD_UNION` は「窓の頭から読んだ e626 の読みが外にいる」で切れる所を決める近似である。
 - 強制の切りの「末尾近くの開いた構文は保留に残す」と「何も開いていなければ最後の語を残す」。モデルの強制の切りは窓を全部確定する。
 - flush の後の write。モデルは flush で終わる。
