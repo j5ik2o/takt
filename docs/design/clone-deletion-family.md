@@ -44,7 +44,7 @@
 | 13 | Web UI の delete と merge（中央の実行） | `task-actions.ts:700-718,885-894` → `cleanupCentralResources`（同 545-566）の 561行 `rm(worktreePath)` と 563行 `removeCloneMeta` | 中央の所有の確認（`assertCentralWorktreeOwnership`）と枝の確認 | 中央の置き場のクローンと中央の meta、`branch -D` | #282、#284 | `retireClone`（中央の置き場と meta の置き場を渡す）。meta も残す（PR-3）。PR-1・PR-2 の間は台帳 |
 | 14 | 同じ、続けて | `CentralTaskRepository.deleteTask`（`centralStateRepository.ts:1748-1779`）の 1775行 `rm(runPath)` | `runsDirectory` の中か | `task.runIds` の run のディレクトリ（レポートは中央にだけある） | #282 | 消さない。run の削除の繰り返しを外す（PR-3）。クローンではないので関所には入れない（2.7節） |
 | 15 | クローンの作成の失敗（`createSharedClone`・`createSharedCloneAbortable`） | `clone.ts:252,394` の `this.removeClone` | 同じ呼び出しで作ったパス | 作りかけのクローン | 無い | clone.ts の private の `removeFreshCloneTree` を呼ぶ |
-| 16 | 作成の直後の `onCloneCreated` のコールバックの失敗 | `resolveTask.ts:384` の `removeClone(result.path)` と 385行 `removeCloneMeta` | 同じ呼び出しで作った結果 | 作ったばかりのクローンと meta | 無い | clone.ts の `discardFreshClone(result)` を呼ぶ。`createSharedClone*` だけが返す型を受ける（2.6節） |
+| 16 | 作成の直後の `onCloneCreated` のコールバックの失敗 | `resolveTask.ts:384` の `removeClone(result.path)` と 385行 `removeCloneMeta` | 同じ呼び出しで作った結果 | 作ったばかりのクローンと meta | 無い | clone.ts の `discardFreshClone(defaultCwd, result)` を呼ぶ。`createSharedClone*` だけが返す型を受ける（2.6節） |
 | 17 | 作り直しの前の後始末 | `clone-exec.ts:131-147,323-335,547-563` の `cleanupPartialClone` | 作る前の宛先が、無い（`ENOENT`）か空のディレクトリだったこと（`destinationHasContent` が false） | 同じ呼び出しが作り始めた宛先。前から空のディレクトリがあったときはそれも | 無い | 許可の一覧に関数の単位で置く。前からあった空のディレクトリも消すことは台帳（中5） |
 | 18 | system の PR の同期 | `system-pr-sync-worktree.ts:31,83` の `removeClone` | 同じ処理で作った一時のクローン | 一時のクローン | 無い | `discardFreshClone` を通せないので（`cloneAndIsolate` を直に呼ぶ）、自分の小さな削除の関数を持ち、許可の一覧に関数の単位で置く |
 | 19 | Caccia の一時のクローン | `caccia/index.ts:47-92,334-385` | OS の一時ディレクトリに `mkdtemp` で作った物 | 一時のクローン（エージェントの出力も含む）。push の後だけでなく、初期化の失敗と終了のときにも消す | 無い | 許可の一覧。台帳に、失敗と強制終了でも消すことを書く |
@@ -159,8 +159,8 @@ clone.ts の今の削除と、直した後の形は次のとおりである（`5
 
 `retireClone` には入れない。
 
-- 作成の失敗（1節の15）は、clone.ts の中で `removeFreshCloneTree` を呼ぶ
-- 作成の直後の `onCloneCreated` のコールバックの失敗（16）は、clone.ts に置く `discardFreshClone(result: FreshClone)` を呼ぶ。`FreshClone` は、`createSharedClone`・`createSharedCloneAbortable` の戻り値にだけ付く branded type（区別のための目印の型）で、ほかの場所からは作れない。`discardFreshClone` は `removeFreshCloneTree(result.path)` を呼び、枝名の meta を読み直して、まだ `result.path` と同じ実パスを指しているときだけ meta を外す。作ってからコールバックが失敗するまでの間に、別のプロセスがそのパスを別の物に入れ替えた場合は見分けられない（台帳）
+- 同期・非同期の作成失敗とコールバック失敗の3経路とも、既存の削除条件と順序を保つ。同一性の保証は12節の別 issue で扱う。作成の失敗（1節の15）は、clone.ts の中で `removeFreshCloneTree` を呼ぶ
+- 作成の直後の `onCloneCreated` のコールバックの失敗（16）は、clone.ts に置く `discardFreshClone(defaultCwd: string, result: FreshClone)` を呼ぶ。`FreshClone` は、`createSharedClone`・`createSharedCloneAbortable` の戻り値にだけ付く branded type（区別のための目印の型）で、ほかの場所からは作れない。`discardFreshClone` は `removeFreshCloneTree(result.path)` を呼び、従来どおり `removeCloneMeta(defaultCwd, result.branch)` で meta を外す（呼び出し元から defaultCwd を渡す）。作ってからコールバックが失敗するまでの間に、別のプロセスがそのパスを別の物に入れ替えた場合は見分けられない（台帳）
 - 12・21 は、関所の外で別の issue にする（12節）。PR-1 では今のまま、許可の一覧に関数の単位で置く
 - 17〜20・22・23 は、lint の許可の一覧に理由と一緒に置く。17 と 22 が作った範囲を確かめないことは台帳に書く（中5）
 
@@ -184,9 +184,9 @@ worker の上で、関所と同じ「残す」の判定を行ってから ack �
 - worker から daemon への返事（`remoteProtocol.ts:55-56` の `workspace`）は、成功と失敗を型で分ける。`retirement: z.enum(['kept', 'none']).optional()` を足し、`superRefine` で次を確かめる
   - `operation` が `remove` なら、`cleanupId` は空でない文字列で、`error` と `retirement` のどちらか1つだけを持つ
   - `operation` が `inspect` なら、`retirement` を持たない
-- daemon（`remoteWorkerRuntime.ts:205-212`）は、`error` があれば今と同じく何もしない（ホストは今と同じく60秒で失敗し、記録と予約は残る）。`remove` で `retirement` があれば、`exists` によらず project へ `{ kind: 'cleanup', assignment, cleanupId, retained: retirement === 'kept' }` を送る。今の `cleanupId ?? ''` と、`request.operation === 'remove' && request.exists` で返る条件は外す
+- daemon（`remoteWorkerRuntime.ts:205-212`）は、`error` があれば今と同じく何もしない（ホストは今と同じく60秒で失敗し、記録は残り、タイムアウト時に予約を解除する）。`remove` で `retirement` があれば、`exists` によらず project へ `{ kind: 'cleanup', assignment, cleanupId, retained: retirement === 'kept' }` を送る。今の `cleanupId ?? ''` と、`request.operation === 'remove' && request.exists` で返る条件は外す
 - daemon から project への `cleanup`（`remoteProtocol.ts:97` の `RemoteProjectRequestSchema`。`strict`）に `retained: z.boolean()` を必須で足す
-- `remoteTaskLifecycle.ts:74-79` は、今の `task.deletion?.id !== request.cleanupId` の照合のまま、`deletion` に `remote_ack: true` と `remote_retained: request.retained` を書く。同じ `cleanupId` の ack が2回届いても、同じ値を書くだけである。別の `cleanupId` の ack は今と同じく捨てる
+- `remoteTaskLifecycle.ts:74-79` は、今の `task.deletion?.id !== request.cleanupId` の照合のまま、`deletion` に `remote_ack: true` と `remote_retained: request.retained` を書く。同じ実行・予約の同じ内容の ack は同じ値を書き、内容が異なる再送は後着値で上書きする（台帳）。既存の `sameExecution` と `retryReservation: false` を保つ。別の `cleanupId` の ack は今と同じく捨てる
 - `deleteRemoteTask`（`taskDeletionService.ts:51-66`）は、`remote_retained` を戻り値で返す。`removeTaktGoalTask` は、それが true なら返事に `worktreeKept: { remoteWorker: true }` と決まった1文（7節）を足す。パスは worker の上にあり、ホストでは確かめられないので返さない。false（worker に何も無かった）なら何も足さない
 - worker は `worker-executions/<id>` の全体（`clone`、`input`、`control`、`tmp`、`attempts/*`）を残す。TAKT が worker に渡す認証情報は環境変数で渡り（`remoteTaskExecutor.ts:73-83`）、TAKT がファイルに書くことは無い。`tmp` はエージェントの子プロセスの `TMPDIR` なので、provider の CLI がそこに何を書くかは確かめていない（台帳）
 - `WORKER_PROTOCOL_VERSION` を上げる。メッセージの `envelope` の `protocolVersion` は `z.literal`（`remoteProtocol.ts:46`）なので、古い worker は新しい daemon に接続できず、`remove` を受け取って消すことも無い。古い daemon と新しい worker の組も接続できない。worker と daemon を同時に上げる必要がある
@@ -195,16 +195,16 @@ worker の上で、関所と同じ「残す」の判定を行ってから ack �
 
 ### 3.1 文面
 
-警告は英語の1文だけを出す。`<configPath>` には、その値を書いた設定ファイルの絶対パスが入る。
+警告の <source> は固定表示名の `the project .takt/config.yaml` または `the global config file` とする。訳の <設定元> は「プロジェクトの .takt/config.yaml」または「グローバルの設定ファイル」。実際のパスは重複の判定にだけ使う。
 
 ```text
-manager.preserve_goal_worktree: false in <configPath> currently has no effect; TAKT keeps goal task work clones after integration. To delete a clone, check its contents and delete it by hand, or use the safe deletion path planned in https://github.com/j5ik2o/takt/issues/279.
+TAKT ignores manager.preserve_goal_worktree: false in <source> and keeps goal task work clones after integration. Check the contents before deleting a clone manually. A safe deletion command is planned in #279.
 ```
 
 日本語の文書には、次の訳を英語の原文と並べて書く。
 
 ```text
-<configPath> の manager.preserve_goal_worktree: false は今は効きません。取り込みの後も、ゴールのタスクの作業用クローンは残ります。クローンを消すときは、中身を確かめてから手で消すか、https://github.com/j5ik2o/takt/issues/279 で作る安全に消す道を使ってください。
+<設定元> の manager.preserve_goal_worktree: false は効きません。取り込み後も作業用クローンは残ります。手で削除する前に中身を確認してください。安全に削除するコマンドは #279 で計画中です。
 ```
 
 出すのは英語だけにする。言語の設定（`language`）は、まさに読み込んでいる最中の設定ファイルにあり、プロジェクトの設定に `language` が無いときはグローバルの設定を読まないと決まらないからである。設定の読み込みの中から別の設定を読む道を作らない。今ある設定の警告（`deprecatedAssistantConfig.ts:24-29` の `assistant.gherkin`）も英語だけである。警告の `code` は `TAKT_INEFFECTIVE_CONFIG` にする。
@@ -216,26 +216,27 @@ manager.preserve_goal_worktree: false in <configPath> currently has no effect; T
 ```ts
 const warnedConfigPaths = new Set<string>();
 
-export function warnIneffectivePreserveGoalWorktree(configPath: string, value: boolean | undefined): void {
+export function warnIneffectivePreserveGoalWorktree(configPath: string, scope: 'project' | 'global', value: boolean | undefined): void {
   if (value !== false || warnedConfigPaths.has(configPath)) return;
   warnedConfigPaths.add(configPath);
-  process.emitWarning(`manager.preserve_goal_worktree: false in ${configPath} currently has no effect; ...`,
+  const source = scope === 'project' ? 'the project .takt/config.yaml' : 'the global config file';
+  process.emitWarning(`TAKT ignores manager.preserve_goal_worktree: false in ${source} and keeps goal task work clones after integration. Check the contents before deleting a clone manually. A safe deletion command is planned in #279.`,
     { code: 'TAKT_INEFFECTIVE_CONFIG' });
 }
 ```
 
 呼ぶのは次の2か所だけである。どちらも、形の検査を通った後なので、壊れた設定では警告より先に今と同じ設定の誤りになる。
 
-- プロジェクト：`src/infra/config/project/projectConfig.ts` の `loadProjectConfig`（81行から）。100行の `const parsedConfigResult = ProjectConfigSchema.parse(rawConfig);` の直後に `warnIneffectivePreserveGoalWorktree(configPath, parsedConfigResult.manager?.preserve_goal_worktree)` を足す。`configPath` は84行の `getProjectConfigPath(projectDir)`
-- グローバル：`src/infra/config/global/globalConfigCore.ts` の `GlobalConfigManager.load`（74行から）。104行の `const parsed = GlobalConfigSchema.parse(rawConfig);` の直後に `warnIneffectivePreserveGoalWorktree(configPath, parsed.manager?.preserve_goal_worktree)` を足す。`configPath` は78行の `getGlobalConfigPath()`
+- プロジェクト：`src/infra/config/project/projectConfig.ts` の `loadProjectConfig`（81行から）。100行の `const parsedConfigResult = ProjectConfigSchema.parse(rawConfig);` の直後に `warnIneffectivePreserveGoalWorktree(configPath, 'project', parsedConfigResult.manager?.preserve_goal_worktree)` を足す。`configPath` は84行の `getProjectConfigPath(projectDir)`
+- グローバル：`src/infra/config/global/globalConfigCore.ts` の `GlobalConfigManager.load`（74行から）。104行の `const parsed = GlobalConfigSchema.parse(rawConfig);` の直後に `warnIneffectivePreserveGoalWorktree(configPath, 'global', parsed.manager?.preserve_goal_worktree)` を足す。`configPath` は78行の `getGlobalConfigPath()`
 
-`preserve_goal_worktree` に対応する環境変数は無い（`tracedConfigSchema.ts:301-321` は、`config-env-overrides.ts` の一覧にある鍵にだけ `env` を付け、この鍵は一覧に無い）。`loadProjectConfigTraceState`（`projectConfig.ts:250`）は設定の出どころを見せるための読み込みなので、警告を出さない。
+`preserve_goal_worktree` に対応する環境変数は無い（`tracedConfigSchema.ts:301-321` は、`config-env-overrides.ts` の一覧にある鍵にだけ `env` を付け、この鍵は一覧に無い）。`loadProjectConfigTraceState`（`projectConfig.ts:250`）は設定の出どころを見せるための読み込みなので、trace 専用の警告は足さない。本読み込みに入ればその入口の警告が適用される。
 
 ### 3.3 1回だけにする仕組み
 
 - 範囲は、1つのプロセスの中の、1つの設定ファイルのパスである。`loadProjectConfig` はキャッシュを持たず、`resolveManagerConfig` のたびに読み直す（daemon の見回りや `builtinProjectRuntime.ts:97,155,218` の呼び出し）。グローバルのキャッシュも、保存のたびに `invalidateCache` で捨てられる。どの読み直しでも、モジュールの `Set` にパスが入っていれば出さない
-- プロジェクトとグローバルの両方に false があれば、ファイルごとに1回ずつ、2回出る。どちらのファイルを直せばよいかがパスで分かるようにするためである
-- daemon、MCP サーバー、CLI はそれぞれ別のプロセスなので、それぞれ1回ずつ出る。daemon が動いている間に設定を false に書き換えると、次の読み込みで1回出る。true に戻してから false に戻しても、もう出ない
+- プロジェクトとグローバルの両方に false があれば、ファイルごとに1回ずつ、2回出る。どちらのファイルを直せばよいかが固定表示名で分かるようにするためである
+- daemon、MCP サーバー、CLI はそれぞれ別のプロセスなので、それぞれ1回ずつ出る。手編集後は次にファイルを実際に読み直したときに出る。グローバルのキャッシュや snapshot の再利用中は出ない。true に戻してから false に戻しても、もう出ない
 - 設定の snapshot（`configSnapshot.ts`。`loadProjectConfig` の82-83行）は、作った設定を使い回すだけで、読み込みを通らないので出さない。manager の会話の snapshot（`conversationPlan.ts:49-51`）は `loadProjectConfig` で作るので、そこで出る。遠隔の実行の snapshot（`remoteExecutionInput.ts:60`）は daemon から受け取った設定で作るので、worker の上では出ない。worker では取り込みが動かないので、出なくても困らない。MCP サーバーの snapshot（`server.ts:193`）の作り方は読んでいない
 - 明示の true と、書いていないときは出さない
 - 試験では、`vi.resetModules()` で読み込みのモジュールを入れ直し、`Set` を空から始める。本番のコードに試験のための消す関数は置かない
@@ -252,8 +253,8 @@ export function warnIneffectivePreserveGoalWorktree(configPath: string, value: b
 
 | ファイル | 節 | 直すこと |
 |---|---|---|
-| `docs/configuration.md`・`docs/configuration.ja.md`・`docs/configuration.zh-CN.md` | 設定の表の `manager.preserve_goal_worktree` の行（216・216・209行） | 既定 `true` のまま、「`false` は今は効かず、警告を出す。クローンは残る」に書き換える。今の「`false` にすると、中身を確かめずに削除します」を消す |
-| 同じ | 「Goal task worktree retention」「ゴールタスクの worktree 保持」「Goal 任务 worktree 保留」の節（631・627・561行から）の、`false` で消す段落と YAML の例（641-649・637-645・571-579行） | 段落を、明示の false でも残すこと、3.1節の警告の文（ja と zh-CN は英語の原文と訳）、消すときは中身を確かめて手で消すか #279、に置き換える。YAML の例は消す。片付けの道具も消さなくなったことを、#272 の M7 の文に合わせて書く。PR のマージ用のタスクのクローンも残ること（#269）を足す |
+| `docs/configuration.md`・`docs/configuration.ja.md`・`docs/configuration.zh-CN.md` | 設定の表の `manager.preserve_goal_worktree` の行（216・216・209行） | 「互換性のため受理する」と明記し、「`false` は今は効かず、警告を出す。クローンは残る」に書き換える。今の「`false` にすると、中身を確かめずに削除します」を消す |
+| 同じ | 「Goal task worktree retention」「ゴールタスクの worktree 保持」「Goal 任务 worktree 保留」の節（631・627・561行から）の、`false` で消す段落と YAML の例（641-649・637-645・571-579行） | 段落を、明示の false でも残すこと、3.1節の警告の文（ja と zh-CN は英語の原文と訳）、消すときは中身を確かめて手で消すこと、#279 は計画中であること、に置き換える。YAML の例は消す。片付けの道具も消さなくなったことを、#272 の M7 の文に合わせて書く。PR のマージ用のタスクのクローンも残ること（#269）を足す |
 | `docs/cli-reference.md`・`docs/cli-reference.ja.md`・`docs/cli-reference.zh-CN.md` | 「Manager (experimental)」「manager（実験的）」「manager（实验性）」の節（97・94・92行から） | 取り込みと片付けでクローンを消さないこと、`preserve_goal_worktree: false` を書くと設定の読み込みでプロセスごと・ファイルごとに1回警告が出ること、警告の文、`TAKT_INEFFECTIVE_CONFIG` の code を1段落で足す |
 | `CHANGELOG.md`・`docs/CHANGELOG.ja.md` | `[Unreleased]` の `### Changed` | 11節の案 |
 | `docs/task-management*.md`、`docs/goal-management.md` | #272 の M7 の所 | #272 の M7 のとおり。明示の false にも触れる所があれば同じ文に合わせる |
@@ -274,13 +275,13 @@ export function warnIneffectivePreserveGoalWorktree(configPath: string, value: b
 1. `node:fs`・`fs`・`node:fs/promises`・`fs/promises` から取った名前を、import の形によらず追う。名前つきの import（`import { rmSync as zap }` の別名も）、名前空間の import（`import * as fs`）、既定の import、その `.promises`、分割代入（`const { rm } = fs.promises`）で取った名前である
 2. 1 で追った名前の `rm`・`rmSync`・`rmdir`・`rmdirSync` の呼び出しで、次のどれかに当たるもの
    - 第2引数のオブジェクトに `recursive: true` がある
-   - 第2引数が文字どおりのオブジェクトでない（変数で渡す）、または spread（`{ ...options }`）を含む
+   - 第2引数があり、文字どおりのオブジェクトでない（変数で渡す）、または spread（`{ ...options }`）を含む
    - 計算されたプロパティで呼ぶ（`fs['rmSync'](...)`）。文字どおりの文字列なら名前を読んで判定し、文字どおりでなければ報告する
 3. `rimraf` の import
 4. 子プロセスでの削除。`execFile`・`execFileSync`・`spawn`・`spawnSync` で第1引数が `'rm'` のもの、第1引数が `'sh'`・`'bash'`・`'zsh'` で文字どおりの引数が下の正規表現に当たるもの、`exec`・`execSync` で文字どおりの文字列かテンプレートの文字の部分が下の正規表現に当たるもの。正規表現は `/\brm\s+(?:-\w*[rR]\w*|--recursive)\b/` で、`rm -rf`・`rm -fr`・`rm -R`・`rm --recursive` に当たる
 5. clone.ts の中の決まった関数の決まりを破る呼び出し。`retireClone` と `retireWorkerWorkspace` の中の、1 で追った名前の `rm`・`rmSync`・`rmdir`・`rmdirSync`・`unlink`・`unlinkSync` の呼び出し（再帰かどうかによらない）と、`removeFreshCloneTree`・`removeCloneMeta`・`CloneManager` の `removeCloneMeta` の呼び出し。`removeFreshCloneTree` を `createSharedClone`・`createSharedCloneAbortable`・`discardFreshClone` の3つの外から呼ぶ呼び出し（clone.ts の中でも報告する）
 
-再帰でない削除（`rmSync(file)`、`rmSync(file, { force: true })`、`unlinkSync`、中身の無いディレクトリの `rmdirSync(dir)`）は報告しない。
+規則5の違反は許可件数にかかわらず報告する。それ以外の再帰でない削除（`rmSync(file)`、`rmSync(file, { force: true })`、`unlinkSync`、中身の無いディレクトリの `rmdirSync(dir)`）は報告しない。
 
 許可の単位は、ファイル全体ではなく「ファイル」「それを囲む名前つきの関数」「その関数の中の件数」の組にする。囲む関数の名前は、いちばん近い関数宣言・メソッド・関数を入れた変数の名前とする。名前の無い場所（モジュールの最上位や、名前の無い関数だけに囲まれた所）の削除は、許可の一覧に入れられず、名前つきの関数に移す。規則は、許可の一覧の各行について、その関数の中の件数が一覧の件数と同じときだけ通す。同じ関数に2本目を足しても、同じファイルの別の関数に足しても報告される。前の版の「ファイルに1件以上あれば通す」では、`merge/index.ts` の324行が残る限り、229行の削除を書き戻しても通ってしまった（中1）。
 
@@ -290,7 +291,7 @@ export function warnIneffectivePreserveGoalWorktree(configPath: string, value: b
 
 ### 4.3 許可の一覧
 
-一覧の行は muse が機械的に作る。一覧を空にして規則を `src/` に流し、報告の1件ごとに、ファイル・囲む関数・件数を行にする。理由は次の表の、ファイルのパスに当たる行の文をそのまま使う。表に当たる行の無いファイルが報告に出たら、それは1節の表の漏れなので、muse は止めて設計に返す。
+一覧の行は muse が機械的に作る。一覧を空にして規則を `src/` に流し、報告の1件ごとに、ファイル・囲む関数・件数を行にする。理由は1節で特定した呼び出しと対象が一致した場合だけ次の表から取る。同じファイルの新しい削除は許可しない。表に当たる行の無いファイルが報告に出たら、それは1節の表の漏れなので、muse は止めて設計に返す。
 
 | ファイル | 理由（一覧にそのまま書く文） | 消える時 |
 |---|---|---|
@@ -345,7 +346,7 @@ export function warnIneffectivePreserveGoalWorktree(configPath: string, value: b
 | 重1 記録と meta が同じパスでも消せる範囲が広すぎる | (A) で塞がる。取り込みの `cleanupIntegratedTaskClone` の `cleanupOrphanedClone`（`integration.ts:58` → `clone.ts:477` → 435行）が無くなり、記録と meta が同じパスでもただのディレクトリを消さない。残す側で古い記録のパスを場所として出す半分は台帳 |
 | 重2 削除の対象と別のタスクが親子のパスにあると両方消える | (A) で塞がる。前の版の 2.2節の5で書いた `retireClone` の中の再帰の削除が無く、`clone.ts:435` を呼ぶのは作ったばかりのクローンを捨てる3か所だけ |
 | 重3 取り込みの間に同じタスクが再実行されると、古い試行の判断で新しい作業を消せる | (A) で塞がる。取り込みの末尾の削除（`integration.ts:49-63` の道）が無くなる。読み直しの後に pending・running なら何も足さない形は #230 のまま |
-| 重4 確かめた実体と消した実体がずれる | 関所の半分は (A) で塞がる。`retireClone` は消さず、確かめた結果を場所の行に使うだけである。作ったばかりのクローンを捨てる `discardFreshClone` の半分は台帳（中5 と同じ行） |
+| 重4 確かめた実体と消した実体がずれる | 関所の半分は (A) で塞がる。`retireClone` は消さず、確かめた結果を場所の行に使うだけである。作ったばかりのクローンを捨てる `discardFreshClone` の半分は台帳（12節の4） |
 | 重5 明示の false で終了フックが使っている間に消せる | (A) で塞がる。明示の false の取り込みが `cleanupOrphanedClone` を呼ばなくなる。台帳の「終了フックの途中でも消せる」の行は消した |
 | 重6 PR のクローンの準備のやり直しが stash と別の ref を消す | この設計の範囲の外。1節の12行目に「関所の外、別 issue で扱う」と印を付け、別の issue の案を12節に書いた。統合ブランチの先端での再現は別の担当 |
 | 重7 再実行の準備の同期が品質ゲートの記録を消す | この設計の範囲の外。1節の21行目に印を付け、12節に案を書いた |
@@ -371,13 +372,13 @@ export function warnIneffectivePreserveGoalWorktree(configPath: string, value: b
 | #230 M1（`managerConfig.ts:30` の `?? true`） | — | `resolveManagerConfig` の戻り値から `preserveGoalWorktree` を外す（3.4節） |
 | #230 M2（`integration.ts` の `cleanupIntegratedTaskClone`・`keptCloneOutcome`） | 作業記録の一文と長さの確保（`integratedSummaryText`）、取り込み済みの道で記録を足さないこと、`store.update` を1回にすること、読み直しで pending・running なら何も足さないこと | 両方の道を `retireClone` の1回の呼び出しにする。`cleanupIntegratedTaskClone`、`cleanupOrphanedClone` と `loadCloneMeta` の import、`preserveWorktree` の引数と分岐を外す。結果の3つを 7節の文に当てる |
 | #230 M3（`notifications.ts`、`labels_{ja,en}.yaml`） | 確かめたとき・確かめられないときの2つの文と、一文の分を先に取る形 | 所有が分からないときの文を1つ足す（7節） |
-| #230 M4（manager の指示と MCP の説明） | 取り込みはクローンを残す、`worktreeKept` が返ったクローンは manager が消さない、通知を重ねない、決まった一文 | 4か所の文の「既定では」「by default」「By default」を外す。取り込みは設定によらず残すからである。`15f3413e9` では、`builtins/ja/facets/instructions/manager.md:31` と `knowledge/manager.md:32` の「takt_merge_goal_task は既定では作業用クローンを残し」、`builtins/en/facets/{instructions,knowledge}/manager.md:31,32` の「keeps the work clone by default」、`src/features/mcp/server.ts:447` の「By default it keeps the task work clone」にある。`takt_remove_goal_task` の文は #272 の 3.5節の文に置き換える（#272 の付録のとおり） |
+| #230 M4（manager の指示と MCP の説明） | 取り込みはクローンを残す、`worktreeKept` が返ったクローンは manager が消さない、通知を重ねない、決まった一文 | 5か所の文の「既定では」「by default」「By default」を外す。取り込みは設定によらず残すからである。`15f3413e9` では、`builtins/ja/facets/instructions/manager.md:31` と `knowledge/manager.md:32` の「takt_merge_goal_task は既定では作業用クローンを残し」、`builtins/en/facets/{instructions,knowledge}/manager.md:31,32` の「keeps the work clone by default」、`src/features/mcp/server.ts:447` の「By default it keeps the task work clone」にある。MCP の説明は現行の全文を T12 の保持の文面に置き換える。`takt_remove_goal_task` の文は #272 の 3.5節の文に置き換える（#272 の付録のとおり） |
 | #230 M5（`inspectKeptCloneLocation(projectDir, branch)`） | 境界・ディレクトリ・名前の5つの確認 | 入力を meta から記録のパスに変え、`retireClone` の中の判定の4つ目にする。export しない。中1件はここで塞がる |
 | #230 の文書（`docs/configuration*.md`、変更履歴） | 既定で残すこと、`worktreeKept` の条件 | 明示の false でも残すことと警告（3.5節）。false で消える物の段落は消す |
 | #230 の台帳（`15f3413e9` の `docs/known-gaps.md` に足した「manager の合流と作業用クローンの片付け」の節、13行） | approve の行、手で書いた `merge.prepare_workflow` の行 | `takt list` と MCP の2つが消す行と、明示の false の行は外す。この枝の台帳の節（「台帳」の節）と1つの節に合わせる |
 | #272 2.1節〜3.1節（消す呼び出しを外す） | 外す4か所と、`cleanupBranchIfPresent` の `lstatSync`・`assertReusableWorktreePath` を残すこと | 外した所に、呼び出し側から `retireClone` を1回呼ぶ。`inspectKeptClone` は作らない |
 | #272 3.2節（周りの物） | そのまま。meta には触れない | — |
-| #272 3.3節（返事と表示の文、決まった失敗の文、i18n の鍵） | そのまま。PR のマージ用のタスクの断りの文 `PR merge task has unpublished changes; use discardUnmerged to discard them explicitly` も変えない（6.4節） | 所有が分からないときの場所の行を1つ足す（鍵 `taskDeletion.worktreeKeptOwnershipUnverified`） |
+| #272 3.3節（返事と表示の文、決まった失敗の文、i18n の鍵） | 断りの文と R8 は6.4節に合わせる | 所有が分からないときの場所の行を1つ足す（鍵 `taskDeletion.worktreeKeptOwnershipUnverified`） |
 | #272 3.4節（作業記録） | そのまま | 所有が分からないときの一文を足す |
 | #272 3.5節（指示と MCP の説明） | そのまま | — |
 | #272 3.6節（呼ぶ所と、`takt_cleanup_tasks` の一度に外す件数） | そのまま | 場所の確認の関数の名前が `retireClone` に変わるだけ |
@@ -396,7 +397,7 @@ export function warnIneffectivePreserveGoalWorktree(configPath: string, value: b
 | T5（明示の false で消える） | 書き換える。プロジェクトとグローバル、取り込んだ道と取り込み済みの道の4通りで、明示の false でもクローン・mp4・meta のファイルの中身が残り、返事の `worktreeKept` が既定と同じ形で、`cleanupWarning` が無く、作業記録と通知の一文が既定と同じになる | (A) |
 | T6（明示の true） | そのまま。警告が出ないことを G10 で見る | — |
 | T7（手で消したクローン） | そのまま | 記録のパスに何も無いので `none` |
-| T8（場所を確かめられない記録の5つの形） | 組み直す | 今の形のうち「置き場の親」「置き場の中の普通のファイル」「外を指すリンク」は meta だけを書き換え、記録は正しいクローンを指す。直した後は meta の不一致として `ownershipUnverified` が付く。記録のパスを書き換える5つの形（場所を確かめられない）と、meta だけを書き換える3つの形（所有が分からない）に分ける |
+| T8（元の4種類の入力） | 組み直す | 今の形のうち「置き場の親」「置き場の中の普通のファイル」「外を指すリンク」は meta だけを書き換え、記録は正しいクローンを指す。直した後は meta の不一致として `ownershipUnverified` が付く。記録のパスを書き換える5つの形（置き場の親、普通のファイル、外を指すリンク、許可外の名前、5つ目は置き場の2段下の実ディレクトリ。meta を記録にそろえ、場所の判定まで通す）と、meta だけを書き換える3つの形（所有が分からない）に分ける |
 | T9（中身の無いクローン） | そのまま | — |
 | T10（上限近くの目的文） | そのまま。所有が分からない一文でも1件足す | 一文の長さが変わる |
 | T11（通知の本文） | 足す | 所有が分からない文の日英 |
@@ -407,14 +408,14 @@ export function warnIneffectivePreserveGoalWorktree(configPath: string, value: b
 
 | # | 扱い | 理由 |
 |---|---|---|
-| R1・R2・R4〜R11・R13〜R16・R18〜R23 | そのまま | 3〜6・8〜10 の道は残すだけなので、#272 の期待と同じ結果になる。R8 の決まった断りの文も変えない |
+| R1・R2・R4〜R11・R13〜R16・R18〜R23 | そのまま | 3〜6・8〜10 の道は残すだけなので、#272 の期待と同じ結果になる。R8 の断りの文だけは6.4節に合わせる |
 | R3（meta だけが別のクローンを指す failed） | 組み直す | クローン・別のクローン・meta がどれも変わらない期待はそのまま。返事の `worktreeKept` が `{ pathUnverified: true, ownershipUnverified: true }` になり、`keptCloneNotes` の先頭が所有が分からない行になる |
 | R12（`takt list --yes`） | 一部を組み直す | 317行の meta だけのタスクで、場所の行の代わりに所有が分からない行が出る（2.2節の1） |
 | R17（`deleteBranch`・`mergeBranch` が消さない） | 組み直す | `cleanupOrphanedClone` が無くなるので、モックで「呼ばない」を見る期待は外す。本物のクローンと meta を置いて残ることを見る半分を残す |
 
 ### 6.4 決めた細かい所
 
-- **PR のマージ用のタスクの断りの文。** `goalTaskRemovalOperations.ts:27-34` の `hasUnpublishedPrWork` の断りは今のまま残す。記録は、まだ公開していない作業を持つクローンへの索引なので、指定なしで外させない。文の「discard」は記録を手放す意味として読み、#272 の 3.5節の `discardUnmerged` の説明の末尾 " The local work clone is kept." と合わせて読めるので、文は変えない。#272 の R8 の決まった文の一覧も変わらない
+- **PR のマージ用のタスクの断りの文。** 未公開の作業があるときの MCP の文と R8 の期待を同時に `PR merge task has unpublished changes. Use discardUnmerged to remove the task record. The local work clone is kept.` に更新する。
 - **完了した PR のマージ用のタスクに許す操作。** #269 の直しの後は、完了した PR のマージ用のタスクも `worktree_path` を持ち続ける。対話の `takt list`（`index.ts:325-335`）は、もとから `Delete record` だけを出す。非対話（`listNonInteractive.ts:152-173`）は今は `diff`・`sync`・`try`・`merge`・`delete` を受けるので、完了したタスクの `data.merge_task` が true なら、`delete` 以外を `info('PR merge tasks support only --action delete.')` と終了コード1で断る。対話の画面の `Clone cleanup pending: <path>` と `Remove this task and any remaining clone` は、#272 の 3.3節のとおり `Work clone: <path>`（確かめたときだけ）と `Remove this task record; the work clone is kept` にする
 - **meta が無いか壊れているとき。** 記録だけで判定する（2.2節の3）
 
@@ -465,17 +466,17 @@ export function warnIneffectivePreserveGoalWorktree(configPath: string, value: b
 
 | # | ファイル（層） | 確かめること | PR |
 |---|---|---|---|
-| G1 | `clone-retirement.test.ts`（新。light IT。一時のディレクトリに本物の置き場・meta・`tasks.yaml`） | 2.2節の判定を1件に1つの条件だけを違えて1行ずつ。記録のパスも meta も無い（`none`）、記録のパスが無く meta だけ（`kept-ownership-unknown`）、記録のパスに何も無い（`none`）、`lstat` が `ENOENT` 以外で失敗（確かめられない）、meta が別の場所（所有が分からない）、meta が無い（記録で判定）、meta のファイルが壊れている（記録で判定）、別の記録が同じ実パス（所有が分からない）、`tasks.yaml` が壊れている（所有が分からない）、置き場の外、普通のファイル、外を指すリンク、範囲の外の名前、置き場の2段下（以上は確かめられない）、置き場の1段下の本物（確かめた）、置き場の中の親子のパスに A と別の枝の B を置いて A を手放す（A は確かめた）。どの行でも例外を投げず、置き場と meta の置き場の中のファイルとディレクトリの一覧と中身が、呼ぶ前と後でバイト単位で同じ | PR-1 |
+| G1 | `clone-retirement.test.ts`（新。light IT。一時のディレクトリに本物の置き場・meta・`tasks.yaml`） | 2.2節の判定を1件に1つの条件だけを違えて1行ずつ。記録のパスも meta も無い（`none`）、記録のパスが無く meta だけ（`kept-ownership-unknown`）、記録のパスに何も無い（`none`）、`lstat` が `ENOENT` 以外で失敗（確かめられない）、meta が別の場所（所有が分からない）、meta が無い（記録で判定）、meta のファイルが壊れている（記録で判定）、別の記録が同じ実パス（所有が分からない）、`tasks.yaml` が壊れている（所有が分からない）、置き場の外、普通のファイル、外を指すリンク、範囲の外の名前、置き場の2段下（以上は確かめられない）、置き場の1段下の本物（確かめた）、置き場の中の親子のパスに A と別の枝の B を置いて A を手放す（A は確かめた）。どの行でも例外を投げず、台帳と置き場の外の目印も前後で比較し、置き場と meta の置き場の中のファイルとディレクトリの一覧と中身が、呼ぶ前と後でバイト単位で同じ | PR-1 |
 | G2 | `it-goal-mcp.test.ts`（heavy 並列） | #281：`preserve_goal_worktree: false` を書き、同じ枝の後続のタスク B のクローンを `createSharedClone` で作ってから A を取り込む。B を running にした形と completed にした形の2つで、A と B のクローン、B のコミットしていないファイル、meta が残り、返事が `{ pathUnverified: true, ownershipUnverified: true }` で、`cleanupWarning` が無い。272-outside-repro.md の 1a の手順 | PR-1 |
 | G3 | 同じ | 中1件：既定の設定で G2 と同じ形を作って取り込む。返事・作業記録・通知・偽の Webhook のどれにも B の名前とパスが無く、所有が分からない文と全体で一致する。A のクローンが残ることは、返事とは別の期待で見る | PR-1 |
 | G4 | `merge-clone.integration.test.ts`（heavy） | #269：`until: prepare` と `merge` のそれぞれで、ignore された mp4 と stash を置いた PR のクローンが成功の後も残り、記録の `worktree_path` が残り、終了フックが `TAKT_FINISH_WORKTREE_PATH` でクローンと mp4 を見る。`takt merge` を本物のコマンドの解析から通し、端末に `merge.prClonePreserved` の行が出る。230-otherpaths-repro.md の件1の手順 | PR-1 |
 | G5 | `recursiveRemovalLint.test.ts`（新。unit） | 4.4節の6つ | PR-1 |
-| G6 | `clone.test.ts` ほか、`removeClone`・`cleanupOrphanedClone` を import している試験（`runAllTasks-concurrency`、`it-system-pr-sync-effects`、`cli-worktree`、`system-pr-sync-worktree`、`goal-integration-state`、`clone-metadata-central`、`system-step-services`、`taskBranchLifecycleActions`） | export を外した後に、作成の失敗と一時のクローンの削除が今と同じく消すことを、公開の関数（`createSharedClone`・`discardFreshClone`・PR の同期）を通して確かめる形に直す。`discardFreshClone` の前に meta を別のパスに書き換えておくと、ディレクトリは消え、meta は残る | PR-1 |
-| G7 | `it-worker-pool-remote.test.ts`（heavy） | #271：遠隔のタスクを `takt_remove_goal_task` で外すと、worker の `worker-executions/<id>/clone` と mp4 が残り、記録が外れ、返事に `worktreeKept: { remoteWorker: true }` と決まった文がある。60秒待たずに返る。作業場所が無い worker では `worktreeKept` が付かない。worker の `lstat` を失敗させると ack が書かれず、記録と予約が残る。同じ ack をもう一度送っても記録は変わらない。版の違う envelope で実際のソケットに接続すると拒まれ、`workspace remove` が worker に届かない（新しい daemon と古い worker、古い daemon と新しい worker の2組） | PR-2 |
-| G8 | `remote-protocol.test.ts` か同等の unit | worker の `workspace` の返事で、`remove` に `error` と `retirement` の両方・どちらも無い・`cleanupId` が無い形、`inspect` に `retirement` がある形が拒まれる。`cleanup` の要求で `retained` が無い形が拒まれる | PR-2 |
+| G6 | `clone.test.ts` ほか、`removeClone`・`cleanupOrphanedClone` を import している試験（`runAllTasks-concurrency`、`it-system-pr-sync-effects`、`cli-worktree`、`system-pr-sync-worktree`、`goal-integration-state`、`clone-metadata-central`、`system-step-services`、`taskBranchLifecycleActions`） | 同期・非同期の作成中に従来の後始末に入る失敗をそれぞれ起こし、従来と同じ対象が消えることを見る。新規作成後の実際のコールバックを失敗させた場合も、元と同じく対象パスと枝名の meta が消える。G6 の対象は移設前後の動作の一致だけとする | PR-1 |
+| G7 | `it-worker-pool-remote.test.ts`（heavy） | #271：遠隔のタスクを `takt_remove_goal_task` で外すと、worker の `worker-executions/<id>/clone` と mp4 が残り、記録が外れ、返事に `worktreeKept: { remoteWorker: true }` と決まった文がある。60秒待たずに返る。作業場所が無い worker では `worktreeKept` が付かない。worker の `lstat` を失敗させると ack が書かれず、待機中は記録と予約が残り、タイムアウト後は記録だけが残る。同じ ack をもう一度送っても記録は変わらない。版の違う envelope で実際のソケットに接続すると拒まれ、`workspace remove` が worker に届かない（新しい daemon と古い worker、古い daemon と新しい worker の2組） | PR-2 |
+| G8 | `remote-protocol.test.ts` か同等の unit | worker の `workspace` の返事で、`remove` に `error` と `retirement` の両方・どちらも無い・`cleanupId` が無い形、`inspect` に `retirement` がある形が拒まれる。`cleanup` の要求で `retained` が無い形が拒まれる。正しい inspect と remove の kept・none・error は受理する | PR-2 |
 | G9 | `web-ui.integration.test.ts`（既存の 2743-2761行を置き換え） | #282：Web UI の delete と merge のそれぞれで、別々の run を持つタスクを作り、中央のクローンとコミット済みのファイル、中央の meta、それぞれの `runs/<runId>/reports/review.md` が残り、タスクの記録が外れる。確認の文が 7.2節と一致し、ブラウザ側の確認の呼び出しにその文が渡る。272-outside-repro.md の件2の手順 | PR-3 |
-| G10 | `preserve-goal-worktree-warning.test.ts`（新。light IT。一時のプロジェクトとグローバルの設定ファイル） | プロジェクトに false を書いて `loadProjectConfig` を2回呼ぶと、`TAKT_INEFFECTIVE_CONFIG` の警告が1回だけ出て、文が 3.1節の英語の文（パスを埋めた物）と全体で一致する。グローバルの false でも、キャッシュを捨てて読み直して1回だけ。両方に false なら、パスの違う2回。true と書かないときは0回。`resolveManagerConfig` を何回呼んでも増えない。各ケースは `vi.resetModules()` から始める | PR-1 |
-| G11 | `listNonInteractive-completedActions.test.ts` | 中6：完了した PR のマージ用のタスク（`worktree_path` があるクローンつき）に `--action sync`・`try`・`merge`・`diff` を指定すると、決まった文が出て終了コードが1で、クローンの `git log` と作業ツリーが変わらない。`--action delete --yes` は記録を外し、クローンが残る | PR-1 |
+| G10 | `preserve-goal-worktree-warning.test.ts`（新。light IT。一時のプロジェクトとグローバルの設定ファイル） | プロジェクトに false を書いて `loadProjectConfig` を2回呼ぶと、`TAKT_INEFFECTIVE_CONFIG` の警告が1回だけ出て、文が 3.1節の英語の文（設定元の固定表示名を入れる）と全体で一致する。グローバルの false でも、キャッシュを捨てて読み直して1回だけ。両方に false なら、異なる固定表示名で各1回。実際の設定パスと別の設定値に異なる目印を置き、警告を受けるプロセスの標準エラー全体にどちらも現れないことを確かめる。true と書かないときは0回。`resolveManagerConfig` を何回呼んでも増えない。各ケースは `vi.resetModules()` から始める | PR-1 |
+| G11 | `listNonInteractive-completedActions.test.ts` | 中6：完了した PR のマージ用のタスク（`worktree_path` があるクローンつき）に `--action sync`・`try`・`merge`・`diff` を指定すると、決まった文が出て終了コードが1で、実 CLI の引数解析から通し、対象記録とクローンの履歴・作業ツリー、root の ref・HEAD・作業ツリーが変わらない。読み取りだけの一覧、delete プレビューと実行、通常の completed タスクの4操作は従来どおり通る。`--action delete --yes` は記録を外し、クローンが残る | PR-1 |
 
 red の件数は、#230 の T1〜T13 の13件（組み直し T1・T8・T12・T13、書き換え T5、足し T10・T11）、#272 の R1〜R23 の23件（組み直し R3・R12・R17）、足す G1〜G11 の11件で、合わせて47件である。前の版の45件から、G10（警告）と G11（PR のマージ用のタスクの操作）の2件が増えた。前の版で明示の false の削除を前提にしていた T5、G1 の「消す」「meta の書き換え」「消す途中の失敗」の3行、G2 は、残すことを確かめる形に書き換えた。
 
@@ -494,13 +495,13 @@ red の件数は、#230 の T1〜T13 の13件（組み直し T1・T8・T12・T13
 | K9 | 3.5節の表のファイル | #230 の文書と #272 の M7。3.5節の表のとおり | 無い。書く人が一時のリポジトリで道を流して確かめる | PR-1 |
 | K10 | `src/features/workerPool/{remoteTaskExecutor,remoteWorker,remoteWorkerRuntime}.ts`、`src/core/worker-pool/remoteProtocol.ts`、`src/infra/task/{remoteTaskLifecycle,taskDeletionService,taskRecordSchemas}.ts`、`src/infra/task/clone.ts`（`retireWorkerWorkspace`）、K5 の遠隔の返事 | 2.8節。許可の一覧から `remoteTaskExecutor.ts` の行を外す | G7・G8 | PR-2 |
 | K11 | `src/features/web-ui/task-actions.ts`、`src/infra/task/centralStateRepository.ts`、`web-ui/public/i18n.js`、`src/infra/task/clone.ts`（`removeCloneMeta` の export） | 2.7節。563行の `removeCloneMeta` を外してから、`removeCloneMeta` の export を外す。許可の一覧から2ファイルの行を外す | G9 | PR-3 |
-| K12 | `src/infra/config/ineffectivePreserveGoalWorktree.ts`（新）、`src/infra/config/project/projectConfig.ts`、`src/infra/config/global/globalConfigCore.ts` | 3.2節の関数と2か所の呼び出し | G10 | PR-1 |
+| K12 | `src/infra/config/ineffectivePreserveGoalWorktree.ts`（新）、`src/infra/config/project/projectConfig.ts`、`src/infra/config/global/globalConfigCore.ts` | 3.2節の関数と2か所の呼び出し。パスは重複判定専用 | G10 | PR-1 |
 
 muse は12件で、PR-1 が10件、PR-2 と PR-3 が1件ずつである。
 
 ### 8.3 読みの「muse に残る判断」を決めた所
 
-muse は決まった設計を当てるだけにする。読みが挙げた K1〜K11 の判断は、次のとおり設計で決めた。muse に残る判断は無い。
+muse は決まった設計を当てるだけにする。読みが挙げた K1〜K12 の判断は、次のとおり設計で決めた。muse に残る判断は無い。
 
 | muse | 決めたこと |
 |---|---|
@@ -508,13 +509,14 @@ muse は決まった設計を当てるだけにする。読みが挙げた K1〜
 | K2 | 取り込みの最後に読み直して pending・running なら何も足さない。`retireClone` は `store.update` の前に1回。作業記録の保存に失敗してもクローンは残る。明示の false で消す順は無い（2.5節） |
 | K3 | `takt merge` の端末の行は G4 で本物のコマンドから見る。通知に名前を出すのは「確かめた」ときだけ。直す前に書いた作業記録と通知は書き換えない |
 | K4 | クローンを残すこと、枝とセッションの今の扱い、記録を外すことは別の結果として #272 のとおり。非対話の完了した PR のマージ用のタスクは `delete` だけ（6.4節） |
-| K5 | 断りの文は変えない（6.4節）。遠隔は PR-2 まで台帳。一度に外す件数と R8〜R11 の返事の形は #272 のまま |
-| K6 | 準備のやり直しの削除は別の issue。`FreshClone` は呼べる場所を型で限り、meta は同じパスを指すときだけ外す。実体の入れ替わりは台帳 |
+| K5 | 断りの文は記録を外すと明記する（6.4節）。遠隔は PR-2 まで台帳。一度に外す件数と R8〜R11 の返事の形は #272 のまま |
+| K6 | 準備のやり直しの削除は別の issue。`FreshClone` は呼べる場所を型で限り、meta は従来どおり枝名で外す。実体の入れ替わりは台帳 |
 | K7 | manager は `worktreeKept` が返ったクローンを消さない、という指示の文だけで守る。実行の時に止める仕組みは無く、台帳と 4.4節に書いた |
 | K8 | 許可はファイル・関数・件数の組。対象は `.ts`・`.tsx`・`.mts`・`.mjs`・`.js`。Git とシェルは lint の外。policy の文字列の規則は、policy が無いので作らない |
 | K9 | 3.5節の表のファイルと節。zh-CN も入れる。PR-1・PR-2・PR-3 の案内は、それぞれの PR の変更履歴に書く（11節）。残したクローンを探す方法は #272 の 6.2節の案内のまま |
 | K10 | 2.8節の型・失敗・再送・版の決め |
 | K11 | 中央の meta と枝は 2.7節。レポートの索引は作らず、台帳。消した後の表示は 7.2節の確認の文だけ |
+| K12 | 固定表示名と警告文は3.1節。重複判定は読み込んだパス文字列単位とし、キャッシュや標準エラーの配送は変えない。 |
 
 ## 9. 大きさと PR の分け方
 
@@ -530,13 +532,11 @@ muse は決まった設計を当てるだけにする。読みが挙げた K1〜
 
 PR-1 の中は、#272 の 4節の順に積む。#230 の `15f3413e9` のマージ → K1 → K12 → K2・K3 → K4・K5・K7 → K6 → K8 → K9 の順で、#272 の R22（取り込みの後に各片付けの道具を呼ぶ）が #230 だけの途中のコミットで落ちることを、#272 の設計のとおり確かめる。統合ブランチにはマージのコミットで入れ、先端が途中のコミットを指さないようにする。
 
-PR-1 が大きすぎて分けるなら、#269（K6 のうち `merge/index.ts`）だけを PR-1b として後に出せる。PR-1b が入る前は、PR のマージ用のタスクの成功の道が今のまま消すだけで、#230 だけ・#272 だけの木はできない。PR-1b の前は、許可の一覧に `executePersistedPrMergeTask` の行を #269 の理由で置く。#230 と #272 は PR-1 から分けない。
-
-PR-2 と PR-3 は、PR-1 の後に間を空けずに続けて出す。PR-2 を先にする。遠隔は作業場所の全体を消すので、失う物が Web UI より大きいからである。どちらも PR-1 より先には出せない。`retireClone` が無いからである。
+#269 を含む PR-1、遠隔の作業場所を保護する PR-2、Web UI のクローンとレポートを保護する PR-3 を、この順で間を空けずに出す。
 
 ## 10. この後
 
-PR-1・PR-2・PR-3 の次に、[#279](https://github.com/j5ik2o/takt/issues/279)（安全に消す道）の順を上げて置く。この族の後は、取り込み・片付け・PR のマージ・遠隔・Web UI のどれでもクローンが消えず、置き場がふくらみ続けるからである。12節の3つの別の issue は、#279 と並べて、再現ができたものから直す。
+PR-1・PR-2・PR-3 の次に、[#279](https://github.com/j5ik2o/takt/issues/279)（安全に消す道）の順を上げて置く。この族の後は、取り込み・片付け・PR のマージ・遠隔・Web UI のどれでもクローンが消えず、置き場がふくらみ続けるからである。12節の4つの別の issue は、#279 と並べて、再現ができたものから直す。
 
 ## 11. 変更履歴の案
 
@@ -544,7 +544,7 @@ PR-1 の `CHANGELOG.md`（`[Unreleased]` の `### Changed`）：
 
 ```markdown
 - `manager.preserve_goal_worktree: false` no longer deletes a goal task's work clone after `takt_merge_goal_task` integrates it (#284, #230, #281). TAKT keeps the clone, including ignored outputs, uncommitted changes, and `.takt/runs` records, and returns `worktreeKept` as it does by default. The response no longer contains `cleanupWarning`. When a project or global config file sets `false`, TAKT prints a `TAKT_INEFFECTIVE_CONFIG` warning once per process for that file. To delete a kept clone, check its contents and delete it by hand; a safe deletion path is planned in #279.
-- `takt_remove_goal_task`, `takt_cleanup_tasks`, and `takt list` delete and merge remove only the task record and keep the local work clone (#272, #270). A successful PR merge task also keeps its work clone, so the finish hook can read it (#269).
+- `takt_remove_goal_task`, `takt_cleanup_tasks`, and `takt list` delete and merge remove only the task record and keep the local work clone (#272, #270). A successful PR merge task also keeps its work clone, so the finish hook can read it (#269). For completed PR merge tasks, non-interactive list rejects diff, sync, try and merge with exit code 1.
 - Not yet changed in this release: removing a task assigned to a remote worker still deletes the worker's execution workspace, including its clone (#271). Web UI delete and merge still delete the central work clone and the central run reports (#282).
 ```
 
@@ -552,7 +552,7 @@ PR-1 の `docs/CHANGELOG.ja.md`：
 
 ```markdown
 - `manager.preserve_goal_worktree: false` を書いていても、`takt_merge_goal_task` で取り込んだ後にゴールのタスクの作業用クローンを消さなくなりました (#284, #230, #281)。ignore された成果物、コミットしていない変更、`.takt/runs` の記録ごとクローンを残し、既定のときと同じく `worktreeKept` を返します。応答に `cleanupWarning` は入りません。プロジェクトかグローバルの設定ファイルに `false` があると、ファイルごとにプロセスで1回、`TAKT_INEFFECTIVE_CONFIG` の警告を出します。残したクローンを消すときは、中身を確かめてから手で消してください。安全に消す道は #279 で作ります。
-- `takt_remove_goal_task`、`takt_cleanup_tasks`、`takt list` の削除と merge は、タスクの記録だけを外し、手元の作業用クローンを残すようになりました (#272, #270)。PR のマージ用のタスクが成功したときもクローンを残すので、終了フックがクローンを読めます (#269)。
+- `takt_remove_goal_task`、`takt_cleanup_tasks`、`takt list` の削除と merge は、タスクの記録だけを外し、手元の作業用クローンを残すようになりました (#272, #270)。PR のマージ用のタスクが成功したときもクローンを残すので、終了フックがクローンを読めます (#269)。完了した PR マージタスクに非対話の一覧から diff・sync・try・merge を指定すると終了コード1で断ります。
 - このリリースではまだ変わっていないこと：遠隔の worker に割り当てたタスクを外すと、worker の作業場所をクローンごと消します (#271)。Web UI の delete と merge は、中央の作業用クローンと中央の run のレポートを消します (#282)。
 ```
 
@@ -566,6 +566,8 @@ PR-2 と PR-3 では、それぞれ3つ目の項目から自分の分を消し�
 2. **再実行の準備の `.takt` の同期が、品質ゲートの記録とクローンにだけある資源を消す（重7）。** `sync_project_local_takt_on_retry`（既定 true）で、`projectLocalTaktSync.ts:331-365` がクローンの `.takt` の資源を再帰で消す。`quality-gates/logs` も消える。直し方の案は、配る設定とクローン固有の出力を分け、少なくとも `quality-gates/logs` を同期の削除から外す。再現は、プロジェクトに同じ名前の資源がある形と無い形の2つ
 3. **`takt list` の pull が、クローンにもとからあった `origin` と追跡の ref を消す（重10）。** `taskPullAction.ts:42-70,83-93` は固定の名前 `origin` で一時の remote を足し、足すのに失敗しても `finally` で `git remote remove origin` を流す。直し方の案は、この呼び出しが足せた専用の remote だけを外すか、設定を変えずに URL から fetch する。再現は、`origin` と追跡の ref を持つクローンで、足すのを失敗させる
 
+4. **クローン作成失敗時の後始末が、同じパスに置き直された別のディレクトリを消す。** 根は #284。同期作成・非同期作成・作成直後のコールバックの失敗を個別に起こし、後始末の直前に元のディレクトリを移動して同じパスに別の目印を置く。置換先と元の meta の扱いを記録し、元の実体を保証できない場合は後始末を控える条件をこの issue で設計する。
+
 ## Quint
 
 採らない。この設計は、予約・排他・実行の世代の遷移を入れない。関所は1回の同期の呼び出しで判定を終え、何も消さない。前の版で並んで動く処理との順番が問題になったのは、明示の false の削除と終了フックの間、確かめてから消すまでの間の meta と記録の書き換え、取り込みの間の再実行で、どれも消す道を外したので起きない。遠隔の ack は、今の `cleanupId` の照合のまま、書く値を1つ足すだけである。作ったばかりのクローンを捨てる間の入れ替わり（中5）は、同一性を持つ設計にせず、台帳に回した。fcac7ae5b のモデル（#230 の前の版）は、錠と rename の形のためのもので、この形には当てはまらない。
@@ -578,7 +580,7 @@ PR-2 と PR-3 では、それぞれ3つ目の項目から自分の分を消し�
 
 前の版の上げる点のうち、1（`hasUnpublishedPrWork` の断りの文）は 6.4節で決めた。2（準備のやり直しを残す理由）は重6として別の issue にしたので外した。4・11・12・14 は (A) で前提が無くなった。3・5・6・7・8・9・10・13 は、下の新しい点と5節・台帳に入れた。新しい点は次のとおりである。
 
-1. **明示の false を書いた利用者の振る舞いが変わる。** 取り込みの後もクローンが残り、置き場がふくらむ。返事の `cleanupWarning` も無くなる。手で消すか #279 を待つことになる。警告はプロセスごと・ファイルごとに1回なので、daemon が長く動いていると、起動のときの1回だけになる
+1. **明示の false を書いた利用者の振る舞いが変わる。** 取り込みの後もクローンが残り、置き場がふくらむ。返事の `cleanupWarning` も無くなる。手で消すか #279 を待つことになる。警告はプロセスごと・ファイルごとに1回なので、長寿命プロセスでは最初にそのパスの明示の false を読み込んだときに出る
 2. **警告は英語だけで出す。** 言語の設定は読み込んでいる最中の設定にあり、読み込みの中から別の設定を読む道を作らないためである。日本語の文は文書にだけ載る。警告の文は、試験で全体を比べる（G10）
 3. **`resolveManagerConfig` から `preserveGoalWorktree` を外す。** 設定の形と保存には残すので、書いたままのファイルは読める。値を読める関数が無くなるので、#279 でこの設定に意味を戻すなら、つなぎ直す必要がある
 4. **見積もりの基準の #272 の直しは、本番のコードがまだ無い。** 任せられた基準は #272 の直しだったが、済んでいるのは設計までなので、設計の大きさ（red 23件・muse 7件）を3とした。手を動かして済んだ #230 の直しを2として並べた
