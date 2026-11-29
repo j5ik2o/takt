@@ -149,7 +149,7 @@ describe('global provider_profiles', () => {
       'utf-8',
     );
 
-    expect(() => loadGlobalConfig()).toThrow(/Map keys must be unique/i);
+    expect(() => loadGlobalConfig()).toThrow(/DUPLICATE_KEY/);
   });
 
   it('saves provider_profiles to yaml', () => {

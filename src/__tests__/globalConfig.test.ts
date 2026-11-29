@@ -485,7 +485,7 @@ logging:
     ])('should fail fast when %s are duplicated', (_label, lines) => {
       writeFileSync(testConfigPath, `${lines.join('\n')}\n`, 'utf-8');
 
-      expect(() => GlobalConfigManager.getInstance().load()).toThrow(/Map keys must be unique/i);
+      expect(() => GlobalConfigManager.getInstance().load()).toThrow(/DUPLICATE_KEY/);
     });
 
     it('should load workflow_runtime_prepare policy block', () => {

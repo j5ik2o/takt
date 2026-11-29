@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs';
-import { parse as parseYaml } from 'yaml';
+import { parse as parseYaml, YAMLParseError } from 'yaml';
 import type { SchemaShape, TracedValue } from 'traced-config';
 import { setNestedConfigValue } from '../env/config-env-overrides.js';
 import {
@@ -49,13 +49,21 @@ function getNestedConfigValue(
   }, value);
 }
 
+function describeYamlParseError(error: unknown): string {
+  if (error instanceof YAMLParseError) {
+    const position = error.linePos?.[0];
+    return position === undefined ? error.code : `${error.code} at line ${position.line}, column ${position.col}`;
+  }
+  return error instanceof Error ? error.name : 'unknown error';
+}
+
 function createYamlParser(options: LoadConfigTraceOptions): (content: string) => unknown {
   return (content: string): unknown => {
     let parsed: unknown;
     try {
       parsed = parseYaml(content);
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+      const message = describeYamlParseError(error);
       if (options.parseErrorPrefix) {
         throw new Error(`${options.parseErrorPrefix}: ${message}`);
       }
@@ -222,6 +230,7 @@ export function loadGlobalConfigTrace(
     configPath,
     fileOrigin: 'global',
     schema: getGlobalTracedSchema(),
+    parseErrorPrefix: `Configuration error: failed to parse global configuration ${configPath}`,
     rootObjectError: 'Configuration error: ~/.takt/config.yaml must be a YAML object.',
     sanitize,
     filePreferredEnvPaths,

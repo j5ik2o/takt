@@ -373,6 +373,16 @@ Before processing each project's events, the daemon recovers interrupted tasks t
 
 Every tool `cwd` is resolved with `realpath` and must stay inside the MCP server's allowed project root. By default that root is the directory where `takt-mcp` was started.
 
+In the `all` tool set (the default), the standalone inquiry tools `takt_ask_standalone_question`, `takt_list_standalone_inquiries`, and `takt_withdraw_standalone_inquiry` select their owner from `cwd` and check it against the allowed project root:
+
+- The Git repository that contains `cwd` selects the standalone inquiry owner.
+- That repository root, and every workspace member when the repository belongs to a workspace, must be inside the allowed project root.
+- For a workspace, listing and withdrawal handle only inquiries registered from inside the allowed project root.
+- Asking is refused when the repository's `.takt/config.yaml` points outside the allowed project root through a link on the file or on the `.takt` directory.
+- When the allowed project root equals the root of a workspace member, all inquiries of that workspace are handled.
+
+Because the allowed project root is the directory where `takt-mcp` was started, start `takt-mcp` at the intended repository root. Starting it at the root of a workspace member handles the whole workspace.
+
 Use `--tool-set read-only` when registering a server for a client that should only inspect task state. This exposes `takt_list_tasks` and `takt_get_run`; it does not expose `takt_enqueue_task` or `takt_tell_run`. The assistant conversation uses this read-only tool set automatically. Providers without MCP support continue the conversation and report that task-state lookup is unavailable.
 
 ### `takt_enqueue_task`

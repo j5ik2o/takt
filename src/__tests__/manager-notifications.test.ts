@@ -8,7 +8,14 @@ vi.mock('../infra/config/resolveConfigValue.js', async (original) => ({
   ...await original<typeof import('../infra/config/resolveConfigValue.js')>(), resolveConfigValue: doubles.language,
 }));
 vi.mock('../shared/utils/slackWebhook.js', () => ({ getSlackWebhookUrl: doubles.webhook, sendSlackNotification: doubles.send }));
-import { resolveManagerNotificationOptions, sendSavedGoalNotifications, sendSavedStandaloneQuestionNotification } from '../features/manager/notifications.js';
+import { resolveManagerNotificationOptions, sendSavedGoalNotifications } from '../features/manager/notifications.js';
+import * as managerNotifications from '../features/manager/notifications.js';
+type StandaloneNotification = { webhookUrl: string; language: string; project: string };
+// The #247 fix splits standalone delivery into these two functions. The cast lets the test type check pass before they exist.
+const standalone = managerNotifications as unknown as {
+  resolveStandaloneQuestionNotification(cwd: string): StandaloneNotification | undefined;
+  sendStandaloneQuestionNotification(notification: StandaloneNotification, question: GoalQuestion): Promise<void>;
+};
 const policy = { question: true, awaiting_merge: true, completed: true, progress: true, blocked: true, custom: true };
 beforeEach(() => {
   vi.resetAllMocks();
@@ -42,7 +49,10 @@ it('awaits standalone question delivery using the policy and language of its rep
   let delivered!: () => void;
   const pending = new Promise<void>((resolve) => { delivered = resolve; });
   doubles.send.mockReturnValue(pending);
-  const sending = sendSavedStandaloneQuestionNotification('/work/selected', question);
+  const notification = standalone.resolveStandaloneQuestionNotification('/work/selected');
+  expect(notification).toEqual({ webhookUrl: 'https://example.test/secret', language: 'ja', project: 'selected' });
+  expect(doubles.send).not.toHaveBeenCalled();
+  const sending = standalone.sendStandaloneQuestionNotification(notification!, question);
   expect(doubles.config).toHaveBeenCalledExactlyOnceWith('/work/selected');
   expect(doubles.language).toHaveBeenCalledExactlyOnceWith('/work/selected', 'language');
   expect(doubles.send).toHaveBeenCalledExactlyOnceWith('https://example.test/secret', formatStandaloneQuestionNotification(question, 'ja', 'selected'));
@@ -55,10 +65,11 @@ it('awaits standalone question delivery using the policy and language of its rep
   expect(finished).toHaveBeenCalledOnce();
 });
 
-it.each(['disabled', 'no webhook'] as const)('skips standalone notification delivery when %s', async (condition) => {
+it.each(['disabled', 'no webhook'] as const)('skips standalone notification delivery when %s', (condition) => {
   if (condition === 'disabled') doubles.config.mockReturnValue({ notifications: { ...policy, question: false }, mainMerge: 'approve' });
   else doubles.webhook.mockReturnValue(undefined);
-  await sendSavedStandaloneQuestionNotification('/project', { id: notice.id, recipient: 'human', status: 'pending', body: 'Which goal?' });
+  expect(standalone.resolveStandaloneQuestionNotification('/project')).toBeUndefined();
+  expect(doubles.language).not.toHaveBeenCalled();
   expect(doubles.send).not.toHaveBeenCalled();
 });
 

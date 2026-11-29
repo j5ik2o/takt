@@ -94,7 +94,7 @@ export class StandaloneInquiryStore {
     return this.read(join(await this.directory(), `${IdSchema.parse(id)}.json`), id);
   }
 
-  async listPendingPage(offset: number, limit: number): Promise<{ inquiries: GoalQuestion[]; totalCount: number }> {
+  async listPendingPage(offset: number, limit: number, accepts?: (question: GoalQuestion) => boolean): Promise<{ inquiries: GoalQuestion[]; totalCount: number }> {
     const directory = await this.directory();
     let entries;
     try { entries = await opendir(directory); }
@@ -109,6 +109,7 @@ export class StandaloneInquiryStore {
       if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
       const question = await this.readListed(directory, entry.name);
       if (question?.status !== 'pending') continue;
+      if (accepts !== undefined && !accepts(question)) continue;
       totalCount++;
       let position = 0;
       let end = candidates.length;
@@ -149,9 +150,10 @@ export class StandaloneInquiryStore {
     return result;
   }
 
-  async withdraw(id: string, reason?: string): Promise<GoalQuestion> {
+  async withdraw(id: string, reason?: string, accepts?: (question: GoalQuestion) => boolean): Promise<GoalQuestion> {
     const path = join(await this.directory(), `${IdSchema.parse(id)}.json`);
     const question = await this.read(path, id);
+    if (accepts !== undefined && !accepts(question)) throw new Error('not found');
     const withdrawn = withdrawInquiry(question, reason);
     return withdrawn === question ? question : this.write(path, withdrawn);
   }
