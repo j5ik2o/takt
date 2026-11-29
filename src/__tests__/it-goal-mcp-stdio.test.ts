@@ -5,12 +5,12 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { cleanup,render } from 'ink-testing-library';
 import { execFileSync } from 'node:child_process';
 import * as crypto from 'node:crypto';
-import { mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,writeFileSync } from 'node:fs';
+import { existsSync,mkdirSync,mkdtempSync,readdirSync,readFileSync,realpathSync,rmSync,symlinkSync,writeFileSync } from 'node:fs';
 import { createServer,type Server } from 'node:http';
 import { basename,join } from 'node:path';
 import { createElement } from 'react';
 import { stringify as stringifyYaml } from 'yaml';
-import { afterEach,beforeEach,describe,expect,it,vi } from 'vitest';
+import { afterEach,beforeEach,describe,expect,it,onTestFinished,vi } from 'vitest';
 import { z } from 'zod/v4';
 import { connectTaktMcpServerToStdio } from '../app/mcp/index.js';
 import { MANAGER_ASSIGNMENT_ENV } from '../features/manager/assignment.js';
@@ -24,7 +24,12 @@ import { ManagerView } from '../features/manager/ManagerView.js';
 import { createTaktMcpServer,TAKT_MCP_MANAGER_TOOL_NAMES } from '../features/mcp/server.js';
 import { invalidateGlobalConfigCache } from '../infra/config/global/globalConfig.js';
 import { invalidateResolvedConfigCache } from '../infra/config/resolveConfigValue.js';
-import { createWorkspace } from '../infra/config/global/workspaceRegistry.js';
+import { createWorkspace,removeWorkspaceRepository } from '../infra/config/global/workspaceRegistry.js';
+import { projectIdForCanonicalDirectory } from '../infra/config/global/projectRegistry.js';
+import * as projectConfig from '../infra/config/project/projectConfig.js';
+import * as managerConfig from '../infra/config/managerConfig.js';
+import * as gitRepositoryDirectory from '../infra/task/gitRepositoryDirectory.js';
+import * as slackWebhook from '../shared/utils/slackWebhook.js';
 import { StandaloneInquiryStore, type InquiryOwner } from '../infra/goals/standalone-inquiries.js';
 import { GoalStore } from '../infra/goals/store.js';
 import { formatGoalNotification } from '../infra/goals/notifications.js';
@@ -53,6 +58,14 @@ const standaloneItemSchema = z.object({
   id: z.uuid(), kind: z.enum(['question', 'approval', 'operation_request']),
   body: z.string(), createdAt: z.iso.datetime().nullable(),
 });
+
+const OUTSIDE_ROOT_ERROR = 'Git repository of cwd is outside the allowed project root';
+const OUTSIDE_MEMBER_ERROR = 'Workspace of cwd has repositories outside the allowed project root';
+const OUTSIDE_CONFIG_ERROR = 'Project configuration of the repository is outside the allowed project root';
+/** A made-up secret placed on configuration lines. The key it sits under is not one the MCP error sanitizer redacts. */
+const CONFIG_LINE_MARKER = ['Zq24Zq', 'fake', 'fake', 'fake'].join('');
+const DUPLICATE_KEY_CONFIG = `note: ${CONFIG_LINE_MARKER}-1\nnote: ${CONFIG_LINE_MARKER}-2\n`;
+const caseInsensitiveFileSystem = existsSync(join(process.cwd(), 'PACKAGE.JSON'));
 
 describe('standalone inquiries through manager MCP tools', () => {
   let root: string;
@@ -1739,5 +1752,359 @@ describe('standalone inquiries through a shared non-manager MCP server', () => {
       arguments: { cwd: projectB, id: seeded.id, reason: '解決済み' } });
     expect(withdrawResult.isError, firstTextContent(withdrawResult.content)).not.toBe(true);
     expect(await listInquiries(projectB)).toEqual([]);
+  });
+
+  async function connectServer(options: NonNullable<Parameters<typeof createTaktMcpServer>[1]>) {
+    server = createTaktMcpServer({}, options);
+    client = new Client({ name: 'standalone-inquiry-scope-test', version: '1' });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    await server.connect(b);
+    await client.connect(a);
+  }
+
+  const connectAllowing = (allowedProjectRoot: string) => connectServer({ toolSet: 'all', allowedProjectRoot });
+
+  function createRepository(directory: string): string {
+    mkdirSync(directory, { recursive: true });
+    initializeGitFixture(directory, []);
+    return directory;
+  }
+
+  /** A temporary directory beside the shared parent folder, so outside every allowed root used here. */
+  function createOutsideDirectory(): string {
+    const directory = realpathSync(mkdtempSync(join(process.cwd(), '.tmp', 'standalone-outside-')));
+    onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
+    return directory;
+  }
+
+  const registeredFrom = (cwd: string) => ({ operation: { toolName: 'takt_ask_standalone_question', args: '{}', cwd } });
+
+  const repositoryStore = (repositoryDirectory: string) =>
+    new StandaloneInquiryStore(configDirectory, { kind: 'repository', repositoryDirectory });
+
+  async function createWorkspaceStore(repositoryDirectories: readonly string[]) {
+    const workspace = await createWorkspace({ globalConfigDirectory: configDirectory, name: '共有 workspace', repositoryDirectories });
+    return { workspace, store: new StandaloneInquiryStore(configDirectory, { kind: 'workspace', workspaceId: workspace.id }) };
+  }
+
+  async function callStandaloneTool(name: string, args: Record<string, unknown>) {
+    const result = await client.callTool({ name, arguments: args });
+    return { isError: result.isError === true, text: firstTextContent(result.content) };
+  }
+
+  /** Lists, withdraws and asks with the same cwd, and expects every one of them to be refused with the message. */
+  async function expectEveryStandaloneToolRefused(cwd: string, id: string, message: string) {
+    const responses = {
+      list: await callStandaloneTool('takt_list_standalone_inquiries', { cwd }),
+      withdraw: await callStandaloneTool('takt_withdraw_standalone_inquiry', { cwd, id, reason: '不要です' }),
+      ask: await callStandaloneTool('takt_ask_standalone_question', { cwd, body: '範囲の外への相談' }),
+    };
+    const refused = { isError: true, text: expect.stringContaining(message) };
+    expect(responses).toEqual({ list: refused, withdraw: refused, ask: refused });
+    return Object.values(responses);
+  }
+
+  async function askForId(cwd: string, body: string) {
+    const response = await callStandaloneTool('takt_ask_standalone_question', { cwd, body });
+    expect(response.isError, response.text).toBe(false);
+    return z.object({ questionId: z.uuid() }).parse(JSON.parse(response.text)).questionId;
+  }
+
+  function writeGlobalConfig(content: string) {
+    mkdirSync(configDirectory, { recursive: true });
+    writeFileSync(join(configDirectory, 'config.yaml'), content);
+    invalidateGlobalConfigCache();
+    onTestFinished(() => invalidateGlobalConfigCache());
+  }
+
+  function writeProjectConfig(repositoryDirectory: string, content: string) {
+    mkdirSync(join(repositoryDirectory, '.takt'), { recursive: true });
+    writeFileSync(join(repositoryDirectory, '.takt', 'config.yaml'), content);
+    invalidateResolvedConfigCache(repositoryDirectory);
+    onTestFinished(() => invalidateResolvedConfigCache(repositoryDirectory));
+  }
+
+  // The shared test setup removes TAKT_* variables again after each test.
+  const useUnusedWebhook = () => vi.stubEnv('TAKT_NOTIFY_WEBHOOK', 'https://example.invalid/unused');
+
+  it('rejects listing, withdrawing and asking when the repository of cwd lies above the allowed root', async () => {
+    const allowed = join(projectA, 'packages', 'x');
+    mkdirSync(allowed, { recursive: true });
+    const store = repositoryStore(projectA);
+    const seeded = await store.create({ body: 'プロジェクトAの相談' });
+    const before = await store.list();
+    await connectAllowing(allowed);
+
+    const responses = await expectEveryStandaloneToolRefused(allowed, seeded.id, OUTSIDE_ROOT_ERROR);
+
+    for (const { text } of responses) expect(text).not.toContain(projectA);
+    expect(await store.list()).toEqual(before);
+  });
+
+  it.each([
+    'a config file link to a broken file',
+    'a config file link to a valid file',
+    'a .takt directory link to a valid file',
+  ] as const)('rejects asking when the project configuration links outside the allowed root: %s', async (shape) => {
+    const outside = createOutsideDirectory();
+    const target = join(outside, 'config.yaml');
+    writeFileSync(target, shape === 'a config file link to a broken file'
+      ? DUPLICATE_KEY_CONFIG : 'manager:\n  notifications:\n    question: false\n');
+    if (shape === 'a .takt directory link to a valid file') symlinkSync(outside, join(projectA, '.takt'));
+    else {
+      mkdirSync(join(projectA, '.takt'));
+      symlinkSync(target, join(projectA, '.takt', 'config.yaml'));
+    }
+    onTestFinished(() => invalidateResolvedConfigCache(projectA));
+    await connectAllowing(projectA);
+    const load = vi.spyOn(projectConfig, 'loadProjectConfig');
+
+    const response = await callStandaloneTool('takt_ask_standalone_question', { cwd: projectA, body: '設定のリンクの相談' });
+
+    expect(response).toEqual({ isError: true, text: expect.stringContaining(OUTSIDE_CONFIG_ERROR) });
+    expect(response.text).not.toContain('Configuration error');
+    expect(response.text).not.toContain(CONFIG_LINE_MARKER);
+    expect(await repositoryStore(projectA).list()).toEqual([]);
+    expect(load.mock.calls.map(([directory]) => directory)).not.toContain(projectA);
+  });
+
+  it.each(['manager', 'all'] as const)('saves nothing when the project configuration cannot be read with %s tools', async (toolSet) => {
+    writeProjectConfig(projectA, DUPLICATE_KEY_CONFIG);
+    await connectServer({ toolSet, allowedProjectRoot: projectA,
+      ...(toolSet === 'manager' ? { managerAssignment: { kind: 'repository' as const, repositoryDirectory: projectA } } : {}) });
+
+    const responses = [];
+    for (let attempt = 0; attempt < 2; attempt++) {
+      responses.push(await callStandaloneTool('takt_ask_standalone_question', { cwd: projectA, body: '同じ相談' }));
+    }
+
+    for (const response of responses) {
+      expect(response.isError, response.text).toBe(true);
+      expect(response.text).toContain('Configuration error: failed to parse');
+      expect(response.text).toContain('DUPLICATE_KEY');
+      expect(response.text).toContain('line 2, column 1');
+      expect(response.text).not.toContain(CONFIG_LINE_MARKER);
+    }
+    expect(await repositoryStore(projectA).list()).toEqual([]);
+  });
+
+  it('rejects the workspace of the repository above the allowed root', async () => {
+    const allowed = join(projectA, 'packages', 'x');
+    mkdirSync(allowed, { recursive: true });
+    const { store } = await createWorkspaceStore([projectA, projectB]);
+    const seeded = await store.create({ body: 'workspace の相談', ...registeredFrom(projectA) });
+    const before = await store.list();
+    await connectAllowing(allowed);
+
+    await expectEveryStandaloneToolRefused(allowed, seeded.id, OUTSIDE_ROOT_ERROR);
+
+    expect(await store.list()).toEqual(before);
+  });
+
+  it('rejects a workspace with repositories outside the allowed root from a server started above its repositories', async () => {
+    const outside = createRepository(createOutsideDirectory());
+    const { store } = await createWorkspaceStore([projectA, outside]);
+    const seeded = await store.create({ body: 'workspace の相談', ...registeredFrom(projectA) });
+    const before = await store.list();
+    await connect();
+
+    await expectEveryStandaloneToolRefused(projectA, seeded.id, OUTSIDE_MEMBER_ERROR);
+
+    expect(await store.list()).toEqual(before);
+  });
+
+  it('ignores inquiries registered outside the allowed root by a former workspace member', async () => {
+    const outside = createRepository(createOutsideDirectory());
+    const { workspace, store } = await createWorkspaceStore([projectA, outside]);
+    const fromOutside = await store.create({ body: '範囲の外からの相談', ...registeredFrom(outside) });
+    const fromProject = await store.create({ body: 'projectA からの相談', ...registeredFrom(projectA) });
+    const withoutOrigin = await store.create({ body: '登録元の無い相談' });
+    const toAnswer = await store.create({ body: '回答済みの相談', ...registeredFrom(projectA) });
+    const answered = await store.answer(toAnswer.id, 'JSON');
+    writeFileSync(join(configDirectory, 'workspaces', workspace.id, 'inquiries', `${crypto.webcrypto.randomUUID()}.json`), '{');
+    await removeWorkspaceRepository(configDirectory, workspace.id, outside);
+    await connect();
+
+    for (const page of [{}, { limit: 1 }]) {
+      const response = await callStandaloneTool('takt_list_standalone_inquiries', { cwd: projectA, ...page });
+      expect(response.isError, response.text).toBe(false);
+      const value: Record<string, unknown> = JSON.parse(response.text);
+      expect(z.array(standaloneItemSchema).parse(value.inquiries).map(({ id }) => id)).toEqual([fromProject.id]);
+      expect(value).toMatchObject({ totalCount: 1, nextOffset: null });
+      expect(value).not.toHaveProperty('skippedInquiryFiles');
+    }
+
+    const beforeRefusals = await store.list();
+    const withdraw = (id: string) => callStandaloneTool('takt_withdraw_standalone_inquiry', { cwd: projectA, id, reason: '不要です' });
+    const unknown = await withdraw(crypto.webcrypto.randomUUID());
+    expect(unknown.isError, unknown.text).toBe(true);
+    expect(await withdraw(fromOutside.id)).toEqual(unknown);
+    expect(await withdraw(withoutOrigin.id)).toEqual(unknown);
+    expect(await store.list()).toEqual(beforeRefusals);
+
+    const terminal = await withdraw(answered.id);
+    expect(terminal.isError, terminal.text).toBe(false);
+    expect(JSON.parse(terminal.text)).toMatchObject({ inquiry: { id: answered.id, status: 'answered' } });
+    expect(await store.list()).toEqual(beforeRefusals);
+
+    const withdrawn = await withdraw(fromProject.id);
+    expect(withdrawn.isError, withdrawn.text).toBe(false);
+    expect(await store.get(fromProject.id)).toMatchObject({ status: 'withdrawn' });
+    expect(await store.get(fromOutside.id)).toEqual(fromOutside);
+    expect(await store.get(withoutOrigin.id)).toEqual(withoutOrigin);
+  });
+
+  it('treats a sibling directory with the same prefix as outside the allowed root', async () => {
+    const allowed = join(root, 'ws');
+    const inside = createRepository(join(allowed, 'project-a'));
+    const sibling = createRepository(join(root, 'ws-other', 'repo'));
+    const { store } = await createWorkspaceStore([inside, sibling]);
+    await store.create({ body: 'workspace の相談', ...registeredFrom(inside) });
+    await connectAllowing(allowed);
+
+    const response = await callStandaloneTool('takt_list_standalone_inquiries', { cwd: inside });
+
+    expect(response).toEqual({ isError: true, text: expect.stringContaining(OUTSIDE_MEMBER_ERROR) });
+  });
+
+  it('judges workspace members by their current real path', async () => {
+    const member = createRepository(join(root, 'project-c'));
+    const { store } = await createWorkspaceStore([projectA, member]);
+    const outside = createRepository(createOutsideDirectory());
+    rmSync(member, { recursive: true, force: true });
+    symlinkSync(outside, member);
+    await store.create({ body: 'workspace の相談', ...registeredFrom(projectA) });
+    await connect();
+
+    const response = await callStandaloneTool('takt_list_standalone_inquiries', { cwd: projectA });
+
+    expect(response).toEqual({ isError: true, text: expect.stringContaining(OUTSIDE_MEMBER_ERROR) });
+  });
+
+  it('hands the repository root to asking from a subdirectory cwd', async () => {
+    const subdirectory = join(projectA, 'sub');
+    mkdirSync(subdirectory);
+    const store = repositoryStore(projectA);
+    const seeded = await store.create({ body: 'プロジェクトAの相談' });
+    await connectAllowing(projectA);
+    expect((await listInquiries(subdirectory)).map(({ id }) => id)).toEqual([seeded.id]);
+    const resolveRoot = vi.spyOn(gitRepositoryDirectory, 'resolveGitRepositoryDirectory');
+    const resolveConfig = vi.spyOn(managerConfig, 'resolveManagerConfig');
+
+    const questionId = await askForId(subdirectory, '下の階層からの相談');
+
+    expect(await store.get(questionId)).toMatchObject({ status: 'pending', operation: { cwd: projectA } });
+    expect(resolveRoot).toHaveBeenCalledTimes(1);
+    expect([...new Set(resolveConfig.mock.calls.map(([directory]) => directory))]).toEqual([projectA]);
+  });
+
+  it('keeps serving a workspace whose repositories are all inside the allowed root', async () => {
+    const { store } = await createWorkspaceStore([projectA, projectB]);
+    const fromA = await store.create({ body: 'A からの相談', ...registeredFrom(projectA) });
+    const fromB = await store.create({ body: 'B からの相談', ...registeredFrom(projectB) });
+    await connect();
+
+    for (const directory of [projectA, projectB]) {
+      expect((await listInquiries(directory)).map(({ id }) => id).sort()).toEqual([fromA.id, fromB.id].sort());
+    }
+    const questionId = await askForId(projectB, 'B からの新しい相談');
+    expect(await store.get(questionId)).toMatchObject({ status: 'pending', operation: { cwd: projectB } });
+  });
+
+  it('keeps listing the workspace from a server started at one of its repositories', async () => {
+    const outside = createRepository(createOutsideDirectory());
+    const { store } = await createWorkspaceStore([projectA, outside]);
+    const fromOutside = await store.create({ body: '範囲の外のメンバーからの相談', ...registeredFrom(outside) });
+    await connectAllowing(projectA);
+
+    expect((await listInquiries(projectA)).map(({ id }) => id)).toEqual([fromOutside.id]);
+  });
+
+  it.runIf(caseInsensitiveFileSystem)('accepts a case-variant allowed root on a case-insensitive file system', async () => {
+    const variant = join(root, 'PROJECT-A');
+    const store = repositoryStore(projectA);
+    const seeded = await store.create({ body: 'プロジェクトAの相談' });
+    await connectAllowing(variant);
+
+    expect((await listInquiries(variant)).map(({ id }) => id)).toEqual([seeded.id]);
+    const questionId = await askForId(variant, '表記を変えた cwd からの相談');
+    expect(await store.get(questionId)).toMatchObject({ status: 'pending', operation: { cwd: projectA } });
+  });
+
+  it('keeps serving a workspace after a member directory is removed', async () => {
+    const gone = createRepository(join(root, 'project-gone'));
+    const { store } = await createWorkspaceStore([projectA, gone]);
+    rmSync(gone, { recursive: true, force: true });
+    const fromProject = await store.create({ body: 'workspace の相談', ...registeredFrom(projectA) });
+    await connect();
+
+    expect((await listInquiries(projectA)).map(({ id }) => id)).toEqual([fromProject.id]);
+  });
+
+  it('accepts a project configuration linked inside the allowed root', async () => {
+    const target = join(root, 'shared', 'config.yaml');
+    mkdirSync(join(root, 'shared'));
+    writeFileSync(target, 'manager:\n  notifications:\n    question: false\n');
+    mkdirSync(join(projectA, '.takt'));
+    symlinkSync(target, join(projectA, '.takt', 'config.yaml'));
+    onTestFinished(() => invalidateResolvedConfigCache(projectA));
+    useUnusedWebhook();
+    const send = vi.spyOn(slackWebhook, 'sendSlackNotification').mockResolvedValue(undefined);
+    await connect();
+
+    const questionId = await askForId(projectA, 'リンクした設定の相談');
+
+    expect(await repositoryStore(projectA).get(questionId)).toMatchObject({ status: 'pending' });
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('saves the inquiry before sending its notification and answers only after the delivery finished', async () => {
+    useUnusedWebhook();
+    const directory = join(configDirectory, 'projects', projectIdForCanonicalDirectory(projectA), 'inquiries');
+    const savedAtSend: string[][] = [];
+    let deliver!: () => void;
+    const delivery = new Promise<void>((resolve) => { deliver = resolve; });
+    const send = vi.spyOn(slackWebhook, 'sendSlackNotification').mockImplementation(() => {
+      savedAtSend.push(existsSync(directory) ? readdirSync(directory).filter((name) => name.endsWith('.json')) : []);
+      return delivery;
+    });
+    await connect();
+    const answered = vi.fn();
+    const asking = askForId(projectA, '通知を待つ相談').then((id) => { answered(); return id; });
+
+    try {
+      await vi.waitFor(() => expect(send).toHaveBeenCalledOnce());
+      // Give a response that did not wait for the delivery the time to arrive.
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(answered).not.toHaveBeenCalled();
+    } finally { deliver(); }
+
+    const questionId = await asking;
+    expect(savedAtSend).toEqual([[`${questionId}.json`]]);
+  });
+
+  it('does not echo lines of a broken global configuration when asking', async () => {
+    await connectAllowing(projectA);
+    writeGlobalConfig(DUPLICATE_KEY_CONFIG);
+
+    const response = await callStandaloneTool('takt_ask_standalone_question', { cwd: projectA, body: '壊れた全体の設定' });
+
+    expect(response.isError, response.text).toBe(true);
+    expect(response.text).toContain('Configuration error: failed to parse global configuration');
+    expect(response.text).toContain('DUPLICATE_KEY');
+    expect(response.text).toContain('line 2, column 1');
+    expect(response.text).not.toContain(CONFIG_LINE_MARKER);
+    expect(await repositoryStore(projectA).list()).toEqual([]);
+  });
+
+  it('does not echo configuration lines through other tools', async () => {
+    await connectAllowing(projectA);
+    writeGlobalConfig(DUPLICATE_KEY_CONFIG);
+
+    const response = await callStandaloneTool('takt_list_workflows', { cwd: projectA });
+
+    expect(response.isError, response.text).toBe(true);
+    expect(response.text).toContain('DUPLICATE_KEY');
+    expect(response.text).not.toContain(CONFIG_LINE_MARKER);
   });
 });

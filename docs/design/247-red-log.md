@@ -1,0 +1,71 @@
+# #247（と #264）の red の記録
+
+設計：`docs/design/issue-247-standalone-question-scope.md`（3版、bfa9dfdd8）の 7 の red の表（R・G・U・W）と 10 の表（R9〜R11、U2、W2）。今の本番は統合ブランチの先端 c3d7a02da と同じ中身（この枝は設計の文書だけを足している）。試験と記録のほかは変えていない。
+
+流し方：heavy の IT は `npm_config_ignore_scripts=true node scripts/run-heavy-it-parallel.mjs <file>`（`npm test -- <file>` と同じ設定。deepseek-harness の型の前段だけ飛ばした）、light の IT は `npx vitest run --config vitest.config.it.parallel.ts <file>`、単体は `npx vitest run --config vitest.config.unit.parallel.ts <file>`。どれも `PATH="$PWD/bin:$PATH"` で流した。macOS（大文字小文字を区別しないファイルシステム）で流した。
+
+直しの本番はまだ無いので、直した後に緑になることは流して確かめていない。
+
+## 1 コミット目：`it-goal-mcp-stdio.test.ts`（R1〜R11、G3〜G8、登録の送信の順序）
+
+ファイル：`src/__tests__/it-goal-mcp-stdio.test.ts`（既存に足す、heavy の並列 IT。`tsconfig.tests.json` と `scripts/test-classification.mjs` に載っている）。試験は describe `standalone inquiries through a shared non-manager MCP server` の末尾に足した。既存の試験と hook は変えていない。後始末は、足した試験の中の `onTestFinished` で行う。
+
+結果：**108 件が走り、14 件が落ち、94 件が通った。** 足す前は 88 件が走り、すべて通った。足した 20 件のうち 14 件が落ち、6 件が通った。既存の 88 件は通った。`releaseVerificationWiring.test.ts` を単独で流して 98 件が通った。`npx tsc -p tsconfig.tests.json --noEmit` は通った（`npm run build` のあと）。
+
+### 落ちた 14 件（red）
+
+| # | 試験 | 今の本番で落ちた所 |
+|---|---|---|
+| R1 | `rejects listing, withdrawing and asking when the repository of cwd lies above the allowed root` | 3つの道具がどれも成功した。一覧は A の1件を返し、取り下げは withdrawn にし、登録は `questionId` を返した |
+| R2 | `rejects asking when the project configuration links outside the allowed root: a config file link to a broken file` | `Configuration error: failed to parse [path] …` が返り、範囲の外のファイルの目印の2行が出た |
+| R2 | 同 `a config file link to a valid file` | 登録が成功した |
+| R2 | 同 `a .takt directory link to a valid file` | 登録が成功した |
+| R3・R10 | `saves nothing when the project configuration cannot be read with manager tools` | エラー文に `DUPLICATE_KEY` が無い |
+| R3・R10 | 同 `with all tools` | 同上 |
+| R4 | `rejects the workspace of the repository above the allowed root` | 3つの道具がどれも成功した |
+| R5 | `rejects a workspace with repositories outside the allowed root from a server started above its repositories` | 3つの道具がどれも成功した |
+| R6 | `ignores inquiries registered outside the allowed root by a former workspace member` | 一覧が `isError: true` で、`skippedInquiryFiles` と、pending の3件（範囲の外の登録元と登録元の無い記録を含む）を返した |
+| R7 | `treats a sibling directory with the same prefix as outside the allowed root` | 一覧が成功した |
+| R8 | `judges workspace members by their current real path` | 一覧が成功した |
+| G3 | `hands the repository root to asking from a subdirectory cwd` | `resolveGitRepositoryDirectory` が登録1回で3回呼ばれた（1回のはず） |
+| R9 | `does not echo lines of a broken global configuration when asking` | エラー文に `Configuration error: failed to parse global configuration` が無い（yaml の文がそのまま出る） |
+| R11 | `does not echo configuration lines through other tools` | `takt_list_workflows` のエラー文に `DUPLICATE_KEY` が無い |
+
+### 最初の assert のあとの assert
+
+最初に落ちる assert の後ろが空振りしないことを、足した試験の `expect` を一時的に `expect.soft` に差し替えて流して確かめた（流した後に元の内容に戻した。コミットしていない。このときの R6 は、一覧の `isError` の assert を足す前の形）。今の本番で次の assert も落ちた。
+
+- R1・R4・R5：保存先が前と同じこと
+- R2（3つの形）：A の保存先が空であること、`loadProjectConfig` が projectA で呼ばれないこと。(a) は `Configuration error` と目印を含まないことも落ちた。後の2つは (a)〜(c) の全部で落ちたので、`vi.spyOn` は `managerConfig.ts` からの呼び出しを捕まえる
+- R3（manager と all）：目印を含まないこと（2回とも）と、A の保存先が空であること（2件残った）。保存の順序の確かめは、manager の形でも単独で落ちる
+- R6：totalCount と `nextOffset`、`skippedInquiryFiles`、範囲の外と登録元の無い記録の取り下げが知らない ID と同じ応答になること、保存先が変わらないこと
+- R9：`DUPLICATE_KEY`、目印を含まないこと、A の保存先が空であること
+- R11：目印を含まないこと
+
+G3 の spy は `src/infra/task/gitRepositoryDirectory.ts` の export に掛けた。`server.ts`・`workspaceRegistry.ts`・`assignment.ts` はラッパの `repositoryDirectory.ts` から呼ぶが、3回とも捕まった。
+
+今の本番でも通る assert は、R9 の `line 2, column 1`、R2 の (b)(c) の `Configuration error` と目印を含まないこと、R6 の answered の記録の取り下げが今の状態を返すことである。
+
+### 通った 6 件（守り）
+
+壊す場所は、設計の表と試験の文を読んで確かめた。直した本番はまだ無いので、壊して流してはいない。
+
+| # | 試験 | 本番のどこを壊せば落ちるか |
+|---|---|---|
+| G4 | `keeps serving a workspace whose repositories are all inside the allowed root` | `resolveStandaloneInquiryScope` が workspace をすべて拒むと落ちる。`acceptsInquiry` を許可範囲でなく cwd の根で絞ると、cwd＝projectA の一覧が B の1件を落とす |
+| G5 | `keeps listing the workspace from a server started at one of its repositories` | 根の例外（許可範囲＝今あるメンバーの実パス）を落とすと、一覧が確認 2 でエラーになる |
+| G6 | `accepts a case-variant allowed root on a case-insensitive file system` | `server.ts` で固定する許可範囲を、`fs.realpathSync.native` でなく表記を残す `fs.realpathSync` で取ると、確認 1 で外と見て落ちる。大文字小文字を区別するファイルシステムでは飛ばす（`it.runIf`） |
+| G7 | `keeps serving a workspace after a member directory is removed` | `currentMemberDirectory` が `ENOENT` を投げ直すか、消えたメンバーを範囲の外と見ると落ちる |
+| G8 | `accepts a project configuration linked inside the allowed root` | `assertProjectConfigInside` がリンクをすべて拒むか、範囲を根（projectA）で見ると、リンク先 `root/shared/config.yaml` が外になって落ちる。設定の中身を無視して送ると、`sendSlackNotification` が呼ばれて落ちる |
+| W1（登録の側） | `saves the inquiry before sending its notification and answers only after the delivery finished` | `askTaktStandaloneQuestion` が保存の前に送る、または `sendStandaloneQuestionNotification` を await せずに返すと落ちる |
+
+G8 の「送信が呼ばれない」の対照は、W1（登録の側）の試験である。同じ `sendSlackNotification` の spy が、`notifications.ts` からの呼び出しを1回捕まえて通る。
+
+G1 と G2 は既存の試験で、変えていない（上の 94 件に含まれ、通った）。
+
+### 設計の表との違い
+
+- R10 は、設計のとおり R3 の期待値（目印を含まないこと、`DUPLICATE_KEY`）なので、R3 の試験に入れた。
+- W1 の「登録の側」の確かめ（送信の時点で保存済み、送り終わるまで道具の結果が返らない）は、既存の登録の試験に assert を足さず、新しい `it` にした。
+- R6 の一覧は `isError` でないことも assert する。設計の文書に明記が無かったので聞き、「読めない記録は無いのと同じに扱い、`accepts` を渡す一覧は成功にする」と答えを受けた。`accepts` を渡さない今までの一覧（読めない記録があると `isError: true`）は変えない。
+- G6 は、許可範囲と cwd を `PROJECT-A` の表記で渡し、保存した記録の `operation.cwd` が実際の表記の projectA になることも見る。
