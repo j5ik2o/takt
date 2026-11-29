@@ -7,7 +7,7 @@
 - 木：統合ブランチ integration/takt-mcp の c3d7a02da。`src` は 8d76e36cf（8d76e36cf36ab50225d3c08d169408fc45723e6a）と同じで、行番号はこの木のもの。本家の main は 1b1e6bb7c
 - 版：3版。初版（ad8b7da25、46f04399c）への敵対的な読みを受けて 6 の決めで直し（2版）、2版への2回目の読みを受けて 9〜11 を足した
 - Quint：使わない（5 を参照）
-- 後の直し：2節の根の例外が成り立つ条件と、4節の `resolveStandaloneInquiryScope` と `withdraw` の形は、#268 のマージ後に見つかった後退（[#273](https://github.com/j5ik2o/takt/issues/273)、[#274](https://github.com/j5ik2o/takt/issues/274)）を受けて `docs/design/issue-273-274-standalone-scope-regressions.md` で改めた
+- 後の直し：2節の根の例外が成り立つ条件と、4節の `resolveStandaloneInquiryScope` と `withdraw` の形は、#268 のマージ後に見つかった後退（[#273](https://github.com/j5ik2o/takt/issues/273)、[#274](https://github.com/j5ik2o/takt/issues/274)）を受けて `docs/design/issue-273-274-standalone-scope-regressions.md` で改めた。根の例外は、cwd の Git の根が許可範囲と同じで、許可範囲で起動した Git も同じ作業ツリーと管理ディレクトリを見つけるときだけに狭めた（その設計の2版）
 
 ## 結論
 
