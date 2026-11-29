@@ -375,13 +375,14 @@ daemon は各プロジェクトのイベント処理前に、中断タスクを 
 
 `all` のツール一覧（既定）にある単独の質問のツール `takt_ask_standalone_question`、`takt_list_standalone_inquiries`、`takt_withdraw_standalone_inquiry` は、`cwd` から担当を決め、許可 project root と照らし合わせます。
 
-- `cwd` を含む Git リポジトリが、単独の質問の担当を決めます。
-- そのリポジトリのルートと、リポジトリが workspace に属す場合はそのメンバーすべてが、許可 project root の中にある必要があります。
-- workspace では、許可 project root の中から登録した質問だけを、一覧と取り下げで扱います。
+- `cwd` を含む Git リポジトリが単独の質問の担当を決め、そのルートは許可 project root の中にある必要があります。
+- そのリポジトリのルートが許可 project root そのもので、許可 project root で Git を実行しても同じ作業ツリーと Git の管理ディレクトリが見つかる場合は、そのリポジトリが属す workspace の質問をすべて扱います。linked worktree と、Git の管理ディレクトリを別の場所に置いたリポジトリも、この確認を通ります。パスに改行を含むリポジトリは、この確認を通りません。
+- それ以外で、リポジトリが workspace に属す場合は、workspace のメンバーすべてが許可 project root の中にある必要があり、一覧と取り下げは許可 project root の中から登録した質問だけを扱います。外にメンバーがあると、3つのツールはエラーで拒まれます。`takt-mcp` を別のディレクトリで起動していたときは、`cwd` を含む Git リポジトリのルートで `takt-mcp` を起動するよう、エラーが案内します。すでにそのルートで起動していたときは、そこで Git が同じ作業ツリーと Git の管理ディレクトリを確かめられなかったことと、そのルートで起動し直しても変わらないことがエラーに入ります。エラーにリポジトリのパスは入りません。
 - リポジトリの `.takt/config.yaml` が、ファイルか `.takt` ディレクトリのリンクで許可 project root の外を指す場合は、質問の登録を拒みます。
-- 許可 project root が workspace のメンバーのルートと同じ場合は、その workspace の質問をすべて扱います。
 
-許可 project root は `takt-mcp` を起動したディレクトリなので、意図したリポジトリのルートで `takt-mcp` を起動してください。workspace のメンバーのルートで起動すると、workspace 全体の質問を扱います。
+許可 project root は `takt-mcp` を起動したディレクトリなので、`cwd` に渡すリポジトリのルートで `takt-mcp` を起動してください。workspace のメンバーのルートで起動したサーバーが workspace 全体を扱うのは、同じリポジトリの中の `cwd` を渡したときだけです。
+
+この決まりは、以前の版より狭くなっています。以前は、workspace のメンバーのルートで起動したサーバーは、その下のどの `cwd` でも workspace 全体を扱いました。下に入れ子になった別のメンバーのリポジトリを `cwd` にしたときも同じです。今は、そのような入れ子の `cwd` では、workspace に許可 project root の外のメンバーがあればツールが拒まれ、そうでなければ一覧と取り下げは許可 project root の中から登録した質問だけを扱います。保存した質問は消えず、担当も変わりません。workspace 全体を扱うには、`cwd` を含むリポジトリのルートで `takt-mcp` を起動し直してください。`cwd` を `takt-mcp` を起動したルートに替えても、一覧と取り下げは workspace 全体を扱います。ただし、その `cwd` で登録した質問は、そのルートを登録元として記録し、そのルートの通知の設定を使います。ルートのパスが改行を含むリポジトリは、どの `cwd` からも workspace 全体を扱わなくなりました。入れ子の `cwd` から、`takt-mcp` を起動し直さずに workspace 全体を扱えるようにすることは、[#278](https://github.com/j5ik2o/takt/issues/278) で扱います。
 
 task 状態の参照だけを許可する client には `--tool-set read-only` を指定します。この場合は `takt_list_tasks` と `takt_get_run` だけが公開され、`takt_enqueue_task` と `takt_tell_run` は公開されません。通常の assistant 会話にはこの read-only tool set が自動で渡されます。MCP 非対応 provider でも会話は継続し、task 状態の参照が使えない旨を通知します。
 

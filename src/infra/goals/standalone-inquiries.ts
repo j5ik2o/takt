@@ -152,10 +152,21 @@ export class StandaloneInquiryStore {
 
   async withdraw(id: string, reason?: string, accepts?: (question: GoalQuestion) => boolean): Promise<GoalQuestion> {
     const path = join(await this.directory(), `${IdSchema.parse(id)}.json`);
-    const question = await this.read(path, id);
-    if (accepts !== undefined && !accepts(question)) throw new Error('not found');
+    const question = accepts === undefined ? await this.read(path, id) : await this.readAccepted(path, id, accepts);
     const withdrawn = withdrawInquiry(question, reason);
     return withdrawn === question ? question : this.write(path, withdrawn);
+  }
+
+  /** 登録元を確かめられない記録と登録元が範囲の外の記録を、知らない ID と同じ not found にする。理由は報告処理にだけ渡す。 */
+  private async readAccepted(path: string, id: string, accepts: (question: GoalQuestion) => boolean): Promise<GoalQuestion> {
+    let question: GoalQuestion;
+    try { question = await this.read(path, id); }
+    catch (error) {
+      await this.invalidFiles.invalid(path, error);
+      throw new Error('not found');
+    }
+    if (!accepts(question)) throw new Error('not found');
+    return question;
   }
 
   private async directory(): Promise<string> {
