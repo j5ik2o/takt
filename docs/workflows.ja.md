@@ -1372,7 +1372,11 @@ caccia:
 
 `comment_pr`には任意の`body_format: plain_text`を指定できます。補間済みの本文全体をコードブロックで囲み、区切りのバッククォートは本文中の最長の連続列より長くします。CI回復の停止・push失敗コメントでこの形式を使い、チェック名・job名・調査要点・エラーを文字として表示します。未指定の場合は従来どおりMarkdown本文を渡します。
 
-回復用の`pr_ci_failure`は`source: current_pr`とHEADの完全なstate参照`head_sha`を受け取ります。`number`、`headSha`、`complete`、run・attempt・jobとログ本文を含む失敗`checks`、保存したjobログの件数`logCount`（builtinのworkflowは1件以上のときだけ修正へ進みます）、取得不能理由`unavailable`、`fixRounds`、`rerunCount`、コメント用の文字列`details`を返します。失敗したActionsのjobを指すcheckは、そのjobの証拠だけを持ちます。それ以外のcheckは、runの失敗jobを証拠にします。stepが1つも実行されないまま取り消されたjobにはログがありません。このjobは`notStarted: true`を付けて`checks`に残し、証拠の欠落には数えません。同じ失敗runで実行途中に取り消され`--log-failed`が空のjobは、当該jobに失敗stepがなく（全stepのconclusionが`success`・`cancelled`・`skipped`・`neutral`のいずれか）、兄弟jobの失敗完了時刻が当該jobの開始から完了までの間にあり、当該jobのCheck Run注釈でfail-fast取消が確認でき、かつその兄弟jobの失敗ログを取得できている場合に限り、`cancelledBySibling: true`を付けて`checks`に残し、証拠の欠落には数えません。それ以外で原因を確認できない取消は引き続き`unavailable`に残ります。commit statusや外部サービスのcheckなど、Actionsのログがない失敗は`external`に並べます。これらは失敗のまま扱いますが、ほかのcheckの証拠を不完全にはしません。`complete`が`false`になるのは、あるはずの証拠が`unavailable`に入った場合と、判断できるActionsのcheckが1つもない場合です。`rerun_ci` effectは`pr`と失敗証拠の完全参照`failure`を受け取り、証拠が揃っていて調査が外部要因と判断した場合だけ失敗runを重複なく1回再実行します。結果の`rerun`にはPR・HEAD・再実行前のattemptを保持します。その完全参照を`pr_status.rerun_from`へ渡すと新attemptを待機します。再実行stepの実行前はこの任意参照が通常のpollingを保持します。回数は同じworkflow実行が所有します。
+CI の回復に使う `pr_ci_failure` は、`source: current_pr` と、HEAD を指す完全な state 参照 `head_sha` を受け取ります。結果には、対象の PR 番号 `number` と `headSha` が入ります。証拠が揃っているかは `complete`、失敗の証拠は `checks`、証拠が不足した理由は `unavailable` で確認できます。修正回数 `fixRounds`、再実行回数 `rerunCount`、コメント用の文字列 `details` も返します。`logCount` は保存した job ログの件数です。組み込みワークフローが修正に進むには、この値が1以上である必要があります。
+
+取得した Actions run では、どのチェックからも参照されていない失敗 job も証拠に含めます。`checks` には run、attempt、job の情報と取得したログ本文が入ります。Actions チェックが特定の失敗 job を指す場合は、その job の証拠がチェックに入ります。特定の失敗 job を指さない場合は、run の失敗 job の証拠が入ります。失敗 job のログ本文がなければ、開始前の取り消しでも、兄弟 job の失敗による取り消しでも、`unavailable` に記録します。`complete` が `true` になるのは、Actions の失敗 job があり、そのすべてにログ本文が揃い、ほかに不足がない場合です。Actions のログを持たない外部チェックの失敗は `external` に記録し、ほかのチェックの証拠が揃っているかの判定には影響しません。ワークフローを再開すると、保存済みの失敗の証拠は `complete: false` の値に置き換わります。
+
+`rerun_ci` effect は `pr` と、失敗の証拠を指す完全な参照 `failure` を受け取ります。証拠が揃い、調査で外部要因と判断した場合に限り、対象 run の重複を除き、失敗 job を再実行します。再実行は最大1回です。結果の `rerun` には PR、HEAD、再実行前の attempt が入ります。その完全な参照を `pr_status.rerun_from` に渡すと、新しい attempt を待ちます。再実行 step が動くまでは、通常どおりポーリングします。修正回数と再実行回数は、同じワークフロー実行内で数えます。
 
 ### Caccia システム効果
 
