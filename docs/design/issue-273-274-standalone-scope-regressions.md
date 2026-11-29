@@ -26,7 +26,7 @@ workspace W のメンバーは、Git でないディレクトリ D の中の rep
 
 知らない ID と、範囲の外で登録した正しい記録は、どちらも `not found` になる。読めない記録だけが別のエラーになり、記録があることが分かる。JSON の解析エラーには前後10文字ほど（短いファイルなら全部）が入り、スキーマのエラーには Zod の issue の配列がそのまま入って、記録のキー名も返る。保存の中身は変わらなかった。入力と出力の対は付録の1にある。
 
-原因は `src/infra/goals/standalone-inquiries.ts:153–159` の順序である。`withdraw` は `this.read` で JSON を解析しスキーマを確かめてから `accepts` を呼ぶので、読み込みが投げた例外は絞り込みの前に外へ出る。`errorResult` の `safeExternalErrorMessage` は秘密の形をした値と `ENOENT`・`EACCES` を書き換えるだけで、ほかの文はそのまま返す（`src/shared/utils/safeExternalErrorMessage.ts:5–14`）。記録のファイルに読む権限が無いときは `permission denied` になり、これも知らない ID と区別がつく。
+原因は `src/infra/goals/standalone-inquiries.ts:153–159` の順序である。`withdraw` は `this.read` で JSON を解析しスキーマを確かめてから `accepts` を呼ぶので、読み込みが投げた例外は絞り込みの前に外へ出る。`errorResult` の `safeExternalErrorMessage` は秘密の形をした値と `ENOENT`・`EACCES` を書き換えるだけで、ほかの文はそのまま返す（`src/shared/utils/safeExternalErrorMessage.ts:5–14`）。記録のファイルに読む権限が無いときは `permission denied` になり、これも知らない ID と区別がつく（付録の1の最後の行）。
 
 一覧は、読めない記録を応答から外している。ただし `src/features/mcp/standaloneInquiryOperations.ts:28` が常に `collectSkippedInquiryFiles` の報告処理を使うので、絞り込む一覧では集めた理由を捨て、どこにも残らない（マージ後の点検の中1件目）。
 
@@ -161,22 +161,22 @@ cwd の根が許可範囲と違う呼び出しは、今までどおり `permissi
 
 「D」は `root` の下に作るディレクトリで、`createRepository` で Git の根にしてから `createWorkspace` に渡し、配置によって `D/.git` を `rmSync` で消す。`root` は TAKT の Git の木の中（`.tmp`）にあるので、`.git` を消した D を cwd にすると TAKT のリポジトリが根になる。そのため、`.git` を消した D は cwd に使わず、許可範囲にだけ使う。
 
-取り下げの拒否は、知らない ID の取り下げの応答と `toEqual` で比べ、保存先は前後の `store.list()` を `toEqual` で比べる。記録を読めない形では `store.list()` が飛ばすので、そのファイルのバイト列も前後で比べる。作り物の印は、実行時に部品をつないで作る（`['Zq24', 'Zq24', 'fake', 'fake'].join('')` の形）。
+取り下げの拒否は、知らない ID の取り下げの応答と `toEqual` で比べ、保存先は前後の `store.list()` を `toEqual` で比べる。記録を読めない形では `store.list()` が飛ばすので、そのファイルのバイト列も前後で比べる。`chmod` を使う試験は `it.skipIf(process.getuid?.() === 0)` で root のときに飛ばし、権限は `finally` で戻す。R2 と R3 の見張りは、`../shared/utils/debug.js` の `setVerboseConsole(true)` と `vi.spyOn(process.stderr, 'write')` を使う。`it-goal-mcp-stdio.test.ts` と `test-setup.ts` は `debug.js` も `createLogger` も mock していない。作り物の印は、実行時に部品をつないで作る（`['Zq24', 'Zq24', 'fake', 'fake'].join('')` の形）。
 
 | # | 試験の名前 | 何を確かめるか | 本番のどの行を外すと落ちるか |
 |---|---|---|---|
-| R1 | `withdraws unreadable inquiries with the same response as an unknown ID when filtering by origin`（`it.each` で6つの形） | Git でない D を許可範囲にし、W＝{D/repoA、D/repoC}。cwd＝repoA。W の保存先に、(a) 区切りを誤った JSON、(b) 値の位置に印を置いた JSON、(c) 印を含む短い JSON でない中身、(d) 印をキー名にしたスキーマに合わない JSON、(e) ファイル名と中の ID が違う正しい記録、(f) `chmod 000` の正しい記録（uid 0 では飛ばし、`finally` で権限を戻す）を置く。どの取り下げも知らない ID の応答と同じで、印を含まない。ファイルのバイト列は前後で同じ | M1 の `readAccepted` の `catch`。外すと (a)〜(e) は解析やスキーマのエラー文、(f) は `permission denied` が返る |
+| R1 | `withdraws unreadable inquiries with the same response as an unknown ID when filtering by origin`（`it.each` で6つの形） | Git でない D を許可範囲にし、W＝{D/repoA、D/repoC}。cwd＝repoA。W の保存先に、(a) 区切りを誤った JSON、(b) 値の位置に印を置いた JSON、(c) 印を含む短い JSON でない中身、(d) 印をキー名にしたスキーマに合わない JSON、(e) ファイル名と中の ID が違う正しい記録、(f) `chmod 000` の正しい記録を置く。どの取り下げも知らない ID の応答と同じで、印を含まない。ファイルのバイト列は前後で同じ | M1 の `readAccepted` の `catch`。外すと (a)〜(e) は解析やスキーマのエラー文、(f) は `permission denied` が返る |
 | R2 | `reports why an unreadable inquiry was refused without echoing it` | R1 の (b) の配置で、`setVerboseConsole(true)` にし、`process.stderr.write` を `vi.spyOn` で見張る（`finally` で `setVerboseConsole(false)`）。取り下げの後、`Skipped invalid inquiry file` と `invalid JSON` を含む行が1行あり、印を含まない。知らない ID の取り下げでは、その行は増えない | M1 の `this.invalidFiles.invalid(path, error)`。外すと行が出ない。`log.warn(error.message)` を直に呼ぶ実装は印を含む行で落ちる |
 | R3 | `reports unreadable inquiries skipped by an origin-filtered list` | R2 と同じ見張りで、Git でない D を許可範囲にした一覧（cwd＝repoA）を呼ぶ。応答は `skippedInquiryFiles` を持たず `isError` でない。標準エラーに、壊れたファイルの `Skipped invalid inquiry file` の行が1行ある | M2。`collectSkippedInquiryFiles` の報告処理を使ったままだと、行が出ない |
 | R4 | `does not grant the root exception to a member path that is no longer a Git repository` | W＝{D、D/repoA、範囲の外のリポジトリ} を作り、範囲の外のリポジトリから登録した1件を置いてから `D/.git` を消す。許可範囲＝D、cwd＝repoA の一覧・取り下げ・登録が、どれも `OUTSIDE_MEMBER_ERROR` で止まる。W の保存先は前と同じ | M3 の `repositoryDirectory === allowedRoot`。今の `members.some((member) => member.exists && member.directory === allowedRoot)` に戻すと、一覧が1件を返し、取り下げが通る |
 | R5 | `does not grant the root exception to another member nested under the allowed root` | R4 と同じ配置で `D/.git` を消さない。許可範囲＝D、cwd＝repoA の3つの道具が `OUTSIDE_MEMBER_ERROR` で止まる。W の保存先は前と同じ | M3 の条件を `repositoryDirectory` でなくメンバーの一覧で見る実装。今の `members.some(...)` に「そのメンバーが Git の根か」を足しただけの実装は、R4 は通るがここで落ちる |
 | R6 | `filters by origin when the allowed root is a former Git member path` | W＝{D、D/repoA、範囲の外のリポジトリ} を作り、範囲の外のリポジトリから登録した1件と repoA から登録した1件を置く。範囲の外のリポジトリを `removeWorkspaceRepository` で外し、`D/.git` を消す。許可範囲＝D、cwd＝repoA の一覧は repoA の1件だけで totalCount＝1。範囲の外の1件の取り下げは知らない ID の応答と同じで、pending のまま | M3 で例外を外したあとも、包含が通ったときに `acceptsInquiry` を付けない実装。一覧が2件を返す。今の本番でも例外に当たって2件を返すので落ちる |
-| R7 | `keeps the root exception when another member cannot be resolved`（uid 0 では飛ばす） | W＝{D、D/repoA、`.tmp` の下の別の親 L の中のリポジトリ} を作り、範囲の外の L のリポジトリから登録した1件を置いて、L を `chmod 000` にする（`finally` で戻す）。許可範囲＝D で、cwd＝D の一覧は1件を返す。cwd＝repoA の一覧は `permission denied` で止まる | M3 の順序。根の判定をメンバーの `realpath` の後に置くと、cwd＝D の一覧が `permission denied` になる。cwd＝repoA の確かめは、`EACCES` のメンバーを飛ばして通す実装で落ちる |
-| R8 | `keeps the root exception for a cwd below the root that is not a repository` | 許可範囲＝D（Git の根）、W＝{D、範囲の外のリポジトリ}、範囲の外から登録した1件。cwd＝`D/sub`（Git でないサブディレクトリ）の一覧が1件を返す | M3 で、cwd の根でなく入力の cwd を許可範囲と比べる実装 |
+| R7 | `keeps the root exception when another member cannot be resolved` | W＝{D、D/repoA、`.tmp` の下の別の親 L の中のリポジトリ} を作り、範囲の外の L のリポジトリから登録した1件を置いて、L を `chmod 000` にする。許可範囲＝D で、cwd＝D の一覧は1件を返す。cwd＝repoA の一覧は `permission denied` で止まる | M3 の順序。根の判定をメンバーの `realpath` の後に置くと、cwd＝D の一覧が `permission denied` になる。cwd＝repoA の確かめは、`EACCES` のメンバーを飛ばして通す実装で落ちる |
 | G1 | 既存 `keeps listing the workspace from a server started at one of its repositories`（`:2014`） | 許可範囲＝projectA、cwd＝projectA で例外が残る。直す前も後も緑 | 根の例外を消す実装 |
 | G2 | 既存 `keeps serving a workspace after a member directory is removed`（`:2034`） | 消えたメンバーを保存した文字列で包含に使う。直す前も後も緑 | M3 の `currentMemberDirectory` で `ENOENT` を投げる実装 |
 | G3 | 既存 `ignores inquiries registered outside the allowed root by a former workspace member`（`:1916`） | 壊れた JSON がある一覧で `skippedInquiryFiles` を持たない。直す前も後も緑 | M2 で `accepts` のある一覧に `skippedInquiryFiles` を足す実装 |
 | G4 | 既存 `uses workspace ownership without reading project inquiries with %s tools`（`:324`） | manager と all で、`accepts` の無い経路の取り下げと一覧が今のまま。直す前も後も緑 | `accepts` の無い経路の一覧と取り下げの担当を変える実装。manager の経路の、読めない記録のエラー文は固めない（上げる点の3） |
+| G5 | `keeps the root exception for a cwd below the root that is not a repository` | 許可範囲＝D（Git の根）、W＝{D、範囲の外のリポジトリ}、範囲の外から登録した1件。cwd＝`D/sub`（Git でないサブディレクトリ）の一覧が1件を返す。直す前も後も緑 | M3 で、cwd の根でなく入力の cwd を許可範囲と比べる実装 |
 
 `src/__tests__` を `resolveStandaloneInquiryScope`、`takt_withdraw_standalone_inquiry`、`takt_list_standalone_inquiries` で探した。workspace を使うのは `it-goal-mcp-stdio.test.ts` だけで、許可範囲をメンバーの根にして別のメンバーを cwd にする試験は無かった。M3 で書き換える既存の試験は無い。
 
@@ -186,7 +186,7 @@ cwd の根が許可範囲と違う呼び出しは、今までどおり `permissi
 |---|---|---|---|
 | M1 | `src/infra/goals/standalone-inquiries.ts:153–159` | 2 の `withdraw` と `readAccepted` の形にする。`accepts` を渡さないときは `this.read` をそのまま呼ぶ | R1、R2 |
 | M2 | `src/features/mcp/standaloneInquiryOperations.ts:27–37` | `accepts` を渡す一覧を関数の先頭で分け、既定の報告処理の store で `listPendingPage` を呼ぶ。応答の形は今のまま | R3 |
-| M3 | `src/features/mcp/standaloneInquiryScope.ts:35–50` | `repositoryDirectory === allowedRoot` を、メンバーの実パスを求める前に置く。`currentMemberDirectory` は文字列を返し、`exists` を消す | R4〜R8 |
+| M3 | `src/features/mcp/standaloneInquiryScope.ts:35–50` | `repositoryDirectory === allowedRoot` を、メンバーの実パスを求める前に置く。`currentMemberDirectory` は文字列を返し、`exists` を消す | R4〜R7、G5 |
 | M4 | `src/features/mcp/server.ts:361`、`:364`、`:367` | 2 の「説明の文」の英文にする | なし（説明の文字列） |
 | M5 | `docs/cli-reference.md:382`、`:384`、`docs/cli-reference.ja.md:382`、`:384` | 2 の「説明の文」の中身にする | なし |
 
@@ -220,13 +220,13 @@ M1〜M3 を入れたら、`it-goal-mcp-stdio.test.ts` と `standalone-inquiries.
 ## 確かめていないこと
 
 - red と muse の試験は書いておらず、TypeScript の試験は1本も流していない。付録の3の試しの修正は、`dist` の写しの JS に当てたもので、作業ツリーの本番のコードは変えていない
-- R7 の `chmod 000` は macOS の一般ユーザーでだけ試した。CI の Linux で uid 0 のときに飛ばす形は、まだ書いていない
+- `chmod 000` の配置は macOS の一般ユーザーでだけ試した。CI の Linux で `it.skipIf(process.getuid?.() === 0)` が働くかは流していない
 - 本家の main での2件の動きは、前の担当の実行の記録によるもので、この担当では `git show` でコードがあるかだけを確かめた
 - daemon と manager の内蔵の MCP で、`log.warn` がどこに書かれるかは試していない
 
 ## 付録
 
-どれも `512929bff` を `npm ci --offline && npm run build` で組んだ作業ツリーで流した。毎回 `mktemp` で新しく作った HOME と TAKT_CONFIG_DIR、`GIT_ALLOW_PROTOCOL=file` と `GIT_CONFIG_GLOBAL=/dev/null` の一時の Git リポジトリを使い、`env -i` で PATH だけを渡して起動した。provider と daemon は起動していない。takt-mcp には MCP SDK の `StdioClientTransport` でつなぎ、`node dist/app/mcp/index.js` を起動した。1と2のスクリプトは前の担当の `item1.mjs` と `item2.mjs` を写したもので、3のスクリプトはこの担当が書いた。一時の場所のパスは `<base>` に、作り物の印は `<印>` に置き換えた。
+どれも `512929bff` を `npm ci --offline && npm run build` で組んだ作業ツリーで流した。毎回スクラッチの下に `mkdtemp` で新しく作った HOME と TAKT_CONFIG_DIR、`GIT_ALLOW_PROTOCOL=file` と `GIT_CONFIG_GLOBAL=/dev/null` の一時の Git リポジトリを使い、`env -i` で PATH と TMPDIR だけを渡して起動した。provider は呼んでいない。全部の実行の後、一時の場所に `daemon-start-*.log` は0件で、作業ツリーと写しの `dist/app` から起きたプロセスも残っていなかった（`pgrep`）。takt-mcp には MCP SDK の `StdioClientTransport` でつなぎ、`node dist/app/mcp/index.js` を起動した。1と2のスクリプトは前の担当の `item1.mjs` と `item2.mjs` を写したもので、3のスクリプトはこの担当が書いた。一時の場所のパスは `<base>` に、作り物の印は `<印>` に置き換えた。
 
 ### 1. #273（cwd＝repoA、takt-mcp は Git でない D で起動）
 
@@ -240,6 +240,7 @@ M1〜M3 を入れたら、`it-goal-mcp-stdio.test.ts` と `standalone-inquiries.
 | 短い JSON でない中身（`pw: <印>`） | `Standalone inquiry withdrawal failed: Unexpected token 'p', "pw: <印>" is not valid JSON` | 中身がそのまま出た |
 | 印をキー名にしたスキーマに合わない JSON | `Standalone inquiry withdrawal failed: [` に続けて Zod の issue の配列。`unrecognized_keys` の `keys` に印のキー名 | キー名の印が出た |
 | ファイル名と中の ID が違う記録 | `Standalone inquiry withdrawal failed: Saved question ID differs from its filename` | なし |
+| repoA で登録した正しい記録を `chmod 000` にしたもの（別の実行） | `Standalone inquiry withdrawal failed: permission denied` | なし |
 
 - 同じ呼び出しの一覧（cwd＝repoA）は、repoA の1件だけを返し、`skippedInquiryFiles` は無かった
 - 取り下げの前後で、inquiries の中のファイルのハッシュは1つも変わらなかった。標準エラーに印は出なかった
@@ -259,6 +260,7 @@ M1〜M3 を入れたら、`it-goal-mcp-stdio.test.ts` と `standalone-inquiries.
 | 配置 | 先端 `512929bff` | 試しの修正 |
 |---|---|---|
 | 1 の8通りの取り下げ | 上の表のとおり | 8通りとも `Standalone inquiry withdrawal failed: not found`。印は応答にも標準エラーにも出ない。ファイルのハッシュは変わらない |
+| 1 の `chmod 000` の記録の取り下げ | `permission denied` | `not found`。知らない ID と同じで、pending のまま |
 | 2 の不具合の配置 | 一覧と取り下げが通り、withdrawn になる | 一覧と取り下げが `Workspace of cwd has repositories outside the allowed project root: ws` で止まり、pending のまま |
 | 2 の対照（D がメンバーでない） | 拒む | 拒む（同じ文） |
 | 2 の D が Git の根のまま、cwd＝repoA | 一覧と取り下げが通る | 拒む（同じ文）。2 で決めた狭め方 |
