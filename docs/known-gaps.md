@@ -16,13 +16,14 @@
 
 ## 単独の質問の担当（#247）
 
-2026-11-29 の [#247](https://github.com/j5ik2o/takt/issues/247) の設計（`docs/design/issue-247-standalone-question-scope.md`）で、許可範囲の中で起きるので中とした穴です。許可範囲の外に届く穴は、同じ issue で直します。
+2026-11-29 の [#247](https://github.com/j5ik2o/takt/issues/247) の設計（`docs/design/issue-247-standalone-question-scope.md`）で、許可範囲の中で起きるので中か軽とした穴です。許可範囲の外に届く穴は、同じ issue で直します。リポジトリの根から起動したサーバーが workspace 全体の質問に届く形は、別の issue で扱います。
 
 | 穴 | 起きること | issue | 関わるファイル |
 |---|---|---|---|
-| 入れ子のリポジトリを cwd にすると、外側のリポジトリの質問を扱えない | リポジトリの根で起動した manager 以外のサーバーで、根の中の入れ子のリポジトリ（サブモジュールも同じ形の見込み）を cwd にすると、外側のリポジトリの質問の一覧と取り下げが通らなくなります。登録は入れ子のリポジトリの保存先に入ります。[#96](https://github.com/j5ik2o/takt/pull/96) の前は、外側のリポジトリの担当で扱っていました。 | [#247](https://github.com/j5ik2o/takt/issues/247) | `src/features/mcp/server.ts`、`src/infra/task/gitRepositoryDirectory.ts`、`src/infra/goals/standalone-inquiries.ts` |
-| linked worktree を cwd にした質問が、元のリポジトリでなく worktree の保存先に入る | 元のリポジトリの質問は一覧に出ず、登録は worktree の保存先に入ります。worktree は daemon の経路（`readDaemonProjectRoutes`）に無いので、manager を使っておらず workspace にも属さない worktree の質問は、daemon から人に届かない見込みです。入れ子のリポジトリの保存先も同じです。 | [#247](https://github.com/j5ik2o/takt/issues/247) | `src/features/mcp/server.ts`、`src/infra/task/gitRepositoryDirectory.ts`、`src/features/daemon/projects.ts` |
-| 設定を読めないと、単独の質問の登録はエラーを返すが質問は残る | 通知のための `.takt/config.yaml` の読み込みは保存の後なので、設定が壊れていると、登録はエラーを返しても質問は保存されます。エラーを見て登録し直すと、同じ質問が重なります。本家の main にもあります。 | [#247](https://github.com/j5ik2o/takt/issues/247) | `src/features/mcp/standaloneInquiryOperations.ts`、`src/features/manager/notifications.ts` |
+| 入れ子のリポジトリを cwd にすると、外側のリポジトリの質問を扱えない | manager 以外のサーバーで、入れ子のリポジトリが外側のリポジトリと同じ workspace に属さないときに起きます。根の中の入れ子のリポジトリ（サブモジュールも同じ形の見込みで、測っていません）を cwd にすると、外側のリポジトリの質問の一覧と取り下げが通らなくなります。登録は入れ子のリポジトリの保存先に入ります。保存した質問は消えず、別の担当へ移ることもありません。ただし、入れ子のリポジトリは manager を使ったことがなく workspace にも属さないと daemon の経路（`readDaemonProjectRoutes`）に入らないので、その質問は普段の通知の経路では人に見つからない見込みです。[#96](https://github.com/j5ik2o/takt/pull/96) の前は、外側のリポジトリの担当で扱っていました。 | [#247](https://github.com/j5ik2o/takt/issues/247) | `src/features/mcp/server.ts`、`src/infra/task/gitRepositoryDirectory.ts`、`src/infra/goals/standalone-inquiries.ts`、`src/features/daemon/projects.ts` |
+| linked worktree を cwd にした質問が、元のリポジトリでなく worktree の保存先に入る | manager 以外のサーバーで、worktree が workspace に属さないときに起きます。元のリポジトリの質問は一覧に出ず、登録は worktree 自身の保存先に入ります。保存した質問は消えず、別の担当へ移ることもありません。ただし、worktree は manager を使ったことがなく workspace にも属さないと daemon の経路（`readDaemonProjectRoutes`）に入らないので、その質問は普段の通知の経路では人に見つからない見込みです。経路に無いことまでを測り、TUI・Slack に出ないことは測っていません。 | [#247](https://github.com/j5ik2o/takt/issues/247) | `src/features/mcp/server.ts`、`src/infra/task/gitRepositoryDirectory.ts`、`src/features/daemon/projects.ts` |
+| 設定を読めないと、単独の質問の登録はエラーを返すが質問は残る | 通知のための `.takt/config.yaml` の読み込みは保存の後なので、設定が壊れていると、登録はエラーを返しても質問は保存されます。エラーを見て登録し直すと、同じ質問が重なります。本家の main にもあります。#247 の直しで設定を保存の前に読むので、その変更でこの行を消します。 | [#247](https://github.com/j5ik2o/takt/issues/247) | `src/features/mcp/standaloneInquiryOperations.ts`、`src/features/manager/notifications.ts` |
+| 許可範囲を大文字小文字の違う表記で起動すると、正しい表記の cwd を拒む | MCP の道具に共通の cwd の確認（`assertCwdAllowedByMcpRoot`）は、許可範囲と cwd を `fs.realpathSync` で取り、表記を残したまま比べます。大文字小文字を区別しないファイルシステムで、許可範囲を実際と違う表記で起動すると、実際の表記の cwd を全部の道具で拒みます。macOS の Node v24.22.3 で `fs.realpathSync` が表記を残すことまでを確かめ、MCP では測っていません。 | [#247](https://github.com/j5ik2o/takt/issues/247) | `src/features/mcp/operations.ts`、`src/features/mcp/server.ts` |
 
 ## 割り当てを失った goal タスクの setup の失敗
 
