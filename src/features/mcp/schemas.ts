@@ -137,8 +137,9 @@ export const askGoalQuestionInputSchema = goalWriteInputSchema.extend({
   }).default('question'),
   targetSha: GoalInquiryInputSchema.shape.targetSha,
 });
+const standaloneCwdDescription = 'Absolute path to a repository in the MCP scope. On a non-manager server, the Git repository that contains cwd selects the standalone inquiry owner; that repository root, and every workspace member when the repository belongs to a workspace, must be inside the allowed project root, which is the directory where takt-mcp was started, so start takt-mcp at the intended repository root. On a manager server, cwd is the absolute path to a repository in the manager assignment, and the assignment is selected by the manager conversation.';
 export const askStandaloneQuestionInputSchema = askGoalQuestionInputSchema.omit({ goalId: true, questionType: true })
-  .extend({ recipient: z.literal('human').default('human') });
+  .extend({ cwd: absolutePathSchema.describe(standaloneCwdDescription), recipient: z.literal('human').default('human') });
 export type AskStandaloneQuestionInput = z.infer<typeof askStandaloneQuestionInputSchema>;
 export const getGoalQuestionInputSchema = goalWriteInputSchema.extend({ questionId: z.uuid(),
   path: z.string().regex(/^(body|recommendation|answer\.text|options\.\d+|withdrawalReason)$/).optional(), ...textReadShape });
@@ -182,7 +183,7 @@ export type ApproveGoalProposalInput = z.infer<typeof approveGoalProposalInputSc
 export type RejectGoalProposalInput = z.infer<typeof rejectGoalProposalInputSchema>;
 export type CreateGoalProposalInput = z.infer<typeof createGoalProposalInputSchema>;
 const standaloneInquiryIdentityInputSchema = z.object({
-  cwd: absolutePathSchema.describe('Absolute project path within the MCP scope. The current manager assignment selects the standalone inquiry owner.'),
+  cwd: absolutePathSchema.describe(standaloneCwdDescription),
 }).strict();
 export const listStandaloneInquiriesInputSchema = standaloneInquiryIdentityInputSchema.extend({
   limit: goalReadLimitSchema, offset: readOffsetSchema,

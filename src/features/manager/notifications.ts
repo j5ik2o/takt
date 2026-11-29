@@ -1,5 +1,6 @@
 import { basename } from 'node:path';
 import { resolveConfigValue } from '../../infra/config/resolveConfigValue.js';
+import type { LoadedConfig } from '../../infra/config/resolvedConfig.js';
 import { resolveManagerConfig } from '../../infra/config/managerConfig.js';
 import { formatGoalNotification, formatStandaloneQuestionNotification, type GoalNotificationPolicy } from '../../infra/goals/notifications.js';
 import type { Goal, GoalQuestion } from '../../infra/goals/schema.js';
@@ -13,11 +14,21 @@ export function resolveManagerNotificationOptions(cwd: string): {
   return { policy: config.notifications, mainMerge: config.mainMerge, preserveGoalWorktree: config.preserveGoalWorktree, webhookUrl: getSlackWebhookUrl() };
 }
 
-export async function sendSavedStandaloneQuestionNotification(cwd: string, question: GoalQuestion): Promise<void> {
+export interface StandaloneQuestionNotification {
+  readonly webhookUrl: string;
+  readonly language: LoadedConfig['language'];
+  readonly project: string;
+}
+
+export function resolveStandaloneQuestionNotification(cwd: string): StandaloneQuestionNotification | undefined {
   const { policy, webhookUrl } = resolveManagerNotificationOptions(cwd);
-  if (!policy.question || !webhookUrl) return;
+  if (!policy.question || !webhookUrl) return undefined;
   const language = resolveConfigValue(cwd, 'language');
-  await sendSlackNotification(webhookUrl, formatStandaloneQuestionNotification(question, language, basename(cwd)));
+  return { webhookUrl, language, project: basename(cwd) };
+}
+
+export async function sendStandaloneQuestionNotification(notification: StandaloneQuestionNotification, question: GoalQuestion): Promise<void> {
+  await sendSlackNotification(notification.webhookUrl, formatStandaloneQuestionNotification(question, notification.language, notification.project));
 }
 
 export async function sendSavedGoalNotifications(
