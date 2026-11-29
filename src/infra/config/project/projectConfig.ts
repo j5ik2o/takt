@@ -66,6 +66,7 @@ import { PROVIDER_OPTIONS_FILE_PREFERRED_ENV_PATHS } from '../providerOptionsCon
 import { getCachedProjectConfigTrace, setCachedProjectConfigTrace } from '../resolutionCache.js';
 import { assertValidConfig } from '../configValidation.js';
 import { getProjectConfigSnapshot } from '../configSnapshot.js';
+import { warnIneffectivePreserveGoalWorktree } from '../ineffectivePreserveGoalWorktree.js';
 import { normalizeTaskFinishHook } from '../../../core/models/task-finish-hook.js';
 import {
   omitDeprecatedAssistantGherkin,
@@ -98,6 +99,7 @@ export function loadProjectConfig(projectDir: string): ProjectConfig {
   assertValidConfig(ProjectConfigSchema, parsedConfig, configPath, true);
   assertValidConfig(ProjectConfigSchema, rawConfig, configPath);
   const parsedConfigResult = ProjectConfigSchema.parse(rawConfig);
+  warnIneffectivePreserveGoalWorktree(configPath, 'project', parsedConfigResult.manager?.preserve_goal_worktree);
 
   const {
     language,

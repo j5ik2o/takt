@@ -14,7 +14,7 @@ function providerPermission(permissions: Record<string, ManagerPermission> | und
 
 export function resolveManagerConfig(cwd: string, provider?: ProviderType): {
   permission: ManagerPermission;
-  autoRun: boolean; preserveGoalWorktree: boolean; verifyOnRegister: boolean; mainMerge: 'auto' | 'approve';
+  autoRun: boolean; preserveGoalWorktree?: boolean; verifyOnRegister: boolean; mainMerge: 'auto' | 'approve';
   workflows?: ManagerWorkflowsConfig;
   refreshIntervalMs: number;
   runtimeAssignments?: ManagerRuntimeAssignmentsConfig;
@@ -27,7 +27,6 @@ export function resolveManagerConfig(cwd: string, provider?: ProviderType): {
       ?? providerPermission(global?.providerPermissions, provider)
       ?? project?.permission ?? global?.permission ?? 'auto',
     autoRun: project?.autoRun ?? global?.autoRun ?? true,
-    preserveGoalWorktree: project?.preserveGoalWorktree ?? global?.preserveGoalWorktree ?? false,
     verifyOnRegister: project?.verifyOnRegister ?? global?.verifyOnRegister ?? false,
     workflows: project?.workflows ?? global?.workflows,
     runtimeAssignments: project?.runtimeAssignments ?? global?.runtimeAssignments,

@@ -94,8 +94,43 @@ function completionDigest(summary: string, language: Language): string {
   return digest.trim() || summary.trim();
 }
 
-export function formatIntegratedWorkNotification(purpose: string, language: Language): string {
-  return getLabel('manager.notificationIntegratedBody', language, { purpose: singleLine(purpose) });
+export type IntegratedKeptCloneNotice = { name: string } | { pathUnverified: true; ownershipUnverified?: true };
+
+const INTEGRATED_NOTIFICATION_LIMIT = 600;
+
+function graphemeCount(text: string, language: Language): number {
+  let count = 0;
+  for (const _segment of new Intl.Segmenter(language, { granularity: 'grapheme' }).segment(text)) count += 1;
+  return count;
+}
+
+function shortenToGraphemes(text: string, language: Language, maxGraphemes: number): string {
+  let count = 0;
+  let cutoff = text.length;
+  for (const { index } of new Intl.Segmenter(language, { granularity: 'grapheme' }).segment(text)) {
+    if (count === maxGraphemes) { cutoff = index; break; }
+    count += 1;
+  }
+  return text.slice(0, cutoff);
+}
+
+export function formatIntegratedWorkNotification(
+  purpose: string, language: Language, keptClone?: IntegratedKeptCloneNotice,
+): string {
+  const text = singleLine(purpose);
+  const base = getLabel('manager.notificationIntegratedBody', language, { purpose: text });
+  if (keptClone === undefined) return base;
+  const note = 'name' in keptClone
+    ? getLabel('manager.notificationIntegratedCloneKept', language, { name: keptClone.name })
+    : keptClone.ownershipUnverified === true
+      ? getLabel('manager.notificationIntegratedCloneKeptOwnershipUnverified', language)
+      : getLabel('manager.notificationIntegratedCloneKeptUnverified', language);
+  const full = `${base}\n${note}`;
+  if (graphemeCount(full, language) <= INTEGRATED_NOTIFICATION_LIMIT) return full;
+  const overhead = graphemeCount(base, language) - graphemeCount(text, language)
+    + 1 + 1 + graphemeCount(note, language);
+  const kept = shortenToGraphemes(text, language, Math.max(0, INTEGRATED_NOTIFICATION_LIMIT - overhead));
+  return `${getLabel('manager.notificationIntegratedBody', language, { purpose: `${kept}…` })}\n${note}`;
 }
 
 export function formatStandaloneQuestionNotification(question: GoalQuestion, language: Language, project: string): string {
