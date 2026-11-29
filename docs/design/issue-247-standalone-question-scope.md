@@ -108,12 +108,12 @@ P7〜P9 はどれも、issue のとおりに再現した。P9 で測ったのは
 | P8 の workspace 版 | 許可の範囲の外に届く。範囲の外の `<O>` から登録した質問まで読める | 重。本家からある | 確認 1 |
 | 元メンバーの質問（読みの重2） | 許可の範囲の外に届く。今のメンバーがすべて範囲の中でも、範囲の外にあった元メンバーから登録した質問が同じ保存先に残り、一覧と取り下げで届く | 重。#96 から（親フォルダからの形で起きる） | 確認 3 |
 | 確かめたパスと使うパスのずれ（読みの重3） | 許可の範囲の外に届く見込み。確認と担当・保存先・通知で、根と許可範囲を別々に求め直す。表記の違いでも、確認と使う値がずれる | 重 | 4 の「値を1つにして渡す」 |
-| 設定のリンク（読みの重4） | 許可の範囲の外に届く・秘密が漏れる。根の確認だけでは、`.takt/config.yaml` のリンク先が範囲の外かを見ない。リンク先の行が応答に出る | 重。本家からある | 確認 4 |
+| 設定のリンク（読みの重4） | 許可の範囲の外に届く・秘密が漏れる。根の確認だけでは、`.takt/config.yaml` のリンク先が範囲の外かを見ない。リンク先の行が応答に出る | 重。本家にもある見込み（本家では測っていない） | 確認 4 |
 | 根からの workspace（読みの重1） | 範囲の外の `<O>` の質問を読み、取り下げる | 重。本家からある | 範囲の外。別の issue（2 を参照） |
 | 設定の誤りで登録が重なる（読みの軽1） | 当たらない。データは失わず、重なるだけ | 中 | 確認 4 で設定を保存の前に読むので閉じる。known-gaps の行は直しと同じ変更で消す |
 | P7 | 当たらない。入れ子の `A/nested` は許可範囲の中にある | 中 | known-gaps |
 | P9 | 当たらない。worktree は許可範囲の中にある | 中 | known-gaps |
-| 許可範囲の表記の違いで正しい cwd を拒む | 当たらない。範囲の中の正しい cwd が、全部の道具で通らなくなる | 軽 | known-gaps（4 の「パスの正規化」を参照） |
+| 大文字小文字の違う表記の cwd を拒む | 当たらない。範囲の中の場所を指す cwd でも、表記が違うと全部の道具で通らない | 軽 | known-gaps（4 の「パスの正規化」を参照） |
 | schemas.ts:185 の文言 | 当たらない。入力の説明が実装と食い違う | 軽 | 直しと同じ変更で書き直す |
 
 ## 4. 直し方
@@ -234,7 +234,8 @@ workspace の構成は、`resolveStandaloneInquiryScope` が `readWorkspaceRegis
 - 許可範囲・Git の根・workspace のメンバー・設定ファイルは、どれも OS の実パス（`fs.realpathSync.native` と `fs/promises` の `realpath`）で取る。どちらも実際の表記を返すので、大文字小文字を一律に変えずに、文字列のまま比べられる
 - 包含は `isInsideDirectory` でパスの要素ごとに見る。同じ接頭辞の兄弟（`<R>/ws` と `<R>/ws-other`）、別ドライブ、別の UNC 共有は外になる。根の例外は、包含でなく同じ文字列かで見る
 - Windows の `path.win32.relative` は大文字小文字の違いを同じと見る。実パスを取った後の文字列は実際の表記なので、ずれは起きない見込みだが、Windows の実機は確かめていない
-- 道具の共通の確認 `assertCwdAllowedByMcpRoot` は、`fs.realpathSync` で表記を残したまま比べる。許可範囲を実際と大文字小文字の違う表記で起動すると、正しい表記の cwd を全部の道具で拒む。単独の質問に限らない、許可範囲の中の穴なので、この直しでは変えず、known-gaps に1行書いた
+- 本番の stdio と HTTP の許可範囲は `process.cwd()` から取る。表記の違うパスへ `cd` しても、`process.cwd()` は実際の表記 `MixedCase` を返した。manager も実パスを渡すので、許可範囲の表記がずれるのは、試験などで `allowedProjectRoot` を違う表記で渡したときだけである。それでも、起動時に `fs.realpathSync.native` で取れば、どの表記で渡っても同じ値になる
+- 道具の共通の確認 `assertCwdAllowedByMcpRoot` は、cwd を `fs.realpathSync` で表記を残したまま取って比べる。そのため、引数の cwd を大文字小文字の違う表記で渡すと、範囲の中の場所でも全部の道具で拒む。単独の質問に限らない、許可範囲の中の穴なので、この直しでは変えず、known-gaps に1行書いた
 
 ### 通知の設定を、保存の前に範囲の中から読む（読みの重4・軽1）
 
@@ -322,10 +323,18 @@ R・G のファイルは、U1 を除いて `src/__tests__/it-goal-mcp-stdio.test
 | G3 | `hands the repository root to asking from a subdirectory cwd` | 許可範囲＝projectA、cwd＝`projectA/sub`。一覧が A の1件を返し、登録は A の保存先に入って `operation.cwd`＝projectA になる。直す前も後も緑 | 登録の cwd に、根でなく入力の cwd を渡す実装。`operation.cwd` が `projectA/sub` になる |
 | G4 | `keeps serving a workspace whose repositories are all inside the allowed root` | 共有のサーバー。W＝{projectA, projectB}、W に A から1件と B から1件。cwd＝projectA と projectB の一覧がどちらも2件を返し、projectB からの登録は W の保存先に入って `operation.cwd`＝projectB になる。直す前も後も緑 | 確認 2 で workspace をすべて拒む実装と、確認 3 を許可範囲でなく cwd の根で絞る実装（cwd＝projectA の一覧が B の1件を落とす） |
 | G5 | `keeps listing the workspace from a server started at one of its repositories` | 許可範囲＝projectA。W＝{projectA, 範囲の外のリポジトリ}、W に範囲の外のリポジトリから登録した1件。cwd＝projectA の一覧が1件を返す。直す前も後も緑で、本家と同じ | 根の例外を落とす実装。一覧だけを固め、取り下げと登録は固めない。重1 の issue で例外を変えるときに、この試験を書き換える |
-| G6 | `accepts a case-variant allowed root on a case-insensitive file system` | `it.runIf` で、`projectA` を大文字小文字を変えた表記で開けるファイルシステムのときだけ流す。許可範囲と cwd を、同じく変えた表記で渡す。一覧が A の1件を返し、登録は A の保存先に入る | 許可範囲を `fs.realpathSync`（表記を残す）で取る実装。根は実際の表記なので、確認 1 で外と見る |
+| G6 | `accepts a case-variant allowed root on a case-insensitive file system` | `it.runIf` で、`projectA` を大文字小文字を変えた表記で開けるファイルシステムのときだけ流す。許可範囲と cwd を、同じく変えた表記で渡す（本番の呼び手は実際の表記を渡すので、`allowedProjectRoot` を直に渡す形だけで起きる）。一覧が A の1件を返し、登録は A の保存先に入る | 許可範囲を `fs.realpathSync`（表記を残す）で取る実装。根は実際の表記なので、確認 1 で外と見る |
 | G7 | `keeps serving a workspace after a member directory is removed` | 共有のサーバー。W＝{projectA, `root/project-gone`} を作り、`root/project-gone` を消す。W に A から1件。cwd＝projectA の一覧が1件を返す | 消えたメンバーで `realpath` の例外をそのまま投げる実装と、消えたメンバーを範囲の外と見る実装 |
 | G8 | `accepts a project configuration linked inside the allowed root` | 共有のサーバー。`projectA/.takt/config.yaml` を `root/shared/config.yaml`（正しい YAML）へのリンクにする。cwd＝projectA の登録が通り、A の保存先に入る | 確認 4 でリンクをすべて拒む実装と、範囲を根で見る実装 |
 | U1 | `src/__tests__/standalone-inquiry-scope.test.ts` の `isInsideDirectory` | `path.posix` で、同じ、子、`..` で終わる親、同じ接頭辞の兄弟。`path.win32` で、別ドライブ（`D:\\x` と `C:\\root`）、別の UNC 共有（`\\\\host\\b\\x` と `\\\\host\\a`）、同じ共有の子。外と中を表で確かめる | 包含の判定を、接頭辞や `startsWith` で書く実装 |
+
+書き換える既存の試験は1つのファイルにある。
+
+| # | 試験 | 何を書き換えるか |
+|---|---|---|
+| W1 | `src/__tests__/manager-notifications.test.ts` の `awaits standalone question delivery using the policy and language of its repository`（`:40`）と `skips standalone notification delivery when %s`（`:57`） | M5 で `sendSavedStandaloneQuestionNotification` を消すので、`resolveStandaloneQuestionNotification` が設定と言語を cwd から1回ずつ読むことと、`sendStandaloneQuestionNotification` が送り終わるまで待つこと・方針が無効か webhook が無いと送らないことに分けて書き直す |
+
+`src/__tests__` と `e2e` を、`sendSavedStandaloneQuestionNotification`・`askTaktStandaloneQuestion`・`listPendingPage` と3つの道具の名前で探した。ほかに当たったファイルは、道具の名前の一覧、入力の検査、manager のサーバー、保存先へ直に入れる記録だけで、消す関数を使うものも、設定が壊れても保存される順序を固めるものも無かった。manager 以外のサーバーから workspace の質問を扱う試験は、`it-goal-mcp-stdio.test.ts:311` だけである。`listPendingPage` に足す引数は省けるので、`standalone-inquiries.test.ts` の呼び方はそのまま通る。
 
 P7 と P9 の今の動きを固める試験は足さない。今の動きを試験で固めると、known-gaps の行を直すときに試験を書き換えることになる。確かめた根を使い回すこと（読みの重3 の「値を1つにして渡す」）は、競合を作らない限り外から見える違いが無いので、試験にしない。コードの読み合わせで確かめる。
 
@@ -337,13 +346,13 @@ P7 と P9 の今の動きを固める試験は足さない。今の動きを試�
 | M2 | `src/features/mcp/server.ts` | 許可範囲を `fs.realpathSync.native` で固定する。`assignmentForStandaloneInquiry`（`:199-207`）を消し、3つの道具（`:362-382`）を 4 の形にする。manager の経路は今のまま通す | R1〜R8、G3、G4 |
 | M3 | `src/infra/goals/standalone-inquiries.ts` | `listPendingPage` と `withdraw` に `accepts` を足す。一覧は数える前に絞る | R6 |
 | M4 | `src/features/mcp/standaloneInquiryOperations.ts` | 一覧と取り下げに `accepts` を足して渡す。登録は、設定を読む → 保存する → 送る、の順にする | R3、R6 |
-| M5 | `src/features/manager/notifications.ts` | `sendSavedStandaloneQuestionNotification` を `resolveStandaloneQuestionNotification` と `sendStandaloneQuestionNotification` に分け、古い関数を消す | R3 |
+| M5 | `src/features/manager/notifications.ts` | `sendSavedStandaloneQuestionNotification` を `resolveStandaloneQuestionNotification` と `sendStandaloneQuestionNotification` に分け、古い関数を消す | R3、W1 |
 | M6 | `src/features/mcp/server.ts:364`、`:373`、`:379` | 4 の「文言」の3点を、3つの道具の説明に書く | なし（説明の文字列） |
 | M7 | `src/features/mcp/schemas.ts:185` | cwd の説明を、4 の「文言」の3点に書き直す | なし |
 | M8 | `docs/cli-reference.md:374`、`docs/cli-reference.ja.md:374` | 4 の「文言」の3点を足す | なし |
 | M9 | `docs/known-gaps.md` | 節「単独の質問の担当（#247）」の「設定を読めないと、単独の質問の登録はエラーを返すが質問は残る」の行を消す | なし |
 
-M1〜M5 を入れたら、R1〜R8、G1〜G8 を含むファイルと U1 を絞って流し、`npm run lint` と `npm test` を通す。
+M1〜M5 を入れたら、R1〜R8、G1〜G8 を含むファイルと U1、W1 を絞って流し、`npm run lint` と `npm test` を通す。
 
 ## 8. 本家の main（1b1e6bb7c）
 
@@ -364,7 +373,7 @@ M1〜M5 を入れたら、R1〜R8、G1〜G8 を含むファイルと U1 を絞�
 
 - 節の頭の説明に、重1 を別の issue で扱うことを書いた
 - P7 と P9 の行を、読みの中2 に合わせて書き直した。入れ子のリポジトリや worktree が workspace に属さないという前提を書き、「保存したデータは残る」と「普段の通知の経路で人に見つかるか」を分けた
-- 「許可範囲を表記の違う形で起動すると、正しい cwd を拒む」の行を足した
+- 「大文字小文字の違う表記の cwd を拒む」の行を足した
 - 「設定を読めないと登録が重なる」の行は、直しと同じ変更で消す（M9）。直すまでは穴が残るので、今は残す
 
 ## 上げる点
@@ -377,11 +386,14 @@ M1〜M5 を入れたら、R1〜R8、G1〜G8 を含むファイルと U1 を絞�
 6. **設定を保存の前に読む順序は、manager の経路にも入る。** manager でも、設定が壊れていると何も保存しない形に変わる
 7. **schemas.ts・道具の説明・CLI の文書を、直しと同じ変更に入れた。** 直しで cwd の意味が変わるので、残すと古い文がもう1つ増える
 8. **known-gaps の「設定を読めないと登録が重なる」の行は、直しで閉じるので M9 で消す。** #96 から来た穴ではなく、本家にもある
+9. **重3 は、求め直しによるずれまでを塞ぎ、並行する入れ替えは守らない。** 確かめた根を1つの値にして使い回し、メンバーは呼ばれたときの実パスで判定する。確かめた後に別のプロセスがディレクトリや設定ファイルを入れ替える競合は、ファイル記述子で場所を固定しない限り残る。読みの推す直しより狭い。入れ替えまで守るべきという判断なら、保存先と設定の読み込みを開いたファイルで固定する設計が別に要る
+10. **範囲の中の設定が壊れていると、その行は応答に出る。** 読みは「MCP の応答に設定の内容を載せない」を推したが、確認 4 で範囲の外の設定は読まないので、出るのは呼び手がもともと届く範囲の中のファイルの行だけと判断し、エラー文は変えない
 
 ## 確かめていないこと
 
 - サブモジュールを cwd にした P7。`--show-toplevel` が入れ子と同じ形を返す見込みで、測っていない
 - P7・P9 で入った質問が TUI・daemon・Slack で人に届かないこと。worktree が `readDaemonProjectRoutes` に無いことまでを測った
+- 重2（元メンバーの質問）と重3（求め直しによるずれ）の今の木での再現。どちらもコードを読んだだけで、実行していない。重2 は R6 が、直しの後に確かめる
 - 直しを入れた木での再現。本番のコードは書かない決まりなので、R1〜R8 の緑は muse の直しの後に確かめる
 - 確かめた後に別のプロセスがディレクトリや設定ファイルを入れ替える競合。守る範囲の外とした
 - Windows の実機での実パスと包含の判定。U1 は Node の `path.win32` の文字列の判定だけを見る
