@@ -69,3 +69,32 @@ G1 と G2 は既存の試験で、変えていない（上の 94 件に含まれ
 - W1 の「登録の側」の確かめ（送信の時点で保存済み、送り終わるまで道具の結果が返らない）は、既存の登録の試験に assert を足さず、新しい `it` にした。
 - R6 の一覧は `isError` でないことも assert する。設計の文書に明記が無かったので聞き、「読めない記録は無いのと同じに扱い、`accepts` を渡す一覧は成功にする」と答えを受けた。`accepts` を渡さない今までの一覧（読めない記録があると `isError: true`）は変えない。
 - G6 は、許可範囲と cwd を `PROJECT-A` の表記で渡し、保存した記録の `operation.cwd` が実際の表記の projectA になることも見る。
+
+## 2 コミット目：新しい単体の試験 2 本（U1、U2）
+
+### U1：`standalone-inquiry-scope.test.ts`
+
+ファイル：`src/__tests__/standalone-inquiry-scope.test.ts`（新規、単体。`tsconfig.tests.json` に登録）。流し方：`npx vitest run --config vitest.config.unit.parallel.ts <file>`。
+
+結果：**8 件が走り、8 件が落ちた。** どれも `Cannot find module '/src/features/mcp/standaloneInquiryScope.js'`（`ERR_MODULE_NOT_FOUND`）である。
+
+- 直しで足す本番のモジュールは今は無いので、指定子を変数にした動的 import と構造の型へのキャストで呼ぶ。型の確かめは直す前も後も通る。代わりに、直した後の `isInsideDirectory` の型の違いは `tsc` では見つからない。
+- 指定子を一時的に、今ある `../features/mcp/response.js` に差し替えて流し、8 件が `TypeError: isInsideDirectory is not a function` になる（`.js` の指定子で `.ts` の本番を読み込める）ことを確かめて、元に戻した。
+- 期待値は、設計の 4 の `isInsideDirectory` の式を使い捨ての `node -e` に写して流し、8 行とも一致することを確かめた。本番の直しを入れた確かめではない。
+- 行：`path.posix` は、同じ、子、`..` で始まる名前の子、親、同じ接頭辞の兄弟。`path.win32` は、別ドライブ、別の UNC 共有、同じ共有の子。「`..` で始まる名前の子」は設計の表に無い行で、`relative.startsWith('..')` で書いた実装を落とすために足した。大文字小文字だけ違う別の親は #262 で扱うので入れていない。
+
+### U2：`config-parse-error-message.test.ts`
+
+ファイル：`src/__tests__/config-parse-error-message.test.ts`（新規）。実ファイルを書いて読むので、設計の「単体試験」でなく light の IT にした（`scripts/test-classification.mjs` の `fileSystemIntegrationTestFiles` と `tsconfig.tests.json` に登録。単体に残すと `releaseVerificationWiring.test.ts` の境界の検査に掛かる分類）。流し方：`npx vitest run --config vitest.config.it.parallel.ts <file>`。
+
+結果：**6 件が走り、6 件が落ちた。**
+
+| 試験 | 今の本番で落ちた所 |
+|---|---|
+| `does not echo the lines of a global configuration with 'a duplicate key'` / `'an unclosed flow sequence'` / `'an unresolved alias'`（3 件） | 前の文 `Configuration error: failed to parse global configuration <パス>` が無く、yaml の文がそのまま出る |
+| `does not echo the lines of a project configuration with` の同じ 3 形（3 件） | 前の文はあるが、目印（`Zq24Zq…`）がエラー文に出る |
+
+- 種類と位置の期待値は、同じ形の文書を yaml 2.9.1 の `parse` に掛けて確かめた：重複キーは `DUPLICATE_KEY` の 2 行 1 列、閉じない flow の列は `BAD_INDENT` の 3 行 1 列、未定義のエイリアスは `ReferenceError`（`code` も `linePos` も無い）。
+- 設計の M10 の「元のエラーを `cause` に付けない」に合わせ、`error.cause` が無いことも見る。今の本番にも `cause` は無いので、これは守りの assert である（外せば落ちる場所：`new Error(…, { cause: error })` にする）。
+
+`releaseVerificationWiring.test.ts` を単独で流して 98 件が通った。`npx tsc -p tsconfig.tests.json --noEmit` は通った。
