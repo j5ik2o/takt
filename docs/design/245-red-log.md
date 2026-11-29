@@ -163,3 +163,55 @@ R15 の後半（cause の `code` が `ERR_MODULE_NOT_FOUND`）は今の本番で
 | executor が loader の `cliPath` を設定より優先する | R12 |
 
 この近似は本物の直しではない。muse の本番で同じことを確かめ直す必要がある。R1・R2 の外し方（パッケージ解決で CLI を決める）は今の本番の形で、1 コミット目の red がそれに当たる。
+
+## 3 コミット目：Windows（R21・R22）と CI の配線
+
+ファイル：新しい `src/__tests__/claude-sdk-runtime-managed-windows.integration.test.ts`（heavy の並列 IT、`tsconfig.tests.json` に足した）。`.github/workflows/ci.yml` の `windows-private-artifacts` の `npm test --` の並びの末尾に、このファイルを足した。
+
+結果：**darwin では 2 件とも飛ばされる（2 skipped）。Windows では流していない。** `releaseVerificationWiring.test.ts` を単独で流して 98 件が通った。`tsc -p tsconfig.tests.json` は通った。
+
+| # | 試験 | Windows での見込み | 本番のどこを壊せば落ちるか |
+|---|---|---|---|
+| R21 | `launches the managed claude.exe through the generation junction under a path with a space` | 直す前は落ちる（`cliPath` が無い） | 照合が実パスの `cliPath` を返さない、または確認がジャンクションの側のパスや別のファイルを起動する |
+| R22 | `rejects a configured .cmd CLI as before`（守り） | 直す前も後も通る（未実測の見込み） | 確認が `.cmd` をシェル経由で起動する |
+
+R21 の流れは、使い捨ての木で名前だけを darwin 向け（`claude`、`…-darwin-arm64`、偽の npm に実行の権限）に替えて流した。直しの近似では通り、今の本番では `expected undefined to be '…/claude'`（`cliPath` が無い）で落ちた。ジャンクション、`claude.exe`、cross-spawn が shebang の偽の npm を Node で起動することは、Windows で確かめていない。
+
+R22 は流していない。拒む理由は Node の仕様（シェルなしの `execFile` は `.cmd` を起動しない）から、エラーの `code`（包まれる場合は `cause` の `code`）が `EINVAL` であることを見る。文言は固定していない。Windows で別の形なら、この assert を見直す。
+
+### 試験の形について
+
+- `execFile` は本物のまま通し、`--help` の呼び出しだけを記録する。R21 は起動を頼まれたファイルが照合の返した実パスで、`spawn` が起きたことを見る。R22 は `spawn` が起きないことと、印が無いことを見る。
+- R22 の `.cmd` は、確認に渡す前にシェルで1回流し、印が残ることを確かめてから印を消す。
+- 偽の npm は `process.execPath` を `claude.exe` に写す。設定の場所は、空白を含む一時の場所の下の `config dir` にする。
+
+## 全体
+
+| 区分 | 走った | 落ちた | 通った | 飛ばした |
+|---|---|---|---|---|
+| IT（2 ファイル） | 20 | 8 | 12 | 0 |
+| unit（4 ファイル） | 143 | 9 | 134 | 0 |
+| Windows（1 ファイル、darwin） | 0 | 0 | 0 | 2 |
+
+22件の内訳：落ちた 16 件（R1〜R5、R7〜R11、R13〜R15、R17、R19、R20）、通った守り 4 件（R6・R12・R16・R18）、Windows で未実行 2 件（R21・R22）。落ちた unit の 9 件目は、R14 に足した1件。
+
+## 書かなかったもの
+
+設計の 22件の外か、設計の判断が要るので、書いていない。
+
+| 内容 | 出所 | 扱い |
+|---|---|---|
+| 対話式の入れ直しがなくなることと、`takt update` の対象の変化の呼び出し元の試験 | 読みの中1 | Q4 の返事で書かない |
+| 別の世代の CLI の必要フラグ | 読みの中2 | 同上 |
+| `claude_cli_path` の空文字、`entries` の本数の不一致と空配列 | 読みの中3 | Q2 の返事で書かない |
+| 2エントリー（OpenCode・Pi）の順 | 読みの中3 | 表の外 |
+| 空白入りの明示 `.exe` | 読みの中4 | Q4 の返事で書かない |
+| E2 の全文、E3 の範囲の文と利用者への表示 | 読みの中5・中6 | Q3 の返事で固定しない |
+| 照合の失敗と中断が重なるときの結果 | 読みの軽1（M3） | Q4 の返事で書かない |
+| 実データの `stale` の `cliPath`（既存の `deepseek-managed-install.integration.test.ts` の旧世代の試験への追加） | 読みの軽3 | 同上 |
+| `claudeNativeExecutable` を本番の照合が呼ぶことの、実行環境の外の platform での確かめ | 読みの中4 | R5・R13 は流した platform の分だけを見る |
+
+## muse の直しの後に残る試験の仕事
+
+- `claude-sdk-runtime.test.ts` の `node:module` と `node:fs` のモック、`claude-sdk-runtime-managed.integration.test.ts` の `node:module` のモックを外す（設計の 5 節）。外すときは、R8・R9 の `origins` と `resolve` の確かめも合わせて見直す。
+- Windows の CI で R21・R22 の結果を確かめる。
