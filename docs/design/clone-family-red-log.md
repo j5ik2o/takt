@@ -86,6 +86,8 @@
 | taskDeleteActions:278 | PR クローンが消える | note.txt の元の内容が残る | R15 |
 | taskDeleteActions:439 | 単一の削除で枝の処理を確認 | 枝の期待を維持し、実ファイルが残ることも確認 | R15 |
 | taskDeleteActions:577 | 一括の削除で枝の処理を確認 | 枝の期待を維持し、実ファイルが残ることも確認 | R15 |
+| taskDeleteActions.test.ts:633（f02baa61b、選択中の claim） | work.txt の有無が claim と一致 | 選択前後のバイト列が一致 | (A)、§1 の3。現行実装で claim=false は削除後の ENOENT で失敗、true は成功 |
+| taskDeleteActions.test.ts:674（f02baa61b、確認中の再キューと claim） | PR クローン内の work.txt の有無が claim と一致 | 確認前後のバイト列が一致 | (A)、§1 の6。現行実装で claim=false は削除後の ENOENT で失敗、true は成功 |
 | deleteSelectedTasks:219,222 | validate → rm → 記録を外す | validate → 記録を外す。rm は0回、main の処理も0回 | R16 |
 | listTasksInteractiveStatusActions:291 | 失敗した PR タスクで生のパスを表示 | 場所を確認できない入力ではパスが表示に出ない。PR と選択肢は維持 | 6.4・R19 |
 | taskBranchLifecycleActions:116,120（resume=undefined） | orphan の片付けが Git より先 | unlink は session に限る。枝の処理を維持 | R17 |

@@ -605,6 +605,7 @@ describe('deletion while a task is claimed', () => {
     fs.mkdirSync(worktreePath, { recursive: true });
     const marker = path.join(worktreePath, 'work.txt');
     fs.writeFileSync(marker, 'keep work');
+    const originalBytes = fs.readFileSync(marker);
     const sessionFile = path.join(tmpDir, '.takt', 'worktree-sessions', `${encodeWorktreePath(worktreePath)}.json`);
     fs.mkdirSync(path.dirname(sessionFile), { recursive: true });
     fs.writeFileSync(sessionFile, '{}');
@@ -630,7 +631,7 @@ describe('deletion while a task is claimed', () => {
     }
     expect(await operation).toBe(true);
 
-    expect(fs.existsSync(marker)).toBe(claim);
+    expect(fs.readFileSync(marker)).toEqual(originalBytes);
     expect(fs.existsSync(sessionFile)).toBe(claim);
     expect(runner.listAllTaskItems().map(({ name, kind }) => ({ name, kind }))).toEqual(
       claim ? [{ name: 'first', kind: 'running' }] : [],
@@ -646,6 +647,7 @@ describe('deletion while a task is claimed', () => {
     fs.mkdirSync(worktreePath, { recursive: true });
     const marker = path.join(worktreePath, 'work.txt');
     fs.writeFileSync(marker, 'keep clone');
+    const originalBytes = fs.readFileSync(marker);
     const merge = runner.startPrMergeTask({
       prNumber: 123, headBranch: 'main', baseBranch: 'release', headSha: 'a'.repeat(40),
       headRepositoryUrl: 'https://github.com/example/repo.git',
@@ -671,7 +673,7 @@ describe('deletion while a task is claimed', () => {
     }
     expect(await operation).toBe(!claim);
 
-    expect(fs.existsSync(marker)).toBe(claim);
+    expect(fs.readFileSync(marker)).toEqual(originalBytes);
     expect(runner.listAllTaskItems().map(({ name, kind }) => ({ name, kind }))).toEqual(
       claim ? [{ name: 'merge-pr-123', kind: 'running' }] : [],
     );
