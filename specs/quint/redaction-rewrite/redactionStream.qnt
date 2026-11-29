@@ -34,8 +34,26 @@ module redactionStream {
   const EMIT_UNION: bool
   /// A forced cut carries the open construct's reading state (false: the next window starts afresh).
   const RESUME: bool
+  /// The forced cut also carries the previous (frozen e626) reading's state (design 5.5: the frozen
+  /// reading of the next window starts at the base stream's pending start, `shadow.start`, so it reads
+  /// with the context the base stream has). false: the frozen reading starts afresh after the cut.
+  const RESUME_PREV: bool
   /// The preview hides the union of both readings (false: the new reading only).
   const PREVIEW_UNION: bool
+  /// The preview re-reads the frozen reading only while `pending` is at most PV_SMALL symbols long or has
+  /// grown to twice the length of its last re-read (design 5.6, the cost bound; 1,024 characters and the
+  /// ratio 2, scaled down).
+  const PV_SMALL: int
+  /// A preview that does not re-read hides all of `pending` (design 5.6). false: it reuses the frozen
+  /// ranges of the last re-read and leaves the new tail to the new reading (the rejected form).
+  const PV_HIDE_ALL: bool
+  /// The new reading continues a bare value that holds a backslash through the next word (design 3.5, the
+  /// D family of #194): after such a value ends at a separator or at one line terminator, the next word is
+  /// hidden. false: the new reading of the prototype.
+  const NEXT_WORD: bool
+  /// The commit hold-back keeps a cut out of that continuation (design 5.3, 1). false: a line terminator
+  /// inside the continuation counts as a cut.
+  const HOLD_NEXT_WORD: bool
   /// The skip predicate counts the backslash run before a quote (false: any backslash escapes it).
   const ESCAPE_PARITY: bool
   /// The skip predicate also looks for the previous reading's closer, a backslash before a line
@@ -61,6 +79,10 @@ module redactionStream {
   val BARE = 2       // inside a bare value or the glued part after a closed quote
   val QUOTED = 3     // inside a quoted value
   val ESC = 4        // inside a quoted value, right after a backslash
+  val BARE_E = 5     // inside a bare value that holds a backslash (new reading, NEXT_WORD)
+  val AFTER_E = 6    // that value ended at a separator; the next word is still to come
+  val AFTER_E_NL = 7 // that value ended at (or its separators ran to) one line terminator
+  val NEXT = 8       // inside the next word after that value
 
   pure def isOpen(mode: int): bool = mode != 0
   pure def isQuoted(mode: int): bool = mode == 3 or mode == 4
@@ -71,18 +93,41 @@ module redactionStream {
     else if (mode == 1) match s {
       | K => (1, false)
       | V => (2, true)
-      | E => (2, true)
+      | E => (if (NEXT_WORD and not(prev)) 5 else 2, true)
       | Q => (3, false)
       | N => (1, false)
       | P => (0, false)
     }
     else if (mode == 2) match s {
       | V => (2, true)
-      | E => (2, true)
+      | E => (if (NEXT_WORD and not(prev)) 5 else 2, true)
       | K => (2, true)
       | Q => (3, false)
       | N => (0, false)
       | P => (0, false)
+    }
+    else if (mode == 5) match s {
+      | Q => (3, false)
+      | N => (7, false)
+      | P => (6, false)
+      | _ => (5, true)
+    }
+    else if (mode == 6) match s {
+      | P => (6, false)
+      | N => (7, false)
+      | Q => (3, false)
+      | _ => (8, true)
+    }
+    else if (mode == 7) match s {
+      | P => (7, false)
+      | N => (0, false)
+      | Q => (3, false)
+      | _ => (8, true)
+    }
+    else if (mode == 8) match s {
+      | P => (0, false)
+      | N => (0, false)
+      | _ => (8, true)
     }
     else if (mode == 3) match s {
       | Q => (2, false)
@@ -122,16 +167,22 @@ module redactionStream {
     scanned: int,          // how much of `pending` the last attempt read
     forced: int,           // forced cuts so far
     skipped: bool,         // some write skipped the attempt although it brought a line terminator
+    pvL: int,              // the length of `pending` at the preview's last re-read of the frozen reading (0: none)
+    pvFrozen: List[bool],  // what the frozen reading hid at that re-read (pvL symbols)
+    pv: List[bool],        // what the preview after the latest write hides in `pending`
+    pvHeld: bool,          // some preview did not re-read the frozen reading
   }
 
-  val EMPTY: Stream = { pending: [], emitted: [], cn: 0, cp: 0, quotedOpen: false, scanned: 0, forced: 0, skipped: false }
+  val EMPTY: Stream = { pending: [], emitted: [], cn: 0, cp: 0, quotedOpen: false, scanned: 0, forced: 0, skipped: false,
+    pvL: 0, pvFrozen: [], pv: [], pvHeld: false }
 
   /// The largest cut after a line terminator where the hold-back sees no open construct, or 0.
   pure def lastCut(t: List[Sym], cn: int, cp: int): int = {
     val rn = read(t, cn, false)
     val rp = read(t, cp, true)
     range(1, t.length() + 1).foldl(0, (best, c) =>
-      if (t[c - 1] == N and rn.modes[c] == 0 and (not(HOLD_UNION) or rp.modes[c] == 0)) c else best)
+      if (t[c - 1] == N and (rn.modes[c] == 0 or (not(HOLD_NEXT_WORD) and rn.modes[c] == 7))
+          and (not(HOLD_UNION) or rp.modes[c] == 0)) c else best)
   }
 
   /// One commit attempt on the window.
@@ -142,11 +193,12 @@ module redactionStream {
     val rn = read(t, s.cn, false)
     val rp = read(t, s.cp, true)
     if (c > 0)
-      { ...s, pending: t.slice(c, t.length()), emitted: s.emitted.concat(hid.slice(0, c)), cn: 0, cp: 0, quotedOpen: false, scanned: 0 }
+      { ...s, pending: t.slice(c, t.length()), emitted: s.emitted.concat(hid.slice(0, c)),
+        cn: 0, cp: 0, quotedOpen: false, scanned: 0, pvL: 0, pvFrozen: [] }
     else if (t.length() > CAP)
       { ...s, pending: [], emitted: s.emitted.concat(hid),
-        cn: if (RESUME) rn.mode else 0, cp: if (RESUME) rp.mode else 0,
-        quotedOpen: false, scanned: 0, forced: s.forced + 1 }
+        cn: if (RESUME) rn.mode else 0, cp: if (RESUME and RESUME_PREV) rp.mode else 0,
+        quotedOpen: false, scanned: 0, forced: s.forced + 1, pvL: 0, pvFrozen: [] }
     else
       { ...s, quotedOpen: isQuoted(rn.mode) or (not(SKIP_NEW_ONLY) and isQuoted(rp.mode)), scanned: t.length() }
   }
@@ -161,7 +213,22 @@ module redactionStream {
       (t[i] == Q and (if (ESCAPE_PARITY) escRun(t, i) % 2 == 0 else escRun(t, i) == 0))
       or (not(SKIP_NEW_ONLY) and PREV_CLOSERS and t[i] == N and escRun(t, i) % 2 == 1))
 
-  pure def writeRef(s: Stream, chunk: List[Sym]): Stream = attempt({ ...s, pending: s.pending.concat(chunk) })
+  /// The preview after a write (design 5.6): the new reading of `pending`, and the frozen reading either
+  /// re-read or, between re-reads, everything hidden (PV_HIDE_ALL) or the last re-read's ranges reused.
+  pure def withPreview(s: Stream): Stream = {
+    val n = s.pending.length()
+    val newHid = read(s.pending, s.cn, false).hid
+    val reread = n <= PV_SMALL or n >= 2 * s.pvL
+    val frozen = if (reread) read(s.pending, s.cp, true).hid else s.pvFrozen
+    val pv =
+      if (not(PREVIEW_UNION)) newHid
+      else if (reread) unionHid(newHid, frozen)
+      else if (PV_HIDE_ALL) newHid.foldl([], (out, _b) => out.append(true))
+      else unionHid(newHid, range(0, n).foldl([], (out, i) => out.append(i < s.pvL and frozen[i])))
+    { ...s, pvL: if (reread) n else s.pvL, pvFrozen: frozen, pv: pv, pvHeld: s.pvHeld or not(reread) }
+  }
+
+  pure def writeRef(s: Stream, chunk: List[Sym]): Stream = withPreview(attempt({ ...s, pending: s.pending.concat(chunk) }))
 
   pure def writeSkip(s: Stream, chunk: List[Sym]): Stream = {
     val grown = s.pending.concat(chunk)
@@ -174,10 +241,11 @@ module redactionStream {
   }
 
   pure def flushOf(s: Stream): Stream =
-    { ...s, pending: [], emitted: s.emitted.concat(hidOf(s.pending, s.cn, s.cp, EMIT_UNION)), cn: 0, cp: 0, quotedOpen: false, scanned: 0 }
+    { ...s, pending: [], emitted: s.emitted.concat(hidOf(s.pending, s.cn, s.cp, EMIT_UNION)), cn: 0, cp: 0, quotedOpen: false, scanned: 0,
+      pvL: 0, pvFrozen: [], pv: [] }
 
-  /// What the preview hides in `pending` (the preview shows only the pending text).
-  pure def previewHid(s: Stream): List[bool] = hidOf(s.pending, s.cn, s.cp, PREVIEW_UNION)
+  /// What the preview after the latest write hides in `pending` (the preview shows only the pending text).
+  pure def previewHid(s: Stream): List[bool] = s.pv
   /// What a flush right now would hide in `pending`.
   pure def flushNowHid(s: Stream): List[bool] = hidOf(s.pending, s.cn, s.cp, EMIT_UNION)
 
@@ -233,11 +301,12 @@ module redactionStream {
     covers(ref.emitted, d) and covers(skip.emitted, d)
   }
 
-  /// The preview of the pending text hides at least what a flush right now would hide (design 5.3).
+  /// The preview of the pending text hides at least what a flush right now would hide (design 5.6,
+  /// S-preview). The preview is computed with the cost bound of 5.6, not with the flush's expression.
   val previewCovers = {
     val p = previewHid(ref)
     val f = flushNowHid(ref)
-    p.indices().forall(i => not(f[i]) or p[i])
+    p.length() == f.length() and p.indices().forall(i => not(f[i]) or p[i])
   }
 
   /// Skipping an attempt never changes the output or the pending text.
@@ -259,4 +328,13 @@ module redactionStream {
   /// A symbol hidden after a forced cut because the carry resumed the open value.
   val wResumeHides = ref.forced > 0 and ref.cn == 3 and written.length() > ref.emitted.length()
   val wPreviewHides = previewHid(ref).indices().exists(i => previewHid(ref)[i])
+  /// A preview between re-reads of the frozen reading (design 5.6, the cost bound).
+  val wPreviewHeld = ref.pvHeld
+  /// An emitted symbol hidden only because it is the next word after a bare value with a backslash.
+  val wNextWordHides = {
+    val rn = read(written, 0, false)
+    ref.emitted.indices().exists(i => ref.emitted[i] and rn.modes[i + 1] == 8)
+  }
+  /// A forced cut while the frozen reading still had a value open (the frozen reading resumes).
+  val wFrozenResumed = ref.forced > 0 and ref.cp != 0
 }
