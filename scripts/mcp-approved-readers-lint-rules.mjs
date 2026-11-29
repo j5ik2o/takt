@@ -6,7 +6,8 @@ import { MCP_APPROVED_READER_ALLOWLIST } from './mcp-approved-readers-allowlist.
 
 // takt-mcp の許可範囲の関所を迂回する依存を落とす規則（docs/design/mcp-scope-family.md、PR-1 の red 25）。
 // 台帳の生の reader への直接 import、別名の再 export を経た呼出し（2段まで）、動的 import、
-// fs の直接読取りを診断する。import の形は名前付き・名前空間・既定のどれでも対象にする。
+// fs の直接読取りを診断する。動的 import は台帳と fs のどちらも対象にする。
+// import の形は名前付き・名前空間・既定のどれでも対象にする。
 // 承認モジュールの外での Approved への型アサーションと、承認の発行関数の import も落とす。
 // 既存の呼出辺は、許可一覧（mcp-approved-readers-allowlist.mjs）の
 // 呼出元・呼出先・symbol の完全一致でだけ通す。ディレクトリ単位の例外は無い。
@@ -22,7 +23,9 @@ const APPROVAL_ISSUER_CALLERS = new Set([
   'src/features/mcp/epicOperations.ts',
   'src/features/director/mcp.ts',
 ]);
-const ISSUE_FUNCTIONS = new Set(['issueApproval', 'issueToolApproval']);
+// issueApproval は発行の内部関数、runApprovalRequest は発行関数をコールバックへ渡す公開口。
+// どちらも承認モジュールと登録アダプターの外からの import を落とす。
+const ISSUE_FUNCTIONS = new Set(['issueApproval', 'runApprovalRequest']);
 const LEDGER_READERS = new Set(['readWorkspaceRegistry', 'readWorkspace', 'findWorkspaceForRepository']);
 const FS_MODULES = new Map([
   ['node:fs', 'node:fs'], ['fs', 'node:fs'],
@@ -250,9 +253,15 @@ const mcpApprovedReadersOnly = {
         }
       },
       ImportExpression(node) {
-        if (node.source.type === 'Literal' && isLedgerModule(context, node.source.value)
+        if (node.source.type !== 'Literal') return;
+        if (isLedgerModule(context, node.source.value)
           && !isAllowed(context, LEDGER_MODULE, DYNAMIC_IMPORT_SYMBOL)) {
           context.report({ node, messageId: 'ledgerDynamicImport' });
+          return;
+        }
+        const fsCallee = FS_MODULES.get(node.source.value);
+        if (fsCallee !== undefined && !isAllowed(context, fsCallee, DYNAMIC_IMPORT_SYMBOL)) {
+          context.report({ node, messageId: 'fsRead' });
         }
       },
     };
