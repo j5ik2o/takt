@@ -1,6 +1,6 @@
 # #247（と #264）の red の記録
 
-設計：`docs/design/issue-247-standalone-question-scope.md`（3版、bfa9dfdd8）の 7 の red の表（R・G・U・W）と 10 の表（R9〜R11、U2、W2）。今の本番は統合ブランチの先端 c3d7a02da と同じ中身（この枝は設計の文書だけを足している）。試験と記録のほかは変えていない。
+設計：`docs/design/issue-247-standalone-question-scope.md`（3版、bfa9dfdd8）の 7 の red の表（R・G・U・W）と 10 の表（R9〜R11、U2、W2）。1〜4 コミット目を流したときの本番は、この枝が取り込んでいた統合ブランチの c3d7a02da と同じ中身（この枝は設計の文書だけを足していた）。その後に進んだ統合ブランチは、末尾の「統合ブランチのマージ」で取り込んで流し直した。この作業で変えたのは、試験、試験の登録（`tsconfig.tests.json` と `scripts/test-classification.mjs`）、この記録だけである。
 
 流し方：heavy の IT は `npm_config_ignore_scripts=true node scripts/run-heavy-it-parallel.mjs <file>`（`npm test -- <file>` と同じ設定。deepseek-harness の型の前段だけ飛ばした）、light の IT は `npx vitest run --config vitest.config.it.parallel.ts <file>`、単体は `npx vitest run --config vitest.config.unit.parallel.ts <file>`。どれも `PATH="$PWD/bin:$PATH"` で流した。macOS（大文字小文字を区別しないファイルシステム）で流した。
 
@@ -69,6 +69,7 @@ G1 と G2 は既存の試験で、変えていない（上の 94 件に含まれ
 - W1 の「登録の側」の確かめ（送信の時点で保存済み、送り終わるまで道具の結果が返らない）は、既存の登録の試験に assert を足さず、新しい `it` にした。
 - R6 の一覧は `isError` でないことも assert する。設計の文書に明記が無かったので聞き、「読めない記録は無いのと同じに扱い、`accepts` を渡す一覧は成功にする」と答えを受けた。`accepts` を渡さない今までの一覧（読めない記録があると `isError: true`）は変えない。
 - G6 は、許可範囲と cwd を `PROJECT-A` の表記で渡し、保存した記録の `operation.cwd` が実際の表記の projectA になることも見る。
+- R6 は、`removeWorkspaceRepository` が範囲の外のメンバーを外したことを assert していない（渡すのは作ったときと同じ実パス）。直した後に R6 の一覧が確認 2 の文で落ちたら、まずメンバーが外れたかを見る。
 
 ## 2 コミット目：新しい単体の試験 2 本（U1、U2）
 
@@ -149,3 +150,23 @@ mock は `resolveStandaloneQuestionNotification` と `sendStandaloneQuestionNoti
 ### 試験を変えずに、本番の直しの側で守ること
 
 `goal-question-operations.test.ts` の 3 つの assert（`:479` と `:497` の `listPendingPage` の `(offset, limit)`、`:515` の `withdraw` の `(id, reason)`）は、引数の数まで見る。vitest は、末尾に `undefined` を足した呼び出しを一致としない。聞いた答えは、試験を変えず、M3・M4 の直しで「`accepts` が `undefined` のときは引数を足さずに呼ぶ」である。設計の 7 の「`listPendingPage` に足す引数は省けるので、呼び方はそのまま通る」は、この試験には当たらない。
+
+## 統合ブランチのマージ
+
+作業を始めたときは統合ブランチに新しいコミットが無かった。4 本のコミットの間に d5e61e070（#261、#245 の直し）まで進んだので、渡したコミットを付け替えずに、後からマージした（cc7f36d90）。衝突は無い。両方の親に対して消えたファイルは無く、マージの木 c16198f69 は、親の木（5850d7978 と 2e8fb36ac）のどちらとも違う。
+
+マージの後に `npm run build` をやり直して、触った試験のファイルを流し直した。落ちる試験の名前の集まりは、マージの前と同じだった。
+
+| ファイル | 走った | 落ちた |
+|---|---:|---:|
+| `it-goal-mcp-stdio.test.ts` | 108 | 14 |
+| `standalone-inquiry-scope.test.ts`（U1） | 8 | 8 |
+| `config-parse-error-message.test.ts`（U2） | 6 | 6 |
+| `manager-notifications.test.ts`（W1） | 27 | 3 |
+| `project-provider-profiles.test.ts`（W2） | 8 | 2 |
+| `globalConfig.test.ts`（W2） | 53 | 3 |
+| `global-provider-profiles.test.ts`（W2） | 6 | 1 |
+| `standalone-inquiries.test.ts` | 64 | 2 |
+| 計 | 280 | 39 |
+
+`releaseVerificationWiring.test.ts`（98 件）と、変えていない `goal-question-operations.test.ts`（50 件）は全部通った。`npx tsc -p tsconfig.tests.json --noEmit` と `tsconfig.type-contracts.json` の型の確かめは通った。
