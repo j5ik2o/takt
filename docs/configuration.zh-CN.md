@@ -186,7 +186,7 @@ assistant:
 |------|------|--------|------|
 | `language` | `"en"` \| `"ja"` | `"en"` | UI 语言 |
 | `director.slack.channel_id` | string | - | director 的 Slack 频道。仅限全局配置，参阅[通过 Slack 与 director 对话](#通过-slack-与-director-对话)。 |
-| `director.slack.allowed_user_ids` | string[] | - | 允许从 Slack 向 director 发言的用户。配置 `director.slack` 时必填；空数组表示不接受任何用户的发言。 |
+| `director.slack.allowed_user_ids` | string[] | - | 允许从 Slack 向 director 发言及操作其注册、询问按钮的用户。配置 `director.slack` 时必填；空数组表示不接受任何用户的发言或操作。 |
 | `logging.level` | `"debug"` \| `"info"` \| `"warn"` \| `"error"` | `"info"` | 日志级别 |
 | `logging.trace` | boolean | `false` | 启用 trace 级日志 |
 | `logging.debug` | boolean | `false` | 启用 debug 日志（`debug.log` + `prompts.jsonl`） |
@@ -583,6 +583,8 @@ assistant:
 
 `manager.verify_on_register` 默认为 `false`。优先级依次为 boolean 环境变量 `TAKT_MANAGER_VERIFY_ON_REGISTER`、项目配置、全局配置、默认值。高优先级的显式 `false` 覆盖低优先级的 `true`。
 
+启用后，如果形式验证耗时较长，移除同一仓库的 manager（fire）和创建 goal 可能在 5 秒后失败（[#249](https://github.com/j5ik2o/takt/issues/249)）。在修复之前请不要启用。
+
 通过 `takt_create_goal` 或批准注册提案（包括 manager TUI 对话框）完成注册之前，Quint 和 Alloy 字段会先一起验证一次，验证在保存 goal 之前执行。此设置和非交互解析的 `assistant.formal_spec.mode` 必须同时启用（`true` 或 `"Y/n"`）。没有这两种语言的 goal（包括仅含 Gherkin 的 goal）正常注册，不执行验证。此功能不生成规格，也不在任务注册时执行验证。
 
 验证使用现有验证器及 `assistant.formal_spec.model_check_timeout_seconds`。只有总体判定为 `passed` 时注册才完成；合格时判定会保存到 goal 的 `registrationVerification`，并将总体判定和各语言结果记录到同一 goal 的工作记录中。`failed`（规格未通过验证）或 `error`（验证未能完成）都会使注册失败，不创建 goal 和 goal 分支，错误中包含总体判定和各语言结果。注册提案会保留，可以修改规格后重新注册。在保存 goal 之前取消也会使注册失败。
@@ -795,6 +797,8 @@ director:
 使用与 manager 相同的 Slack App 和环境变量 `TAKT_SLACK_APP_TOKEN` / `TAKT_SLACK_BOT_TOKEN`。按照[创建 Slack App](#创建-slack-app)的说明，将机器人邀请到 director 频道，并在启动 `takt daemon` 的 shell 中设置这两个变量。令牌只通过环境变量传递，不写入配置文件。修改 Slack 配置后，请重新启动 daemon。
 
 获准用户在 director 频道中的发言会进入 director 对话，不会进入 manager 对话。director 在原消息的消息列中回复。不在 `director.slack.allowed_user_ids` 中的用户发言会被忽略。即使 manager 使用同一频道，普通发言仍交给 director；manager 的询问按钮和对话框操作则使用 `manager.slack.allowed_user_ids`。
+
+director 的注册和询问按钮也使用 `director.slack.allowed_user_ids`。不在列表中的人点击“Register goal”也不会注册。一次确认注册、问题接收方和本次不支持的 Slack 功能，参阅 [director 使用指南](./director.zh-CN.md)。
 
 director 将一轮中新产生的通知汇总为该频道中的一条消息，包括已完成的工作，以及合并审批、未回答的询问等需要人工决定的事项。被现有去重机制抑制的通知不会重复发布。未配置 `director.slack` 时，director 不会向 Slack 发布消息，也不接受 Slack 发言。连接需要同时设置两个令牌环境变量。现有的 `TAKT_NOTIFY_WEBHOOK` 通知路径不变。
 

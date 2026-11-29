@@ -193,7 +193,7 @@ dynamic parallel と `dynamic_facets` の selector は読み取り専用で、`R
 |-----------|------|---------|------|
 | `language` | `"en"` \| `"ja"` | `"en"` | UI 言語 |
 | `director.slack.channel_id` | string | - | director の Slack チャンネル。グローバル設定のみ。[Slack で director と会話する](#slack-で-director-と会話する)を参照。 |
-| `director.slack.allowed_user_ids` | string[] | - | Slack から director への発言を許可するユーザー。`director.slack` を設定するときは必須。空配列では誰の発言も受け付けない。 |
+| `director.slack.allowed_user_ids` | string[] | - | Slack から director への発言と、director の登録・問い合わせボタンの操作を許可するユーザー。`director.slack` を設定するときは必須。空配列では誰の発言や操作も受け付けない。 |
 | `logging.level` | `"debug"` \| `"info"` \| `"warn"` \| `"error"` | `"info"` | ログレベル |
 | `logging.trace` | boolean | `false` | trace レベルのログを有効化（高頻度のデバッグノイズを抑制） |
 | `logging.debug` | boolean | `false` | デバッグログを有効化（`debug.log` + `prompts.jsonl`） |
@@ -649,6 +649,8 @@ assistant:
 
 `manager.verify_on_register` の既定値は `false` です。優先順位は boolean の環境変数 `TAKT_MANAGER_VERIFY_ON_REGISTER`、project、global、既定値の順です。上位の明示的な `false` は下位の `true` に優先します。
 
+有効にすると、形式検証に時間がかかったとき、同じリポジトリの manager を外す操作（fire）とゴールの作成が5秒で失敗することがあります（[#249](https://github.com/j5ik2o/takt/issues/249)）。直るまでは有効にしないでください。
+
 `takt_create_goal` または登録案の承認（manager の TUI ダイアログを含む）による登録が完了する前に、Quint・Alloy の本文をまとめて一度検証します。検証はゴールを保存する前に実行します。この設定と、非対話で解決した `assistant.formal_spec.mode` の両方が有効（`true` または `"Y/n"`）な場合だけ動作します。両言語を持たないゴールや Gherkin 単独のゴールは、検証せず通常どおり登録します。仕様の生成やタスク登録時の検証は行いません。
 
 既存の検証器と `assistant.formal_spec.model_check_timeout_seconds` を使います。登録が完了するのは、総合判定が `passed` の場合だけです。合格した場合は、判定をゴールの `registrationVerification` に保存し、総合判定と言語別の結果を同じゴールの作業記録に記録します。`failed`（仕様が検証を通らなかった場合）と `error`（検証を完了できなかった場合）はどちらも登録を失敗させ、ゴールもゴールブランチも作りません。エラーには総合判定と言語別の結果が含まれます。登録案は残るため、仕様を直して登録し直せます。ゴールを保存する前の中断も、登録を失敗させます。
@@ -870,6 +872,8 @@ director:
 manager と同じ Slack App と環境変数 `TAKT_SLACK_APP_TOKEN` / `TAKT_SLACK_BOT_TOKEN` を使います。[Slack App を作る](#slack-app-を作る)に従ってボットを director のチャンネルへ招待し、`takt daemon` を起動するシェルで両変数を設定してください。トークンは設定ファイルに書かず、環境変数で渡します。Slack 設定を変更したら daemon を起動し直してください。
 
 director のチャンネルに許可された人が書いた発言は、manager ではなく director の会話に渡ります。director の返事は元の投稿のスレッドに届きます。`director.slack.allowed_user_ids` にない人の発言は無視します。manager と同じチャンネルを使う場合も、通常の発言は director に渡り、manager の問い合わせボタンの操作には `manager.slack.allowed_user_ids` が適用されます。
+
+director の登録・問い合わせボタンにも `director.slack.allowed_user_ids` が適用されます。リストにない人が「登録する」を押しても登録されません。1回の確認による登録、質問の宛先、今回対応しない Slack の機能は[director の使い方](./director.ja.md)を参照してください。
 
 director は1回のターンで出た新しい知らせを、このチャンネルへの1件の投稿にまとめます。終わった仕事と、マージ承認や未回答の問い合わせなど人に決めてほしいことを知らせます。既存の重複抑止で除かれた知らせは再投稿しません。`director.slack` がなければ、director は Slack に投稿せず、発言も受け付けません。接続には両方のトークン環境変数が必要です。既存の `TAKT_NOTIFY_WEBHOOK` による通知経路は変わりません。
 
