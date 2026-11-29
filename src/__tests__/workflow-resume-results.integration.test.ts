@@ -1612,4 +1612,63 @@ describe('workflow results across resume', () => {
       .toEqual(['sync_with_root', 'resolve_conflicts_with_ai', 'commit_and_push', 'caccia', 'comment_pr']);
     for (const call of executeEffect.mock.calls) expect(call[1]).toMatchObject({ pr: 100 });
   });
+
+  const ciHeadSha = 'a'.repeat(40);
+  const ciRun = { id: 10, attempt: 1, headSha: ciHeadSha, url: 'https://github.com/org/repo/actions/runs/10' };
+  const ciJob = (id: number, name: string) => ({ id, name, url: `${ciRun.url}/job/${id}` });
+  const savedCiFailure = { number: 123, headSha: ciHeadSha, complete: true, fixRounds: 1, rerunCount: 1,
+    unavailable: [], details: '{}' };
+
+  it.each([
+    ['notStartedのjobだけでログが無い', { ...savedCiFailure, logCount: 0, checks: [
+      { name: 'macos', run: ciRun, jobs: [{ ...ciJob(21, 'macos'), notStarted: true }] },
+      { name: 'linux', run: ciRun, jobs: [{ ...ciJob(23, 'linux'), notStarted: true }] },
+    ], promptEvidence: 'complete=true; unique job logs=0' }],
+    ['ログのあるjobだけを持つ', { ...savedCiFailure, logCount: 1, checks: [
+      { name: 'unit', run: ciRun, jobs: [{ ...ciJob(20, 'unit'), log: 'expected 2 to equal 3' }] },
+    ], promptEvidence: 'complete=true; unique job logs=1' }],
+  ] as const)('再開では、%s完全な保存済みCI証拠を使わず、pr_ci_failureの結果だけを証拠不足の値に置き換える', (_label, saved) => {
+    const rules = (next: string) => [{ condition: 'when(true)', next }];
+    const prStatus = (as: string) => [{ type: 'pr_status', source: 'current_pr', as }];
+    const config = normalizeWorkflowConfig({
+      name: 'ci-evidence-resume', initial_step: 'wait_ci', max_steps: 10,
+      steps: [
+        { name: 'wait_ci', mode: 'system', system_inputs: prStatus('status'), rules: rules('collect_ci_failure') },
+        { name: 'collect_ci_failure', mode: 'system', system_inputs: [{ type: 'pr_ci_failure', source: 'current_pr',
+          as: 'failure', head_sha: '{context:wait_ci.status.headSha}' }], rules: rules('refresh_ci') },
+        { name: 'refresh_ci', mode: 'system', system_inputs: prStatus('status'), rules: rules('keep_copy') },
+        // Same shape and same `as` name, but this step has no pr_ci_failure input.
+        { name: 'keep_copy', mode: 'system', system_inputs: prStatus('failure'), rules: rules('COMPLETE') },
+      ],
+    }, project);
+    const source = join(project, 'source-context');
+    const target = join(project, 'target-context');
+    mkdirSync(source);
+    mkdirSync(target);
+    const original = createInitialState(config, { projectCwd: project, startStep: 'refresh_ci' });
+    const status = { number: 123, headSha: ciHeadSha, ci: { finished: true, passed: false } };
+    original.systemContexts.set('wait_ci', { status });
+    original.systemContexts.set('collect_ci_failure', { failure: saved });
+    original.systemContexts.set('refresh_ci', { status });
+    original.systemContexts.set('keep_copy', { failure: saved });
+    original.effectResults.set('collect_ci_failure', { failure: saved });
+    original.structuredOutputs.set('collect_ci_failure', { failure: saved });
+    new WorkflowResultsStore(source, config, original).save();
+    const restored = createInitialState(config, { projectCwd: project, startStep: 'refresh_ci' });
+
+    new WorkflowResultsStore(target, config, restored).initialize(source, true, false);
+
+    const failure = restored.systemContexts.get('collect_ci_failure')?.failure;
+    expect(failure).toMatchObject({
+      number: 123, headSha: ciHeadSha, fixRounds: 1, rerunCount: 1,
+      complete: false, checks: [], logCount: 0,
+      unavailable: [{ name: 'CI', reason: 'CI evidence saved before the resume is not reused' }],
+      promptEvidence: expect.stringContaining('insufficient_evidence'),
+    });
+    expect(restored.systemContexts.get('wait_ci')).toEqual({ status });
+    expect(restored.systemContexts.get('refresh_ci')).toEqual({ status });
+    expect(restored.systemContexts.get('keep_copy')).toEqual({ failure: saved });
+    expect(restored.effectResults.get('collect_ci_failure')).toEqual({ failure: saved });
+    expect(restored.structuredOutputs.get('collect_ci_failure')).toEqual({ failure: saved });
+  });
 });

@@ -2,7 +2,7 @@
 
 - 設計：`docs/design/issue-256-ci-recovery-evidence.md` の 4 の表（R1〜R19、E1〜E15、G1〜G20）
 - 本番のコード：統合ブランチ integration/takt-mcp の 54b2f0c13 を取り込んだ b5606262d のまま。この記録を足すコミットは、`src/__tests__/`、`scripts/test-classification.mjs`、`tsconfig.tests.json`、この記録だけを変える
-- 実行の仕方：`PATH="$PWD/bin:$PATH" npx vitest run --config <層の設定> <ファイル>`。heavy IT は `PATH="$PWD/bin:$PATH" node scripts/run-heavy-it-parallel.mjs <ファイル>`
+- 実行の仕方：`PATH="$PWD/bin:$PATH" npx vitest run --config <層の設定> <ファイル>`。heavy IT は `PATH="$PWD/bin:$PATH" npm run test:it:heavy:parallel -- <ファイル>`
 - gh は偽である（`execFile` か `runPrCommand` の差し替え）。本物の GitHub には要求を送っていない
 - red に数えるのは、assert の値の不一致で落ちた試験だけである
 
@@ -115,3 +115,91 @@ R15（`%s証拠は、判断が%sなら%sのrefresh_ciで%sへ進む`、16行）�
 | G11（`保存したjobログがあるときだけ欠陥の修正へ進む`） | 配布する YAML の defect の行の `logCount > 0` を外す |
 | G12〜G19 | 設計の表のとおり。変更後の実行で通ることだけを見た |
 | R15 の「印の無いログ1件」の4行と、印と本文のある log の通る3行 | 通す道の対照。ログのある証拠まで止める直しをすると落ちる |
+
+## 3. 再開・merge の実行・集め方から rules まで
+
+| ファイル（層と設定） | 時点 | 走った件数 | 成功 | 失敗 |
+|---|---|---|---|---|
+| `workflow-resume-results.integration.test.ts`（heavy 並列） | 変更前 | 69 | 69 | 0 |
+| 同 | 変更後 | 71 | 69 | 2 |
+| `it-merge-workflow-execution.test.ts`（heavy 並列） | 変更前 | 463 | 463 | 0 |
+| 同 | 変更後 | 468 | 440 | 28 |
+| `ci-recovery-regression-256.test.ts`（新。軽い IT） | 変更後 | 44 | 17 | 27 |
+| `releaseVerificationWiring.test.ts`（分類に足した後、単独） | 変更後 | 98 | 98 | 0 |
+
+- `it-merge-workflow-execution.test.ts` の468件の実行の後に、E12・E15 の件数の assert を証拠の要約行に当てる形へ直した。直した後は、`-t` で E12〜E15・G16・R17・R18 の35件を流し直し、失敗28件と成功7件が変わらないことを見た（残りの433件は飛ばした）。要約行の取り出しは、通る試験1本（6件）に一時的な assert を足して確かめ、その assert は戻した
+- 分類は `scripts/test-classification.mjs` の `fileSystemIntegrationTestFiles` に R19 のファイルを足し、`tsconfig.tests.json` にも足した
+- 旧コピーの YAML は `src/__tests__/fixtures/ci-recovery-256-old-copy-merge-prepare.yaml` に置いた。f6c0d505b の `builtins/ja/workflows/merge-prepare.yaml` と同じ blob（8abc96f903cdf82c7cf1247e019a483a08f81131）である。R17・R18 は、これを一時の project の `.takt/workflows/` へ写して読む
+- `harness` には、任意の `workflowPath`（読む workflow のファイル）と `resume`（保存結果と再開する step）を足した。設計が確かめていないとした「保存結果からの再開」と「旧コピーを最後まで流すこと」は、どちらも持てた（R18 の対照が `completed` で通る）
+
+### 足した試験
+
+| # | 試験の名前 | 件数 | 今の結果と落ちた内容（期待 → 今の値） |
+|---|---|---|---|
+| R16 | 再開では、%s完全な保存済みCI証拠を使わず、pr_ci_failureの結果だけを証拠不足の値に置き換える | 2行 | 2行とも落ちる。`collect_ci_failure.failure` が保存した値のまま（`complete`：`false` → `true`、`checks`：`[]` → 保存した checks） |
+| R17(1)(2) | %sを持つrunをrefresh_ciから再開すると、欠陥の判断でも修正へ進まずci_stoppedで停止する | 2行 | 2行とも落ちる。`status`：`aborted` → `completed` |
+| R17(3) | 配布するYAMLで、ログのある保存結果を持つrunをrerun_ciから再開すると、再実行せず証拠を集め直して停止する | 1 | 落ちる。`rerunPrCi`：呼ばない → 1回呼ぶ |
+| R18 | 旧コピーの新しいrunでは、notStartedだけの証拠は欠陥の判断でもci_stoppedで停止する | 1 | 落ちる。`status`：`aborted` → `completed` |
+| R18 の対照 | 対照として、旧コピーの新しいrunでログのある証拠と欠陥の判断はfix_ciへ進む | 1 | 通る（守り） |
+| R19 | %sの入力は、判断が%sなら%sのrefresh_ciで%sへ進む | 44行 | 27行が落ちる（下の表） |
+
+R17・R18 の4件は最初の assert で落ちるので、後ろの assert（通った step の並び、コメント1件、証拠の取り直し）が通る形かは、入力を一時的に差し替えて確かめた。保存結果の `complete` を `false` にし（R17）、R18 の本体から旧コピーの指定を外す（配布する YAML は今も `logCount > 0` で止まる）と、`-t '#256'` の5件が全部通った。差し替えは戻した。
+
+R18 は、設計の1項目を本体と対照の2つの試験に分けた（run が一時の project を共有できないため）。本体は `refresh_ci` の次が `ci_stopped` であることも見る。
+
+R19 の「配布するYAML」は、設計 2-8 の定義のとおり今の `builtins/ja/workflows/merge-prepare.yaml` である（配布する7つの全部は R15 が見る）。各欄は「期待 → 今の値」で、✓ は今も期待どおりの行である。
+
+| 入力 | defect・旧コピー | defect・配布する YAML | external・旧コピー | external・配布する YAML |
+|---|---|---|---|---|
+| 1a | `ci_stopped` → `fix_ci` | `ci_stopped` → `fix_ci` | `ci_stopped` → `rerun_ci` | `ci_stopped` → `rerun_ci` |
+| 1b・1c | ✓ | ✓ | ✓ | ✓ |
+| 2a | `ci_stopped` → `fix_ci` | ✓ | `ci_stopped` → `rerun_ci` | `ci_stopped` → `rerun_ci` |
+| 2b | ✓ | `fix_ci` → `ci_stopped` | ✓ | ✓ |
+| 2c（注釈あり・なし） | `ci_stopped` → `fix_ci` | `ci_stopped` → `fix_ci` | `ci_stopped` → `rerun_ci` | `ci_stopped` → `rerun_ci` |
+| 3 | `ci_stopped` → `fix_ci` | ✓ | `ci_stopped` → `rerun_ci` | `ci_stopped` → `rerun_ci` |
+| 4a | `ci_stopped` → `fix_ci` | `ci_stopped` → `fix_ci` | `ci_stopped` → `rerun_ci` | `ci_stopped` → `rerun_ci` |
+| 4b | ✓ | ✓ | ✓ | ✓ |
+| #126 | `ci_stopped` → `fix_ci` | `ci_stopped` → `fix_ci` | `ci_stopped` → `rerun_ci` | `ci_stopped` → `rerun_ci` |
+
+### 期待を変えた既存の試験
+
+E12〜E15 は言語2つと workflow 3つの `describe.each` の中にあるので、各6件、合わせて24件である。24件とも `status`（期待 `aborted`、今 `completed`）で落ちる。入力は変えていない。停止は、既存の `expectStopped(h, 0, 0)`（`aborted`、`merge_pr` 無し、コメント1件とその中身）で見る。
+
+調査の指示の facet は `complete=false` という文字を持つので、prompt 全体に `complete=false` があるかを見ても何も確かめられない。E12・E15 の件数は、証拠の要約行（`PR #…; HEAD …;` の行）に当てる。
+
+| # | 元の名前と元の assert | 新しい名前と新しい assert | 理由 |
+|---|---|---|---|
+| E12 | 「開始前取消と外部ステータスが混在しても…修正へ進む」。`completed`、agent は investigate・fix・review、`rerunPrCi` 無し、prompt に `complete=true`・`unique job logs=1`・`not started jobs=1`・`external checks=1`・`unavailable=0`、索引の `unavailable` は空、`external` あり、job は `[[true,false]],[[false,true]]`（ログの有無、notStarted の印） | 「開始前取消に見えるjobのログが無ければ…停止する」。停止、agent は investigate だけ、`rerunPrCi` 無し、要約行に `complete=false`・`unique job logs=1`・`external checks=1`・`unavailable=1`、prompt に `not started jobs` 無し、索引の `unavailable` は `macos` の job 90、`external` あり、job は `[[true,false]],[[false,false]]` | 設計 2-5 の2 |
+| E13 | 「…外部要因の判断は1回の再実行へ進む」。`completed`、`rerunPrCi` 1回、`agent:fix_ci` 無し、investigate が `rerun_ci` より先 | 「…外部要因の判断でも再実行しない」。停止、`rerunPrCi` 無し、`rerun_ci` の effect 無し、`agent:fix_ci` 無し、investigate は呼ぶ | 設計 2-5 の1 |
+| E14 | 「…外部要因と判断されれば1回の再実行へ進む」。`completed`、`rerunPrCi` 1回、`agent:fix_ci` 無し | 「…外部要因と判断されても再実行せず停止する」。停止、`rerunPrCi` 無し、`rerun_ci` の effect 無し、`agent:fix_ci` 無し | 設計 2-5 の1 |
+| E15 | 「fail-fastによる実行途中取消が混在しても…修正へ進む」。`completed`、agent は investigate・fix・review、`rerunPrCi` 無し、prompt に `complete=true`・`unique job logs=1`・`cancelled by sibling jobs=1`・`unavailable=0`、索引の `unavailable` は空、job は `[[true,false]],[[false,true]]` | 「fail-fastによる実行途中取消のログが無ければ…停止する」。停止、agent は investigate だけ、`rerunPrCi` 無し、要約行に `complete=false`・`unique job logs=1`・`unavailable=1`、prompt に `cancelled by sibling jobs` 無し、索引の `unavailable` は `e2e` の job 91、job は `[[true,false]],[[false,false]]` | 設計 2-5 の3（#126 が戻る） |
+
+### 守りの試験と壊す場所
+
+| 試験 | 壊す場所（変更後の実行で通ることだけを見た。壊して落ちることは実測していない） |
+|---|---|
+| G16（`開始前取消だけでログが1件もなければ…停止する`、6件） | 今は配布する YAML の `logCount > 0`、直しの後は `complete == false` の行も止める。両方を外すと落ちる |
+| G20（再開の既存の69件） | `pr_ci_failure` の入力を持つ step の保存結果を使う既存の試験は無い。`merge-prepare` を使う1組（`:1568`）が保存するのは、その step より前の結果だけである |
+| R18 の対照 | ログのある証拠まで止める直し |
+| R16 の対照（`keep_copy`、effect・structured、`wait_ci`・`refresh_ci`） | 値の形で置き換える直し、effect・structured まで置き換える直し |
+
+## 4. 合計と型の検査
+
+| | 走った件数 | 成功 | 失敗 |
+|---|---|---|---|
+| 変更前（4ファイル） | 677 | 677 | 0 |
+| 変更後（5ファイル） | 760 | 667 | 93 |
+
+- 失敗93件は、R の55件と E の38件である。項目で数えると、R は R3・R10 を除く17項目が落ち、E は E1〜E15 の全部が落ちる
+- `tsc --noEmit -p tsconfig.tests.json` と `tsc --noEmit -p tsconfig.type-contracts.json` は成功（先に `npm run build`）
+- eslint は `src/__tests__/` を対象外にしているので、試験には掛かっていない
+- unit・軽い IT・heavy の全件の実行はしていない。流したのは上の6ファイルだけである
+
+## 5. 設計の表に無く、試験を書いていないもの
+
+- 設計 2-4 のうち R16 の表に無い決まり：`recoveryError` を引き継ぐ、`external` を持たない、`details` は `unavailable` と `recoveryError` だけ、`number` か `headSha` が読めない値は復元しない
+- 設計 2-8 の表の8（Provider が `complete: false`、`unavailable: []` でログのある job を返す）：R15 の入力の一覧に無い
+- 設計 2-4 の表の `investigate_ci`・`fix_ci`・`review_ci_fix`・`push_ci_fix` からの再開：R17 の3行に無い
+- M8（Quint の仕様）：試験ではないので書いていない
+
+`src/__tests__` と `e2e` を `notStarted|cancelledBySibling|not started jobs|cancelled by sibling` で調べた。当たるのは、この作業で変えた4つの試験ファイルだけで、E の表の外に古い印に頼る試験は見つからなかった。`collect_ci_failure` より後の step から再開する試験も、足した R16・R17 のほかに見つからなかった（`startStep`・`start_step` の指定を調べた）。
