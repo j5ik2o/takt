@@ -1,10 +1,8 @@
+import * as fs from 'node:fs';
 import type { SystemStepRuntimeState } from '../../../core/workflow/system/system-step-services.js';
 import { cloneAndIsolate } from '../../task/clone-exec.js';
 import { createPrSyncWorktreePath } from '../../task/clone-path.js';
-import {
-  removeClone,
-  resolveCloneBaseDir,
-} from '../../task/index.js';
+import { resolveCloneBaseDir } from '../../task/index.js';
 import { checkoutWorktreeBranchFromOrigin } from './system-effect-git-helpers.js';
 
 const PR_SYNC_SESSION_STORE_KEY = 'pr-sync-session-store';
@@ -14,6 +12,10 @@ export interface PrSyncSession {
   readonly projectCwd: string;
   readonly branch: string;
   readonly worktreePath: string;
+}
+
+function removePrSyncClone(worktreePath: string): void {
+  fs.rmSync(worktreePath, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
 }
 
 function buildWorktreePath(projectCwd: string): string {
@@ -28,7 +30,7 @@ function createPrSyncSession(projectCwd: string, branch: string): PrSyncSession 
     checkoutWorktreeBranchFromOrigin(projectCwd, worktreePath, branch);
     return { projectCwd, branch, worktreePath };
   } catch (error) {
-    removeClone(worktreePath);
+    removePrSyncClone(worktreePath);
     throw error;
   }
 }
@@ -80,7 +82,7 @@ export function releasePrSyncSession(store: Map<number, PrSyncSession>, prNumber
   }
 
   store.delete(prNumber);
-  removeClone(session.worktreePath);
+  removePrSyncClone(session.worktreePath);
 }
 
 export function releaseAllPrSyncSessions(store: Map<number, PrSyncSession>): void {
