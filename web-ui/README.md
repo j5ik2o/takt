@@ -20,4 +20,6 @@ takt ui restart --port 4180
 
 Web UI の実行記録は `TAKT_CONFIG_DIR/state/projects/<stateId>/` 以下に保存されます。同じプロジェクトを CLI と Web UI から同時に操作することはサポートしていません。異なる `TAKT_CONFIG_DIR` は別の管理領域です。
 
+Web UI でタスクを削除したり、ブランチをマージしたりすると、タスクは一覧から消えます。作業用クローンとそのメタデータ、中央に保存した run のレポートは残ります。レポートの保存先は `TAKT_CONFIG_DIR/state/projects/<stateId>/runs/<runId>/reports/` です。
+
 Web UI で MCP サーバーの認証情報を指定する場合は、値を `${ENV_VAR}` 形式の環境変数参照にしてください。認証情報を URL に直接書いた設定は使えません。

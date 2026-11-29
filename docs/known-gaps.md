@@ -59,11 +59,10 @@
 
 ## 作業用クローンの削除の族（#284）
 
-2026-11-29 の作業用クローンの削除の族の設計（`docs/design/clone-deletion-family.md`）で、関所の外に残した道と、直した後に残る中くらいと軽い穴です。行番号は統合ブランチの `54b2f0c13` のものです。この設計では、関所の `retireClone` は何も消さず、`preserve_goal_worktree: false` を書いた取り込みでもクローンを残します。遠隔のタスクを外しても worker 側の作業場所は残ります（#271）。Web UI の削除とマージでクローンが消える問題（#282）は PR-3 で対応する予定です。「別の issue」と書いた4行は、統合ブランチの先端で再現してから別の issue を立て、#284 につなぎます。
+2026-11-29 の作業用クローンの削除の族の設計（`docs/design/clone-deletion-family.md`）で、関所の外に残した道と、直した後に残る中くらいと軽い穴です。行番号は統合ブランチの `54b2f0c13` のものです。この設計では、関所の `retireClone` は何も消さず、`preserve_goal_worktree: false` を書いた取り込みでもクローンを残します。遠隔のタスクを外しても worker 側の作業場所は残ります（#271）。Web UI でタスクを削除したり、ブランチをマージしたりすると、タスクの記録が外れ、作業用クローンとそのメタデータ、中央に保存した run のレポートが残ります（#282）。「別の issue」と書いた4行は、統合ブランチの先端で再現してから別の issue を立て、#284 につなぎます。
 
 | 穴 | 起きること | issue | 関わるファイル |
 |---|---|---|---|
-| Web UI の delete と merge が、クローンと中央の run のレポートを消す（PR-3 まで） | Web UI で中央実行したタスクを delete か merge すると、中央の置き場のクローンと meta、`runs/<runId>/` を消します。PR-1・PR-2 の後も変わらないので、PR-1 の変更履歴に書きます。 | [#282](https://github.com/j5ik2o/takt/issues/282) | `src/features/web-ui/task-actions.ts:545–566`、`src/infra/task/centralStateRepository.ts:1748–1779` |
 | 準備が済む前に止まった PR のクローンを作り直すとき、stash と別の ref を見ずに消す（別の issue） | PR のマージ用のタスクの準備が途中で止まった後の実行で、変更・ignore されたファイル・`MERGE_HEAD`・手元のコミットが無ければ、クローンを消して作り直します。stash と HEAD 以外の ref は見ません。 | [#284](https://github.com/j5ik2o/takt/issues/284) | `src/features/merge/index.ts:296–325` |
 | 再実行の準備が、クローンの `.takt` にだけある資源と品質ゲートの記録を消す（別の issue） | `sync_project_local_takt_on_retry`（既定 true）で、プロジェクトに無い `workflows`・`facets`・`steps`・`quality-gates` の資源をクローンから消します。両方にある資源でも、クローンにだけある項目を消します。`quality-gates/logs` も消えます。 | [#284](https://github.com/j5ik2o/takt/issues/284) | `src/features/tasks/taskRetryPreparation.ts:82–91`、`src/infra/task/projectLocalTaktSync.ts:45,331–365` |
 | `takt list` の pull が、クローンにもとからあった `origin` と追跡の ref を消す（別の issue） | 一時の remote を固定の名前 `origin` で足し、足すのに失敗しても `finally` で `git remote remove origin` を流します。追跡の ref がそのクローンで唯一の参照なら、その履歴も失います。 | [#284](https://github.com/j5ik2o/takt/issues/284) | `src/features/tasks/list/taskPullAction.ts:42–70,83–93` |
