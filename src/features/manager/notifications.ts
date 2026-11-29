@@ -11,7 +11,7 @@ export function resolveManagerNotificationOptions(cwd: string): {
   policy: GoalNotificationPolicy; webhookUrl: string | undefined; mainMerge: 'auto' | 'approve'; preserveGoalWorktree: boolean;
 } {
   const config = resolveManagerConfig(cwd);
-  return { policy: config.notifications, mainMerge: config.mainMerge, preserveGoalWorktree: config.preserveGoalWorktree, webhookUrl: getSlackWebhookUrl() };
+  return { policy: config.notifications, mainMerge: config.mainMerge, preserveGoalWorktree: config.preserveGoalWorktree ?? false, webhookUrl: getSlackWebhookUrl() };
 }
 
 export interface StandaloneQuestionNotification {

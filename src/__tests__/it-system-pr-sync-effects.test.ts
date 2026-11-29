@@ -7,6 +7,8 @@ import type { WorkflowCallStep } from '../core/models/types.js';
 import type { StreamCallback } from '../shared/types/provider.js';
 import { createDefaultSystemStepServices } from '../infra/workflow/system/DefaultSystemStepServices.js';
 
+import { syncWithRootEffect, resolveConflictsWithAiEffect } from '../infra/workflow/system/system-sync-effects.js';
+
 const {
   mockExecFileSync,
   mockGetCurrentBranch,
@@ -50,6 +52,18 @@ const {
   mockCaptureConflictFiles: vi.fn(),
   mockValidateConflictFiles: vi.fn(),
 }));
+
+vi.mock('node:fs', async (importOriginal) => {
+  const fs = await importOriginal<typeof import('node:fs')>();
+  const rmSync: typeof fs.rmSync = (path, options) => {
+    if (options?.recursive && /\/pr-sync-[0-9]+-[a-f0-9]{16}$/.test(String(path))) {
+      mockRemoveClone(path);
+      return;
+    }
+    fs.rmSync(path, options);
+  };
+  return { ...fs, rmSync, default: { ...fs, rmSync } };
+});
 
 vi.mock('../infra/task/git-environment.js', () => ({
   buildSafeGitEnvironment: (...args: unknown[]) => mockBuildSafeGitEnvironment(...args),
@@ -317,6 +331,20 @@ describe('system workflow PR sync integration', () => {
   afterEach(() => {
     vi.useRealTimers();
     rmSync(projectDir, { recursive: true, force: true });
+  });
+
+  it.each([
+    ['syncWithRootEffect', syncWithRootEffect],
+    ['resolveConflictsWithAiEffect', resolveConflictsWithAiEffect],
+  ] as const)('%s preserves a successful push when session cleanup fails', async (_name, effect) => {
+    mockExecFileSync.mockReturnValue('');
+    mockRemoveClone.mockImplementationOnce(() => { throw new Error('cleanup denied'); });
+    const result = await effect({ cwd: projectDir, projectCwd: projectDir, task: 'Synchronize' }, { pr: 42 })
+      .catch((error: unknown) => error);
+    expect(mockRelayPushCloneToOrigin).toHaveBeenCalledExactlyOnceWith(
+      mockRemoveClone.mock.calls[0]![0], projectDir, 'task/test-branch');
+    expect(mockRemoveClone).toHaveBeenCalledOnce();
+    expect(result).toEqual({ success: true, failed: false, conflicted: false });
   });
 
   it('prepare_merge succeeds from a non-PR cwd and continues to merge_pr', async () => {

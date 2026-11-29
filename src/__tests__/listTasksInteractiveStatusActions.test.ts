@@ -288,7 +288,7 @@ describe('listTasks interactive status actions', () => {
     await listTasks('/project');
 
     expect(mockInfo).toHaveBeenCalledWith('  PR: #123');
-    expect(mockInfo).toHaveBeenCalledWith(`  Clone: ${mergeTask.worktreePath}`);
+    expect(mockInfo.mock.calls.flat().join('\n')).not.toContain(mergeTask.worktreePath);
     expect(mockInfo).toHaveBeenCalledWith('  Failure: merge conflict remains');
     expect(mockSelectOption.mock.calls[1]?.[1].map((option: { value: string }) => option.value))
       .toEqual(['requeue', 'retry', 'create_pr', 'delete']);
@@ -725,4 +725,60 @@ describe('listTasks interactive status actions', () => {
 
     expect(mockCreatePullRequestForTask).toHaveBeenCalledWith('/project', completedTaskWithBranch);
   });
+});
+
+describe('interactive clone retention with real task records', () => {
+  beforeEach(async () => {
+    vi.resetModules();
+    vi.doUnmock('../infra/task/index.js');
+    vi.doUnmock('../features/tasks/list/taskActions.js');
+    vi.doUnmock('../infra/config/index.js');
+    vi.doMock('../shared/ui/index.js', async original => ({
+      ...await original<typeof import('../shared/ui/index.js')>(), info: mockInfo, success: mockInfo,
+    }));
+    mockInfo.mockClear();
+    mockSelectOption.mockReset();
+  });
+
+  it.each(['completed', 'pr_failed'] as const)('merges %s work and prints checks after removing its record', async kind => {
+    const fs = await import('node:fs');
+    const { createRetirementFixture } = await import('./helpers/retirement-fixture.js');
+    const f = createRetirementFixture(kind);
+    try {
+      const { listTasks: interactive } = await import('../features/tasks/list/index.js');
+      const actions = await import('../features/tasks/list/taskActions.js');
+      if (kind === 'completed') vi.spyOn(actions, 'showDiffAndPromptActionForTask').mockResolvedValueOnce('merge');
+      mockSelectOption.mockResolvedValueOnce(`${kind}:0`);
+      if (kind === 'pr_failed') mockSelectOption.mockResolvedValueOnce('merge');
+      mockSelectOption.mockResolvedValue(null);
+      const bytes = fs.readFileSync(f.marker);
+      const metadata = fs.readFileSync(f.meta);
+      await interactive(f.project);
+      expect(f.store.read().tasks).toEqual([]);
+      expect(fs.readFileSync(f.marker)).toEqual(bytes);
+      expect(fs.readFileSync(f.meta)).toEqual(metadata);
+      expect(mockInfo).toHaveBeenCalledWith(`Kept the work clone without deleting it: ${f.path}`);
+      const lines = mockInfo.mock.calls.flat().join('\n');
+      for (const cmd of ['status --short', 'stash list', 'status --short --ignored', 'branch --no-merged HEAD']) {
+        expect(lines).toContain(`git -C <clone> ${cmd}`);
+      }
+    } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+  });
+
+  it.each([['failed', false], ['failed', true], ['completed', false], ['completed', true]] as const)(
+    'checks the path before showing a %s PR clone (outside=%s)', async (kind, outside) => {
+      const fs = await import('node:fs');
+      const { createRetirementFixture } = await import('./helpers/retirement-fixture.js');
+      const f = createRetirementFixture(kind, true, outside);
+      try {
+        const { listTasks: interactive } = await import('../features/tasks/list/index.js');
+        mockSelectOption.mockResolvedValueOnce(`${kind}:0`).mockResolvedValue(null);
+        await interactive(f.project);
+        if (outside) expect(mockInfo.mock.calls.flat().join('\n')).not.toContain(f.path);
+        else expect(mockInfo).toHaveBeenCalledWith(`  ${kind === 'failed' ? 'Clone' : 'Work clone'}: ${f.path}`);
+        if (kind === 'completed') expect(mockSelectOption.mock.calls[1]?.[1]).toEqual([
+          { label: 'Delete record', value: 'delete', description: 'Remove this task record; the work clone is kept' },
+        ]);
+      } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+    });
 });

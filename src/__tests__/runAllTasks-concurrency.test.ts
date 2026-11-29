@@ -164,7 +164,7 @@ vi.mock('../infra/task/index.js', async (importOriginal) => ({
 vi.mock('../infra/task/clone.js', async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
   createSharedClone: vi.fn(),
-  removeClone: vi.fn(),
+  discardFreshClone: vi.fn(),
 }));
 
 vi.mock('../infra/task/branchList.js', async (importOriginal) => ({

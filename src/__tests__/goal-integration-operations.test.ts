@@ -105,10 +105,10 @@ it('passes the reason and cancellation through integration and notifies using th
     status: 'created', executionStatus: 'active', branch: saved.branch, integrationBranch: saved.integrationBranch,
   }, workLogEntryId: saved.workLog[0]!.id });
 });
-it.each([false, true])('passes reviewed SHA, notification policy, cancellation, and preserveGoalWorktree=%s directly to integration', async (preserveGoalWorktree) => {
+it.each([false, true])('passes the same seven integration arguments when preserveGoalWorktree=%s', async (preserveGoalWorktree) => {
   doubles.config.mockReturnValue({ mainMerge: 'approve', preserveGoalWorktree, policy });
   await mergeTaktGoalTask({ ...input, taskName: 'task', expectedSha: 'a'.repeat(40) }, {}, signal);
-  expect(doubles.merge).toHaveBeenCalledExactlyOnceWith(input.cwd, input.goalId, 'task', 'a'.repeat(40), signal, policy, 'ja', preserveGoalWorktree);
+  expect(doubles.merge).toHaveBeenCalledExactlyOnceWith(input.cwd, input.goalId, 'task', 'a'.repeat(40), signal, policy, 'ja');
 });
 it('returns clone cleanup diagnostics without changing the successful MCP merge response', async () => {
   const sha = 'a'.repeat(40);

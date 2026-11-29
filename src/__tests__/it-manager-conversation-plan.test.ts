@@ -422,6 +422,41 @@ describe('manager conversation configuration and provider boundary', () => {
     expect(plan.strategy.systemPrompt).toContain(paragraph!);
   });
 
+  it.each([
+    { language: 'ja', rule: 'worktreeKept が返った作業用クローンは消さず、片付けは利用者に任せる。', replaced: [
+      '取り消し・片付けは takt_remove_goal_task を使い、未取り込み成果の破棄は discardUnmerged で指定する。',
+      '停止済み・取り込み済み成果の片付けを行います',
+    ] },
+    { language: 'en', rule: 'Do not delete a work clone for which worktreeKept was returned; leave its cleanup to the user.', replaced: [
+      'Use takt_remove_goal_task for cancellation and cleanup, specifying discardUnmerged to discard results awaiting integration.',
+      'cleanup of stopped or integrated results',
+    ] },
+  ] as const)('tells the $language manager from both assets to leave a kept work clone to the user', ({ language, rule, replaced }) => {
+    // The facets may or may not write the field name as inline code.
+    const plain = (text: string) => text.replaceAll('`', '');
+    for (const kind of ['instructions', 'knowledge']) {
+      const facet = readFileSync(join(process.cwd(), 'builtins', language, 'facets', kind, 'manager.md'), 'utf8');
+      expect(plain(facet), kind).toContain(rule);
+      expect(plain(facet), kind).toContain(language === 'ja'
+        ? 'takt_merge_goal_task は作業用クローンを残し' : 'takt_merge_goal_task keeps the work clone and returns worktreeKept');
+    }
+
+    const prompt = plain(createManagerConversationPlan(cwd, { language }).strategy.systemPrompt);
+
+    expect(prompt.split(rule).length - 1).toBeGreaterThanOrEqual(2);
+    for (const sentence of replaced) expect(prompt).not.toContain(sentence);
+  });
+
+  it.each([
+    ["ja", "取り消しと記録の片付けは takt_remove_goal_task を使い、未取り込み成果の記録の破棄は discardUnmerged で指定する。takt_remove_goal_task は手元の作業用クローンを消さず、残した場所を worktreeKept で返す。", "takt_remove_goal_task は理由を受け、pending の取消や、停止済み・取り込み済みのタスクの記録の片付けを行います。手元の作業用クローンは消さず、残した場所を worktreeKept で返します。", "中身を確かめずにクローンを消すので"],
+    ["en", "Use takt_remove_goal_task to cancel work and remove task records, specifying discardUnmerged to discard results awaiting integration. takt_remove_goal_task does not delete the local work clone and returns its location in worktreeKept.", "takt_remove_goal_task takes a reason and handles cancellation of pending tasks and removal of records for stopped or integrated work. It does not delete the local work clone and returns its location in worktreeKept.", "deletes a clone without checking its contents"],
+  ] as const)('explains record removal in the %s manager instructions and knowledge', (language, instruction, knowledge, obsolete) => {
+    const prompt = createManagerConversationPlan(cwd, { language }).strategy.systemPrompt.replaceAll('`', '');
+    expect(prompt).toContain(instruction);
+    expect(prompt).toContain(knowledge);
+    expect(prompt).not.toContain(obsolete);
+  });
+
   it('passes full permissions without a fixed tool allowlist to the mock provider', async () => {
     const provider = new MockProvider();
     const call = vi.fn<ProviderAgent['call']>().mockResolvedValue({ persona: 'manager', status: 'done', timestamp: new Date('2026-10-05T12:00:00Z'), content: JSON.stringify({ message: 'question', summary: null }), structuredOutput: { message: 'question', summary: null } });

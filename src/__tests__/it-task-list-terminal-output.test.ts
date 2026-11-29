@@ -1,6 +1,7 @@
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { stripVTControlCharacters } from 'node:util';
 import { stringify } from 'yaml';
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 import type { TaskListItem } from '../infra/task/types.js';
@@ -187,7 +188,8 @@ describe.each(names)('saved task name %j', (name, displayName) => {
     expect(await (mode === 'single' ? deleteTaskByKind(task) : deleteAllTasks([task]))).toBe(false);
     const error = consoleLog.mock.calls.flat().map(String).find((line) => line.includes('Failed to delete'))!;
     expectSafeName(error, displayName);
-    expect(error.split(displayName)).toHaveLength(3);
+    expect(error.split(displayName)).toHaveLength(2);
+    expect(stripVTControlCharacters(error)).toBe(`[ERROR] Failed to delete task: ${displayName}`);
   });
 
   it('prints bulk cleanup failure safely and preserves the saved target', async () => {
@@ -198,7 +200,9 @@ describe.each(names)('saved task name %j', (name, displayName) => {
     expect(await deleteAllTasks([task])).toBe(false);
     expect(deleteBranch).toHaveBeenCalledWith(projectDir, task);
     expect(new TaskRunner(projectDir).listAllTaskItems()[0]?.name).toBe(name);
-    expectSafeName(consoleLog.mock.calls.flat().map(String).find((line) => line.includes('Failed to cleanup'))!, displayName);
+    const error = consoleLog.mock.calls.flat().map(String).find((line) => line.includes('Failed to delete'))!;
+    expectSafeName(error, displayName);
+    expect(stripVTControlCharacters(error)).toBe(`[ERROR] Failed to delete task: ${displayName}`);
   });
 
   it.each([undefined, process.pid])('confirms force-fail for owner %s and saves the original name', async (ownerPid) => {

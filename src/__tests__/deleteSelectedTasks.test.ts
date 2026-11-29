@@ -5,7 +5,7 @@ import type { SelectOptionItem } from '../shared/prompt/index.js';
 const {
   mockSelectMultipleOptions, mockConfirm, mockDeleteTask, mockValidateTask, mockRunner,
   mockDeleteBranch, mockLstatSync, mockRmSync, mockAssertReusableWorktreePath,
-  mockSuccess, mockError,
+  mockSuccess, mockError, mockInfo, mockRetire,
 } = vi.hoisted(() => ({
   mockSelectMultipleOptions: vi.fn(),
   mockConfirm: vi.fn(),
@@ -17,7 +17,7 @@ const {
   mockRmSync: vi.fn(),
   mockAssertReusableWorktreePath: vi.fn(),
   mockSuccess: vi.fn(),
-  mockError: vi.fn(),
+  mockError: vi.fn(), mockInfo: vi.fn(), mockRetire: vi.fn(),
 }));
 
 vi.mock('../shared/prompt/index.js', () => ({
@@ -25,6 +25,7 @@ vi.mock('../shared/prompt/index.js', () => ({
   confirm: mockConfirm,
 }));
 vi.mock('../infra/task/index.js', () => ({
+  retireClone: mockRetire,
   TaskRunner: class {
     constructor(projectDir: string) { mockRunner(projectDir); }
     deleteTaskWithCleanup(name: string, kind: string, cleanup: () => boolean): boolean {
@@ -35,6 +36,7 @@ vi.mock('../infra/task/index.js', () => ({
     }
   },
 }));
+vi.mock('../infra/task/clone.js', () => ({ retireClone: mockRetire }));
 vi.mock('../features/tasks/list/taskActions.js', () => ({ deleteBranch: mockDeleteBranch }));
 vi.mock('node:fs', async (importOriginal) => ({
   ...(await importOriginal<typeof import('node:fs')>()),
@@ -44,7 +46,7 @@ vi.mock('node:fs', async (importOriginal) => ({
 vi.mock('../features/tasks/execute/reusedWorktree.js', () => ({
   assertReusableWorktreePath: mockAssertReusableWorktreePath,
 }));
-vi.mock('../shared/ui/index.js', () => ({ success: mockSuccess, error: mockError }));
+vi.mock('../shared/ui/index.js', () => ({ success: mockSuccess, error: mockError, info: mockInfo }));
 vi.mock('../shared/utils/index.js', async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
   createLogger: () => ({ info: vi.fn(), error: vi.fn() }),
@@ -76,6 +78,7 @@ function expectNoDeletion(): void {
 
 beforeEach(() => {
   vi.resetAllMocks();
+  mockRetire.mockReturnValue({ outcome: 'none' });
   mockConfirm.mockResolvedValue(true);
   mockDeleteBranch.mockReturnValue(true);
   mockLstatSync.mockReturnValue({ isDirectory: () => true, isSymbolicLink: () => false });
@@ -216,10 +219,10 @@ describe('deleteSelectedTasks', () => {
 
     expect(mockLstatSync).toHaveBeenCalledWith(selected.worktreePath);
     expect(mockAssertReusableWorktreePath).toHaveBeenCalledExactlyOnceWith('/project', selected.worktreePath);
-    expect(mockRmSync).toHaveBeenCalledExactlyOnceWith(selected.worktreePath, { recursive: true, force: true });
+    expect(mockRmSync).not.toHaveBeenCalled();
     expect(mockDeleteTask).toHaveBeenCalledExactlyOnceWith(selected.name, 'failed');
     expect(mockDeleteBranch).not.toHaveBeenCalled();
-    expect(effects).toEqual(['validate', 'clone', 'record']);
+    expect(effects).toEqual(['validate', 'record']);
   });
 
   it('keeps a cleanup failure and continues with the other two selected tasks', async () => {
@@ -305,4 +308,26 @@ describe('deleteAllTasks regression', () => {
     expect(mockSuccess).not.toHaveBeenCalled();
     expect(mockSelectMultipleOptions).not.toHaveBeenCalled();
   });
+});
+
+it('prints a location only for each successful selection and four checks once', async () => {
+  const selected = ['one', 'two', 'broken', 'unselected'].map(name => task(name, 'completed', { worktreePath: '/worktrees/' + name }));
+  selectLabels(['[completed] one', '[completed] two', '[completed] broken']);
+  mockRetire.mockImplementation(({ task: current }) => ({ outcome: 'kept', location: {
+    verified: true, path: current.worktreePath, name: current.name,
+  } }));
+  mockDeleteTask.mockImplementation(name => { if (name === 'broken') throw new Error('fake'.repeat(4)); });
+  await deleteSelectedTasks(selected);
+  const lines = [...mockInfo.mock.calls, ...mockSuccess.mock.calls].map(([line]) => line);
+  expect(lines.filter(line => line.startsWith('Kept the work clone'))).toEqual([
+    'Kept the work clone without deleting it: /worktrees/one', 'Kept the work clone without deleting it: /worktrees/two',
+  ]);
+  expect(lines.filter(line => line.startsWith('Before deleting it,'))).toEqual([
+    'Before deleting it, check uncommitted changes and untracked files: git -C <clone> status --short',
+    'Before deleting it, check stashed changes: git -C <clone> stash list',
+    'Before deleting it, check ignored files such as rendered videos: git -C <clone> status --short --ignored',
+    'Before deleting it, check branches with commits that HEAD does not contain: git -C <clone> branch --no-merged HEAD',
+  ]);
+  expect(mockRmSync).not.toHaveBeenCalled();
+  expect(mockError.mock.calls).toEqual([['Failed to delete task: broken']]);
 });

@@ -15,6 +15,9 @@
 
 ### Changed
 
+- `manager.preserve_goal_worktree: false` を書いていても、`takt_merge_goal_task` で取り込んだ後にゴールのタスクの作業用クローンを消さなくなりました (#284, #230, #281)。Git が無視する成果物、未コミットの変更、`.takt/runs` の記録も残ります。クローンを残したときは、既定の設定と同じく `worktreeKept` を返します。応答に `cleanupWarning` は入りません。プロジェクトかグローバルの設定ファイルに `false` があると、同じプロセスではファイルごとに1回だけ、`TAKT_INEFFECTIVE_CONFIG` の警告を出します。残したクローンを消すときは、中身を確かめてから手で消してください。安全に削除するコマンドは #279 で計画中です。
+- `takt_remove_goal_task`、`takt_cleanup_tasks`、`takt list` の削除と merge は、タスクの記録だけを外し、手元の作業用クローンを残すようになりました (#272, #270)。PR のマージ用のタスクが成功したときもクローンを残すので、終了フックがクローンを読めます (#269)。完了した PR マージタスクに非対話モードの `takt list` から `diff`、`sync`、`try`、`merge` を指定すると、操作を拒否して終了コード 1 を返します。
+- 遠隔の worker に割り当てたタスクを外すと、worker の作業場所をクローンごと消します (#271、PR-2 で対応予定)。Web UI の delete と merge は、中央の作業用クローンと中央の run のレポートを消します (#282、PR-3 で対応予定)。
 - 遷移先の step がすでに `max_visits` に達しているときは、loop monitor より上限を優先し、別の step へ逃がす judge rule があっても judge を呼ばずに `Visit limit reached` で中断するようにしました。
 - 反復先頭の検査順を、割り込みの直後に `max_visits`、その後に `max_steps` と `loop_detection` とするようにしました (#176)。現在の step が `max_visits` と `max_steps` に同時到達したときは、`exceeded` として保存せず `Visit limit reached`（`failed`）で終了します。
 

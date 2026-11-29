@@ -179,7 +179,11 @@ describe.skipIf(process.platform === 'win32')('Configured merge method through W
     ].join('\n') + '\n');
     invalidateAllResolvedConfigCache();
     initGitProvider(project);
-    const merge = vi.spyOn(GitHubProvider.prototype, 'mergePr').mockReturnValue({ success: true });
+    let codeBeforeMerge: Buffer | undefined;
+    const merge = vi.spyOn(GitHubProvider.prototype, 'mergePr').mockImplementation(() => {
+      codeBeforeMerge = readFileSync(join(cloneCwd!, 'code.txt'));
+      return { success: true };
+    });
     const settings = resolveMergeSettings(resolveConfigValue(project, 'merge'));
     expect(settings.method).toBe(method);
     expect(await runMerge({ projectCwd: project, prNumber: 123, concurrency: 1, settings }))
@@ -187,7 +191,8 @@ describe.skipIf(process.platform === 'win32')('Configured merge method through W
     expect(merge).toHaveBeenCalledExactlyOnceWith(123, project, method, headSha);
     expect(cloneCwd).toBeDefined();
     expect(cloneCwd).not.toBe(project);
-    expect(existsSync(cloneCwd!)).toBe(false);
+    expect(existsSync(cloneCwd!)).toBe(true);
+    expect(readFileSync(join(cloneCwd!, 'code.txt'))).toEqual(codeBeforeMerge);
     expect(existsSync(join(project, '.takt/runs'))).toBe(true);
     expect(git(project, 'branch', '--show-current')).toBe('main');
   });
