@@ -3,7 +3,7 @@
 // (issue #245). One call: an abort may land before it, while it awaits the check, or after the
 // help probe was spawned. DESIGN picks one implementation; the instances are at the end.
 module claudeSdkPreflight {
-  // "Current": integration/takt-mcp at 274dbf02a.
+  // "Current": integration/takt-mcp at 274dbf02a (the files modelled are the same at 8d76e36cf).
   // "Fixed": the design in docs/design/issue-245-claude-sdk-preflight-integrity.md.
   // "NoSecondAbortCheck", "NoVerifiedPath", "EvalBeforeCompare": Fixed minus one of its three
   // changes (3-3, 3-1, 3-2), to show each invariant fails without its change.
@@ -93,12 +93,14 @@ module claudeSdkPreflight {
   }
 
   // The help probe ends; an abort after the spawn kills the child (execFile's signal).
+  // Other outcomes of the probe (a failed help run, a missing flag) are not modelled.
   action probe = all {
     pc == Probing,
     pc' = if (aborted) Rejected else Done, aborted' = aborted,
     inputsUnchanged, observationsUnchanged, lastAction' = if (aborted) "probeKilled" else "probeDone",
   }
 
+  // Model-only: the call has ended; repeat the state so every trace can run to the step bound.
   action finished = all {
     pc == Done or pc == Rejected,
     pc' = pc, aborted' = aborted, inputsUnchanged, observationsUnchanged, lastAction' = "finished",
@@ -110,7 +112,8 @@ module claudeSdkPreflight {
   val noSpawnAfterAbort: bool = not(spawnedAfterAbort)
   // Without claude_cli_path, the process launched is the file the integrity check hashed.
   val launchesHashedCli: bool = not(launchedUnhashed)
-  // SDK code the integrity check rejects is never evaluated.
+  // SDK code in a recorded file that the integrity check rejects is never evaluated. Dependency
+  // modules outside the recorded files are not modelled.
   val noEvalOfRejectedSdk: bool = not(evaluatedRejectedSdk)
   val safety: bool = noSpawnAfterAbort and launchesHashedCli and noEvalOfRejectedSdk
 
@@ -122,6 +125,7 @@ module claudeSdkPreflight {
   val wAbortedBeforeSpawn: bool = not(lastAction == "abortedBeforeSpawn")
   val wProbeKilled: bool = not(lastAction == "probeKilled")
   val wRedirectedButHashedLaunched: bool = not(pc == Done and redirected and not(explicitPath))
+  val wFinished: bool = not(lastAction == "finished")
 }
 
 module current { import claudeSdkPreflight(DESIGN = "Current").* from "./claudeSdkPreflight" }
