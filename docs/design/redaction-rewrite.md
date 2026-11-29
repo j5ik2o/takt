@@ -379,9 +379,9 @@ DeepSeek の応答（`deepseek-harness/client.ts`）と OpenCode の応答（`Op
 
 | # | 場所 | preview の行き先 |
 |---|---|---|
-| 1 | `src/features/daemon/toolTurn.ts:43` | `tool_output` の `tail` に入れる → `src/features/manager/daemonConversationPort.ts:230`（`tool_output` は port が `tui` の接続にだけ送る）→ IPC（`conversationIpcClient.ts`、`conversationTransferReceiver.ts:74` の型）→ `src/features/manager/toolActivityDisplayStore.ts:56`（`appendOutput(key, text, tail)`）→ `ToolActivityDisplay.ts:89-93`（`previews` に置き、`:122` で `classifyToolResult(entry.output + preview)` に使う）。TUI の表示の中だけ |
-| 2 | `src/shared/tool-activity/runningResult.ts:26` | `ToolActivityDisplay.ts:126-127`（`resultView`、末尾の `[REDACTED]` を落とす）と `:154`（展開表示の `projectToolActivity`） |
-| 3 | `src/shared/ui/ToolActivityDisplay.ts:239-246`（流れの表示） | **preview を `state.pending` に足し、`drain`（`:194-212`）が改行までを `writeLine` で書き出す**。後の確定は `unpreviewed`・`unprinted`（`:187-192`）で、書き出し済みの preview の分を除いて書く。`writeLine` の行き先は `StreamDisplay.ts:52`（`console.log`）、`features/tasks/execute/outputFns.ts:87`（タスクの接頭辞つきの出力）、`core/workflow/engine/parallel-logger.ts:243`（並列の手順の接頭辞つきの出力）。TUI の会話の表示（`features/tui/`・`toolActivityDisplayStore.ts`）は `writeLine` が空の関数 |
+| 1 | `src/features/daemon/toolTurn.ts:43` | `tool_output` の `tail` に入れる → `src/features/manager/daemonConversationPort.ts:230`（`tool_output` は port が `tui` の接続にだけ送る）→ IPC（`conversationIpcClient.ts`、`conversationTransferReceiver.ts:74` の型）→ `src/features/manager/toolActivityDisplayStore.ts:56`（`appendOutput(key, text, tail)`）→ `ToolActivityDisplay.ts:89-93`（`previews` に置き、`:122` で `classifyToolResult(entry.output + preview)` に使う）。設計者がたどったのはここまで。daemon の会話の記録（snapshot・保存）、MCP のイベント、takt-dash への送りに `tail` が入るかは、`tool_output` の型と `daemonConversationPort.ts:230` の絞りを見ただけで、先まではたどっていない（読み手が確かめる） |
+| 2 | `src/shared/tool-activity/runningResult.ts:26` | `ToolActivityDisplay.ts:126-127`（`resultView`、末尾の `[REDACTED]` を落とす）と `:154`（展開表示の `projectToolActivity`）。その先の表示の外への行き先はたどっていない |
+| 3 | `src/shared/ui/ToolActivityDisplay.ts:239-246`（流れの表示） | **preview を `state.pending` に足し、`drain(state, true)`（`:194-212`）が `writeLine` で書き出す**。動かして確かめた（`.tmp-design/perf/probe-tad.ts`、測りの候補の redactor）：compact のモードでは、走っている間に preview が書き出される。`"<S>Authorization: Bearer ⏎` ⏎ `x⏎` では、完了の前に `│ "<S>Authorization: Bearer ` と `│ [REDACTED]` の2行が出た（改行の無い末尾の `[REDACTED]` も出る）。改行の無いふつうの文字（`abc def ghi`）は完了まで出なかった。expanded のモードは完了の後にだけ書き出した。長く開いた値（`password="` の後に 30 行）では、走っている間は何も出ず、5.6 の preview の上限を入れても入れなくても、完了の後の出力は同じ（重ねて出したり、書き直したりはしなかった）。後の確定は `unpreviewed`・`unprinted`（`:187-192`）で、書き出し済みの preview の分を除いて書く。`writeLine` の行き先は `StreamDisplay.ts:52`（`console.log`）、`features/tasks/execute/outputFns.ts:87`（タスクの接頭辞つきの出力）、`core/workflow/engine/parallel-logger.ts:243`（並列の手順の接頭辞つきの出力）。TUI の会話の表示（`features/tui/`・`toolActivityDisplayStore.ts`）は `writeLine` が空の関数 |
 
 **3 は、preview が画面の外へ出ていく経路である。** 改行で終わった preview の行は、確定の出力と同じ標準出力に書き出され、あとから取り消せない（端末のスクロール、パイプラインの記録、CI の記録に残る）。確定の出力とは別の行として書かれるのではなく、確定の出力の代わりに先に書かれ、確定の側はその分を書かない。元帥の答え 2 (b) の「その経路があれば次元11 は残し、元帥へ上げる」に当たるので、次元 11 は関門に残し、副元帥へ返した（13 節）。
 
@@ -650,7 +650,7 @@ P6 は「書いた全体の表示」とは比べない。後ろの文字で前�
 
 5.8b の 3 のとおり、`ToolActivityDisplay` の流れの表示は、改行で終わった preview の行を標準出力へ書き出す（`ToolActivityDisplay.ts:239-246`、`:194-212`）。行き先は `console.log`・タスクの接頭辞つきの出力・並列の手順の出力で、端末だけでなく、パイプラインや CI の記録にも残りうる。確定の出力と「別に」書くのではなく、確定の出力の代わりに先に書く形だが、書いた後で取り消せないので、元帥の答え 2 (b) の「経路」に当たると判断した。そのため、この設計では次元 11 を関門に残している（8.1）。次元 11 は 2.3 の測りで 0 にならないので、このままでは関門を通らない。元帥に決めてほしいのは次のどれか。
 
-- (i) 3 の経路を「画面」とみなして 11 を 12 に替える（12 は書き出しの和ではなく各時点の比べなので、書き出しの和で比べる次元 12' を足すのがよい：各 write の後までに書き出した行の連結を、変更前と比べる）。
+- (i) 3 の経路を「画面」とみなして 11 を 12 に替える（12 は書き出しの和ではなく各時点の比べなので、書き出しの和で比べる次元 12' を足すのがよい：`ToolActivityDisplay` の compact のモードに同じ write の列を流し、書き出した行の連結を変更前と比べる）。12' の数は**測っていない**（次元 11 の残りの入力で流せば出る。台の `.tmp-design/perf` は公開の口を候補に差してあるので、そのまま使える）。
 - (ii) 3 の経路で preview を書き出さないようにする（改行で終わった preview の行も、確定するまで書き出さない。`ToolActivityDisplay` の振る舞いが変わり、流れの表示が確定まで遅れる）。本番の PR の範囲が広がる。
 - (iii) 11 を残し、確定の位置を変更前に戻すか、preview で鍵の無い文字まで伏せる（2.3）。
 
