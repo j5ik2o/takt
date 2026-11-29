@@ -9,7 +9,6 @@ import {
   readFile,
   realpath,
   rename,
-  rm,
   unlink,
   writeFile,
 } from 'node:fs/promises';
@@ -1766,14 +1765,6 @@ export class CentralTaskRepository {
       // Resource cleanup runs while the same state lock is held. If cleanup
       // fails, leave the ledger untouched so a caller can retry safely.
       await options.cleanup?.(task);
-      for (const runId of task.runIds) {
-        const runPath = resolve(this.paths.runsDirectory, runId);
-        const relativePath = relative(resolve(this.paths.runsDirectory), runPath);
-        if (relativePath === '' || relativePath.startsWith('..') || isAbsolute(relativePath)) {
-          throw new CentralTaskCasError('Central run artifact path is invalid');
-        }
-        await rm(runPath, { recursive: true, force: true });
-      }
       tasks.splice(index, 1);
       await this.writeTasks(tasks);
       return task;
