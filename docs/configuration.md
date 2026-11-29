@@ -721,7 +721,7 @@ Disabling `manager.auto_run` does not stop an active run, which continues claimi
 
 For recovery option 3, resume a paused goal (`executionStatus: paused`) before enqueueing again. `takt_enqueue_goal_task`, retry, and requeue reject paused goals. Use `takt_resume_goal`, or press Ctrl+G in the TUI and select the goal to resume.
 
-`takt_remove_goal_task` removes the task record and keeps the local work clone and its metadata. Check the contents before deleting the clone by hand. For tasks assigned to a remote worker, removal still deletes the worker’s execution workspace, including its clone, until PR-2 (#271).
+`takt_remove_goal_task` removes the task record and keeps the local work clone and its metadata. Check the contents before deleting the clone by hand. When a remote task is removed, the worker keeps its workspace, including the work clone. If the workspace still exists, the response includes `worktreeKept: { remoteWorker: true }`. Check its contents on the worker before deleting it by hand.
 
 A `pending` task can be removed only while the goal status is `created`. A PR merge task can also be removed while the goal is `awaiting_merge`. A `running` task cannot be removed.
 

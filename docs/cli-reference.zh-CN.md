@@ -581,7 +581,7 @@ takt list --non-interactive --format json
 
 必须至少指定 `--status`、`--goal` 或 `--branch` 中的一个。不指定筛选条件时，命令报错退出且不删除任何内容。省略 `--yes` 时，显示匹配任务的名称、状态、分支和目标列表，然后正常退出，不执行删除。只有指定 `--yes` 才会删除。配合 `--format json` 可返回 JSON 格式的预览列表，JSON 输出包含 `goal_id`。
 
-删除任务时会移除任务记录，保留本地工作克隆及其元数据。手动删除克隆前，请先检查其中的内容。使用 `--yes` 确认删除时，`takt list --non-interactive --action delete` 会拒绝删除分配给远程 worker 的任务，并以退出码 1 结束。要移除远程任务，请使用 MCP 工具 `takt_remove_goal_task`。该操作也会删除 worker 的工作目录及其中的克隆。此行为计划在 PR-2 中更改（#271）。
+删除任务时会移除任务记录，保留本地工作克隆及其元数据。手动删除克隆前，请先检查其中的内容。使用 `--yes` 确认删除时，`takt list --non-interactive --action delete` 会拒绝删除分配给远程 worker 的任务，并以退出码 1 结束。要移除远程任务，请使用 MCP 工具 `takt_remove_goal_task`。移除远程任务时，worker 会保留工作目录及其中的克隆。如果工作目录仍然存在，响应中会包含 `worktreeKept: { remoteWorker: true }`。手动删除前，请在 worker 上检查目录内容。
 
 对于有分支且记录了克隆工作路径的普通任务，TAKT 还会清理 worktree 会话文件，并尝试用 `git branch -d` 删除原仓库中的同名分支。如果 Git 拒绝删除，分支会保留。对于设置了 `worktree: false` 的任务，以及 `worktree` 为 `true` 或路径但未记录 `worktree_path` 的任务，已记录的分支会保留。删除 PR 合并任务时，即使已记录 `worktree_path`，也会保留会话文件和分支。
 
