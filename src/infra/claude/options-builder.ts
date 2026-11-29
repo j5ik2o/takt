@@ -16,6 +16,7 @@ import { parseMcpToolName } from '../providers/mcp/tool-name.js';
 import { buildEnvWithNestedObservabilitySnapshot } from '../../shared/telemetry/index.js';
 import { createLogger } from '../../shared/utils/index.js';
 import { taktPermissionModeToClaudeExpression } from './permission-mode-expression.js';
+import { ownBinPathEntries } from '../../shared/utils/own-bin-path.js';
 import {
   isReadonlyArtifactReadAllowed,
   resolveReadonlyArtifactReadPaths,
@@ -45,6 +46,7 @@ function buildSdkEnv(options: ClaudeSpawnOptions): Record<string, string> {
     .split(delimiter)
     .filter((entry): entry is string => entry.length > 0);
   const prependedEntries = [
+    ...ownBinPathEntries(),
     process.execPath ? dirname(process.execPath) : undefined,
   ].filter((entry): entry is string => Boolean(entry));
 
