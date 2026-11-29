@@ -1,5 +1,5 @@
 // -*- mode: Bluespec; -*-
-// Scenario tests for issue j5ik2o/takt#116. Run:
+// Scenario tests for issues j5ik2o/takt#116 and #256. Run:
 //   quint test ciFailureEvidence_test.qnt --main fixedCodeTest
 //   quint test ciFailureEvidence_test.qnt --main currentCodeTest
 module fixedCodeTest {
@@ -10,20 +10,20 @@ module fixedCodeTest {
     initWith(Set(Diagnosable, External)).then(collect).then(investigateAs(Defect)).then(refresh)
       .expect(phase == FixCi)
 
-  // takt #68: a diagnosed failure beside jobs cancelled before start reaches the fix step.
-  run mixedWithNotStartedReachesFixTest =
+  // A job cancelled before start blocks the fix even beside a diagnosed failure.
+  run mixedWithNotStartedStopsTest =
     initWith(Set(Diagnosable, NotStarted)).then(collect).then(investigateAs(Defect)).then(refresh)
-      .expect(phase == FixCi)
+      .expect(phase == Stopped and stopReason == IncompleteEvidence)
 
-  // takt #49: only jobs that never started; an external verdict reaches the single rerun.
-  run notStartedOnlyReachesRerunTest =
+  // Jobs cancelled before start also block a rerun after an external verdict.
+  run notStartedOnlyExternalStopsTest =
     initWith(Set(NotStarted)).then(collect).then(investigateAs(ExternalCause)).then(refresh)
-      .expect(phase == RerunCi)
+      .expect(phase == Stopped and stopReason == IncompleteEvidence)
 
-  // Only jobs that never started, and the investigator still says defect: no log, so no fix.
+  // Incomplete evidence also stops recovery after a defect verdict.
   run notStartedOnlyDefectStopsTest =
     initWith(Set(NotStarted)).then(collect).then(investigateAs(Defect)).then(refresh)
-      .expect(phase == Stopped and stopReason == NoRecovery)
+      .expect(phase == Stopped and stopReason == IncompleteEvidence)
 
   // Only external statuses failed: nothing to diagnose, recovery stops and nothing is merged.
   run externalOnlyStopsTest =

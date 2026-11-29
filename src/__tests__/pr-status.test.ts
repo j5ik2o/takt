@@ -425,16 +425,19 @@ describe('PR status acquisition', () => {
     }
     const logReads = () => execFile.mock.calls.filter(([, args]) => args.includes('--log-failed'))
       .map(([, args]) => Number(args[args.indexOf('--job') + 1]));
+    const apiCalls = () => execFile.mock.calls.filter(([, args]) => args[0] === 'api');
 
-    it('開始前に取り消されたjobはログ本文なしでも証拠欠落にせず、未開始として残す', async () => {
+    it('開始前に取り消されたように見えるjobもログを読み、空なら証拠欠落にする', async () => {
       install([actionsCheck('macos', 21, 'CANCELLED')], [job(21, 'macos', 'cancelled', [])]);
 
       const evidence = await failureEvidence();
-      expect(evidence).toMatchObject({ complete: true, unavailable: [],
-        checks: [{ name: 'macos', jobs: [{ id: 21, notStarted: true }] }] });
+      expect(evidence).toMatchObject({ complete: false,
+        unavailable: [{ name: 'macos', url: `${run}/job/21`, reason: expect.stringContaining('has no log content') }],
+        checks: [{ name: 'macos', jobs: [{ id: 21 }] }] });
       expect(evidence).not.toHaveProperty('external');
+      expect((evidence as PrCiFailure).checks[0]!.jobs[0]).not.toHaveProperty('notStarted');
       expect((evidence as PrCiFailure).checks[0]!.jobs[0]).not.toHaveProperty('log');
-      expect(logReads()).toEqual([]);
+      expect(logReads()).toEqual([21]);
     });
 
     it('外部ステータスだけの失敗は証拠欠落と区別して記録し、診断可能にはしない', async () => {
@@ -449,20 +452,22 @@ describe('PR status acquisition', () => {
       expect(execFile.mock.calls.filter(([, args]) => args[0] === 'run')).toEqual([]);
     });
 
-    it('診断できる失敗は、開始前取消や外部ステータスが混在しても自分の証拠だけで完全になる', async () => {
+    it('開始前取消に見えるjobのログが空なら、診断できる失敗と外部ステータスが混在しても不完全にする', async () => {
       install([actionsCheck('unit', 20), actionsCheck('macos', 21, 'CANCELLED'), externalStatus],
         [job(20, 'unit', 'failure', ranStep), job(21, 'macos', 'cancelled', []), job(22, 'lint', 'success', ranStep)],
         { 20: 'math.test.ts > adds\nAssertionError: expected 2 to equal 3' });
 
-      expect(await failureEvidence()).toMatchObject({ complete: true, unavailable: [],
+      expect(await failureEvidence()).toMatchObject({ complete: false,
+        unavailable: [{ name: 'macos', url: `${run}/job/21`, reason: expect.any(String) }],
         checks: [
           { name: 'unit', jobs: [{ id: 20, log: expect.stringContaining('expected 2 to equal 3') }] },
-          { name: 'macos', jobs: [{ id: 21, notStarted: true }] },
+          { name: 'macos', jobs: [{ id: 21 }] },
         ],
         external: [{ name: 'Check unresolved comments' }] });
       const evidence = await failureEvidence() as PrCiFailure;
       expect(evidence.checks.map(({ jobs }) => jobs.map(({ id }) => id))).toEqual([[20], [21]]);
-      expect(new Set(logReads())).toEqual(new Set([20]));
+      expect(evidence.checks[1]!.jobs[0]).not.toHaveProperty('notStarted');
+      expect(new Set(logReads())).toEqual(new Set([20, 21]));
     });
 
     it.each([
@@ -487,27 +492,30 @@ describe('PR status acquisition', () => {
     it.each([
       ['失敗チェックが先', [actionsCheck('unit', 20), actionsCheck('e2e', 22, 'CANCELLED')]],
       ['取消チェックが先', [actionsCheck('e2e', 22, 'CANCELLED'), actionsCheck('unit', 20)]],
-    ] as const)('fail-fastで実行途中に取り消されたjobのログが空でも、同じrunの失敗jobと時系列・fail-fast注釈が一致すれば証拠欠落にしない（%s）', async (_label, checks) => {
+    ] as const)('fail-fastで実行途中に取り消されたjobのログが空なら、同じrunの失敗jobにログがあっても証拠欠落にする（%s）', async (_label, checks) => {
       install(checks, [
         job(20, 'unit', 'failure', ranStep, { startedAt: '2026-10-05T12:00:00Z', completedAt: '2026-10-05T12:01:00Z' }),
         job(22, 'e2e', 'cancelled', cancelledMidSteps, { startedAt: '2026-10-05T12:00:00Z', completedAt: '2026-10-05T12:01:05Z' }),
       ], { 20: 'expected 2 to equal 3', 22: '' }, {}, { 22: failFastAnnotations });
 
       const evidence = await failureEvidence() as PrCiFailure;
-      expect(evidence).toMatchObject({ complete: true, unavailable: [] });
+      expect(evidence).toMatchObject({ complete: false,
+        unavailable: [{ name: 'e2e', url: `${run}/job/22`, reason: expect.any(String) }] });
       const unitCheck = evidence.checks.find(({ name }) => name === 'unit');
       const e2eCheck = evidence.checks.find(({ name }) => name === 'e2e');
       expect(unitCheck?.jobs).toEqual([
         { id: 20, name: 'unit', url: `${run}/job/20`, log: 'expected 2 to equal 3' },
       ]);
       expect(e2eCheck?.jobs).toEqual([
-        { id: 22, name: 'e2e', url: `${run}/job/22`, cancelledBySibling: true },
+        { id: 22, name: 'e2e', url: `${run}/job/22` },
       ]);
       expect(e2eCheck?.jobs[0]).not.toHaveProperty('notStarted');
+      expect(e2eCheck?.jobs[0]).not.toHaveProperty('cancelledBySibling');
       expect(e2eCheck?.jobs[0]).not.toHaveProperty('log');
+      expect(apiCalls()).toEqual([]);
     });
 
-    it('取消jobの注釈が100件を超えても、後続ページのfail-fast注釈まで辿って証拠欠落にしない', async () => {
+    it('取消jobに注釈が何件あっても、注釈を読まずにログの空を証拠欠落にする', async () => {
       const noise = Array.from({ length: 100 }, (_, index) => ({
         path: '.github', annotation_level: 'warning', message: `Node.js 20 deprecation notice ${index}` }));
       install([actionsCheck('unit', 20), actionsCheck('e2e', 22, 'CANCELLED')], [
@@ -516,23 +524,30 @@ describe('PR status acquisition', () => {
       ], { 20: 'expected 2 to equal 3', 22: '' }, {}, { 22: [...noise, failFastAnnotations[0]!] });
 
       const evidence = await failureEvidence() as PrCiFailure;
-      expect(evidence).toMatchObject({ complete: true, unavailable: [] });
-      expect(evidence.checks.find(({ name }) => name === 'e2e')?.jobs[0]).toMatchObject({ id: 22, cancelledBySibling: true });
-      const annotationCall = execFile.mock.calls.find(([, args]) => args.some((arg: string) => arg.includes('/annotations')));
-      expect(annotationCall?.[1]).toEqual(expect.arrayContaining(['--paginate', '--slurp']));
+      expect(evidence).toMatchObject({ complete: false,
+        unavailable: [{ name: 'e2e', url: `${run}/job/22`, reason: expect.any(String) }] });
+      const e2eJob = evidence.checks.find(({ name }) => name === 'e2e')?.jobs[0];
+      expect(e2eJob).toMatchObject({ id: 22 });
+      expect(e2eJob).not.toHaveProperty('cancelledBySibling');
+      expect(e2eJob).not.toHaveProperty('log');
+      expect(apiCalls()).toEqual([]);
     });
 
-    it('run単位の失敗チェックにfail-fast取消jobが混在しても、兄弟失敗のログとfail-fast注釈があれば完全になる', async () => {
+    it('run単位の失敗チェックにfail-fast取消jobが混在すれば、兄弟失敗のログがあっても不完全にする', async () => {
       install([{ ...check('COMPLETED', 'FAILURE'), name: 'CI', detailsUrl: run }], [
         job(20, 'unit', 'failure', ranStep, { startedAt: '2026-10-05T12:00:00Z', completedAt: '2026-10-05T12:01:00Z' }),
         job(22, 'e2e', 'cancelled', cancelledMidSteps, { startedAt: '2026-10-05T12:00:00Z', completedAt: '2026-10-05T12:01:05Z' }),
       ], { 20: 'expected 2 to equal 3', 22: '' }, {}, { 22: failFastAnnotations });
 
-      expect(await failureEvidence()).toMatchObject({ complete: true, unavailable: [],
+      const evidence = await failureEvidence() as PrCiFailure;
+      expect(evidence).toMatchObject({ complete: false,
+        unavailable: [{ name: 'CI', url: `${run}/job/22`, reason: expect.any(String) }],
         checks: [{ name: 'CI', jobs: [
           { id: 20, log: 'expected 2 to equal 3' },
-          { id: 22, cancelledBySibling: true },
+          { id: 22 },
         ] }] });
+      expect(evidence.checks[0]!.jobs[1]).not.toHaveProperty('cancelledBySibling');
+      expect(evidence.checks[0]!.jobs[1]).not.toHaveProperty('log');
     });
 
     it('fail-fast条件を満たす取消jobでも--log-failedに本文があればログを保持する', async () => {
@@ -757,6 +772,139 @@ describe('PR status acquisition', () => {
 
       expect(await failureEvidence()).toMatchObject({ complete: false, checks: [],
         unavailable: [{ name: 'lint', url: `${run}/job/22`, reason: expect.any(String) }] });
+    });
+
+    describe('runの失敗jobをすべて数え、ログ本文の無いjobを除外しない', () => {
+      const exitCodeAnnotations = [
+        { path: '.github', annotation_level: 'failure', message: 'Process completed with exit code 2.' },
+      ];
+      const failFastForBuild = [
+        { path: '.github', annotation_level: 'failure',
+          message: 'The strategy configuration was canceled because "build" failed.' },
+      ];
+      const window = (seconds: number) => ({
+        startedAt: '2026-10-05T12:00:00Z', completedAt: `2026-10-05T12:00:${String(seconds).padStart(2, '0')}Z` });
+      const unavailableUrls = (evidence: PrCiFailure) => evidence.unavailable.map(({ url }) => url).sort();
+      const checkJobIds = (evidence: PrCiFailure) =>
+        evidence.checks.map(({ name, jobs }) => [name, jobs.map(({ id }) => id)]);
+      const unlistedSiblingJobs = [job(20, 'unit', 'failure', ranStep), job(22, 'e2e', 'failure', ranStep)];
+      const failFastJobs = [
+        job(30, 'build', 'failure', ranStep, window(30)),
+        job(31, 'lint', 'failure', ranStep, window(40)),
+        job(32, 'test', 'cancelled', cancelledMidSteps, window(50)),
+      ];
+      const failFastListedChecks = [actionsCheck('lint', 31), actionsCheck('test', 32, 'CANCELLED')];
+
+      it('一覧に出ない失敗jobのログが空なら、そのjob名の項目を足して不完全にする', async () => {
+        install([actionsCheck('unit', 20)], unlistedSiblingJobs, { 20: 'AssertionError: 2 != 3' });
+
+        const evidence = await failureEvidence() as PrCiFailure;
+        expect(evidence.complete).toBe(false);
+        expect(unavailableUrls(evidence)).toEqual([`${run}/job/22`]);
+        expect(evidence.checks.find(({ name }) => name === 'e2e')?.jobs).toMatchObject([{ id: 22 }]);
+        expect(logReads()).toContain(22);
+      });
+
+      it('一覧に出ない失敗jobにログがあれば、そのjob名の項目にログを持たせ、指されたcheckの項目には足さない', async () => {
+        install([actionsCheck('unit', 20)], unlistedSiblingJobs,
+          { 20: 'AssertionError: 2 != 3', 22: 'e2e failed: element not found' });
+
+        const evidence = await failureEvidence() as PrCiFailure;
+        expect(evidence).toMatchObject({ complete: true, unavailable: [] });
+        expect(evidence.checks.find(({ name }) => name === 'e2e')?.jobs)
+          .toMatchObject([{ id: 22, log: 'e2e failed: element not found' }]);
+        expect(evidence.checks.find(({ name }) => name === 'unit')?.jobs.map(({ id }) => id)).toEqual([20]);
+      });
+
+      it('runだけを指すcheckと全jobが一覧にあるcheckでは、補う項目を足さずjobを二重に数えない', async () => {
+        install([{ ...check('COMPLETED', 'FAILURE'), name: 'unit', detailsUrl: run }], unlistedSiblingJobs,
+          { 20: 'AssertionError: 2 != 3' });
+        const runOnly = await failureEvidence() as PrCiFailure;
+        expect(runOnly.complete).toBe(false);
+        expect(checkJobIds(runOnly)).toEqual([['unit', [20, 22]]]);
+
+        install([actionsCheck('unit', 20), actionsCheck('e2e', 22)], unlistedSiblingJobs,
+          { 20: 'AssertionError: 2 != 3' });
+        const listed = await failureEvidence() as PrCiFailure;
+        expect(listed.complete).toBe(false);
+        expect(checkJobIds(listed)).toEqual([['unit', [20]], ['e2e', [22]]]);
+      });
+
+      it('取り消されてstepが空のjobは、終了コードの注釈があってもログを読み、空なら不完全にする', async () => {
+        install([actionsCheck('test', 87, 'CANCELLED')], [job(87, 'test', 'cancelled', [])], {}, {},
+          { 87: exitCodeAnnotations });
+
+        const evidence = await failureEvidence() as PrCiFailure;
+        expect(evidence.complete).toBe(false);
+        expect(unavailableUrls(evidence)).toEqual([`${run}/job/87`]);
+        expect(evidence.checks[0]!.jobs[0]).not.toHaveProperty('notStarted');
+        expect(logReads()).toContain(87);
+        expect(apiCalls()).toEqual([]);
+      });
+
+      it('取り消されてstepが空のjobにログがあれば、そのログを証拠にして完全にする', async () => {
+        install([actionsCheck('test', 87, 'CANCELLED')], [job(87, 'test', 'cancelled', [])],
+          { 87: 'make: *** [test] Error 2' }, {}, { 87: exitCodeAnnotations });
+
+        const evidence = await failureEvidence() as PrCiFailure;
+        expect(evidence).toMatchObject({ complete: true, unavailable: [],
+          checks: [{ name: 'test', jobs: [{ id: 87, log: 'make: *** [test] Error 2' }] }] });
+      });
+
+      it.each([
+        ['終了コードの注釈がある', exitCodeAnnotations],
+        ['注釈が無い', []],
+      ] as const)('診断できる失敗の横の取り消されてstepが空のjob（%s）は、ログが空なら不完全にする', async (_label, annotations) => {
+        install([actionsCheck('unit', 20), actionsCheck('test', 87, 'CANCELLED')],
+          [job(20, 'unit', 'failure', ranStep), job(87, 'test', 'cancelled', [])],
+          { 20: 'AssertionError: 2 != 3' }, {}, { 87: [...annotations] });
+
+        const evidence = await failureEvidence() as PrCiFailure;
+        expect(evidence.complete).toBe(false);
+        expect(unavailableUrls(evidence)).toEqual([`${run}/job/87`]);
+        expect(logReads()).toContain(87);
+      });
+
+      it('失敗jobが全部stepの空の取り消しでログが無ければ、どのjobもログを読んで不足にする', async () => {
+        install([actionsCheck('macos', 21, 'CANCELLED'), actionsCheck('linux', 23, 'CANCELLED')],
+          [job(21, 'macos', 'cancelled', []), job(23, 'linux', 'cancelled', [])]);
+
+        const evidence = await failureEvidence() as PrCiFailure;
+        expect(evidence.complete).toBe(false);
+        expect(unavailableUrls(evidence)).toEqual([`${run}/job/21`, `${run}/job/23`]);
+        expect(logReads()).toEqual(expect.arrayContaining([21, 23]));
+      });
+
+      it('fail-fastの注釈が指すjobが一覧に無くても数え、取り消されたjobの空ログも不足にする', async () => {
+        install(failFastListedChecks, failFastJobs, { 31: 'lint error' }, {}, { 32: failFastForBuild });
+
+        const evidence = await failureEvidence() as PrCiFailure;
+        expect(evidence.complete).toBe(false);
+        expect(unavailableUrls(evidence)).toEqual([`${run}/job/30`, `${run}/job/32`]);
+        expect(evidence.checks.find(({ name }) => name === 'build')?.jobs).toMatchObject([{ id: 30 }]);
+        expect(evidence.checks.find(({ name }) => name === 'test')?.jobs[0]).not.toHaveProperty('cancelledBySibling');
+        expect(apiCalls()).toEqual([]);
+      });
+
+      it('fail-fastの注釈が指すjobにログがあっても、取り消されたjobの空ログは不足にする', async () => {
+        install(failFastListedChecks, failFastJobs, { 30: 'build error', 31: 'lint error' }, {},
+          { 32: failFastForBuild });
+
+        const evidence = await failureEvidence() as PrCiFailure;
+        expect(evidence.complete).toBe(false);
+        expect(unavailableUrls(evidence)).toEqual([`${run}/job/32`]);
+        expect(evidence.checks.find(({ name }) => name === 'build')?.jobs)
+          .toMatchObject([{ id: 30, log: 'build error' }]);
+      });
+
+      it('fail-fastの注釈が指すjobが一覧にあれば、その空ログを不足にする', async () => {
+        install([actionsCheck('build', 30), ...failFastListedChecks], failFastJobs, { 31: 'lint error' }, {},
+          { 32: failFastForBuild });
+
+        const evidence = await failureEvidence() as PrCiFailure;
+        expect(evidence.complete).toBe(false);
+        expect(unavailableUrls(evidence)).toContain(`${run}/job/30`);
+      });
     });
   });
 

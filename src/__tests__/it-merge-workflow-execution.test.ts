@@ -18,6 +18,8 @@ import { marked } from 'marked';
 import { syncWithRootEffect, resolveConflictsWithAiEffect } from '../infra/workflow/system/system-sync-effects.js';
 import { executeTaskWorkflow } from '../features/tasks/execute/taskWorkflowExecution.js';
 import { buildRunPaths } from '../core/workflow/run/run-paths.js';
+import { createInitialState } from '../core/workflow/engine/state-manager.js';
+import { WorkflowResultsStore } from '../core/workflow/run/workflow-results.js';
 import { isRealPathInside } from '../shared/utils/pathBoundary.js';
 import { GoalStore } from '../infra/goals/store.js';
 import { GoalAbortMonitor } from '../features/tasks/execute/goalAbortMonitor.js';
@@ -126,6 +128,15 @@ interface Scenario {
   notStartedOnlyCiEvidence?: boolean;
   /** Adds a failed external status beside the diagnosable check. */
   externalCiCheck?: boolean;
+  /** Loads this workflow file instead of the builtin one. */
+  workflowPath?: string;
+  /** Starts the run at `startStep` from results that an earlier run of the same workflow saved. */
+  resume?: {
+    startStep: string;
+    context: Record<string, Record<string, unknown>>;
+    effect: Record<string, Record<string, unknown>>;
+    structured: Record<string, Record<string, unknown>>;
+  };
 }
 
 describe('Builtin PR merge workflow execution', () => {
@@ -183,8 +194,18 @@ describe('Builtin PR merge workflow execution', () => {
     mkdirSync(join(project, '.takt'), { recursive: true });
     writeFileSync(join(project, '.takt', 'config.yaml'), `language: ${language}\n`);
     const prNumber = scenario.prNumber ?? 123;
-    const workflow = loadWorkflowByIdentifier(join(process.cwd(), 'builtins', language, 'workflows', `${name}.yaml`), project);
+    const workflow = loadWorkflowByIdentifier(
+      scenario.workflowPath ?? join(process.cwd(), 'builtins', language, 'workflows', `${name}.yaml`), project);
     if (!workflow) throw new Error(`Missing builtin workflow: ${name}`);
+    if (scenario.resume) {
+      const sourceContext = join(project, '.takt', 'runs', 'merge-workflow-original', 'context');
+      mkdirSync(sourceContext, { recursive: true });
+      const saved = createInitialState(workflow, { projectCwd: project, startStep: scenario.resume.startStep });
+      for (const [step, value] of Object.entries(scenario.resume.context)) saved.systemContexts.set(step, value);
+      for (const [step, value] of Object.entries(scenario.resume.effect)) saved.effectResults.set(step, value);
+      for (const [step, value] of Object.entries(scenario.resume.structured)) saved.structuredOutputs.set(step, value);
+      new WorkflowResultsStore(sourceContext, workflow, saved).save();
+    }
     let ciFinished = scenario.ciRunning !== true || name !== 'merge-review';
     let ciRecovered = false;
     let headSha = 'a'.repeat(40);
@@ -487,6 +508,8 @@ describe('Builtin PR merge workflow execution', () => {
         headSha, headRepositoryUrl: 'https://github.com/author/repo.git',
         headRepositoryPushUrls: ['https://github.com/author/repo.git'] } },
       workflowCallResolver: resolveChild,
+      ...(scenario.resume ? { startStep: scenario.resume.startStep,
+        resumeSource: { sourceRunSlug: 'merge-workflow-original', resumeMode: 'requeue' as const } } : {}),
       structuredCaller: { judgeStatus: vi.fn(async (instruction, _tagInstruction, _candidates, options) => {
         judgedSteps.push(options.stepName);
         options.onStructuredPromptResolved?.({ systemPrompt: 'conductor', userInstruction: instruction });
@@ -1400,6 +1423,13 @@ describe('Builtin PR merge workflow execution', () => {
       };
     }
 
+    // The recovery instructions also mention `complete=false`; only the evidence summary line carries this run's values.
+    function evidenceSummary(prompt: string) {
+      const summary = /^PR #\d+; HEAD [0-9a-f]{40}; .+$/m.exec(prompt)?.[0];
+      expect(summary).toBeDefined();
+      return summary!;
+    }
+
     function expectStopped(h: Awaited<ReturnType<typeof runRecovery>>, rounds: number, reruns: number) {
       expect(h.state.status).toBe('aborted');
       expect(h.calls).not.toContain('merge_pr');
@@ -1443,30 +1473,30 @@ describe('Builtin PR merge workflow execution', () => {
       expect(h.calls.filter((call) => call.startsWith('call:'))).toHaveLength(0);
     });
 
-    it('開始前取消と外部ステータスが混在しても診断できた欠陥はci_stoppedへ落ちず修正へ進む', async () => {
+    it('開始前取消に見えるjobのログが無ければ、診断できた欠陥があっても修正へ進まず停止する', async () => {
       const h = await runRecovery({ ciFailures: [defect()], mixedCiEvidence: true });
-      expect(h.state.status).toBe('completed');
-      expect(h.calls.filter((call) => call.startsWith('agent:'))).toEqual([
-        'agent:investigate_ci', 'agent:fix_ci', 'agent:review_ci_fix',
-      ]);
+      expectStopped(h, 0, 0);
+      expect(h.calls.filter((call) => call.startsWith('agent:'))).toEqual(['agent:investigate_ci']);
       expect(h.rerunPrCi).not.toHaveBeenCalled();
       const investigation = h.recoveryPrompts[0]!.prompt;
-      for (const count of ['complete=true', 'unique job logs=1', 'not started jobs=1', 'external checks=1', 'unavailable=0']) {
-        expect(investigation).toContain(count);
+      for (const count of ['complete=false', 'unique job logs=1', 'external checks=1', 'unavailable=1']) {
+        expect(evidenceSummary(investigation)).toContain(count);
       }
+      expect(investigation).not.toContain('not started jobs');
       const index = evidenceIndex(investigation);
-      expect(index.unavailable).toEqual([]);
+      expect(index.unavailable).toEqual([expect.objectContaining({ name: 'macos', url: expect.stringContaining('/job/90') })]);
       expect(index.external).toEqual([expect.objectContaining({ name: 'Check unresolved comments' })]);
       expect(index.checks.map(({ jobs }) => jobs.map(({ logPath, notStarted }) => [logPath !== null, notStarted === true])))
-        .toEqual([[[true, false]], [[false, true]]]);
+        .toEqual([[[true, false]], [[false, false]]]);
     });
 
-    it('開始前取消と外部ステータスが混在しても外部要因の判断は1回の再実行へ進む', async () => {
+    it('開始前取消に見えるjobのログが無ければ、外部要因の判断でも再実行しない', async () => {
       const h = await runRecovery({ ciFailures: [external], mixedCiEvidence: true });
-      expect(h.state.status).toBe('completed');
-      expect(h.rerunPrCi).toHaveBeenCalledOnce();
+      expectStopped(h, 0, 0);
+      expect(h.rerunPrCi).not.toHaveBeenCalled();
+      expect(h.calls).not.toContain('rerun_ci');
       expect(h.calls).not.toContain('agent:fix_ci');
-      expect(h.calls.indexOf('agent:investigate_ci')).toBeLessThan(h.calls.indexOf('rerun_ci'));
+      expect(h.calls).toContain('agent:investigate_ci');
     });
 
     it('開始前取消だけでログが1件もなければ、欠陥と判断されても修正へ進まず停止する', async () => {
@@ -1478,28 +1508,28 @@ describe('Builtin PR merge workflow execution', () => {
       expect(h.comments).toHaveLength(1);
     });
 
-    it('開始前取消だけの失敗は、外部要因と判断されれば1回の再実行へ進む', async () => {
+    it('開始前取消だけの失敗は、外部要因と判断されても再実行せず停止する', async () => {
       const h = await runRecovery({ ciFailures: [external], notStartedOnlyCiEvidence: true });
-      expect(h.state.status).toBe('completed');
-      expect(h.rerunPrCi).toHaveBeenCalledOnce();
+      expectStopped(h, 0, 0);
+      expect(h.rerunPrCi).not.toHaveBeenCalled();
+      expect(h.calls).not.toContain('rerun_ci');
       expect(h.calls).not.toContain('agent:fix_ci');
     });
 
-    it('fail-fastによる実行途中取消が混在しても、診断できた欠陥はci_stoppedへ落ちず修正へ進む', async () => {
+    it('fail-fastによる実行途中取消のログが無ければ、診断できた欠陥があっても修正へ進まず停止する', async () => {
       const h = await runRecovery({ ciFailures: [defect()], failFastCiEvidence: true });
-      expect(h.state.status).toBe('completed');
-      expect(h.calls.filter((call) => call.startsWith('agent:'))).toEqual([
-        'agent:investigate_ci', 'agent:fix_ci', 'agent:review_ci_fix',
-      ]);
+      expectStopped(h, 0, 0);
+      expect(h.calls.filter((call) => call.startsWith('agent:'))).toEqual(['agent:investigate_ci']);
       expect(h.rerunPrCi).not.toHaveBeenCalled();
       const investigation = h.recoveryPrompts[0]!.prompt;
-      for (const count of ['complete=true', 'unique job logs=1', 'cancelled by sibling jobs=1', 'unavailable=0']) {
-        expect(investigation).toContain(count);
+      for (const count of ['complete=false', 'unique job logs=1', 'unavailable=1']) {
+        expect(evidenceSummary(investigation)).toContain(count);
       }
+      expect(investigation).not.toContain('cancelled by sibling jobs');
       const index = evidenceIndex(investigation);
-      expect(index.unavailable).toEqual([]);
+      expect(index.unavailable).toEqual([expect.objectContaining({ name: 'e2e', url: expect.stringContaining('/job/91') })]);
       expect(index.checks.map(({ jobs }) => jobs.map(({ logPath, cancelledBySibling }) => [logPath !== null, cancelledBySibling === true])))
-        .toEqual([[[true, false]], [[false, true]]]);
+        .toEqual([[[true, false]], [[false, false]]]);
     });
 
 
@@ -1802,5 +1832,124 @@ describe('Builtin PR merge workflow execution', () => {
     expect((await h.engine.run()).status).toBe('aborted');
     expect(h.calls).not.toContain('merge_pr');
     expect(h.comments).toHaveLength(1);
+  });
+
+  describe('#256 旧コピーのworkflowと再開でも、ログ本文の無いCI証拠では回復へ進まない', () => {
+    const headSha = 'a'.repeat(40);
+    const run = { id: 10, attempt: 1, headSha, url: 'https://github.com/org/repo/actions/runs/10' };
+    const job = (id: number, name: string) => ({ id, name, url: `${run.url}/job/${id}` });
+    const savedFailure = { number: 123, headSha, complete: true, fixRounds: 0, rerunCount: 0, unavailable: [],
+      details: '{}' };
+    // Saved by a version that did not count jobs it took for never started: complete evidence with no log.
+    const savedNotStartedOnly = { ...savedFailure, logCount: 0, checks: [
+      { name: 'macos', run, jobs: [{ ...job(21, 'macos'), notStarted: true }] },
+      { name: 'linux', run, jobs: [{ ...job(23, 'linux'), notStarted: true }] },
+    ], promptEvidence: 'complete=true; unique job logs=0' };
+    const savedLogged = { ...savedFailure, logCount: 1, checks: [
+      { name: 'unit', run, jobs: [{ ...job(20, 'unit'), log: 'expected 2 to equal 3' }] },
+    ], promptEvidence: 'complete=true; unique job logs=1' };
+    const defect = { verdict: 'defect' as const, summary: 'Clock-dependent assertion fails' };
+    const external = { verdict: 'external' as const, summary: 'GitHub Actions runner outage confirmed' };
+
+    /** The merge-prepare.yaml of f6c0d505b, placed where a user keeps a copy of a builtin workflow. */
+    function installOldCopy(): string {
+      const directory = join(project, '.takt', 'workflows');
+      mkdirSync(directory, { recursive: true });
+      const path = join(directory, 'merge-prepare-old-copy.yaml');
+      writeFileSync(path, readFileSync(join(process.cwd(), 'src', '__tests__', 'fixtures',
+        'ci-recovery-256-old-copy-merge-prepare.yaml'), 'utf8'));
+      return path;
+    }
+
+    function resumeFrom(startStep: string, failure: object, verdict: typeof defect | typeof external) {
+      const status = { number: 123, headSha, ci: { finished: true, passed: false }, mergeable: 'MERGEABLE',
+        reviewDecision: 'APPROVED', rerunHeadChanged: false, rerunHeadChangeReason: '' };
+      return { startStep,
+        context: { identify: { pr: status }, wait_ci: { status }, collect_ci_failure: { failure },
+          refresh_ci: { status } },
+        effect: {
+          sync: { sync_with_root: { success: true, failed: false, conflicted: false, resyncCount: 0, resyncLimit: 2 } },
+          caccia: { caccia: { success: true, failed: false, outcome: 'skipped', headSha } },
+        },
+        structured: { investigate_ci: verdict },
+      };
+    }
+
+    function trackSteps(engine: WorkflowEngine): string[] {
+      const steps: string[] = [];
+      engine.on('step:start', (step: WorkflowStep) => steps.push(step.name));
+      return steps;
+    }
+
+    it.each([
+      ['旧コピーで、ログの無い保存結果', 'old-copy', savedNotStartedOnly],
+      ['配布するYAMLで、ログのある保存結果', 'shipped', savedLogged],
+    ] as const)('%sを持つrunをrefresh_ciから再開すると、欠陥の判断でも修正へ進まずci_stoppedで停止する',
+      async (_label, copy, failure) => {
+        const h = harness('merge-prepare', {
+          ...(copy === 'old-copy' ? { workflowPath: installOldCopy() } : {}),
+          ciFailures: [defect], resume: resumeFrom('refresh_ci', failure, defect),
+        });
+        const steps = trackSteps(h.engine);
+
+        const state = await h.engine.run();
+
+        expect(state.status, h.failures.join('; ')).toBe('aborted');
+        expect(steps).toEqual(['refresh_ci', 'ci_stopped']);
+        expect(h.calls).not.toContain('agent:fix_ci');
+        expect(h.rerunPrCi).not.toHaveBeenCalled();
+        expect(h.comments).toHaveLength(1);
+      });
+
+    it('配布するYAMLで、ログのある保存結果を持つrunをrerun_ciから再開すると、再実行せず証拠を集め直して停止する', async () => {
+      const h = harness('merge-prepare', {
+        ciFailures: [external], resume: resumeFrom('rerun_ci', savedLogged, external),
+      });
+      const steps = trackSteps(h.engine);
+      const rerunComplete = nextStepComplete(h.engine, 'rerun_ci');
+      const ciWait = nextStepStart(h.engine, 'wait_ci');
+      const running = h.engine.run();
+      const reachedRerun = await Promise.race([rerunComplete.then(() => true), running.then(() => false)]);
+      // An accepted rerun waits for the new attempt: finish it so that the run can end and be judged.
+      if (reachedRerun && (h.engine.getState().effectResults.get('rerun_ci')?.rerun_ci as { success?: boolean })?.success) {
+        await ciWait;
+        await vi.advanceTimersByTimeAsync(0);
+        h.setRerun(2, 'completed', 'failure');
+        await vi.advanceTimersByTimeAsync(45_000);
+      }
+
+      const state = await running;
+
+      expect(h.rerunPrCi).not.toHaveBeenCalled();
+      expect(h.fetchPrCiFailure).toHaveBeenCalled();
+      expect(state.status, h.failures.join('; ')).toBe('aborted');
+      expect(steps).toEqual(['rerun_ci', 'collect_ci_failure', 'investigate_ci', 'refresh_ci', 'ci_stopped']);
+      expect(h.comments).toHaveLength(1);
+    });
+
+    it('旧コピーの新しいrunでは、notStartedだけの証拠は欠陥の判断でもci_stoppedで停止する', async () => {
+      const h = harness('merge-prepare', {
+        workflowPath: installOldCopy(), ciFailures: [defect], notStartedOnlyCiEvidence: true,
+      });
+      const steps = trackSteps(h.engine);
+
+      const state = await h.engine.run();
+
+      expect(state.status, h.failures.join('; ')).toBe('aborted');
+      expect(steps.slice(steps.indexOf('refresh_ci'))).toEqual(['refresh_ci', 'ci_stopped']);
+      expect(h.calls).not.toContain('agent:fix_ci');
+      expect(h.comments).toHaveLength(1);
+    });
+
+    it('対照として、旧コピーの新しいrunでログのある証拠と欠陥の判断はfix_ciへ進む', async () => {
+      const h = harness('merge-prepare', { workflowPath: installOldCopy(), ciFailures: [defect] });
+      const steps = trackSteps(h.engine);
+
+      const state = await h.engine.run();
+
+      expect(state.status, h.failures.join('; ')).toBe('completed');
+      expect(steps[steps.indexOf('refresh_ci') + 1]).toBe('fix_ci');
+      expect(h.calls).toContain('agent:fix_ci');
+    });
   });
 });
