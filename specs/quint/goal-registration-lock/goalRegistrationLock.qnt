@@ -4,7 +4,7 @@
 // Source correspondence (src/ after the fix in docs/design/upstream-sync-20261129-lock-fix.md):
 //   features/manager/conversationService.ts   approve_summary: beginVerification .. writeRegistration
 //   infra/goals/service.ts                    prepareReservedGoalRegistration (verification),
-//                                             commitReservedGoalRegistration (writes)
+//                                             commitGoalRegistration (writes)
 //   features/director/managers.ts             isApprovedManagerAssigned (the recheck)
 //   infra/conversations/assignmentLock.ts     assignment lock A_R  -> variable `ar`
 //   infra/conversations/managerLifecycleLock.ts  lifecycle lock L_R -> variable `lr`

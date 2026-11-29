@@ -37,6 +37,13 @@
 | ワークスペースへの追加・削除・改名 | L_W → A_R | `workspace.json` を書き直す | `workspaceRegistry.ts` `updateWorkspace` L119–128（L123） |
 | ワークスペースの作成 | A_R | 同上 | `workspaceRegistry.ts` L90 |
 
+`acquireFileLocks`・`withFileLocks` を呼ぶのは `managerLifecycleLock.ts` と `assignmentLock.ts` だけで、表はこの2つの呼び出し元をすべて並べたものである。
+
+確定の書き込みの中で取るロックは、次のものだけである。どれも中で L_R・L_W・A_R を取らないので、ロックの順の結論には影響しない。
+
+- `GoalStore.update` は、`goal.json.lock`（`src/infra/fs/file-lock.ts` の `withFileLock`）と `.takt/goal-execution.lock`（`withGoalExecutionLock`）を、この順に同期で取る（`store.ts` L120）。
+- `GoalStore.create`、`registerProject`、`saveManagerEvent`、`DirectorManagerStateStore.setFired` は、ファイルロックを取らずに書く。
+
 承認の処理は、ロックを取る前にも manager を確かめている。director の承認なら、登録案の `managerId` を `resolveDirectorManager` で解決し（L200–202）、リポジトリがその manager の担当かを `resolveAssignedProjectRoot` で確かめる（L211）。ロックの中では確かめ直さない。
 
 取り込む前のフォーク（`52dddcbd3`）は、承認でも MCP の作成でもロックを取らずに検証していた。本家（`1b1e6bb7c`）のロックは、ゴールの作成と解任を1つずつ行わせるためのもので、本家には登録前の検証が無い。取り込みで両方を合わせた結果、検証がロックの中に入った。
@@ -72,12 +79,29 @@ L_R のロックファイルができてから 300ms 待ち、ゴールがまだ
 - 準備（`prepareGoalCreation`・`prepareReservedGoalRegistration`）は、ロックを取らずに呼ぶ。入力の検証、保存済みのゴールとの照合、登録イベントが届いたかの確認、形式検証までを行い、何も書かない。返すのは、確定に要る値（入力、検証の記録の状態、検証の要約）をまとめた `PreparedGoalRegistration` である。
 - 確定（`commitGoalRegistration`）は、ロックの中で呼ぶ。条件を確かめ直してから、プロジェクトの登録、ブランチ、`goal.json`、登録イベント（再検証なら `goal.json` の更新）を書く。形式検証は呼ばない。
 
-`PreparedGoalRegistration` は次の2種類である。
+`PreparedGoalRegistration` は2種類あり、型は次のとおりにする。`ReservedGoalOutput` は `z.output<typeof reservedGoalInputSchema>` である。
 
-| 種類 | 作る場面 | 持つもの |
-|---|---|---|
-| `create` | ゴールがまだ無い（MCP の作成、予約の最初の承認） | 入力、`initialRegistrationVerification` の結果、合格したときの検証の要約、予約から作ったか（ブランチの確認に使う） |
-| `existing` | 予約のゴールが保存済み | 入力、再検証を頼まれたか、再検証したときの結果（要約か、検証が要らなくなったことの印） |
+```ts
+export type PreparedGoalRegistration =
+  | {
+    readonly kind: 'create';
+    readonly input: ReservedGoalOutput;
+    /** 予約から作るとき true。確定で予約のブランチが無いことを確かめる。 */
+    readonly reserved: boolean;
+    /** 準備のときの initialRegistrationVerification の結果。 */
+    readonly registrationVerification: Goal['registrationVerification'];
+    /** 検証が合格したときの作業記録の要約。検証しなかったときは undefined。 */
+    readonly verificationSummary: string | undefined;
+  }
+  | {
+    readonly kind: 'existing';
+    readonly input: ReservedGoalOutput;
+    /** 再検証したときだけある。summary が undefined なら、検証が要らなくなっていた。 */
+    readonly reverification: { readonly goal: Goal; readonly summary: string | undefined } | undefined;
+  };
+```
+
+`create` は、ゴールがまだ無いとき（MCP の作成と、予約の最初の承認）に作る。`existing` は、予約のゴールが保存済みのときに作る。`existing` の `reverification` が無いのは、保存済みのゴールが検証を要しない場合である。
 
 準備の中身は、今の `recoverReservedGoal` と `createRegisteredGoal` の検証までの部分を、順序を変えずに移したものである。保存済みのゴールがあれば、`assertMatchingReservation` で照合し、登録イベントの到着を確かめ、もう一度読み直して照合する（L102–123）。検証が要らなければ、その場で準備を終える。要るのに再検証を頼まれていなければ、`Reserved goal verification has not passed` で止める（L125）。頼まれていれば検証を実行する。ゴールが無ければ、予約のブランチが無いことを確かめ（L130–132）、再検証を頼まれていたら止める（L134）。そのうえで検証を実行する（L36–40）。
 
@@ -87,7 +111,7 @@ L_R のロックファイルができてから 300ms 待ち、ゴールがまだ
 
 承認の確定は、A_R、L_R の順に取る。MCP の作成の確定は、今と同じく L_R だけを取る。
 
-コードの中の取り方を全部並べると、ロックの順は L_W → A_R → L_R の1本にそろう。
+上の表の取り方を並べると、ロックの順は L_W → A_R → L_R の1本にそろう。
 
 - ワークスペースの変更は L_W → A_R
 - ワークスペースの manager の解任は L_W → L_R
@@ -109,7 +133,7 @@ L_R のロックファイルができてから 300ms 待ち、ゴールがまだ
 4. **保存済みのゴール（`existing`）。** ゴールを読み直し、`assertMatchingReservation` で予約と照合する。再検証の結果は、今と同じく `store.update` の中で書く。そこでは、まだ検証が要る記録かと、仕様が準備のときと同じかを確かめる（`registrationVerification.ts` L116–124）。
 5. **ブランチの名前。** 開始ブランチと統合ブランチは、確定の中の `prepareGoalBranch` が今と同じく解決する。消えていれば、何も書かずに失敗する。
 
-予約そのものと登録案は確かめ直さない。会話の状態は、同じ会話のターンを1つずつ処理する仕組みでしか書き換わらない。承認のターンが続いているあいだに変わることはない。
+予約そのものと登録案は確かめ直さない。コードを読むかぎり、会話の状態を書くのは、ターンの中の `save_conversation` の要求と、会話が無いときに作る `DaemonConversations.ensure`（`conversationState.ts` L48–55）だけである。ターンは同じ会話について1つずつ処理するので、承認のターンが続いているあいだに予約と登録案は変わらない。MCP の `goalProposalOperations.ts` は、`ConversationStateStore` を直接作るが、読むだけで（L98–104）、承認や取り下げは daemon へ送る（L118〜）。
 
 manager の TUI の承認（担当の種類が `repository` か `workspace`）では、1 を確かめない。本家は、解任の後に manager の承認や MCP の作成がゴールを保存することを許している。`it-director-manager-concurrency.test.ts` の「finishes fire before approval can save after scanning」と「finishes fire before public MCP can save after scanning」がこの動きを確かめている。この文書は本家のこの扱いを変えない。
 
@@ -120,8 +144,8 @@ manager の TUI の承認（担当の種類が `repository` か `workspace`）�
 | 変わったもの | 予約 | 登録案 | 返すもの |
 |---|---|---|---|
 | 承認した manager が解任された、またはリポジトリの担当が変わった | 消す | 消す（リビジョンを1つ進めて `pending: null`） | 新しいエラーコード `approved_manager_changed` |
-| 検証の設定 | 消す | 残す | `registration_recovery`（`GoalRegistrationRecoveryError`） |
-| 検証のあいだにゴールが保存された | 残す | 残す | `store.assertAbsent` のエラー（`operation_failed_with_reason`） |
+| 検証の設定 | 消す | 残す | `registration_recovery`（`GoalRegistrationRecoveryError('Registration verification setting changed while the specifications were verified')`） |
+| 検証のあいだにゴールが保存された | 残す | 残す | `store.assertAbsent` の `Goal already exists: <ID>`（`operation_failed_with_reason`） |
 | 検証のあいだに予約のブランチができた | 残す | 残す | `registration_recovery`（今と同じ） |
 | 再検証のあいだに仕様が変わった、ゴールが消えた | 残す | 残す | `registration_recovery`（今と同じ） |
 
@@ -238,8 +262,11 @@ director の承認は、`helpers/manager-approval.ts` に `directorApproval(conf
 | 同上 | L232 `waits for public MCP creation before fire scans` | 同上 |
 | 同上 | L334 `finishes fire before approval can save after scanning` | 子の承認は A_R を先に取るので、`child.wait('acquired')` を `manager-locks` のパスの `acquired` に絞る |
 | 同上 | L362 `releases the lifecycle lock after registration failure` | `registerReservedGoal` の `mockRejectedValueOnce` を `commitGoalRegistration` にする |
+| 同上 | L373 `cancels approval while waiting for the lifecycle lock` | 承認は A_R を先に取るので、`acquire` の差し替えで `attempting` を解くのを `manager-locks` のパスに絞る。絞らないと、L_R を待つ前に取り消すことになる |
 | `manager-conversation-turn-service.test.ts` | L56–57 の `vi.mock('../infra/goals/service.js')` を使う試験すべて | `registerReservedGoal`・`reverifyReservedGoal` の差し替えを `prepareReservedGoalRegistration`・`commitGoalRegistration` にする。`assignmentLock.js` も、L64–68 の `managerLifecycleLock.js` と同じ形で差し替える。L43 の `managers.js` の差し替えに `isApprovedManagerAssigned` を足す |
 | `mcpOperations.test.ts` | L39–42 の `createGoal` の差し替えを使う試験（L962〜） | `prepareGoalCreation`・`commitGoalRegistration` の差し替えにし、両方に入力と signal が渡ることを確かめる |
+
+割り当てロックを持ったまま止まる子のモード `add-paused`・`remove-paused`（`helpers/manager-lifecycle-child.ts`）を使うのは `it-manager-workspaces.test.ts` L653 だけで、そこでは承認を流さない。`managerLifecycleLock.js` だけを差し替えて承認を流すのは `manager-conversation-turn-service.test.ts` だけである。ほかに承認を流す試験（`it-daemon-conversations.test.ts`、`it-manager-workspaces.test.ts` L1429 など）は本物のロックを使うので、A_R が増えても書き換えは要らないはずである。
 
 `goal-service.test.ts`・`it-conversation-goal-registration.test.ts`・`it-goal-git-registration.test.ts` は、`createGoal`・`registerReservedGoal`・`reverifyReservedGoal` を直接呼ぶ。この3つの関数は準備と確定を続けて呼ぶ形で残すので、書き換えは要らないはずである。流して確かめる。
 
@@ -248,10 +275,11 @@ director の承認は、`helpers/manager-approval.ts` に `directorApproval(conf
 | ファイル | 関数 | すること |
 |---|---|---|
 | `src/infra/goals/registrationVerification.ts` | `reverifyRegisteredGoal` | 2つに分ける。`runRegistrationReverification(cwd, goal, signal): Promise<string \| undefined>` は、検証が要らなくなっていれば `undefined` を返し、要れば `verifyGoalSpecificationsForRegistration` を呼んで要約を返す。何も書かない。`recordRegistrationReverification(cwd, goal, summary)` は、`summary` が `undefined` なら L112–113 の更新、それ以外なら L116–124 の更新をする。`reverifyRegisteredGoal` は消す |
-| `src/infra/goals/service.ts` | 新しい型 `PreparedGoalRegistration` | 「検証と書き込みを分ける」の表の2種類を、`kind` で分かれる型にする |
-| 同上 | 新しい `prepareGoalCreation(input, signal)` | `GoalCreateInputSchema` で検証し、`store.assertAbsent`、`initialRegistrationVerification`、`pending` なら `verifyGoalSpecificationsForRegistration` を行い、`create` を返す |
-| 同上 | 新しい `prepareReservedGoalRegistration(request, reverify, signal)` | 今の `recoverReservedGoal` L97–134 と同じ判断を同じ順で行う。L127 は `runRegistrationReverification` に、L135 は予約から作る印を付けた `prepareGoalCreation` 相当の処理に替える |
-| 同上 | 新しい `commitGoalRegistration(prepared, signal)` | `create` なら、確かめ直しの 2 と 3 の後に、今の `createRegisteredGoal` の L41–70 を行う。`existing` なら、確かめ直しの 4 の後に、再検証の結果があれば `recordRegistrationReverification` を呼び、無ければ保存済みのゴールを返す（検証が要るままなら `Reserved goal verification has not passed` で止める） |
+| `src/infra/goals/service.ts` | 新しい型 `PreparedGoalRegistration` と `ReservedGoalOutput` | 「検証と書き込みを分ける」の型をそのまま書き、`export` する |
+| 同上 | 新しい内部の `prepareCreation(input: ReservedGoalOutput, reserved: boolean, signal)` | 今の `createRegisteredGoal` の L33–40（`signal` の確認、`store.assertAbsent`、`initialRegistrationVerification`、`pending` なら `verifyGoalSpecificationsForRegistration`）を行い、`{ kind: 'create', input, reserved, registrationVerification, verificationSummary }` を返す |
+| 同上 | 新しい `prepareGoalCreation(input: GoalCreateInput, signal?)` | `signal?.throwIfAborted()` の後、`prepareCreation(GoalCreateInputSchema.parse(input), false, signal)` を返す |
+| 同上 | 新しい `prepareReservedGoalRegistration(request: ReservedGoalInput, reverify: boolean, signal?)` | 今の `recoverReservedGoal` L97–134 と同じ判断を同じ順で行う。保存済みのゴールが検証を要しなければ `{ kind: 'existing', input, reverification: undefined }` を返す（L124）。L127 は `runRegistrationReverification(input.cwd, latest, signal)` を呼び、`{ kind: 'existing', input, reverification: { goal: latest, summary } }` を返す。L135 は `prepareCreation(input, true, signal)` に替える |
+| 同上 | 新しい `commitGoalRegistration(prepared, signal?)` | `create` なら、`signal?.throwIfAborted()`、`store.assertAbsent(input.id)`、`reserved` なら `hasGoalRegistrationBranch` が真のとき `GoalRegistrationRecoveryError('A branch for this reservation requires explicit reconciliation')`、`initialRegistrationVerification(input.cwd, input.specifications)?.status` が `prepared.registrationVerification?.status` と違えば `GoalRegistrationRecoveryError('Registration verification setting changed while the specifications were verified')`、の順に確かめる。そのあと今の `createRegisteredGoal` の L42–70 を、検証の結果を `prepared` から取って行う。`existing` なら、ゴールを読み直し（無ければ `GoalRegistrationRecoveryError('Reserved goal no longer exists')`）、`assertMatchingReservation` で照合する。`reverification` があれば `recordRegistrationReverification(input.cwd, reverification.goal, reverification.summary)` を返す。無ければ、検証を要しないならそのゴールを返し、要するなら `GoalRegistrationRecoveryError('Reserved goal verification has not passed')` を投げる。`assertMatchingReservation` は、準備と確定の両方から呼べるよう、`recoverReservedGoal` の中の関数からモジュールの関数に出す |
 | 同上 | `createGoal`・`registerReservedGoal`・`reverifyReservedGoal` | 準備と確定を続けて呼ぶだけにする。`recoverReservedGoal` と `createRegisteredGoal` は消す |
 | `src/features/director/managers.ts` | 新しい `isApprovedManagerAssigned(configDirectory, managerId, canonicalRepository): Promise<boolean>` | `listDirectorManagers` の `managers` から ID で探す。無ければ `false`。担当の各ディレクトリが `canonicalRepository` と同じか、`realpath` した結果が同じなら `true`（`ENOENT` のディレクトリは比べずに次へ進む）。それ以外は `false`。登録簿を読めないエラーは、`false` にせずそのまま投げる |
 | `src/features/manager/conversationService.ts` | `approve_summary` の L228–250 | L231–235 の代わりに、ロックの外で `prepareReservedGoalRegistration` を呼ぶ。そのあと `withRepositoryAssignmentLocks(configDirectory, [repositoryDirectory], io.signal, () => withManagerLifecycleLock(configDirectory, managerId, io.signal, …))` の中で、`assignment.kind === 'daemon'` なら `isApprovedManagerAssigned(configDirectory, selectedManagerId, repositoryDirectory)` を確かめ、`false` なら `ConversationError('approved_manager_changed')` を投げる。通れば `commitGoalRegistration` を呼ぶ。`catch` では、このエラーで成果物が無いときに限り、`state.save({ approval: null, proposal: { revision: nextRevision(state.current.revision), pending: null } })` を1回行う。それ以外は今の処理のまま |

@@ -21,7 +21,7 @@ One approval of a director proposal that names the repository manager of R. The 
 | `beginVerification` .. `finishVerification` | `prepareReservedGoalRegistration` (`src/infra/goals/service.ts`) | none after the fix; L_R in the merged code |
 | `acquireAssignment`, `acquireLifecycle` | `approve_summary` in `src/features/manager/conversationService.ts` | A_R, then L_R |
 | `recheck` | `isApprovedManagerAssigned` (`src/features/director/managers.ts`) | under A_R and L_R |
-| `writeRegistration` | `commitReservedGoalRegistration` (`src/infra/goals/service.ts`) and the conversation commit | under A_R and L_R |
+| `writeRegistration` | `commitGoalRegistration` (`src/infra/goals/service.ts`) and the conversation commit | under A_R and L_R |
 
 L_R is the lifecycle lock of the repository manager, A_R the assignment lock of R, L_W the lifecycle lock of a workspace manager. The function names after the fix are the names that the design fixes.
 

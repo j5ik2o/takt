@@ -5,7 +5,9 @@
 //   features/manager/conversationService.ts  approve_summary turn: reserved gate, durable
 //                                            reservation, commit of approval=registered,
 //                                            release of the reservation when no artifact remains
-//   infra/goals/service.ts                   registerReservedGoal, createGoal
+//   infra/goals/service.ts                   prepareReservedGoalRegistration (verification, before the
+//                                            locks), commitGoalRegistration (recheck and writes, under
+//                                            them); registerReservedGoal and createGoal call both
 //   infra/goals/registrationVerification.ts  verification before save, explicit re-verification
 //   infra/goals/schema.ts                    registrationVerification: pending | not_required |
 //                                            completed(verdict passed | failed | error | absent)
@@ -14,6 +16,8 @@
 // A crash or an aborted turn can stop a turn between any two durable writes.
 // Not modelled: other conversations writing the same goal, task/work-log evidence of delivery
 // (folded into `registeredEvents >= 1`), and changes to the verification configuration mid-trace.
+// A recheck that finds such a change ends in `abortBeforeWrites` (RECHECK_BEFORE_WRITES); what it
+// checks and the locks it holds are modelled in ../goal-registration-lock/.
 
 module goalRegistrationRecoveryCore {
   // false: the retry path as it is on integration/takt-mcp before the fix.
