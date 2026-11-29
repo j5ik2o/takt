@@ -5,7 +5,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { cleanup,render } from 'ink-testing-library';
 import { execFileSync } from 'node:child_process';
 import * as crypto from 'node:crypto';
-import { existsSync,mkdirSync,mkdtempSync,readdirSync,readFileSync,realpathSync,rmSync,symlinkSync,writeFileSync } from 'node:fs';
+import { chmodSync,existsSync,mkdirSync,mkdtempSync,readdirSync,readFileSync,realpathSync,renameSync,rmSync,symlinkSync,writeFileSync } from 'node:fs';
 import { createServer,type Server } from 'node:http';
 import { basename,join } from 'node:path';
 import { createElement } from 'react';
@@ -30,6 +30,7 @@ import * as projectConfig from '../infra/config/project/projectConfig.js';
 import * as managerConfig from '../infra/config/managerConfig.js';
 import * as gitRepositoryDirectory from '../infra/task/gitRepositoryDirectory.js';
 import * as slackWebhook from '../shared/utils/slackWebhook.js';
+import { setVerboseConsole } from '../shared/utils/debug.js';
 import { StandaloneInquiryStore, type InquiryOwner } from '../infra/goals/standalone-inquiries.js';
 import { GoalStore } from '../infra/goals/store.js';
 import { formatGoalNotification } from '../infra/goals/notifications.js';
@@ -66,6 +67,16 @@ const OUTSIDE_CONFIG_ERROR = 'Project configuration of the repository is outside
 const CONFIG_LINE_MARKER = ['Zq24Zq', 'fake', 'fake', 'fake'].join('');
 const DUPLICATE_KEY_CONFIG = `note: ${CONFIG_LINE_MARKER}-1\nnote: ${CONFIG_LINE_MARKER}-2\n`;
 const caseInsensitiveFileSystem = existsSync(join(process.cwd(), 'PACKAGE.JSON'));
+/** A made-up fragment of an unreadable inquiry, short enough to appear whole in a JSON parse error. */
+const UNREADABLE_INQUIRY_MARKER = ['Zq', '24', 'Zq'].join('');
+const UNREADABLE_INQUIRY_SHAPES = [
+  'JSON with a wrong separator',
+  'JSON with the marker at a value position',
+  'short content that is not JSON',
+  'JSON with the marker as a key name',
+  'a record whose ID differs from its filename',
+  'a record without read permission',
+] as const;
 
 describe('standalone inquiries through manager MCP tools', () => {
   let root: string;
@@ -2106,5 +2117,154 @@ describe('standalone inquiries through a shared non-manager MCP server', () => {
     expect(response.isError, response.text).toBe(true);
     expect(response.text).toContain('DUPLICATE_KEY');
     expect(response.text).not.toContain(CONFIG_LINE_MARKER);
+  });
+
+  const listResult = (cwd: string) => client.callTool({ name: 'takt_list_standalone_inquiries', arguments: { cwd } });
+  const withdrawResult = (cwd: string, id: string) => client.callTool({
+    name: 'takt_withdraw_standalone_inquiry', arguments: { cwd, id, reason: '不要です' },
+  });
+
+  /**
+   * A workspace of two repositories in a folder that is not a member, so a server started there filters by origin.
+   * It holds one readable inquiry registered from repoA.
+   */
+  async function createParentFolderWorkspace() {
+    const parent = join(root, 'parent');
+    const repoA = createRepository(join(parent, 'repo-a'));
+    const repoC = createRepository(join(parent, 'repo-c'));
+    const { workspace, store } = await createWorkspaceStore([repoA, repoC]);
+    const inquiries = join(configDirectory, 'workspaces', workspace.id, 'inquiries');
+    const readable = await store.create({ body: 'repoA からの相談', ...registeredFrom(repoA) });
+    return { parent, repoA, store, readable, inquiryPath: (id: string) => join(inquiries, `${id}.json`) };
+  }
+
+  /** Saves one inquiry file that cannot be read, without reading it from this process. */
+  async function placeUnreadableInquiry(
+    shape: (typeof UNREADABLE_INQUIRY_SHAPES)[number],
+    { repoA, store, inquiryPath }: Awaited<ReturnType<typeof createParentFolderWorkspace>>,
+  ) {
+    let id: string = crypto.webcrypto.randomUUID();
+    const saveRecord = () => store.create({ body: '読めない相談', ...registeredFrom(repoA) });
+    if (shape === 'JSON with a wrong separator') {
+      writeFileSync(inquiryPath(id), `{"body":"${UNREADABLE_INQUIRY_MARKER}" "status":"pending"}`);
+    } else if (shape === 'JSON with the marker at a value position') {
+      writeFileSync(inquiryPath(id), `{"id":"${id}","body":${UNREADABLE_INQUIRY_MARKER}}`);
+    } else if (shape === 'short content that is not JSON') {
+      writeFileSync(inquiryPath(id), `pw: ${UNREADABLE_INQUIRY_MARKER}`);
+    } else if (shape === 'JSON with the marker as a key name') {
+      const record = await saveRecord();
+      id = record.id;
+      writeFileSync(inquiryPath(id), JSON.stringify({ ...record, [UNREADABLE_INQUIRY_MARKER]: true }));
+    } else if (shape === 'a record whose ID differs from its filename') {
+      renameSync(inquiryPath((await saveRecord()).id), inquiryPath(id));
+    } else {
+      id = (await saveRecord()).id;
+    }
+    const path = inquiryPath(id);
+    const bytes = readFileSync(path);
+    if (shape === 'a record without read permission') chmodSync(path, 0o000);
+    return { id, path, bytes, restoreReadPermission: () => chmodSync(path, 0o600) };
+  }
+
+  /** Turns on verbose console logging and collects everything written to stderr from then on. */
+  function watchVerboseStderr() {
+    setVerboseConsole(true);
+    onTestFinished(() => setVerboseConsole(false));
+    const writes: string[] = [];
+    vi.spyOn(process.stderr, 'write').mockImplementation((chunk) => { writes.push(String(chunk)); return true; });
+    return {
+      text: () => writes.join(''),
+      skippedInquiryLines: () => writes.join('').split('\n').filter((line) => line.includes('Skipped invalid inquiry file')),
+    };
+  }
+
+  /** Turns on verbose console logging, makes writing a skipped inquiry report throw, and collects the refused writes. */
+  function failSkippedInquiryReports(): string[] {
+    setVerboseConsole(true);
+    onTestFinished(() => setVerboseConsole(false));
+    const refused: string[] = [];
+    const write = process.stderr.write.bind(process.stderr);
+    vi.spyOn(process.stderr, 'write').mockImplementation((...args: Parameters<typeof write>) => {
+      const text = String(args[0]);
+      if (!text.includes('Skipped invalid inquiry file')) return write(...args);
+      refused.push(text);
+      throw new Error('stderr is not writable');
+    });
+    return refused;
+  }
+
+  it.for(UNREADABLE_INQUIRY_SHAPES)('withdraws unreadable inquiries with the same response as an unknown ID when filtering by origin: %s', async (shape, { skip }) => {
+    skip(shape === 'a record without read permission' && process.getuid?.() === 0, 'root reads files without read permission');
+    const layout = await createParentFolderWorkspace();
+    const unreadable = await placeUnreadableInquiry(shape, layout);
+    try {
+      const before = await layout.store.list();
+      await connectAllowing(layout.parent);
+      const unknown = await withdrawResult(layout.repoA, crypto.webcrypto.randomUUID());
+      expect(unknown.isError).toBe(true);
+
+      expect(await withdrawResult(layout.repoA, unreadable.id)).toEqual(unknown);
+
+      expect(await layout.store.list()).toEqual(before);
+    } finally { unreadable.restoreReadPermission(); }
+    expect(readFileSync(unreadable.path)).toEqual(unreadable.bytes);
+  });
+
+  it('reports why an unreadable inquiry was refused without echoing it', async () => {
+    const layout = await createParentFolderWorkspace();
+    const unreadable = await placeUnreadableInquiry('JSON with the marker at a value position', layout);
+    await connectAllowing(layout.parent);
+    const stderr = watchVerboseStderr();
+    const reportedOnce = [expect.stringContaining(`${unreadable.id}.json: invalid JSON`)];
+
+    await withdrawResult(layout.repoA, unreadable.id);
+    expect(stderr.skippedInquiryLines()).toEqual(reportedOnce);
+    await withdrawResult(layout.repoA, unreadable.id);
+    expect(stderr.skippedInquiryLines()).toEqual(reportedOnce);
+    expect((await listResult(layout.repoA)).isError).not.toBe(true);
+    expect(stderr.skippedInquiryLines()).toEqual(reportedOnce);
+    await withdrawResult(layout.repoA, crypto.webcrypto.randomUUID());
+    expect(stderr.skippedInquiryLines()).toEqual(reportedOnce);
+
+    expect(stderr.text()).not.toContain(UNREADABLE_INQUIRY_MARKER);
+  });
+
+  it('reports unreadable inquiries skipped by an origin-filtered list', async () => {
+    const layout = await createParentFolderWorkspace();
+    await connectAllowing(layout.parent);
+    const stderr = watchVerboseStderr();
+    const before = await listResult(layout.repoA);
+    expect(before.isError).not.toBe(true);
+    const page: Record<string, unknown> = JSON.parse(firstTextContent(before.content));
+    expect(page).toMatchObject({ totalCount: 1, nextOffset: null });
+    expect(z.array(standaloneItemSchema).parse(page.inquiries).map(({ id }) => id)).toEqual([layout.readable.id]);
+    expect(page).not.toHaveProperty('skippedInquiryFiles');
+    expect(stderr.skippedInquiryLines()).toEqual([]);
+    const unreadable = await placeUnreadableInquiry('JSON with the marker at a value position', layout);
+
+    expect(await listResult(layout.repoA)).toEqual(before);
+
+    expect(stderr.skippedInquiryLines()).toEqual([expect.stringContaining(`${unreadable.id}.json: invalid JSON`)]);
+  });
+
+  it('keeps the refusal and the list when reporting an unreadable inquiry fails', async () => {
+    const layout = await createParentFolderWorkspace();
+    await connectAllowing(layout.parent);
+    const before = await listResult(layout.repoA);
+    expect(before.isError).not.toBe(true);
+    expect(firstTextContent(before.content)).toContain(layout.readable.id);
+    const unknown = await withdrawResult(layout.repoA, crypto.webcrypto.randomUUID());
+    expect(unknown.isError).toBe(true);
+    const first = await placeUnreadableInquiry('JSON with the marker at a value position', layout);
+    const second = await placeUnreadableInquiry('JSON with the marker at a value position', layout);
+    const refused = failSkippedInquiryReports();
+
+    expect(await withdrawResult(layout.repoA, first.id)).toEqual(unknown);
+    expect(await listResult(layout.repoA)).toEqual(before);
+
+    expect(readFileSync(first.path)).toEqual(first.bytes);
+    expect(readFileSync(second.path)).toEqual(second.bytes);
+    // Both reports must really have been attempted, otherwise nothing failed in this test.
+    expect(refused).toEqual([expect.stringContaining(`${first.id}.json`), expect.stringContaining(`${second.id}.json`)]);
   });
 });
