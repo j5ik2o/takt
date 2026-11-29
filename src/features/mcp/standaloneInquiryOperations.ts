@@ -25,6 +25,12 @@ export async function listTaktStandaloneInquiries(
   accepts?: (question: GoalQuestion) => boolean,
 ): Promise<CallToolResult> {
   const offset = input.offset ?? 0;
+  if (accepts !== undefined) {
+    const page = await new StandaloneInquiryStore(configDirectory, owner).listPendingPage(offset, input.limit ?? 50, accepts);
+    return pagedResult('inquiries', page.inquiries.map((inquiry) => ({
+      ...inquiry, kind: inquiry.kind ?? 'question', createdAt: inquiry.createdAt ?? null,
+    })), page.totalCount, offset, false, {});
+  }
   const { reports, skipped } = collectSkippedInquiryFiles();
   const store = new StandaloneInquiryStore(configDirectory, owner, reports);
   const page = accepts === undefined

@@ -54,7 +54,7 @@ export class InvalidInquiryFileReports {
     // 退避や削除で一覧から消えたファイルの記録が残り続けないよう、古いものから捨てる。
     if (this.reported.size >= MAX_REPORTED_FILES) this.reported.delete(this.reported.keys().next().value!);
     this.reported.set(path, stamp);
-    this.onError(new InvalidInquiryFileError(path, error));
+    try { this.onError(new InvalidInquiryFileError(path, error)); } catch { /* 診断の失敗で、読み書きの結果を変えない */ }
   }
 
   /** 読めるようになったファイルは、次に壊れたときにまた知らせる。 */

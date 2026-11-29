@@ -137,7 +137,7 @@ export const askGoalQuestionInputSchema = goalWriteInputSchema.extend({
   }).default('question'),
   targetSha: GoalInquiryInputSchema.shape.targetSha,
 });
-const standaloneCwdDescription = 'Absolute path to a repository in the MCP scope. On a non-manager server, the Git repository that contains cwd selects the standalone inquiry owner; that repository root, and every workspace member when the repository belongs to a workspace, must be inside the allowed project root, which is the directory where takt-mcp was started, so start takt-mcp at the intended repository root. On a manager server, cwd is the absolute path to a repository in the manager assignment, and the assignment is selected by the manager conversation.';
+const standaloneCwdDescription = 'Absolute path to a repository in the MCP scope. On a non-manager server, the Git repository that contains cwd selects the standalone inquiry owner, and that repository root must be inside the allowed project root, which is the directory where takt-mcp was started; the tool description states which workspace inquiries are handled. On a manager server, cwd is the absolute path to a repository in the manager assignment, and the assignment is selected by the manager conversation.';
 export const askStandaloneQuestionInputSchema = askGoalQuestionInputSchema.omit({ goalId: true, questionType: true })
   .extend({ cwd: absolutePathSchema.describe(standaloneCwdDescription), recipient: z.literal('human').default('human') });
 export type AskStandaloneQuestionInput = z.infer<typeof askStandaloneQuestionInputSchema>;
