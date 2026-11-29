@@ -43,8 +43,8 @@
 | 12 | PR のマージ用のタスクの準備のやり直し（準備が済んでいないクローン） | `runPrMergeWorkflow`（`merge/index.ts:296-325`）の 324行 `rmSync` | 変更、ignore されたファイル、`MERGE_HEAD`、手元のコミット、Git の外のファイルが無いこと。stash と HEAD 以外の ref は見ない | 準備の途中で止まったクローン（stash と別の ref も） | 無い | **関所の外、別 issue で扱う**（重6）。PR-1 では変えず、許可の一覧に関数の単位で置く |
 | 13 | Web UI の delete と merge（中央の実行） | `task-actions.ts:700-718,885-894` → `cleanupCentralResources`（同 545-566）の 561行 `rm(worktreePath)` と 563行 `removeCloneMeta` | 中央の所有の確認（`assertCentralWorktreeOwnership`）と枝の確認 | 中央の置き場のクローンと中央の meta、`branch -D` | #282、#284 | `retireClone`（中央の置き場と meta の置き場を渡す）。meta も残す（PR-3）。PR-1・PR-2 の間は台帳 |
 | 14 | 同じ、続けて | `CentralTaskRepository.deleteTask`（`centralStateRepository.ts:1748-1779`）の 1775行 `rm(runPath)` | `runsDirectory` の中か | `task.runIds` の run のディレクトリ（レポートは中央にだけある） | #282 | 消さない。run の削除の繰り返しを外す（PR-3）。クローンではないので関所には入れない（2.7節） |
-| 15 | クローンの作成の失敗（`createSharedClone`・`createSharedCloneAbortable`） | `clone.ts:252,394` の `this.removeClone` | 同じ呼び出しで作ったパス | 作りかけのクローン | 無い | clone.ts の private の `removeFreshCloneTree` を呼ぶ |
-| 16 | 作成の直後の `onCloneCreated` のコールバックの失敗 | `resolveTask.ts:384` の `removeClone(result.path)` と 385行 `removeCloneMeta` | 同じ呼び出しで作った結果 | 作ったばかりのクローンと meta | 無い | clone.ts の `discardFreshClone(defaultCwd, result)` を呼ぶ。`createSharedClone*` だけが返す型を受ける（2.6節） |
+| 15 | クローンの作成の失敗（`createSharedClone`・`createSharedCloneAbortable`） | `clone.ts:252,394` の `this.removeClone` | 同じ呼び出しで作ったパス | 作りかけのクローン | 無い | clone.ts の private の `removeFreshCloneTree` を呼ぶ。同一性の保証は別 issue（12節4） |
+| 16 | 作成の直後の `onCloneCreated` のコールバックの失敗 | `resolveTask.ts:384` の `removeClone(result.path)` と 385行 `removeCloneMeta` | 同じ呼び出しで作った結果 | 作ったばかりのクローンと meta | 無い | clone.ts の `discardFreshClone(defaultCwd, result)` を呼ぶ。`createSharedClone*` だけが返す型を受ける（2.6節）。同一性の保証は別 issue（12節4） |
 | 17 | 作り直しの前の後始末 | `clone-exec.ts:131-147,323-335,547-563` の `cleanupPartialClone` | 作る前の宛先が、無い（`ENOENT`）か空のディレクトリだったこと（`destinationHasContent` が false） | 同じ呼び出しが作り始めた宛先。前から空のディレクトリがあったときはそれも | 無い | 許可の一覧に関数の単位で置く。前からあった空のディレクトリも消すことは台帳（中5） |
 | 18 | system の PR の同期 | `system-pr-sync-worktree.ts:31,83` の `removeClone` | 同じ処理で作った一時のクローン | 一時のクローン | 無い | `discardFreshClone` を通せないので（`cloneAndIsolate` を直に呼ぶ）、自分の小さな削除の関数を持ち、許可の一覧に関数の単位で置く |
 | 19 | Caccia の一時のクローン | `caccia/index.ts:47-92,334-385` | OS の一時ディレクトリに `mkdtemp` で作った物 | 一時のクローン（エージェントの出力も含む）。push の後だけでなく、初期化の失敗と終了のときにも消す | 無い | 許可の一覧。台帳に、失敗と強制終了でも消すことを書く |
@@ -54,7 +54,7 @@
 | 23 | ゴールの削除 | `infra/goals/store.ts:130-145`（`.takt/tmp/deleted-goals/` へ rename してから消す） | ゴールの錠の中 | ゴールのファイル。タスクの記録とクローンには触れない | 無い | 許可の一覧。rename の形は lint に見えない（4.3節） |
 | 24 | `takt list` の pull（対話の `index.ts:357-358,423-424`、Web UI の `task-actions.ts:869`） | `taskPullAction.ts:42-70,83-93` が一時の `origin` を足し、`finally` で `git remote remove origin` | 何も見ない。追加に失敗しても外す | クローンにもとからあった `origin` の設定と `refs/remotes/origin/*`（追跡の ref が唯一の参照なら、その履歴） | 無い | **関所の外、別 issue で扱う**（重10）。Git の操作なので lint にも見えない |
 
-表は24行で、作業用クローンかその中身、run の記録、クローンの中の Git の記録に届く道が19行（1〜14、21・22・24、作成の失敗の15・16）、関所の外の一時の物が5行（17〜20、23）である。この族の issue が当たるのは 1〜11・13・14 の13行で、関所の外で別の issue にするのが 12・21・24 の3行である。
+表は24行で、作業用クローンかその中身、run の記録、クローンの中の Git の記録に届く道が19行（1〜14、21・22・24、作成の失敗の15・16）、関所の外の一時の物が5行（17〜20、23）である。この族の issue が当たるのは 1〜11・13・14 の13行で、関所の外で別の issue にするのが 12・21・24 の3行である。15・16 の同一性の保証も別の issue（12節4）で扱う。
 
 表に入れなかった、クローンの中の Git の書き換えとタスクの記録の削除は次のとおりである。どれも、この設計では変えない。
 
@@ -235,7 +235,7 @@ export function warnIneffectivePreserveGoalWorktree(configPath: string, scope: '
 ### 3.3 1回だけにする仕組み
 
 - 範囲は、1つのプロセスの中の、1つの設定ファイルのパスである。`loadProjectConfig` はキャッシュを持たず、`resolveManagerConfig` のたびに読み直す（daemon の見回りや `builtinProjectRuntime.ts:97,155,218` の呼び出し）。グローバルのキャッシュも、保存のたびに `invalidateCache` で捨てられる。どの読み直しでも、モジュールの `Set` にパスが入っていれば出さない
-- プロジェクトとグローバルの両方に false があれば、ファイルごとに1回ずつ、2回出る。どちらのファイルを直せばよいかが固定表示名で分かるようにするためである
+- プロジェクトとグローバルの両方に false があれば、ファイルごとに1回ずつ、2回出る。固定表示名でプロジェクトとグローバルのどちらを直せばよいかが分かる。複数のプロジェクトのどれかは区別できない
 - daemon、MCP サーバー、CLI はそれぞれ別のプロセスなので、それぞれ1回ずつ出る。手編集後は次にファイルを実際に読み直したときに出る。グローバルのキャッシュや snapshot の再利用中は出ない。true に戻してから false に戻しても、もう出ない
 - 設定の snapshot（`configSnapshot.ts`。`loadProjectConfig` の82-83行）は、作った設定を使い回すだけで、読み込みを通らないので出さない。manager の会話の snapshot（`conversationPlan.ts:49-51`）は `loadProjectConfig` で作るので、そこで出る。遠隔の実行の snapshot（`remoteExecutionInput.ts:60`）は daemon から受け取った設定で作るので、worker の上では出ない。worker では取り込みが動かないので、出なくても困らない。MCP サーバーの snapshot（`server.ts:193`）の作り方は読んでいない
 - 明示の true と、書いていないときは出さない
@@ -254,7 +254,7 @@ export function warnIneffectivePreserveGoalWorktree(configPath: string, scope: '
 | ファイル | 節 | 直すこと |
 |---|---|---|
 | `docs/configuration.md`・`docs/configuration.ja.md`・`docs/configuration.zh-CN.md` | 設定の表の `manager.preserve_goal_worktree` の行（216・216・209行） | 「互換性のため受理する」と明記し、「`false` は今は効かず、警告を出す。クローンは残る」に書き換える。今の「`false` にすると、中身を確かめずに削除します」を消す |
-| 同じ | 「Goal task worktree retention」「ゴールタスクの worktree 保持」「Goal 任务 worktree 保留」の節（631・627・561行から）の、`false` で消す段落と YAML の例（641-649・637-645・571-579行） | 段落を、明示の false でも残すこと、3.1節の警告の文（ja と zh-CN は英語の原文と訳）、消すときは中身を確かめて手で消すこと、#279 は計画中であること、に置き換える。YAML の例は消す。片付けの道具も消さなくなったことを、#272 の M7 の文に合わせて書く。PR のマージ用のタスクのクローンも残ること（#269）を足す |
+| 同じ | 「Goal task worktree retention」「ゴールタスクの worktree 保持」「Goal 任务 worktree 保留」の節（631・627・561行から）の、`false` で消す段落と YAML の例（641-649・637-645・571-579行） | 段落を、明示の false でも残すこと、3.1節の警告の文（ja と zh-CN は英語の原文と訳）、消すときは中身を確かめて手で消すこと、#279 は計画中であること、に置き換える。daemon でプロジェクトの警告が出たときは、各プロジェクトの `.takt/config.yaml` を確かめるように案内する。YAML の例は消す。片付けの道具も消さなくなったことを、#272 の M7 の文に合わせて書く。PR のマージ用のタスクのクローンも残ること（#269）を足す |
 | `docs/cli-reference.md`・`docs/cli-reference.ja.md`・`docs/cli-reference.zh-CN.md` | 「Manager (experimental)」「manager（実験的）」「manager（实验性）」の節（97・94・92行から） | 取り込みと片付けでクローンを消さないこと、`preserve_goal_worktree: false` を書くと設定の読み込みでプロセスごと・ファイルごとに1回警告が出ること、警告の文、`TAKT_INEFFECTIVE_CONFIG` の code を1段落で足す |
 | `CHANGELOG.md`・`docs/CHANGELOG.ja.md` | `[Unreleased]` の `### Changed` | 11節の案 |
 | `docs/task-management*.md`、`docs/goal-management.md` | #272 の M7 の所 | #272 の M7 のとおり。明示の false にも触れる所があれば同じ文に合わせる |
@@ -291,7 +291,7 @@ export function warnIneffectivePreserveGoalWorktree(configPath: string, scope: '
 
 ### 4.3 許可の一覧
 
-一覧の行は muse が機械的に作る。一覧を空にして規則を `src/` に流し、報告の1件ごとに、ファイル・囲む関数・件数を行にする。理由は1節で特定した呼び出しと対象が一致した場合だけ次の表から取る。同じファイルの新しい削除は許可しない。表に当たる行の無いファイルが報告に出たら、それは1節の表の漏れなので、muse は止めて設計に返す。
+一覧の行は muse が機械的に作る。一覧を空にして規則を `src/` に流し、報告の1件ごとに、ファイル・囲む関数・件数を行にする。理由は、表のファイルに当たる行の文をそのまま使う。括弧で関数を限った行（`clone.ts` の `removeFreshCloneTree`、`merge/index.ts` の `runPrMergeWorkflow`）では、その関数の外の報告を一覧に入れない。そうした報告や、表にないファイルの報告が出たら、muse は止めて設計に返す。
 
 | ファイル | 理由（一覧にそのまま書く文） | 消える時 |
 |---|---|---|
@@ -408,8 +408,9 @@ export function warnIneffectivePreserveGoalWorktree(configPath: string, scope: '
 
 | # | 扱い | 理由 |
 |---|---|---|
-| R1・R2・R4〜R11・R13〜R16・R18〜R23 | そのまま | 3〜6・8〜10 の道は残すだけなので、#272 の期待と同じ結果になる。R8 の断りの文だけは6.4節に合わせる |
+| R1・R2・R4〜R7・R9〜R11・R13〜R16・R18〜R23 | そのまま | 3〜6・8〜10 の道は残すだけなので、#272 の期待と同じ結果になる |
 | R3（meta だけが別のクローンを指す failed） | 組み直す | クローン・別のクローン・meta がどれも変わらない期待はそのまま。返事の `worktreeKept` が `{ pathUnverified: true, ownershipUnverified: true }` になり、`keptCloneNotes` の先頭が所有が分からない行になる |
+| R8（MCP の断りの文） | 一部を組み直す | 未公開の作業がある場合の断りの文を6.4節の文にする |
 | R12（`takt list --yes`） | 一部を組み直す | 317行の meta だけのタスクで、場所の行の代わりに所有が分からない行が出る（2.2節の1） |
 | R17（`deleteBranch`・`mergeBranch` が消さない） | 組み直す | `cleanupOrphanedClone` が無くなるので、モックで「呼ばない」を見る期待は外す。本物のクローンと meta を置いて残ることを見る半分を残す |
 
@@ -478,7 +479,7 @@ export function warnIneffectivePreserveGoalWorktree(configPath: string, scope: '
 | G10 | `preserve-goal-worktree-warning.test.ts`（新。light IT。一時のプロジェクトとグローバルの設定ファイル） | プロジェクトに false を書いて `loadProjectConfig` を2回呼ぶと、`TAKT_INEFFECTIVE_CONFIG` の警告が1回だけ出て、文が 3.1節の英語の文（設定元の固定表示名を入れる）と全体で一致する。グローバルの false でも、キャッシュを捨てて読み直して1回だけ。両方に false なら、異なる固定表示名で各1回。実際の設定パスと別の設定値に異なる目印を置き、警告を受けるプロセスの標準エラー全体にどちらも現れないことを確かめる。true と書かないときは0回。`resolveManagerConfig` を何回呼んでも増えない。各ケースは `vi.resetModules()` から始める | PR-1 |
 | G11 | `listNonInteractive-completedActions.test.ts` | 中6：完了した PR のマージ用のタスク（`worktree_path` があるクローンつき）に `--action sync`・`try`・`merge`・`diff` を指定すると、決まった文が出て終了コードが1で、実 CLI の引数解析から通し、対象記録とクローンの履歴・作業ツリー、root の ref・HEAD・作業ツリーが変わらない。読み取りだけの一覧、delete プレビューと実行、通常の completed タスクの4操作は従来どおり通る。`--action delete --yes` は記録を外し、クローンが残る | PR-1 |
 
-red の件数は、#230 の T1〜T13 の13件（組み直し T1・T8・T12・T13、書き換え T5、足し T10・T11）、#272 の R1〜R23 の23件（組み直し R3・R12・R17）、足す G1〜G11 の11件で、合わせて47件である。前の版の45件から、G10（警告）と G11（PR のマージ用のタスクの操作）の2件が増えた。前の版で明示の false の削除を前提にしていた T5、G1 の「消す」「meta の書き換え」「消す途中の失敗」の3行、G2 は、残すことを確かめる形に書き換えた。
+red の件数は、#230 の T1〜T13 の13件（組み直し T1・T8・T12・T13、書き換え T5、足し T10・T11）、#272 の R1〜R23 の23件（組み直し R3・R8・R12・R17）、足す G1〜G11 の11件で、合わせて47件である。前の版の45件から、G10（警告）と G11（PR のマージ用のタスクの操作）の2件が増えた。前の版で明示の false の削除を前提にしていた T5、G1 の「消す」「meta の書き換え」「消す途中の失敗」の3行、G2 は、残すことを確かめる形に書き換えた。
 
 ### 8.2 muse
 
@@ -526,7 +527,7 @@ muse は決まった設計を当てるだけにする。読みが挙げた K1〜
 |---|---|---|---|---|
 | PR-1 | 関所（K1）、#230 の組み直し（K2・K3・K7・K9 の分）、#272（K4・K5）、#270・#281・中1件（K1 の判定）、#269（K6）、lint（K8）、警告（K12） | 8 | #272 の3に、#230 の組み直し（T の5行と M1・M2 の分岐の削除）、判定の関数と G1、lint の規則と変異の試験と許可の一覧、#269 と G4、警告と G10、非対話の断りと G11 が足される。どれも1未満から1ほどで、合わせて9前後になるので8とした。前の版の6より大きいのは、lint の許可を関数の単位にしたことと、警告と G10・G11 を足したからである。明示の false の削除と所有の確かめが無くなった分は小さくなった | 遠隔（#271）と Web UI（#282）が今のまま消す。lint の許可の一覧に issue の番号つきで3ファイルが残り、台帳と変更履歴にも書く |
 | PR-2 | #271（K10） | 3 | 5つのファイルの型と処理を変えるのは #230 の直しと同じくらいだが、版の違う worker と daemon を実際のソケットでつなぐ heavy の試験（G7）が足されるので、2より大きい | Web UI が今のまま消す |
-| PR-3 | #282（K11） | 2 | 2つの道と中央の繰り返し、i18n の2文、既存の試験の置き換え（G9） | 後に続く PR は無い。関所の外で別の issue にする 12・21・24 の道は残る |
+| PR-3 | #282（K11） | 2 | 2つの道と中央の繰り返し、i18n の2文、既存の試験の置き換え（G9） | 後に続く PR は無い。関所の外で別の issue にする 12・21・24 の道は残る。15・16 の同一性の保証も別の issue（12節4）で扱う |
 
 全体で13とみる。前の版は #245 の直しを3として全体を9としていたが、基準を #272 に替えたので、数どうしは比べられない。
 
@@ -574,7 +575,7 @@ PR-2 と PR-3 では、それぞれ3つ目の項目から自分の分を消し�
 
 ## 台帳
 
-`docs/known-gaps.md` の「作業用クローンの削除の族（#284）」の節を直した。明示の false の2行（終了フックの途中で消せる、確かめてから消すまでの間の書き換え）は (A) で起きなくなったので消した。重6・重7・重10 の行には別の issue で扱う印を付け、重8・重9 の行には PR-1 の変更履歴に書くことを足した。中4・中5・重1 の残す側の半分・遠隔の `tmp`・lint に見えない形の行を足した。#230 の枝（`15f3413e9`）が足した「manager の合流と作業用クローンの片付け」の節と、#272 の枝（`a485fc520`）が足した「作業用クローンの片付けの道具（#272）」の節は、この枝には無い。実装の枝で #230 の枝をマージしたときに、6.1節の表のとおり、この節に合わせて1つにする。
+`docs/known-gaps.md` の「作業用クローンの削除の族（#284）」の節を直した。明示の false の2行（終了フックの途中で消せる、確かめてから消すまでの間の書き換え）は (A) で起きなくなったので消した。重6・重7・重10 の行には別の issue で扱う印を付け、重8・重9 の行には PR-1 の変更履歴に書くことを足した。中4・中5・重1 の残す側の半分・遠隔の `tmp`・lint に見えない形の行を足した。#230 の枝（`15f3413e9`）が足した「manager の合流と作業用クローンの片付け」の節と、#272 の枝（`a485fc520`）が足した「作業用クローンの片付けの道具（#272）」の節は、この枝には無い。実装の枝で #230 の枝をマージしたときに、6.1節の表のとおり、この節に合わせて1つにする。2回目の読みで残った重1・中1〜4・中6を台帳に6行足した。
 
 ## 上げる点
 
