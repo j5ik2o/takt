@@ -4,6 +4,7 @@ import '../environment.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { createTaktMcpServer } from './server.js';
 import { isDirectEntrypoint } from '../../shared/utils/entrypoint.js';
+import { putOwnBinFirstOnProcessPath } from '../../shared/utils/own-bin-path.js';
 import { startTaktMcpHttpConnection, type TaktMcpHttpConnection } from '../../infra/mcp/serverHttpTransport.js';
 
 import { MANAGER_ASSIGNMENT_ENV, managerAssignmentSchema } from '../../features/manager/assignment.js';
@@ -161,6 +162,7 @@ export async function connectTaktMcpServerToHttp(
 }
 
 if (isDirectEntrypoint(import.meta.url)) {
+  putOwnBinFirstOnProcessPath();
   connectTaktMcpServerToHttp().catch((error: unknown) => {
     const message = error instanceof Error ? error.message : String(error);
     process.stderr.write(`${message}\n`);

@@ -319,6 +319,7 @@ export const fileSystemIntegrationTestFiles = Object.freeze([
   'src/__tests__/opencode-v2-transport.test.ts',
   'src/__tests__/orderReader.test.ts',
   'src/__tests__/orderRevision.test.ts',
+  'src/__tests__/own-bin-path.test.ts',
   'src/__tests__/pathBoundary.test.ts',
   'src/__tests__/pending-goal-completion-resend.test.ts',
   'src/__tests__/pi-client.test.ts',

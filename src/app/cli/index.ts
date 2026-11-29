@@ -11,11 +11,13 @@ import { sanitizeTerminalText } from '../../shared/utils/text.js';
 import { error as errorLog } from '../../shared/ui/index.js';
 import { resolveRemovedRootCommand, resolveSlashFallbackTask } from './helpers.js';
 import { installImmediateSigintExit } from './immediateSigintExit.js';
+import { putOwnBinFirstOnProcessPath } from '../../shared/utils/own-bin-path.js';
 
 import { program, runPreActionHook, scheduleUpdateCheck } from './program.js';
 import './commands.js';
 
 (async () => {
+  putOwnBinFirstOnProcessPath();
   const args = process.argv.slice(2);
   const cleanupImmediateSigintExit = installImmediateSigintExit(args[0]);
 

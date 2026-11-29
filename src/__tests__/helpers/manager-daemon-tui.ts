@@ -64,7 +64,15 @@ export interface ManagerDaemonResponse {
   summary: (ManagerGoalSummary & { repositoryDirectory?: string }) | null;
 }
 
-export function managerDaemonFixture(language: 'ja' | 'en', replies?: readonly string[], activity = false) {
+export interface ManagerDaemonChildOverrides {
+  /** CLI と TUI の子の env の土台。daemon とターン用のプロセスもこれを継ぐ。 */
+  env: NodeJS.ProcessEnv;
+  /** daemon とターン用のプロセスにも読み込まれる preload の末尾に足すコード。 */
+  preload: string;
+}
+
+export function managerDaemonFixture(language: 'ja' | 'en', replies?: readonly string[], activity = false,
+  overrides?: ManagerDaemonChildOverrides) {
   const directory = getGlobalConfigDir();
   const repository = join(directory, 'team-a', 'takt3');
   const home = join(directory, 'home');
@@ -261,7 +269,7 @@ registerHooks({ resolve(specifier, context, nextResolve) {
   return resolved.url === ${JSON.stringify(built('features/tui/inkMount.js'))}
     ? { url: ${JSON.stringify(pathToFileURL(harness).href)}, shortCircuit: true } : resolved;
 } });
-`);
+${overrides?.preload ?? ''}`);
   const clients: Array<{ child: ChildProcess; owned: Awaited<ReturnType<typeof captureOwnedChild>> }> = [];
   const launchCli = async (args: readonly string[]) => {
     const cli = join(process.cwd(), 'dist/app/cli/index.js');
@@ -271,7 +279,7 @@ Object.defineProperty(process.stdin, 'isTTY', { configurable: true, value: true 
 Object.defineProperty(process.stdout, 'isTTY', { configurable: true, value: true });
 `);
     const child = spawn(process.execPath, ['--import', pathToFileURL(terminal).href, cli, UPDATE_NOTIFIER_DISABLED_ARG, ...args], {
-      cwd: repository, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env,
+      cwd: repository, stdio: ['ignore', 'pipe', 'pipe'], env: { ...(overrides?.env ?? process.env),
       HOME: home, TAKT_CONFIG_DIR: directory, TAKT_MOCK_SCENARIO: scenario,
       NODE_OPTIONS: `--import=${pathToFileURL(preload).href}`, TAKT_NO_TTY: '',
     } });
@@ -333,7 +341,7 @@ const { runManager } = await import(${JSON.stringify(built('features/manager/run
 try { await runManager(${JSON.stringify({ cwd: path, agentOverrides: { provider: 'mock', model } })}); }
 catch (error) { process.send({ kind: 'failure', message: String(error) }); process.exitCode = 1; }
 finally { process.disconnect(); }
-`], { cwd: path, stdio: ['ignore', 'pipe', 'pipe', 'ipc'], env: { ...process.env,
+`], { cwd: path, stdio: ['ignore', 'pipe', 'pipe', 'ipc'], env: { ...(overrides?.env ?? process.env),
       HOME: home, TAKT_CONFIG_DIR: directory, TAKT_MOCK_SCENARIO: scenario,
       NODE_OPTIONS: `--import=${pathToFileURL(preload).href}`, TAKT_NO_TTY: '',
     } });
