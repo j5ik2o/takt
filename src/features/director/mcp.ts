@@ -19,6 +19,7 @@ import { jsonResult, pagedResult } from '../mcp/response.js';
 import { listDirectorManagers, resolveDirectorManager } from './managers.js';
 import { directorNotificationTargetSchema, resolveDirectorNotificationSubject } from './notificationTarget.js';
 import { DirectorMessageOriginSchema, type DirectorMessageOrigin } from '../../infra/conversations/schema.js';
+import { issueToolApproval, runApprovalRequest, type ObserveApproval } from '../mcp/scope/approval.js';
 
 export const DIRECTOR_MCP_SERVER_NAME = 'takt_director';
 export const DIRECTOR_TOOL_NAMES = [
@@ -38,7 +39,7 @@ export interface DirectorStateActions {
 }
 
 export function createDirectorMcpServer(configDirectory: string, actions: DirectorStateActions, signal: AbortSignal,
-  responses: McpResponseResources, turnScope?: TurnToolScope): McpServer {
+  responses: McpResponseResources, turnScope?: TurnToolScope, observeApproval?: ObserveApproval): McpServer {
   const server = new McpServer({ name: 'takt-director', version: packageVersion });
   const addInput = z.object({ repositoryDirectory: z.string().min(1) }).strict();
   type PreparedRepository = { suppliedDirectory: string; directory: string } | { error: unknown };
@@ -68,47 +69,55 @@ export function createDirectorMcpServer(configDirectory: string, actions: Direct
   });
   const managerId = z.string().regex(/^manager-[a-f0-9]{64}$/);
   const page = { offset: z.number().int().safe().nonnegative().optional(), limit: z.number().int().min(1).max(50).optional() };
-  const guarded = <T>(action: (value: T, requestSignal: AbortSignal, requestId: RequestId) => Promise<CallToolResult>) => async (value: T, extra: { requestId: RequestId }): Promise<CallToolResult> => {
+  const guarded = <T>(name: string, action: (value: T, requestSignal: AbortSignal, requestId: RequestId) => Promise<CallToolResult>) => async (value: T, extra: { requestId: RequestId }): Promise<CallToolResult> => {
     try {
       const execute = async () => { signal.throwIfAborted(); return requests.run(extra.requestId, (active) => action(value, active, extra.requestId)); };
-      return await (turnScope === undefined ? execute() : turnScope.run(execute));
+      return await runApprovalRequest(name, observeApproval, async () => {
+        // add_manager は準備で委任を拒んだ場合に承認を発行しない。準備の結果は handler が同じく拒む。
+        const prepared = name === 'takt_add_manager' ? repositories.get(extra.requestId) : undefined;
+        if (name !== 'takt_add_manager' || (prepared !== undefined && !('error' in prepared))) issueToolApproval(name);
+        return turnScope === undefined ? execute() : turnScope.run(execute);
+      });
     }
     catch (error) { return errorResult('Director operation failed', error); }
   };
-  server.registerTool('takt_add_manager', { description: 'Prepare or restore a manager for the Git repository at the absolute path supplied by the human. Return its managerId without creating a goal.',
+  const registerGuarded = <C, T>(name: string, config: C, action: (value: T, requestSignal: AbortSignal, requestId: RequestId) => Promise<CallToolResult>): void => {
+    (server.registerTool as unknown as (n: string, c: C, h: unknown) => void)(name, config, guarded(name, action));
+  };
+  registerGuarded('takt_add_manager', { description: 'Prepare or restore a manager for the Git repository at the absolute path supplied by the human. Return its managerId without creating a goal.',
     inputSchema: addInput },
-  guarded(async (_value: { repositoryDirectory: string }, active, requestId) => {
+  async (_value: { repositoryDirectory: string }, active, requestId) => {
     const prepared = repositories.get(requestId);
     if (prepared === undefined) throw new Error('Manager request was not prepared');
     if ('error' in prepared) throw prepared.error;
     active.throwIfAborted();
     return jsonResult(await actions.addManager(prepared.suppliedDirectory, active));
-  }));
-  server.registerTool('takt_fire_manager', { description: 'Remove a manager from the director list only on a human request. Refuse when any assigned goal is unfinished. Preserve repositories, goals, branches, and conversations.',
+  });
+  registerGuarded('takt_fire_manager', { description: 'Remove a manager from the director list only on a human request. Refuse when any assigned goal is unfinished. Preserve repositories, goals, branches, and conversations.',
     inputSchema: z.object({ managerId }).strict() },
-  guarded(async (value: { managerId: string }, active) => jsonResult(await actions.fireManager(value.managerId, active))));
-  server.registerTool('takt_list_managers', { description: 'List every manager assigned to this daemon.', inputSchema: z.object(page).strict() },
-    guarded(async (value: { offset?: number; limit?: number }) => {
+  async (value: { managerId: string }, active) => jsonResult(await actions.fireManager(value.managerId, active)));
+  registerGuarded('takt_list_managers', { description: 'List every manager assigned to this daemon.', inputSchema: z.object(page).strict() },
+    async (value: { offset?: number; limit?: number }) => {
       const offset = value.offset ?? 0;
       const { managers, errors } = await listDirectorManagers(configDirectory);
       return pagedResult('managers', managers.slice(offset, offset + (value.limit ?? 50)).map((assignment) => ({
         id: conversationId(assignment), assignment,
       })), managers.length, offset, false, { errors });
-    }));
-  server.registerTool('takt_list_goals', { description: 'Read saved goals and states of an assigned manager repository. Optional state selects open, finished (completed or aborted) or all goals (default all).',
-    inputSchema: listGoalsInputSchema.extend({ managerId }).strict() }, guarded(async (value: z.infer<typeof listGoalsInputSchema> & { managerId: string }) => {
+    });
+  registerGuarded('takt_list_goals', { description: 'Read saved goals and states of an assigned manager repository. Optional state selects open, finished (completed or aborted) or all goals (default all).',
+    inputSchema: listGoalsInputSchema.extend({ managerId }).strict() }, async (value: z.infer<typeof listGoalsInputSchema> & { managerId: string }) => {
     const assignment = await resolveDirectorManager(configDirectory, value.managerId);
     if (!assignment.repositoryDirectories.includes(value.cwd)) throw new Error('Repository is outside manager assignment');
     return listTaktGoals(value, { readOnly: true, allowedProjectRoot: value.cwd }, signal);
-  }));
-  server.registerTool('takt_get_goal', { description: 'Read saved goal detail; never read run internals.',
-    inputSchema: getGoalInputSchema.extend({ managerId }).strict() }, guarded(async (value: z.infer<typeof getGoalInputSchema> & { managerId: string }) => {
+  });
+  registerGuarded('takt_get_goal', { description: 'Read saved goal detail; never read run internals.',
+    inputSchema: getGoalInputSchema.extend({ managerId }).strict() }, async (value: z.infer<typeof getGoalInputSchema> & { managerId: string }) => {
     const assignment = await resolveDirectorManager(configDirectory, value.managerId);
     if (!assignment.repositoryDirectories.includes(value.cwd)) throw new Error('Repository is outside manager assignment');
     return getTaktGoal(value, { readOnly: true, allowedProjectRoot: value.cwd }, signal);
-  }));
-  server.registerTool('takt_list_manager_inquiries', { description: 'Read pending human inquiries of an assigned manager. Unreadable standalone inquiry files are skipped and listed in skippedInquiryFiles with path and reason alongside the readable inquiries.',
-    inputSchema: z.object({ managerId, ...page }).strict() }, guarded(async (value: { managerId: string; offset?: number; limit?: number }) => {
+  });
+  registerGuarded('takt_list_manager_inquiries', { description: 'Read pending human inquiries of an assigned manager. Unreadable standalone inquiry files are skipped and listed in skippedInquiryFiles with path and reason alongside the readable inquiries.',
+    inputSchema: z.object({ managerId, ...page }).strict() }, async (value: { managerId: string; offset?: number; limit?: number }) => {
     const assignment = await resolveDirectorManager(configDirectory, value.managerId);
     const offset = value.offset ?? 0;
     const result = await listPendingInquiries(configDirectory, assignment);
@@ -117,16 +126,16 @@ export function createDirectorMcpServer(configDirectory: string, actions: Direct
         errors: result.errors.map(({ repositoryDirectory, goalId }) => ({ repositoryDirectory, goalId })),
         ...(result.skippedInquiryFiles.length > 0 ? { skippedInquiryFiles: result.skippedInquiryFiles } : {}),
       });
-  }));
-  server.registerTool('takt_tell_manager', { description: 'Save a message for a manager through daemon IPC and return accepted with operationId and managerId immediately. Saved messages are processed in order. Replies, failures, and interruptions appear later as director notifications with the same operationId. Acceptance does not mean a requested merge succeeded. Never automatically resend an accepted message.',
-    inputSchema: z.object({ managerId, text: z.string().min(1), origin: DirectorMessageOriginSchema.describe('Use director for your own request. Use human only to relay an instruction received from a person; put that instruction in text and keep your own requests separate.') }).strict() }, guarded(async (value: { managerId: string; text: string; origin: DirectorMessageOrigin }) => {
+  });
+  registerGuarded('takt_tell_manager', { description: 'Save a message for a manager through daemon IPC and return accepted with operationId and managerId immediately. Saved messages are processed in order. Replies, failures, and interruptions appear later as director notifications with the same operationId. Acceptance does not mean a requested merge succeeded. Never automatically resend an accepted message.',
+    inputSchema: z.object({ managerId, text: z.string().min(1), origin: DirectorMessageOriginSchema.describe('Use director for your own request. Use human only to relay an instruction received from a person; put that instruction in text and keep your own requests separate.') }).strict() }, async (value: { managerId: string; text: string; origin: DirectorMessageOrigin }) => {
     await resolveDirectorManager(configDirectory, value.managerId);
     signal.throwIfAborted();
     return jsonResult(await actions.tellManager(value.managerId, value.text, value.origin));
-  }));
-  server.registerTool('takt_notify_human', { description: 'Save a director notification and show it in the director conversation. New notifications from this turn are grouped into one post when director Slack is configured.',
+  });
+  registerGuarded('takt_notify_human', { description: 'Save a director notification and show it in the director conversation. New notifications from this turn are grouped into one post when director Slack is configured.',
     inputSchema: z.object({ message: z.string().min(1), target: directorNotificationTargetSchema.optional() }).strict() },
-  guarded(async (value: { message: string; target?: z.infer<typeof directorNotificationTargetSchema> }) => {
+  async (value: { message: string; target?: z.infer<typeof directorNotificationTargetSchema> }) => {
     const subject = value.target === undefined ? undefined : await resolveDirectorNotificationSubject(configDirectory, value.target);
     signal.throwIfAborted();
     const message = value.target === undefined ? value.message : 'goalId' in value.target
@@ -134,27 +143,27 @@ export function createDirectorMcpServer(configDirectory: string, actions: Direct
       : `${value.target.managerId} (${value.target.inquiryId}): ${value.message}`;
     const notification = await actions.notifyHuman(message, subject);
     return jsonResult(notification);
-  }));
-  server.registerTool('takt_list_goal_questions', { description: 'Read pending and historical questions and answers of an assigned goal.',
-    inputSchema: listGoalQuestionsInputSchema.extend({ managerId }).strict() }, guarded(async (value: z.input<typeof listGoalQuestionsInputSchema> & { managerId: string }) => {
+  });
+  registerGuarded('takt_list_goal_questions', { description: 'Read pending and historical questions and answers of an assigned goal.',
+    inputSchema: listGoalQuestionsInputSchema.extend({ managerId }).strict() }, async (value: z.input<typeof listGoalQuestionsInputSchema> & { managerId: string }) => {
     await assertDirectorGoalTarget(configDirectory, value);
     return listTaktGoalQuestions(value, { readOnly: true, allowedProjectRoot: value.cwd });
-  }));
-  server.registerTool('takt_get_goal_question', { description: 'Read a saved question and its answer, including human answers.',
-    inputSchema: getGoalQuestionInputSchema.extend({ managerId }).strict() }, guarded(async (value: z.input<typeof getGoalQuestionInputSchema> & { managerId: string }) => {
+  });
+  registerGuarded('takt_get_goal_question', { description: 'Read a saved question and its answer, including human answers.',
+    inputSchema: getGoalQuestionInputSchema.extend({ managerId }).strict() }, async (value: z.input<typeof getGoalQuestionInputSchema> & { managerId: string }) => {
     await assertDirectorGoalTarget(configDirectory, value);
     return getTaktGoalQuestion(value, { readOnly: true, allowedProjectRoot: value.cwd });
-  }));
-  server.registerTool('takt_answer_goal_question', { description: 'Answer a pending question addressed to the director. Never answer a human question.',
-    inputSchema: answerGoalQuestionInputSchema.extend({ managerId }).strict() }, guarded(async (value: z.input<typeof answerGoalQuestionInputSchema> & { managerId: string }) => {
+  });
+  registerGuarded('takt_answer_goal_question', { description: 'Answer a pending question addressed to the director. Never answer a human question.',
+    inputSchema: answerGoalQuestionInputSchema.extend({ managerId }).strict() }, async (value: z.input<typeof answerGoalQuestionInputSchema> & { managerId: string }) => {
     const answer = await answerDirectorGoalQuestion(configDirectory, value, value.questionId, value.answer, signal);
     return jsonResult({ questionId: value.questionId, answer });
-  }));
+  });
   const routeInput = listGoalQuestionsInputSchema.pick({ cwd: true, goalId: true }).extend({ managerId, questionRoute: GoalQuestionRouteSchema, origin: DirectorMessageOriginSchema }).strict();
-  server.registerTool('takt_set_goal_question_route', { description: 'Change the goal question route only to relay a current human instruction. Autonomous director decisions are rejected.', inputSchema: routeInput },
-    guarded(async (value: z.infer<typeof routeInput>) => jsonResult(await actions.setQuestionRoute(value, value.questionRoute, value.origin))));
+  registerGuarded('takt_set_goal_question_route', { description: 'Change the goal question route only to relay a current human instruction. Autonomous director decisions are rejected.', inputSchema: routeInput },
+    async (value: z.infer<typeof routeInput>) => jsonResult(await actions.setQuestionRoute(value, value.questionRoute, value.origin)));
   const escalateInput = getGoalQuestionInputSchema.pick({ cwd: true, goalId: true, questionId: true }).extend({ managerId }).strict();
-  server.registerTool('takt_escalate_goal_question', { description: 'Hand an uncertain director question directly to a human without changing the goal route.', inputSchema: escalateInput },
-    guarded(async (value: z.infer<typeof escalateInput>) => jsonResult(await escalateDirectorGoalQuestion(configDirectory, value, value.questionId, signal))));
+  registerGuarded('takt_escalate_goal_question', { description: 'Hand an uncertain director question directly to a human without changing the goal route.', inputSchema: escalateInput },
+    async (value: z.infer<typeof escalateInput>) => jsonResult(await escalateDirectorGoalQuestion(configDirectory, value, value.questionId, signal)));
   return server;
 }

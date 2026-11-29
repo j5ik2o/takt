@@ -7,6 +7,7 @@ import * as epics from '../../infra/epics/index.js';
 import { epicSchemas, type EpicToolName } from './epicSchemas.js';
 import { epicListPage, epicListResult, epicResult } from './epicResponse.js';
 import { errorResult } from './operations.js';
+import { issueToolApproval, runApprovalRequest, type ObserveApproval } from './scope/approval.js';
 
 export const EPIC_TOOL_NAMES = Object.keys(epicSchemas) as EpicToolName[];
 const actions = {
@@ -24,6 +25,7 @@ export function registerEpicTools(server: McpServer, options: {
   withTurn(action: () => Promise<CallToolResult>): Promise<CallToolResult>;
   turnSignal(signal: AbortSignal): AbortSignal;
   changed?(workspaceId: string, epicId: string, reason: string): Promise<void>;
+  observeApproval?: ObserveApproval;
 }): void {
   for (const name of EPIC_TOOL_NAMES) server.registerTool(name, {
     title: name,
@@ -31,7 +33,9 @@ export function registerEpicTools(server: McpServer, options: {
     inputSchema: epicSchemas[name],
   }, async (input: z.infer<(typeof epicSchemas)[EpicToolName]>, extra: { signal: AbortSignal }) => {
     try {
-      return await options.withTurn(async () => {
+      return await runApprovalRequest(name, options.observeApproval, async () => {
+        issueToolApproval(name);
+        return options.withTurn(async () => {
         const signal = options.turnSignal(extra.signal);
         signal.throwIfAborted();
         const assignment = await options.currentAssignment();
@@ -73,6 +77,7 @@ export function registerEpicTools(server: McpServer, options: {
             || !('id' in value) || typeof value.id !== 'string') throw error;
           return epicResult({ epicId: value.id, requestedPath: path, responseSelectionError: error.message }, {}, operation);
         }
+        });
       });
     } catch (error) { return errorResult('Epic operation failed', error); }
   });
