@@ -61,3 +61,105 @@ R15 の後半（cause の `code` が `ERR_MODULE_NOT_FOUND`）は今の本番で
 - R3・R4・R7・R15・R16 は、公開した世代を書き換える前に `inspectManagedProvider` や `loadManagedSdk` で読まない。integrity の側は新しい helper `installUnreadGeneration()` で入れ、読み込みを含む `installedBinary()` は使わない。
 - R5 は、設計の表の CLI のリンクに加え、SDK のエントリーも `node_modules` の中の別のファイルへのリンクにした（2回目の読みの中3。実パスを返さず固定パスを探し直す形を、エントリーでも区別する）。Windows ではリンクの作成に権限が要るので、R5 は Windows で飛ばす。
 - 偽の npm は、runtime の側にネイティブパッケージの `package.json` を足した（設計の 5 節）。ほかの形（`query` の無いエントリー、`dep.js`、リンク）は環境変数 `TAKT_TEST_SDK_WITHOUT_QUERY`・`TAKT_TEST_SDK_DEPENDENCY`・`TAKT_TEST_INTEGRITY_LINKS` があるときだけ作り、既存の試験の入力は変えない。
+
+## 2 コミット目：unit（R8〜R12、R14、R17〜R20）
+
+ファイル：`src/__tests__/claude-sdk-runtime.test.ts`（R8〜R10・R17・R18）、`src/__tests__/claude-executor.test.ts`（R11・R12）、新しい `src/__tests__/managed-provider-loader-exports.test.ts`（R14・R19）と `src/__tests__/managed-provider-claude-native.test.ts`（R20）。新しい2つは `tsconfig.tests.json` に足した。どれも unit。
+
+結果：**143 件が走り、9 件が落ち、134 件が通った。** 落ちた 9 件は、R8〜R11・R14・R17・R19・R20 と、R14 に足した1件。通った 134 件は、R12・R18 と、変えていない既存の 132 件。`tsc -p tsconfig.tests.json` は通った。
+
+### 落ちた 9 件（red）
+
+| # | 試験 | 落ちた所 |
+|---|---|---|
+| R8 | `launches the CLI path returned by the integrity check` | `execFile` の第1引数が `/managed/sdk-real/claude` でなく `/sdk/claude`（パッケージ解決の結果） |
+| R9 | `asks for takt install claude-sdk when the integrity check returns no CLI path` | `promise resolved "undefined" instead of rejecting` |
+| R10 | `does not launch the help probe when aborted while the integrity check is pending` | `promise resolved "undefined" instead of rejecting`。照合を待つあいだの中断の後も確認が通った |
+| R11 | `passes the integrity-checked CLI path to the SDK query when claude_cli_path is not set` | `expected undefined to be '/managed/claude'` |
+| R14 | `refuses a claude-sdk inspection without a verified CLI path before loading` | `expected 'loaded' to be an instance of ManagedProviderInstallRequiredError` |
+| R14（追加） | `refuses a claude-sdk inspection without verified entry paths before loading` | 同上 |
+| R17 | `accepts a stale installation that passed its integrity check, as the query does` | `execFile` の第1引数が `/managed/sdk-old/claude` でなく `/sdk/claude` |
+| R19 | `imports the entry paths returned by the integrity check` | `expected 'resolved-again' to be 'verified'`。照合が返したパスでなく、探し直したエントリーを読んだ |
+| R20 | `selects the native CLI the integrity check hashes for each platform` | `TypeError: claudeNativeExecutable is not a function`。関数が無いことの赤 |
+
+### 通った 2 件（守り）
+
+| # | 試験 | 守りであること | 本番のどこを壊せば落ちるか（使い捨ての木で流した結果） |
+|---|---|---|---|
+| R12 | `keeps the configured claude_cli_path over the managed CLI path` | 今の executor は設定したパスをそのまま渡す。直した後も、管理の CLI より設定を優先する | `executor.ts` の `executionOptions` で loader の `cliPath` を設定より先にすると、`expected '/managed/claude' to be '/configured/claude'` で落ちた |
+| R18 | `does not inspect the managed SDK when claude_cli_path is configured` | 今の `\|\|` は設定があれば照合しない | `sdk-runtime.ts` で設定を見る前に `resolveBundledCli()` を呼ぶと、`expected "vi.fn()" to not be called at all` で落ちた。同じ壊し方で、明示のパスを渡す既存の試験 6 件も落ちた |
+
+### 置き換えた・書き直した既存の試験（設計の表の指定、Q1 の返事）
+
+どれも `claude-sdk-runtime.test.ts`。古い試験は、直しでやめる動き（照合の返した値でなくパッケージ解決で CLI を決める）を正しい動きとして固定していた。
+
+#### 1. R8（設計 5 節の R8「今の `inspects the native executable bundled …` と置き換える」、直し方は 3-1）
+
+元：`inspects the native executable bundled with the takt-managed SDK when no CLI override is configured`
+新：`launches the CLI path returned by the integrity check`
+
+入力の `inspect` は、`{ state: 'ready', directory: '/managed/sdk' }` に `cliPath: '/managed/sdk-real/claude'` を足した。`assertClaudeSdkRuntime` の引数は同じ。
+
+| 元の assert | 新の assert | 理由 |
+|---|---|---|
+| `origins` が `/managed/sdk/…/claude-agent-sdk/package.json` の1件 | `origins` が空 | 3-1 はパッケージ解決をやめる |
+| `resolve` が `@anthropic-ai/claude-agent-sdk-` を含む名前で呼ばれた | `resolve` が呼ばれない | 同上 |
+| `execFile` が `('/sdk/claude', ['--help'], cwd '/repo', callback)` で呼ばれた | `execFile` が `('/managed/sdk-real/claude', ['--help'], cwd '/repo', callback)` でちょうど1回呼ばれた | 起動するのは照合の返した CLI。回数の確かめを足した |
+| `inspect` が `execFile` より先に呼ばれた | 同じ | 変えていない |
+| （無し） | `inspect` が `'claude-sdk'` でちょうど1回呼ばれた | 足した |
+
+#### 2. R9（設計 5 節の R9「今の `rejects missing optional native packages …` と置き換える」、直し方は 3-1、文言は 3-5 の E1）
+
+元：`rejects missing optional native packages before launching a process`
+新：`asks for takt install claude-sdk when the integrity check returns no CLI path`
+
+| 元の入力と assert | 新の入力と assert | 理由 |
+|---|---|---|
+| 入力：`resolve` が `MODULE_NOT_FOUND` を投げる | 入力：`inspect` が `cliPath` の無い `ready` を返す。`resolve` は成功する形のまま | 3-1 ではネイティブパッケージの欠けは照合の失敗になり、確認の側に残る分岐は `cliPath` が無いときだけ |
+| `claude_cli_path` を含むメッセージで拒む | E1 の全文と一致するメッセージで拒む | 3-1 は `--force` と `claude_cli_path` を勧めるエラー文を消し、E1 にする。部分一致を全文の一致にした |
+| `execFile` が呼ばれない | 同じ | 変えていない |
+| （無し） | `resolve` が呼ばれない | 足した |
+
+#### 3. R17（設計 5 節の R17「今の試験を書き直す」、直し方は 3-1 と 3-6）
+
+名前は同じ：`accepts a stale installation that passed its integrity check, as the query does`
+
+| 元の入力と assert | 新の入力と assert | 理由 |
+|---|---|---|
+| 入力：`{ state: 'stale', directory: '/managed/sdk' }` | 入力：`{ state: 'stale', directory: '/managed/sdk-old', cliPath: '/managed/sdk-old/claude' }` | `stale` でも照合の返した CLI を使う（3-6） |
+| 解決する | 同じ | 変えていない |
+| `execFile` がちょうど1回呼ばれた | `execFile` が `('/managed/sdk-old/claude', ['--help'], options, callback)` でちょうど1回呼ばれた | 回数に、起動するパスと引数の確かめを足した |
+
+### 試験の形について
+
+- `claude-sdk-runtime.test.ts` の `node:module` と `node:fs` のモックは残した。設計の 5 節のとおり、muse の直しの後に Sonnet が外す。R8・R9 の `origins` と `resolve` の確かめは、そのモックがある間だけ意味があるので、外すときに一緒に扱う。
+- R10 は、`inspect` が呼ばれたことを確かめてから理由を付けて中断し、その後で `cliPath` 付きの正常な結果を返す。`signal.reason` で拒むことと、`execFile` を呼ばないことの両方を見る。
+- R11・R12 は、この2件の中でだけ `vi.spyOn` で loader の結果に `cliPath: '/managed/claude'` を足し、終わりに戻す。`helpers/managed-sdk.ts` は変えていない。
+- R14・R19 は `package.js` を `importOriginal` で残し、`inspectManagedProvider` と `managedModulePath` だけを差し替える。直しで足す読み込みの関数は本物のまま通る。
+- R14・R19 のエントリーは、コミットした3つの小さなモジュール（`helpers/managed-sdk-{verified,resolved,unloaded}-entry.mjs`）。unit の `.test.ts` で `node:fs` を読み込まないためと、読み込みの有無を分けるため。R14 は、拒むことに加えて、エントリーが評価されないことを見る（試験の名前の「before loading」）。
+- R14 の追加の1件は、設計の 3-5 の E5 が挙げる「`entries` が無い」の側（Q2 の返事）。22件の数には入れない。
+
+## 直しの近似で緑になること、外せば落ちることの確かめ（1・2 コミット目）
+
+作業ツリーの外（scratchpad）に写した使い捨ての木に、M1〜M4 を最小限で入れた。コミットせず、作業ツリーの本番のコードは変えていない。使い捨ての木の本番は `tsc -p tsconfig.json` を通った。
+
+近似では、足した試験を含む 6 ファイルがすべて通った（IT 20 件、unit 143 件）。`managed-providers.test.ts`（85 件）、`managed-provider-retry-preflight.test.ts` と `tui-managed-provider.test.ts`（合わせて 34 件）も通った。`deepseek-managed-install.integration.test.ts` は近似の木で流していない。
+
+そこから1か所ずつ外し、IT の外し方は IT の2ファイル、unit の外し方は unit の4ファイルを流した。
+
+| 外したもの | 落ちた試験 |
+|---|---|
+| stage の `importManagedModules`（照合だけにする） | R6 |
+| 入れ直しを省く前の読み込みの確認 | R16 |
+| ハッシュを取る所に `import()` を戻す | R3・R4・R15 |
+| `ownedPath` の結果でなく、元のパスを返す | R5 |
+| `claudeNativeExecutable` の musl の分岐 | R20 |
+| E3 の包み（元のエラーをそのまま cause にする） | R7・R15 |
+| `entries` と `cliPath` の確かめ | R14 の2件 |
+| 照合の返した `entries` でなく、エントリーを探し直す | R19 |
+| `execFile` の直前の `throwIfAborted()` | R10 |
+| 設定より先に管理 SDK を照合する | R18 と、明示のパスの既存の 6 件 |
+| executor が `cliPath` を渡さない | R11 |
+| executor が loader の `cliPath` を設定より優先する | R12 |
+
+この近似は本物の直しではない。muse の本番で同じことを確かめ直す必要がある。R1・R2 の外し方（パッケージ解決で CLI を決める）は今の本番の形で、1 コミット目の red がそれに当たる。
