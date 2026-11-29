@@ -8,7 +8,8 @@
 - 凍った e626 の読み：引用の中で `\` の直後の行の終わりはエスケープされず、値はそこで終わる。次の行は新しく読む（M1 族の根、設計の1節）。
 - 新しい読みは、`\` を含むむき出しの値の後の次の語も値として読む（設計 3.5、#194 の D 族。`NEXT_WORD`）。
 - 強制の切りで窓の全部を確定した後、新しい読みは確定の終わりの状態から続きを読む（設計 5.5、`RESUME_AT_END`）。
-- 行の終わりを含む実行の秘密を1つ（`P⏎PP`、`abc⏎secret` の縮小）置き、窓の末尾がその接頭辞か、出現が切れる所をまたぐ間は切らない（設計 5.3 の 4、`SECRET_ON`）。接頭辞で保留した後の write は、改行が無くても読む（設計 5.4、`RECHECK_HELD`）。秘密は保留にだけ使い、伏せには使わない。
+- 行の終わりを含む実行の秘密を1つ（`P⏎PP`、`abc⏎secret` の縮小）置き、窓の末尾がその接頭辞か、出現が切れる所をまたぐ間は切らない（設計 5.3 の 4、`SECRET_ON`）。接頭辞で保留した後の write は、改行が無くても読む（設計 5.4、`RECHECK_HELD`）。write は秘密を値から外すことがあり（`writeDropping`、1回だけ）、値が最後に読んだときと違う write も読む（`RECHECK_VALUES`）。秘密は保留にだけ使い、伏せには使わない。
+- 強制の切りが `\` の直後に来た後、省く判定は `pending` の頭の `\` の連なりを、持ち越した `\` から数える（設計 5.4 の 2、`ESC_CARRY`）。
 
 preview は write のたびに計算して状態に持つ。凍った読みは、`pending` が `PV_SMALL` 以下か、最後に読み直した長さの2倍以上に育ったときだけ読み直し、読み直さない回は `pending` の全部を伏せる（設計 5.6 の重さの上限、比 2）。
 
@@ -37,6 +38,8 @@ preview は write のたびに計算して状態に持つ。凍った読みは�
 | `fromLastWrite` | 閉じの文字を最後の write の頭から探す | `skipSound` |
 | `resumeAtValueStart`（CAP 4） | 強制の切りの後、走査器を値の頭の状態（`open.resume`）から読む | `noLeak` |
 | `skipHeldPrefix`（CAP 4） | 秘密の接頭辞で切れる所を保留した後も、読みを省く | `skipSound` |
+| `valuesDropSkipped`（CAP 8） | 値の集合が最後に読んだときと違う write でも、読みを省く | `skipSound` |
+| `escapeNoCarry`（CAP 4） | 強制の切りの後、省く判定で `\` の連なりを `pending` の中だけで数える | `skipSound` |
 
 ## 流し方
 
@@ -49,7 +52,7 @@ quint typecheck redactionStream_test.qnt
 # 場面の試験
 # 壊した版は、skipUnion（壊していない別の形）を除いて、違反を決まった道で再現する試験を持つ
 for m in design designWide holdNewOnly holdNewOnlyWide emitNewOnly noResume resumeNewOnly resumeNewOnlyWide \
-    previewNewOnly previewStale nextWordNoHold escapeAny newClosersOnly fromLastWrite resumeAtValueStart skipHeldPrefix; do
+    previewNewOnly previewStale nextWordNoHold escapeAny newClosersOnly fromLastWrite resumeAtValueStart skipHeldPrefix valuesDropSkipped escapeNoCarry; do
   quint test --main=$m redactionStream_test.qnt
 done
 
@@ -66,7 +69,7 @@ quint run redactionStream_test.qnt --main=previewStale --invariant=previewCovers
 # 届く状態
 quint run redactionStream_test.qnt --main=design --invariant=safety --max-steps=12 --max-samples=20000 --seed=1 --verbosity=1 \
   --witnesses wForcedCut wSkippedNewline wUnforcedCut wPreviousOnlyHide wResumeHides wPreviewHides \
-    wPreviewHeld wNextWordHides wFrozenResumed wSecretHeld
+    wPreviewHeld wNextWordHides wFrozenResumed wSecretHeld wSecretDropped
 ```
 
 結果の表は設計の文書の7節にある。`quint verify` は使っていない（`specs/quint/sensitive-stream-buffer/README.md` の記録のとおり、この種のモデルで Apalache は対照の版の違反を見落とした）。

@@ -4,7 +4,7 @@
 
 module design {
   import redactionStream(HOLD_UNION = true, EMIT_UNION = true, RESUME = true, RESUME_PREV = true, PREVIEW_UNION = true,
-    ESCAPE_PARITY = true, PREV_CLOSERS = true, FROM_LAST_SCAN = true, SKIP_NEW_ONLY = true, PV_SMALL = 1, PV_HIDE_ALL = true, NEXT_WORD = true, HOLD_NEXT_WORD = true, RESUME_AT_END = true, SECRET_ON = true, RECHECK_HELD = true, CAP = 4).* from "./redactionStream"
+    ESCAPE_PARITY = true, PREV_CLOSERS = true, FROM_LAST_SCAN = true, SKIP_NEW_ONLY = true, PV_SMALL = 1, PV_HIDE_ALL = true, NEXT_WORD = true, HOLD_NEXT_WORD = true, RESUME_AT_END = true, SECRET_ON = true, RECHECK_HELD = true, RECHECK_VALUES = true, ESC_CARRY = true, CAP = 4).* from "./redactionStream"
 
   /// #215: a long open quoted value is cut by force; the carry resumes the value, so the
   /// continuation after the cut stays hidden.
@@ -30,12 +30,20 @@ module design {
     init
       .then(write([P, N])).then(write([P])).then(write([V]))
       .expect(ref.emitted.length() == 2 and not(skip.held) and safety)
+
+  /// `escapeNoCarry`'s shape: a forced cut right after `\` inside a quote; the next window's `\` is escaped by it, so
+  /// the following `"` closes the value. The skipping stream counts the carried backslash and reads.
+  run carriedEscapeReadTest =
+    init
+      .then(write([K, Q])).then(write([V, V])).then(write([E]))
+      .then(writeDropping([E])).then(write([Q, N]))
+      .expect(ref.forced == 1 and ref.pending == [] and safety)
 }
 
 module designWide {
   // The design with a cap the scenarios below do not reach.
   import redactionStream(HOLD_UNION = true, EMIT_UNION = true, RESUME = true, RESUME_PREV = true, PREVIEW_UNION = true,
-    ESCAPE_PARITY = true, PREV_CLOSERS = true, FROM_LAST_SCAN = true, SKIP_NEW_ONLY = true, PV_SMALL = 1, PV_HIDE_ALL = true, NEXT_WORD = true, HOLD_NEXT_WORD = true, RESUME_AT_END = true, SECRET_ON = true, RECHECK_HELD = true, CAP = 16).* from "./redactionStream"
+    ESCAPE_PARITY = true, PREV_CLOSERS = true, FROM_LAST_SCAN = true, SKIP_NEW_ONLY = true, PV_SMALL = 1, PV_HIDE_ALL = true, NEXT_WORD = true, HOLD_NEXT_WORD = true, RESUME_AT_END = true, SECRET_ON = true, RECHECK_HELD = true, RECHECK_VALUES = true, ESC_CARRY = true, CAP = 16).* from "./redactionStream"
 
   /// M1 (#213): `password='a\⏎--password=''a'⏎<S>'⏎`. The new reading closes the first quote on
   /// line 2 and shows the V on line 3; the previous reading hides it. The union stream holds line 2
@@ -73,12 +81,20 @@ module designWide {
       .then(write([K, V])).then(write([E, N])).then(write([P, V])).then(write([N]))
       .then(flush)
       .expect(noLeak and ref.emitted[5] and ref.forced == 0)
+
+  /// `valuesDropSkipped`'s shape: `P⏎PP` crosses the cut after `⏎` (the second case, `heldByPrefix` stays false);
+  /// the next write drops the secret. The window stays within CAP, so only the changed values make the skipping
+  /// stream read, and both streams commit `P⏎`.
+  run droppedSecretReadTest =
+    init
+      .then(write([P, N])).then(write([P, P])).then(writeDropping([V]))
+      .expect(not(secretLive) and ref.emitted.length() == 2 and safety)
 }
 
 module holdNewOnly {
   // The hold-back asks the new reading only: M1 is cut after line 2 and line 3 is read afresh.
   import redactionStream(HOLD_UNION = false, EMIT_UNION = true, RESUME = true, RESUME_PREV = true, PREVIEW_UNION = true,
-    ESCAPE_PARITY = true, PREV_CLOSERS = true, FROM_LAST_SCAN = true, SKIP_NEW_ONLY = true, PV_SMALL = 1, PV_HIDE_ALL = true, NEXT_WORD = true, HOLD_NEXT_WORD = true, RESUME_AT_END = true, SECRET_ON = true, RECHECK_HELD = true, CAP = 4).* from "./redactionStream"
+    ESCAPE_PARITY = true, PREV_CLOSERS = true, FROM_LAST_SCAN = true, SKIP_NEW_ONLY = true, PV_SMALL = 1, PV_HIDE_ALL = true, NEXT_WORD = true, HOLD_NEXT_WORD = true, RESUME_AT_END = true, SECRET_ON = true, RECHECK_HELD = true, RECHECK_VALUES = true, ESC_CARRY = true, CAP = 4).* from "./redactionStream"
 
   /// `password='\⏎--password='` is cut by force (the new reading has closed its quote, the previous
   /// reading has one open). The next line terminator ends the window in the new reading only, so the
@@ -93,7 +109,7 @@ module holdNewOnly {
 
 module holdNewOnlyWide {
   import redactionStream(HOLD_UNION = false, EMIT_UNION = true, RESUME = true, RESUME_PREV = true, PREVIEW_UNION = true,
-    ESCAPE_PARITY = true, PREV_CLOSERS = true, FROM_LAST_SCAN = true, SKIP_NEW_ONLY = true, PV_SMALL = 1, PV_HIDE_ALL = true, NEXT_WORD = true, HOLD_NEXT_WORD = true, RESUME_AT_END = true, SECRET_ON = true, RECHECK_HELD = true, CAP = 16).* from "./redactionStream"
+    ESCAPE_PARITY = true, PREV_CLOSERS = true, FROM_LAST_SCAN = true, SKIP_NEW_ONLY = true, PV_SMALL = 1, PV_HIDE_ALL = true, NEXT_WORD = true, HOLD_NEXT_WORD = true, RESUME_AT_END = true, SECRET_ON = true, RECHECK_HELD = true, RECHECK_VALUES = true, ESC_CARRY = true, CAP = 16).* from "./redactionStream"
 
   run m1LeaksTest =
     init
@@ -106,7 +122,7 @@ module holdNewOnlyWide {
 module emitNewOnly {
   // Emitted ranges come from the new reading only (the prototype 1808528bf).
   import redactionStream(HOLD_UNION = true, EMIT_UNION = false, RESUME = true, RESUME_PREV = true, PREVIEW_UNION = true,
-    ESCAPE_PARITY = true, PREV_CLOSERS = true, FROM_LAST_SCAN = true, SKIP_NEW_ONLY = true, PV_SMALL = 1, PV_HIDE_ALL = true, NEXT_WORD = true, HOLD_NEXT_WORD = true, RESUME_AT_END = true, SECRET_ON = true, RECHECK_HELD = true, CAP = 4).* from "./redactionStream"
+    ESCAPE_PARITY = true, PREV_CLOSERS = true, FROM_LAST_SCAN = true, SKIP_NEW_ONLY = true, PV_SMALL = 1, PV_HIDE_ALL = true, NEXT_WORD = true, HOLD_NEXT_WORD = true, RESUME_AT_END = true, SECRET_ON = true, RECHECK_HELD = true, RECHECK_VALUES = true, ESC_CARRY = true, CAP = 4).* from "./redactionStream"
 
   /// After the same forced cut, the separator is inside the previous reading's quote: the display hides
   /// it, the new reading does not.
@@ -121,7 +137,7 @@ module emitNewOnly {
 module noResume {
   // A forced cut starts the next window afresh (#215, the base stream's forced cut).
   import redactionStream(HOLD_UNION = true, EMIT_UNION = true, RESUME = false, RESUME_PREV = true, PREVIEW_UNION = true,
-    ESCAPE_PARITY = true, PREV_CLOSERS = true, FROM_LAST_SCAN = true, SKIP_NEW_ONLY = true, PV_SMALL = 1, PV_HIDE_ALL = true, NEXT_WORD = true, HOLD_NEXT_WORD = true, RESUME_AT_END = true, SECRET_ON = true, RECHECK_HELD = true, CAP = 4).* from "./redactionStream"
+    ESCAPE_PARITY = true, PREV_CLOSERS = true, FROM_LAST_SCAN = true, SKIP_NEW_ONLY = true, PV_SMALL = 1, PV_HIDE_ALL = true, NEXT_WORD = true, HOLD_NEXT_WORD = true, RESUME_AT_END = true, SECRET_ON = true, RECHECK_HELD = true, RECHECK_VALUES = true, ESC_CARRY = true, CAP = 4).* from "./redactionStream"
 
   run forcedCutLeaksTest =
     init
@@ -134,7 +150,7 @@ module noResume {
 module previewNewOnly {
   // The preview reads with the new reading only.
   import redactionStream(HOLD_UNION = true, EMIT_UNION = true, RESUME = true, RESUME_PREV = true, PREVIEW_UNION = false,
-    ESCAPE_PARITY = true, PREV_CLOSERS = true, FROM_LAST_SCAN = true, SKIP_NEW_ONLY = true, PV_SMALL = 1, PV_HIDE_ALL = true, NEXT_WORD = true, HOLD_NEXT_WORD = true, RESUME_AT_END = true, SECRET_ON = true, RECHECK_HELD = true, CAP = 4).* from "./redactionStream"
+    ESCAPE_PARITY = true, PREV_CLOSERS = true, FROM_LAST_SCAN = true, SKIP_NEW_ONLY = true, PV_SMALL = 1, PV_HIDE_ALL = true, NEXT_WORD = true, HOLD_NEXT_WORD = true, RESUME_AT_END = true, SECRET_ON = true, RECHECK_HELD = true, RECHECK_VALUES = true, ESC_CARRY = true, CAP = 4).* from "./redactionStream"
 
   /// The same shape without the flush: a flush now would hide the separator, the preview does not.
   run previewMissesPreviousTest =
@@ -148,7 +164,7 @@ module escapeAny {
   // The skip predicate takes any backslash before a quote as an escape (`\\"` does close).
   // CAP = 8: the shape needs an open quote, two backslashes, a quote and a line terminator.
   import redactionStream(HOLD_UNION = true, EMIT_UNION = true, RESUME = true, RESUME_PREV = true, PREVIEW_UNION = true,
-    ESCAPE_PARITY = false, PREV_CLOSERS = true, FROM_LAST_SCAN = true, SKIP_NEW_ONLY = true, PV_SMALL = 1, PV_HIDE_ALL = true, NEXT_WORD = true, HOLD_NEXT_WORD = true, RESUME_AT_END = true, SECRET_ON = true, RECHECK_HELD = true, CAP = 8).* from "./redactionStream"
+    ESCAPE_PARITY = false, PREV_CLOSERS = true, FROM_LAST_SCAN = true, SKIP_NEW_ONLY = true, PV_SMALL = 1, PV_HIDE_ALL = true, NEXT_WORD = true, HOLD_NEXT_WORD = true, RESUME_AT_END = true, SECRET_ON = true, RECHECK_HELD = true, RECHECK_VALUES = true, ESC_CARRY = true, CAP = 8).* from "./redactionStream"
 
   /// `password="⏎`, `\\`, `"⏎`: the quote after two backslashes closes the value.
   run doubleBackslashQuoteTest =
@@ -164,7 +180,7 @@ module newClosersOnly {
   // CAP = 16: the shape is M1's first two lines (only the previous reading still has a quote open)
   // and then a backslash before a line terminator, which ends that quote in the previous reading.
   import redactionStream(HOLD_UNION = true, EMIT_UNION = true, RESUME = true, RESUME_PREV = true, PREVIEW_UNION = true,
-    ESCAPE_PARITY = true, PREV_CLOSERS = false, FROM_LAST_SCAN = true, SKIP_NEW_ONLY = false, PV_SMALL = 1, PV_HIDE_ALL = true, NEXT_WORD = true, HOLD_NEXT_WORD = true, RESUME_AT_END = true, SECRET_ON = true, RECHECK_HELD = true, CAP = 16).* from "./redactionStream"
+    ESCAPE_PARITY = true, PREV_CLOSERS = false, FROM_LAST_SCAN = true, SKIP_NEW_ONLY = false, PV_SMALL = 1, PV_HIDE_ALL = true, NEXT_WORD = true, HOLD_NEXT_WORD = true, RESUME_AT_END = true, SECRET_ON = true, RECHECK_HELD = true, RECHECK_VALUES = true, ESC_CARRY = true, CAP = 16).* from "./redactionStream"
 
   run previousCloserMissedTest =
     init
@@ -178,7 +194,7 @@ module fromLastWrite {
   // The skip predicate searches only the latest write (a closer that came in a write without a
   // line terminator is missed: the model found this while it was being written).
   import redactionStream(HOLD_UNION = true, EMIT_UNION = true, RESUME = true, RESUME_PREV = true, PREVIEW_UNION = true,
-    ESCAPE_PARITY = true, PREV_CLOSERS = true, FROM_LAST_SCAN = false, SKIP_NEW_ONLY = true, PV_SMALL = 1, PV_HIDE_ALL = true, NEXT_WORD = true, HOLD_NEXT_WORD = true, RESUME_AT_END = true, SECRET_ON = true, RECHECK_HELD = true, CAP = 4).* from "./redactionStream"
+    ESCAPE_PARITY = true, PREV_CLOSERS = true, FROM_LAST_SCAN = false, SKIP_NEW_ONLY = true, PV_SMALL = 1, PV_HIDE_ALL = true, NEXT_WORD = true, HOLD_NEXT_WORD = true, RESUME_AT_END = true, SECRET_ON = true, RECHECK_HELD = true, RECHECK_VALUES = true, ESC_CARRY = true, CAP = 4).* from "./redactionStream"
 
   /// A forced cut leaves a quote open; `⏎` is read with the quote open, `"` closes it in a write without a
   /// line terminator, and the next `⏎` ends the line. The skipping stream searches only that last write,
@@ -194,7 +210,7 @@ module skipUnion {
   // Either reading's open quote lets a write skip, and both readings' closers are searched (sound,
   // the alternative to SKIP_NEW_ONLY).
   import redactionStream(HOLD_UNION = true, EMIT_UNION = true, RESUME = true, RESUME_PREV = true, PREVIEW_UNION = true,
-    ESCAPE_PARITY = true, PREV_CLOSERS = true, FROM_LAST_SCAN = true, SKIP_NEW_ONLY = false, PV_SMALL = 1, PV_HIDE_ALL = true, NEXT_WORD = true, HOLD_NEXT_WORD = true, RESUME_AT_END = true, SECRET_ON = true, RECHECK_HELD = true, CAP = 8).* from "./redactionStream"
+    ESCAPE_PARITY = true, PREV_CLOSERS = true, FROM_LAST_SCAN = true, SKIP_NEW_ONLY = false, PV_SMALL = 1, PV_HIDE_ALL = true, NEXT_WORD = true, HOLD_NEXT_WORD = true, RESUME_AT_END = true, SECRET_ON = true, RECHECK_HELD = true, RECHECK_VALUES = true, ESC_CARRY = true, CAP = 8).* from "./redactionStream"
 }
 
 module resumeNewOnly {
@@ -202,7 +218,7 @@ module resumeNewOnly {
   // (design 5.5 before this revision: a 256-character carry and no state for the frozen reading). READ-1 中1.
   import redactionStream(HOLD_UNION = true, EMIT_UNION = true, RESUME = true, RESUME_PREV = false, PREVIEW_UNION = true,
     ESCAPE_PARITY = true, PREV_CLOSERS = true, FROM_LAST_SCAN = true, SKIP_NEW_ONLY = true,
-    PV_SMALL = 1, PV_HIDE_ALL = true, NEXT_WORD = true, HOLD_NEXT_WORD = true, RESUME_AT_END = true, SECRET_ON = true, RECHECK_HELD = true, CAP = 4).* from "./redactionStream"
+    PV_SMALL = 1, PV_HIDE_ALL = true, NEXT_WORD = true, HOLD_NEXT_WORD = true, RESUME_AT_END = true, SECRET_ON = true, RECHECK_HELD = true, RECHECK_VALUES = true, ESC_CARRY = true, CAP = 4).* from "./redactionStream"
 
   /// The forced cut of `emitNewOnly`'s shape: the frozen reading's open quote is dropped, so the
   /// separator after the cut is shown.
@@ -217,7 +233,7 @@ module resumeNewOnly {
 module resumeNewOnlyWide {
   import redactionStream(HOLD_UNION = true, EMIT_UNION = true, RESUME = true, RESUME_PREV = false, PREVIEW_UNION = true,
     ESCAPE_PARITY = true, PREV_CLOSERS = true, FROM_LAST_SCAN = true, SKIP_NEW_ONLY = true,
-    PV_SMALL = 1, PV_HIDE_ALL = true, NEXT_WORD = true, HOLD_NEXT_WORD = true, RESUME_AT_END = true, SECRET_ON = true, RECHECK_HELD = true, CAP = 8).* from "./redactionStream"
+    PV_SMALL = 1, PV_HIDE_ALL = true, NEXT_WORD = true, HOLD_NEXT_WORD = true, RESUME_AT_END = true, SECRET_ON = true, RECHECK_HELD = true, RECHECK_VALUES = true, ESC_CARRY = true, CAP = 8).* from "./redactionStream"
 
   /// The same with a window long enough to hold the value: the forced cut comes three value characters later.
   run frozenStateDroppedLeaksTest =
@@ -234,7 +250,7 @@ module previewStale {
   // new reading (the form design 5.6 rejects).
   import redactionStream(HOLD_UNION = true, EMIT_UNION = true, RESUME = true, RESUME_PREV = true, PREVIEW_UNION = true,
     ESCAPE_PARITY = true, PREV_CLOSERS = true, FROM_LAST_SCAN = true, SKIP_NEW_ONLY = true,
-    PV_SMALL = 1, PV_HIDE_ALL = false, NEXT_WORD = true, HOLD_NEXT_WORD = true, RESUME_AT_END = true, SECRET_ON = true, RECHECK_HELD = true, CAP = 16).* from "./redactionStream"
+    PV_SMALL = 1, PV_HIDE_ALL = false, NEXT_WORD = true, HOLD_NEXT_WORD = true, RESUME_AT_END = true, SECRET_ON = true, RECHECK_HELD = true, RECHECK_VALUES = true, ESC_CARRY = true, CAP = 16).* from "./redactionStream"
 
   run previewStaleLeaksTest =
     init
@@ -248,7 +264,7 @@ module nextWordNoHold {
   // is read afresh and the next word is shown.
   import redactionStream(HOLD_UNION = true, EMIT_UNION = true, RESUME = true, RESUME_PREV = true, PREVIEW_UNION = true,
     ESCAPE_PARITY = true, PREV_CLOSERS = true, FROM_LAST_SCAN = true, SKIP_NEW_ONLY = true,
-    PV_SMALL = 1, PV_HIDE_ALL = true, NEXT_WORD = true, HOLD_NEXT_WORD = false, RESUME_AT_END = true, SECRET_ON = true, RECHECK_HELD = true, CAP = 8).* from "./redactionStream"
+    PV_SMALL = 1, PV_HIDE_ALL = true, NEXT_WORD = true, HOLD_NEXT_WORD = false, RESUME_AT_END = true, SECRET_ON = true, RECHECK_HELD = true, RECHECK_VALUES = true, ESC_CARRY = true, CAP = 8).* from "./redactionStream"
 
   run nextWordLeaksTest =
     init
@@ -263,7 +279,7 @@ module resumeAtValueStart {
   import redactionStream(HOLD_UNION = true, EMIT_UNION = true, RESUME = true, RESUME_PREV = true, PREVIEW_UNION = true,
     ESCAPE_PARITY = true, PREV_CLOSERS = true, FROM_LAST_SCAN = true, SKIP_NEW_ONLY = true,
     PV_SMALL = 1, PV_HIDE_ALL = true, NEXT_WORD = true, HOLD_NEXT_WORD = true,
-    RESUME_AT_END = false, SECRET_ON = true, RECHECK_HELD = true, CAP = 4).* from "./redactionStream"
+    RESUME_AT_END = false, SECRET_ON = true, RECHECK_HELD = true, RECHECK_VALUES = true, ESC_CARRY = true, CAP = 4).* from "./redactionStream"
 
   /// `password='a\⏎` is cut by force: the new reading has the quote open across the escaped line terminator,
   /// the frozen reading has closed it. Resuming from the value start reads the next `P` as the end of a bare
@@ -281,7 +297,7 @@ module skipHeldPrefix {
   import redactionStream(HOLD_UNION = true, EMIT_UNION = true, RESUME = true, RESUME_PREV = true, PREVIEW_UNION = true,
     ESCAPE_PARITY = true, PREV_CLOSERS = true, FROM_LAST_SCAN = true, SKIP_NEW_ONLY = true,
     PV_SMALL = 1, PV_HIDE_ALL = true, NEXT_WORD = true, HOLD_NEXT_WORD = true,
-    RESUME_AT_END = true, SECRET_ON = true, RECHECK_HELD = false, CAP = 4).* from "./redactionStream"
+    RESUME_AT_END = true, SECRET_ON = true, RECHECK_HELD = false, RECHECK_VALUES = true, ESC_CARRY = true, CAP = 4).* from "./redactionStream"
 
   /// The secret is `P⏎PP` (`abc⏎secret`). `P⏎P` holds the cut after `⏎` (`abc⏎sec`); `V` (`X`, no line
   /// terminator) breaks the prefix, so the reference commits `P⏎`. The skipping stream does not read and keeps
@@ -290,4 +306,37 @@ module skipHeldPrefix {
     init
       .then(write([P, N])).then(write([P])).then(write([V]))
       .expect(ref.emitted.length() == 2 and skip.held and not(skipSound))
+}
+
+module valuesDropSkipped {
+  // The skips of design 5.4 apply after a write whose values differ from those of the last read.
+  import redactionStream(HOLD_UNION = true, EMIT_UNION = true, RESUME = true, RESUME_PREV = true, PREVIEW_UNION = true,
+    ESCAPE_PARITY = true, PREV_CLOSERS = true, FROM_LAST_SCAN = true, SKIP_NEW_ONLY = true,
+    PV_SMALL = 1, PV_HIDE_ALL = true, NEXT_WORD = true, HOLD_NEXT_WORD = true,
+    RESUME_AT_END = true, SECRET_ON = true, RECHECK_HELD = true, RECHECK_VALUES = false, ESC_CARRY = true, CAP = 8).* from "./redactionStream"
+
+  /// `abc⏎secret` written whole holds the cut after `⏎` by the second case of 5.3 4 (the occurrence crosses it), so
+  /// `heldByPrefix` stays false. The next write, `X` without a line terminator, no longer passes the secret: the
+  /// reference commits `P⏎`, the skipping stream does not read and keeps the whole window.
+  run droppedSecretSkippedTest =
+    init
+      .then(write([P, N])).then(write([P, P])).then(writeDropping([V]))
+      .expect(not(skip.held) and ref.emitted.length() == 2 and not(skipSound))
+}
+
+module escapeNoCarry {
+  // The skip predicate counts backslashes inside `pending` only, after a forced cut that ended right after `\`.
+  import redactionStream(HOLD_UNION = true, EMIT_UNION = true, RESUME = true, RESUME_PREV = true, PREVIEW_UNION = true,
+    ESCAPE_PARITY = true, PREV_CLOSERS = true, FROM_LAST_SCAN = true, SKIP_NEW_ONLY = true,
+    PV_SMALL = 1, PV_HIDE_ALL = true, NEXT_WORD = true, HOLD_NEXT_WORD = true,
+    RESUME_AT_END = true, SECRET_ON = true, RECHECK_HELD = true, RECHECK_VALUES = true, ESC_CARRY = false, CAP = 4).* from "./redactionStream"
+
+  /// `password="vv\` is cut by force; `\` then `"⏎` follow. The `\` after the cut is escaped by the committed one,
+  /// so the `"` closes the value and the reference commits the line. Counting only `pending`, the skipping stream
+  /// takes the `"` as escaped, skips, and keeps the line.
+  run carriedEscapeMissedTest =
+    init
+      .then(write([K, Q])).then(write([V, V])).then(write([E]))
+      .then(writeDropping([E])).then(write([Q, N]))
+      .expect(ref.forced == 1 and ref.pending == [] and not(skipSound))
 }
