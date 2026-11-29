@@ -56,3 +56,62 @@
 | G1〜G10 | `外部ステータスだけの失敗は…`、`必要な証跡が実際に不足する場合…`（5行）、`fail-fast条件を満たす取消jobでも…`、`原因不明・条件不一致の実行途中取消…`、`別runの失敗jobは…`、`失敗チェックが…runの失敗jobを証拠にする`（3行）、`/jobs/形式の番号が…`、`ActionsのrunのURLなのに…`、`クエリ文字列に…`、`失敗チェックが成功したjobを指し…` |
 
 G4・G5 は期待を変えずに通る。直しの後は「ログが空」だけで止まるので、元の条件を区別する守りの役は無くなる（設計の G4・G5 の補足のとおり）。
+
+## 2. `src/__tests__/system-pr-status.test.ts`（軽い IT、設定 `vitest.config.it.parallel.ts`）
+
+| 時点 | 走った件数 | 成功 | 失敗 |
+|---|---|---|---|
+| 変更前（b5606262d） | 57 | 57 | 0 |
+| 変更後 | 78 | 57 | 21 |
+
+足した試験は21件（R11・R12・R14 が各1件、R13 が2行、R15 が16行）。失敗21件の内訳は R が13件、E が8件である。
+
+`:103` の試験（G11）が使う workflow の一覧は、R15 でも使うのでファイルの先頭へ移した（名前は `repositoryRoot`・`ciRecoveryWorkflows`）。探し方と assert は変えていない。旧コピーの `refresh_ci` の rules は、f6c0d505b の `builtins/ja/workflows/merge-prepare.yaml` から写し、試験の中の文字列にした。
+
+### 足した試験
+
+| # | 試験の名前 | 今の結果 | 落ちた内容（期待 → 今の値） |
+|---|---|---|---|
+| R11 | Providerが完全と返しても、notStartedの印だけでログの無いjobは不足証拠にし、印を索引にもpromptにも残さない | 落ちる | `complete`：`false` → `true`（`logCount` は 0） |
+| R12 | Providerが完全と返しても、cancelledBySiblingの印を持つログの無いjobは兄弟のログがあっても不足証拠にする | 落ちる | `complete`：`false` → `true`（`logCount` は 1） |
+| R13 | 完全と書かれたnotStartedの印を持つjobだけの証拠を直に渡しても、ログの無いjobがあれば再実行しない | 落ちる | `success`：`false` → `true` |
+| R13 | 同（ログのあるjobとcancelledBySiblingの印を持つjob） | 落ちる | `success`：`false` → `true` |
+| R14 | 本文のあるlogを持つjobは、notStartedの印があっても印を捨ててログを保存し完全にする | 落ちる | `logCount`：`1` → `0` |
+
+R15（`%s証拠は、判断が%sなら%sのrefresh_ciで%sへ進む`、16行）。旧コピーで `ci_stopped` を期待する行は、一致した条件が `complete == false` の行であることも見る。「配布するYAML」の行は、見つけた7つの workflow の全部を比べる。
+
+| 入力（Provider の戻り値） | 判断 | YAML | 期待 | 今の値 |
+|---|---|---|---|---|
+| notStarted だけでログ無し | defect | 旧コピー | `ci_stopped` | `fix_ci`（落ちる） |
+| 同 | defect | 配布する YAML | `ci_stopped` | `ci_stopped`（通る。`logCount > 0` が止める） |
+| 同 | external | 旧コピー | `ci_stopped` | `rerun_ci`（落ちる） |
+| 同 | external | 配布する YAML | `ci_stopped` | `rerun_ci`（落ちる） |
+| ログのある job と cancelledBySibling の job | defect | 旧コピー | `ci_stopped` | `fix_ci`（落ちる） |
+| 同 | defect | 配布する YAML | `ci_stopped` | `fix_ci`（落ちる） |
+| 同 | external | 旧コピー | `ci_stopped` | `rerun_ci`（落ちる） |
+| 同 | external | 配布する YAML | `ci_stopped` | `rerun_ci`（落ちる） |
+| notStarted の印と本文のある log | defect | 旧コピー | `fix_ci` | `fix_ci`（通る） |
+| 同 | defect | 配布する YAML | `fix_ci` | `ci_stopped`（落ちる。印を見てログを捨て、`logCount` が 0） |
+| 同 | external | 旧コピー・配布する YAML | `rerun_ci` | `rerun_ci`（2行とも通る） |
+| 印の無いログ1件 | defect・external | 旧コピー・配布する YAML | `fix_ci`・`rerun_ci` | 期待どおり（4行とも通る。対照） |
+
+### 期待を変えた既存の試験
+
+入力は変えていない。古い印を持つ job は、Provider が古い値を返す形として残した。
+
+| # | 元の名前と元の assert | 新しい名前と新しい assert | 理由と、今の落ち方 |
+|---|---|---|---|
+| E6 | 「診断できるjobのログだけを保存し、未開始jobと外部チェックを不足証拠にせず…」。`complete: true`、`unavailable: []`、prompt に `not started jobs=1`・`unavailable=0` と `notStarted` の注記、索引の 21 は `notStarted: true`、`details` の 21 は `notStarted: true` | 「…外部チェックは区別して渡し、ログの無いjobは印があっても不足証拠にする」。`complete: false`、`unavailable` は `macos` の 21 の `Failed job log is missing`、prompt に `complete=false`・`unique job logs=1`・`external checks=1`・`unavailable=1` と external の注記、`not started` と `notStarted` の注記は無し、索引の 21 は `logPath: null` で印無し、`details` の 21 も印無し。`external` の期待は残した | 設計 2-3。`complete`：`false` → `true` |
+| E7（2行） | `complete: true`、`logCount` は 1 と 0 | `complete: false`、`logCount` は 1 と 0 のまま | 設計 2-3。`complete`：`false` → `true` |
+| E8 | 「未開始jobと外部チェックがない証拠のprompt…」。`not started jobs=0`・`cancelled by sibling jobs=0`・`external checks=0` を持ち、`notStarted`・`cancelledBySibling` を持たない | 「外部チェックがない証拠のprompt…」。`external checks=0` を持ち、`not started jobs`・`cancelled by sibling jobs`・`notStarted`・`cancelledBySibling` を持たない | 設計 2-3。`not started jobs` が残っている |
+| E9（2行） | 「外部要因と判断された%sの証拠は再実行できる」。`success: true`、`rerunPrCi` を1回 | 「外部要因と判断されても、%sの証拠は再実行しない」。`success: false`、`rerunPrCi` を呼ばない | 設計 2-5 の1。`success`：`false` → `true` |
+| E10 | `unavailable` は `unit` の1件。再実行を2回とも拒む | `unavailable` は `unit` と `macos` の2件。再実行を2回とも拒むのは同じ | 設計 2-3。今は `unit` の1件だけ |
+| E11 | 「兄弟jobの失敗で取り消されたjobを不足証拠にせず…再実行も許可する」。`complete: true`、`logCount: 1`、prompt に `cancelled by sibling jobs=1` と注記、索引の 22 は `cancelledBySibling: true`、`success: true` で `rerunPrCi` を1回 | 「…ログが無ければ不足証拠にして再実行しない」。`complete: false`、`logCount: 1`、`unavailable` は `e2e` の 22、prompt に件数と注記が無い、索引と `details` の 22 は印無し、`success: false` で `rerunPrCi` を呼ばない | 設計 2-5 の3（#126 が戻る）。`complete`：`false` → `true` |
+
+### 守りの試験と壊す場所
+
+| 試験 | 壊す場所 |
+|---|---|
+| G11（`保存したjobログがあるときだけ欠陥の修正へ進む`） | 配布する YAML の defect の行の `logCount > 0` を外す |
+| G12〜G19 | 設計の表のとおり。変更後の実行で通ることだけを見た |
+| R15 の「印の無いログ1件」の4行と、印と本文のある log の通る3行 | 通す道の対照。ログのある証拠まで止める直しをすると落ちる |
