@@ -244,7 +244,7 @@ workspace の構成は、`resolveStandaloneInquiryScope` が `readWorkspaceRegis
 
 - 許可範囲・Git の根・workspace のメンバー・設定ファイルは、どれも OS の実パス（`fs.realpathSync.native` と `fs/promises` の `realpath`）で取る。どちらも実際の表記を返すので、大文字小文字を一律に変えずに、文字列のまま比べられる
 - 包含は `isInsideDirectory` でパスの要素ごとに見る。同じ接頭辞の兄弟（`<R>/ws` と `<R>/ws-other`）、別ドライブ、別の UNC 共有は外になる。根の例外は、包含でなく同じ文字列かで見る
-- Windows の `path.win32.relative` は大文字小文字の違いを同じと見る。NTFS ではディレクトリごとに大文字小文字を区別できるので、`C:\\cs\\Repo` と `C:\\cs\\repo` が別の場所でも、`isInsideDirectory` は同じ親として扱う（2回目の重1、付録で関数を直に呼んで確かめた）。この直しでは変えず、別の issue にする（9）
+- Windows の `path.win32.relative` は大文字小文字の違いを同じと見る。NTFS ではディレクトリごとに大文字小文字を区別できるので、`C:\cs\Repo` と `C:\cs\repo` が別の場所でも、`isInsideDirectory` は同じ親として扱う（2回目の重1、付録で関数を直に呼んで確かめた）。この直しでは変えず、別の issue にする（9）
 - 本番の stdio と HTTP の許可範囲は `process.cwd()` から取る。表記の違うパスへ `cd` しても、`process.cwd()` は実際の表記 `MixedCase` を返した。manager も実パスを渡すので、許可範囲の表記がずれるのは、試験などで `allowedProjectRoot` を違う表記で渡したときだけである。それでも、起動時に `fs.realpathSync.native` で取れば、どの表記で渡っても同じ値になる
 - 道具の共通の確認 `assertCwdAllowedByMcpRoot` は、cwd を `fs.realpathSync` で表記を残したまま取って比べる。そのため macOS で、引数の cwd のうち許可範囲に当たる部分の表記を変えると、範囲の中の場所でも、共通の確認を通る道具が拒むことがある。許可範囲より下の部分だけ表記が違うなら、`path.posix.relative` は子として返すので通る。単独の質問に限らない、許可範囲の中の穴なので、この直しでは変えず、known-gaps に1行書いた（2回目の軽2）
 
@@ -341,7 +341,7 @@ R・G のファイルは、U1・U2 を除いて `src/__tests__/it-goal-mcp-stdio
 | R8 | `judges workspace members by their current real path` | 共有のサーバー。`root/project-c` にリポジトリを作り、W＝{projectA, `root/project-c`} を作る。その後 `root/project-c` を消して、範囲の外のリポジトリへのシンボリックリンクに置き換える。W に projectA から登録した1件。cwd＝projectA の一覧が確認 2 の文でエラーになる | 確認 2 を、呼ばれたときの実パスでなく保存した文字列で比べる実装。文字列は範囲の中なので、一覧が1件を返す |
 | G1 | 既存 `lists, creates and withdraws the inquiries of the project given by cwd, not of the server root`（`:1720`） | 親フォルダを許可範囲にしたサーバーで、A・B それぞれのリポジトリの担当で扱う。直す前も後も緑 | 確認 1 で根と許可範囲の一致を求める実装と、確認 3 をリポジトリの保存先にも掛ける実装（この試験の記録は `operation` が無い） |
 | G2 | 既存 `reads and withdraws only the assigned repository with %s tools`（`:292`）と `uses workspace ownership without reading project inquiries with %s tools`（`:311`） | manager と all の両方で、担当の外は扱えず、workspace の担当では workspace の質問を扱う。直す前も後も緑 | manager の経路に確認を掛ける実装と、根の例外の経路に確認 3 を掛ける実装（`:311` の all は許可範囲がメンバーの根で、記録は `operation` が無い） |
-| G3 | `hands the repository root to asking from a subdirectory cwd` | 許可範囲＝projectA、cwd＝`projectA/sub`。一覧が A の1件を返し、登録は A の保存先に入って `operation.cwd`＝projectA になる。`resolveGitRepositoryDirectory` を `vi.spyOn` で見張り、登録1回で1回だけ呼ばれ、`resolveManagerNotificationOptions` に渡る cwd も projectA であることを確かめる。直す前は、1 の「コードの経路」のとおり3回呼ぶので赤、後は緑。`vi.spyOn` が別のモジュールからの呼び出しを捕まえられない場合は、回数の確かめを外し、コードの読み合わせに回す | 登録の cwd に、根でなく入力の cwd を渡す実装。`operation.cwd` が `projectA/sub` になる。同じ根を何度も求める実装と、通知だけが別の cwd を使う実装は、呼び出しの回数と引数で落ちる（2回目の中3） |
+| G3 | `hands the repository root to asking from a subdirectory cwd` | 許可範囲＝projectA、cwd＝`projectA/sub`。一覧が A の1件を返し、登録は A の保存先に入って `operation.cwd`＝projectA になる。`resolveGitRepositoryDirectory` を `vi.spyOn` で見張り、登録1回で1回だけ呼ばれることと、`resolveManagerConfig`（`managerConfig.ts`。通知の設定を読む `notifications.ts` とは別のモジュール）が projectA で呼ばれることを確かめる。直す前は、1 の「コードの経路」のとおり3回呼ぶので赤、後は緑。`vi.spyOn` が別のモジュールからの呼び出しを捕まえられない場合は、回数の確かめを外し、コードの読み合わせに回す | 登録の cwd に、根でなく入力の cwd を渡す実装。`operation.cwd` が `projectA/sub` になる。同じ根を何度も求める実装と、通知だけが別の cwd を使う実装は、呼び出しの回数と引数で落ちる（2回目の中3） |
 | G4 | `keeps serving a workspace whose repositories are all inside the allowed root` | 共有のサーバー。W＝{projectA, projectB}、W に A から1件と B から1件。cwd＝projectA と projectB の一覧がどちらも2件を返し、projectB からの登録は W の保存先に入って `operation.cwd`＝projectB になる。直す前も後も緑 | 確認 2 で workspace をすべて拒む実装と、確認 3 を許可範囲でなく cwd の根で絞る実装（cwd＝projectA の一覧が B の1件を落とす） |
 | G5 | `keeps listing the workspace from a server started at one of its repositories` | 許可範囲＝projectA。W＝{projectA, 範囲の外のリポジトリ}、W に範囲の外のリポジトリから登録した1件。cwd＝projectA の一覧が1件を返す。直す前も後も緑で、本家と同じ | 根の例外を落とす実装。一覧だけを固め、取り下げと登録は固めない。[#260](https://github.com/j5ik2o/takt/issues/260) で例外を変えるときに、この試験を書き換える |
 | G6 | `accepts a case-variant allowed root on a case-insensitive file system` | `it.runIf` で、`projectA` を大文字小文字を変えた表記で開けるファイルシステムのときだけ流す。許可範囲と cwd を、同じく変えた表記で渡す（本番の呼び手は実際の表記を渡すので、`allowedProjectRoot` を直に渡す形だけで起きる）。一覧が A の1件を返し、登録は A の保存先に入る | 許可範囲を `fs.realpathSync`（表記を残す）で取る実装。根は実際の表記なので、確認 1 で外と見る |
@@ -365,7 +365,7 @@ P7 と P9 の今の動きを固める試験は足さない。今の動きを試�
 |---|---|---|---|
 | M1 | `src/features/mcp/standaloneInquiryScope.ts`（新しいファイル） | 4 の `StandaloneInquiryScope`、`isInsideDirectory`、`resolveStandaloneInquiryScope`、`assertProjectConfigInside` を書く。エラー文は 7 の表の頭に挙げた3つの文をそのまま使う。workspace に属すかは登録したときの文字列で決め、根の例外は今あるメンバーの実パスだけで判定する | R1、R2、R4〜R8、G6〜G8、U1 |
 | M2 | `src/features/mcp/server.ts` | 許可範囲を `fs.realpathSync.native` で固定する。`assignmentForStandaloneInquiry`（`:199-207`）を消し、3つの道具（`:362-382`）を 4 の形にする。manager の経路は今のまま通す | R1〜R8、G3、G4 |
-| M3 | `src/infra/goals/standalone-inquiries.ts` | `listPendingPage` と `withdraw` に `accepts` を足す。一覧は数える前に絞る | R6 |
+| M3 | `src/infra/goals/standalone-inquiries.ts` | `listPendingPage` と `withdraw` に `accepts` を足す。一覧は数える前に絞る。`withdraw` は、`accepts` が false の記録を、状態を問わず書き込まずに `new Error('not found')` で拒む。外の応答が知らない ID のとき（ファイルが無く `safeExternalErrorMessage` が `not found` にする）と同じ文になる | R6 |
 | M4 | `src/features/mcp/standaloneInquiryOperations.ts` | 一覧と取り下げに `accepts` を足して渡す。`accepts` があるときは `skippedInquiryFiles` を応答に入れない。登録は、設定を読む → 保存する → 送る、の順にし、送り終わるまで待つ | R3、R6、W1 |
 | M5 | `src/features/manager/notifications.ts` | `sendSavedStandaloneQuestionNotification` を `resolveStandaloneQuestionNotification` と `sendStandaloneQuestionNotification` に分け、古い関数を消す。方針が無効か webhook が無ければ、言語を読まずに `undefined` を返す | R3、W1 |
 | M6 | `src/features/mcp/server.ts:364`、`:373`、`:379` | 4 の「文言」の、manager 以外のサーバーの中身を3つの道具の説明に書く。manager のサーバーで登録する道具の説明は、manager の中身にする | なし（説明の文字列） |
@@ -435,7 +435,7 @@ function describeYamlParseError(error: unknown): string {
 - yaml の説明の文も入れない。yaml 2.9.1 の説明の文には、元の文字を埋め込むものがある（`Invalid escape sequence ${raw}`、`Block scalar header includes extra characters: ${source}`、`Unexpected ${token.source} in …`）。未定義のエイリアスは `YAMLParseError` でなく `ReferenceError` で、エイリアスの名前を文に入れる。そのため、種類と位置だけにし、`YAMLParseError` でないものはエラーの名前だけにする
 - 元のエラーを `cause` に付けない。どこかで `cause` の文が出ると、同じ穴が戻るからである
 - 全体の設定にも前の文を付ける。`loadGlobalConfigTrace` に `parseErrorPrefix: 'Configuration error: failed to parse global configuration ' + configPath` を渡す。根の設定の前の文は今のまま変えない。MCP の応答ではどちらのパスも `[path]` に置き換わるので、「global configuration」の有無でどちらの設定かが分かる
-- 直す場所は、MCP の応答の境界（`errorResult`）でなく、設定を読む所にする。同じエラーは MCP の応答のほかに、manager の失敗の Slack の通知（`notifyManagerTurnFailure` の理由）や、manager の会話の AI にも渡る。境界で文から行を消す形では、それらの経路が残る。文字列の形に頼って消すと、yaml が文の形を変えたときに消し漏れる。代わりに、CLI でもエラーの行の抜き出しが出なくなる。行と列は残るので、直す場所は分かる（上げる点11）
+- 直す場所は、MCP の応答の境界（`errorResult`）でなく、設定を読む所にする。全体の設定と根の設定の解析は、どの呼び手からも `createYamlParser` の1か所を通るので、ここで直せば、どの道具のどの経路から読んでも行が出ない。境界で直す形では、エラーを外へ出す所（`errorResult` のほか、ログや daemon の返事など）がそれぞれ行の消し方を知る必要があり、文字列の形に頼って消すと、yaml が文の形を変えたときに消し漏れる。MCP の応答以外の出口は、ログのほかは洗っていない。代わりに、CLI でもエラーの行の抜き出しが出なくなる。行と列は残るので、直す場所は分かる（上げる点11）
 
 設定の形の検査（Zod）のエラーは、この直しの外にした。5つの形で確かめたところ、値は文に出なかった。知らない鍵は、鍵の名前を文に出す（`Unrecognized key: "…"`）。鍵の名前に秘密を書く形は考えにくいので、変えない。
 
@@ -446,9 +446,11 @@ function describeYamlParseError(error: unknown): string {
 | 解析する所 | 読むファイル | MCP の道具から届くか | 扱い |
 |---|---|---|---|
 | `tracedConfigLoader.ts` の `createYamlParser` | 全体の設定と根の設定の `config.yaml` | 届く。`all` のサーバーでは、単独の質問の登録（通知の設定）と `takt_list_workflows` で実測した。`takt_get_workflow`、ゴールの道具（`resolveConfigValue(cwd, 'language')`、`resolveManagerNotificationOptions`）、manager のサーバーの `withWorkflowConfig` も同じ関数を通る | この直しで直す。呼び手のどれから読んでも、エラーの文から行が消える |
-| `ensureManagerRun`（`autoRun.ts:35-46`） | 全体の設定と根の設定 | 届かない。エラーを受け止めてログに書く。ただし `notifyManagerTurnFailure` が理由として Slack へ送りうる | 上の直しで行が消える |
+| `ensureManagerRun`（`autoRun.ts:35-46`） | 全体の設定と根の設定 | 届かない。エラーを受け止めてログに書く。続く `notifyManagerTurnFailure` も同じ設定を読み直して失敗し、ログに書くだけなので、Slack には送らない | 上の直しで、ログの文からも行が消える |
 | ワークフローの YAML（`workflowFileLoader.ts:57`、`workflowDiscovery.ts`、`workflowStepFragmentReader.ts:126`、`facetPoolResourceResolver.ts`、`workflowCategoryLoader.ts`） | `~/.takt/workflows` などとプロジェクトのワークフロー | `takt_get_workflow` などから届く見込み。測っていない | 直さない。鍵を書く場所ではないので、known-gaps に1行書いた |
 | `runtime-provider/loader.ts:53` | 全体とプロジェクトの `runtime.yaml`（MCP サーバーの環境変数などの資格情報を書ける） | `takt_list_runtime_assignments` から届く見込み。壊した `runtime.yaml` を置いて測ったが、割り当てを設定していない構成では読まれず、エラーにならなかった | 直さない。上げる点12 |
+| `workflowProviderOptionsResolver.ts:199`、`companionDefinitionLoader.ts:56`、`workflowDoctor.ts:266` | ワークフローから参照する `provider_options` の別ファイル、companion の定義、`takt workflow doctor` の対象のワークフロー | 前の2つはワークフローの読み込みから届く見込み。doctor は CLI だけ | 直さない。ワークフローの行と同じ known-gaps の行に含める |
+| `resetConfig.ts:19` | 全体の `config.yaml`（言語だけを読む） | 届かない。`takt reset config` の CLI だけが呼ぶ | 直さない。CLI では行の抜き出しが出るが、読むのは起動した人自身である |
 | `bookmarks.ts`、`task/store.ts`、`persistedFiles.ts`、`requeueHelpers.ts`、`deepseek-harness/credential-settings.ts` など | 設定でない TAKT の状態のファイル | 読み合わせていない | 確かめていないことに残す |
 
 ### red のテスト（Sonnet）
@@ -457,7 +459,7 @@ R9 と R11 は `it-goal-mcp-stdio.test.ts` の、許可範囲＝projectA の `al
 
 | # | 試験の名前 | 何を確かめるか | 先端でなぜ赤か |
 |---|---|---|---|
-| R9 | `does not echo lines of a broken global configuration when asking` | `TAKT_CONFIG_DIR/config.yaml` を、目印を含む重複キーの2行（`note: <目印>-1` と `note: <目印>-2`）にする。cwd＝projectA の登録がエラーになり、文に `Configuration error: failed to parse global configuration` と `DUPLICATE_KEY` と `line 2, column 1` を含み、目印を含まない。A の保存先は空 | 目印の2行がそのまま出て、前の文も付かない。質問が1件保存される |
+| R9 | `does not echo lines of a broken global configuration when asking` | `TAKT_CONFIG_DIR/config.yaml` を、目印を含む重複キーの2行（`note: <目印>-1` と `note: <目印>-2`）にする。cwd＝projectA の登録がエラーになり、文に `Configuration error: failed to parse global configuration` と `DUPLICATE_KEY` と `line 2, column 1` を別々に含み、目印を含まない。パスの後の `:` は `safeExternalErrorMessage` が `[path]` と一緒に消すので、つないだ文字列では比べない。A の保存先は空 | 目印の2行がそのまま出て、前の文も付かない。質問が1件保存される |
 | R10 | 7 の R3 に足す（根の設定） | R3 の期待値に、目印を含まないことと `DUPLICATE_KEY` を含むことを足す | 目印の2行が出る |
 | R11 | `does not echo configuration lines through other tools` | R9 と同じ全体の設定で、`takt_list_workflows` がエラーになり、`DUPLICATE_KEY` を含み、目印を含まない | 目印の2行が出る |
 | U2 | `src/__tests__/config-parse-error-message.test.ts`（新しい単体試験。`tsconfig.tests.json` に足す） | `loadGlobalConfig` と `loadProjectConfig` に、重複キー・閉じない flow の列・未定義のエイリアスの3つの形を、目印を入れて読ませる。どれも前の文を持ち、目印を含まない。前の2つは種類と行と列を含み、エイリアスは `ReferenceError` を含む | 行の抜き出しと、エイリアスの名前が出る |
@@ -510,7 +512,7 @@ R9 と R11 は `it-goal-mcp-stdio.test.ts` の、許可範囲＝projectA の `al
 8. **known-gaps の「設定を読めないと登録が重なる」の行は、直しで閉じるので M9 で消す。** #96 から来た穴ではなく、本家にもある
 9. **読みの重3 は、1回の呼び出しの中の求め直しによるずれまでを塞ぎ、並行する入れ替えは守らない。** 確かめた根を1つの値にして使い回し、メンバーは呼ばれたときの実パスで判定する。確かめた後に別のプロセスがディレクトリや設定ファイルを入れ替える競合は、ファイル記述子で場所を固定しない限り残る。2回目の読みの反対を受けて、守れる範囲の言い方を「操作の間にパスが変わらないことを前提に」に絞った（9 の「上げる点9・10 への反対を受けて」）。入れ替えまで守るべきという判断なら、保存先と設定の読み込みを開いたファイルで固定する設計が別に要る
 10. **2版の「範囲の中の設定のエラー文は変えない」を取り下げた。** 2回目の重2 の再現で、範囲の外の全体の設定の行が応答に出た。10 で、全体の設定と根の設定の解析のエラーから行を外す
-11. **設定の解析のエラーから行を外すのは、MCP の応答の境界でなく、設定を読む所にした。** Slack の失敗の通知や manager の会話の AI にも同じ文が渡るからである。代わりに CLI でもエラーの行の抜き出しが出なくなり、種類と行と列だけになる。CLI では抜き出しを残すべきという判断なら、種類と位置を持つエラーの型を作り、`errorResult` と通知で抜き出しの無い文を作る形に変える
+11. **設定の解析のエラーから行を外すのは、MCP の応答の境界でなく、設定を読む所にした。** 全体の設定と根の設定の解析が1か所を通り、そこで直せば呼び手を問わず行が消え、文字列で消す処理も要らないからである。代わりに CLI でもエラーの行の抜き出しが出なくなり、種類と行と列だけになる。CLI では抜き出しを残すべきという判断なら、種類と位置を持つエラーの型を作り、`errorResult` と通知で抜き出しの無い文を作る形に変える
 12. **`runtime.yaml` の解析のエラーは、10 の範囲に入れなかった。** MCP サーバーの資格情報を書ける場所で、読み合わせでは同じ形の行を返す見込みだが、測った構成では読まれず再現しなかった。同じ `describeYamlParseError` を使えば小さく直せる。再現を確かめてから、この直しに足すか別の issue にするかを決めてほしい
 13. **確認 3 で拒んだ取り下げを、知らない ID と同じ `not found` にした。** 2版では試験で見分けるために別の文にしたが、範囲の外の記録があることを教えないほうを採った。試験は保存先の中身で見分ける
 
