@@ -359,9 +359,9 @@ Available actions: `diff`, `sync`, `try`, `merge`, `delete`.
 
 At least one of `--status`, `--goal`, or `--branch` is required. Without a filter, the command exits with an error without deleting anything. Without `--yes`, it lists the matching task names, statuses, branches, and goals, then exits successfully without deleting anything. Only `--yes` performs deletion. Use `--format json` to return the preview as JSON; JSON output includes `goal_id`.
 
-Deleting a task removes its record and keeps the local work clone and its metadata. Check the contents before deleting the clone by hand. For tasks assigned to a remote worker, removal still deletes the worker’s execution workspace, including its clone, until PR-2 (#271).
+Deleting a task removes its record and keeps the local work clone and its metadata. Check the contents before deleting the clone by hand. When a deletion is confirmed with `--yes`, `takt list --non-interactive --action delete` rejects tasks assigned to a remote worker and exits with code 1. To remove a remote task, use the MCP tool `takt_remove_goal_task`. Removing it with this tool also deletes the worker’s workspace and its clone until PR-2 (#271).
 
-For a clone task with a recorded worktree path, TAKT also removes the worktree session file and tries to delete the matching branch in the original repository with `git branch -d`. If Git refuses, the branch stays. Tasks with `worktree: false` or with `worktree` set to `true` or a path but no recorded `worktree_path` keep their recorded branch.
+For an ordinary task with a branch and a recorded clone path, TAKT also removes the worktree session file and tries to delete the matching branch in the original repository with `git branch -d`. If Git refuses, the branch stays. Tasks with `worktree: false` or with `worktree` set to `true` or a path but no recorded `worktree_path` keep their recorded branch. Deleting a PR merge task keeps its session file and branch even when `worktree_path` is recorded.
 
 ```bash
 # Preview matching tasks, then delete them after checking the list
