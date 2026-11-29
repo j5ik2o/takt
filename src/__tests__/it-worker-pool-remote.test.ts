@@ -1,7 +1,10 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { createServer, connect, type Socket } from 'node:net';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { chmodSync, renameSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { createServer as createHttpServer, request } from 'node:http';
+import { RemoteTaskLifecycle } from '../infra/task/remoteTaskLifecycle.js';
+import { runRemoteWorker } from '../features/workerPool/remoteWorker.js';
 import { tmpdir } from 'node:os';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
@@ -28,7 +31,7 @@ import { requeueTaktGoalTask, retryTaktGoalTask } from '../features/mcp/goalTask
 import { removeTaktGoalTask } from '../features/mcp/goalTaskRemovalOperations.js';
 import { mergeTaktGoalTask } from '../features/mcp/goalIntegrationOperations.js';
 import { packageVersion } from '../shared/package-info.js';
-import { RemoteAssignmentSchema, executionIdentity, sameExecution, WorkerRejectedError, WorkerRequestSchema, WorkerResponseSchema,
+import { WORKER_PROTOCOL_VERSION, RemoteAssignmentSchema, executionIdentity, sameExecution, WorkerRejectedError, WorkerRequestSchema, WorkerResponseSchema,
   type WorkerConnectionSink, type RemoteProjectRequest, type RemoteProjectReply, type RemoteTaskRecord,
   type WorkerRequest, type RemoteAssignment, type WorkerResponse } from '../core/worker-pool/remoteProtocol.js';
 import { createWorkerServer, connectWorkerTransport } from '../infra/worker-pool/remoteTransport.js';
@@ -82,7 +85,7 @@ it('keeps communication failures retryable while returning a terminal reason for
   const server = await createWorkerServer({ host: '127.0.0.1', port: 0, runtime, onError: errors });
   const transports: ReturnType<typeof connectWorkerTransport>[] = [];
   const responses: WorkerResponse[] = [];
-  const request = { kind: 'connect' as const, protocolVersion: 1 as const, requestId: randomUUID(), workerId: 'w1',
+  const request = { kind: 'connect' as const, protocolVersion: WORKER_PROTOCOL_VERSION as typeof WORKER_PROTOCOL_VERSION, requestId: randomUUID(), workerId: 'w1',
     registrationGeneration: randomUUID(), version: packageVersion, canExecute: true, active: [] };
   const open = async () => {
     const transport = connectWorkerTransport({ url: new URL(`http://127.0.0.1:${server.port}`), token, onResponse: (message) => responses.push(message) });
@@ -189,7 +192,7 @@ it.each(connectionFailureCases)('preserves the same TCP connection during $entry
     connections.push(transport);
     let closed = false;
     void transport.closed.then(() => { closed = true; });
-    const message = <T extends object>(body: T) => ({ protocolVersion: 1 as const, requestId: randomUUID(),
+    const message = <T extends object>(body: T) => ({ protocolVersion: WORKER_PROTOCOL_VERSION as typeof WORKER_PROTOCOL_VERSION, requestId: randomUUID(),
       workerId: registered.registration.name, registrationGeneration: registered.registration.registrationGeneration, ...body });
     transport.send(message({ kind: 'connect' as const, version: packageVersion, canExecute: true, active: [] }));
     await vi.waitFor(() => expect(responses.some((response) => response.kind === 'connected')).toBe(true), { timeout: 5000 });
@@ -437,7 +440,7 @@ it.each(['unregistered', 'removed'].flatMap((condition) => [false, true].map((se
       socket.write(['POST /worker HTTP/1.1', 'Host: localhost', `Authorization: Bearer ${token}`,
         'Content-Type: application/x-ndjson', 'Transfer-Encoding: chunked', 'Connection: keep-alive', '', ''].join('\r\n'));
       if (sendFrame) {
-        const frame = JSON.stringify({ kind: 'connect', protocolVersion: 1, requestId: randomUUID(),
+        const frame = JSON.stringify({ kind: 'connect', protocolVersion: WORKER_PROTOCOL_VERSION, requestId: randomUUID(),
           workerId: 'w1', registrationGeneration: f.registered.registration.registrationGeneration,
           version: packageVersion, canExecute: true, active: [] }) + '\n';
         socket.write(`${Buffer.byteLength(frame).toString(16)}\r\n${frame}\r\n`);
@@ -475,7 +478,7 @@ it.each([false, true])('rechecks registration on connect after header authentica
     expect(responses).toEqual([]);
     expect(f.store.read().tasks[0]!.status).toBe('pending');
     if (removed) await f.registry.remove('w1');
-    const message = <T extends object>(body: T) => ({ protocolVersion: 1 as const, requestId: randomUUID(), workerId: 'w1',
+    const message = <T extends object>(body: T) => ({ protocolVersion: WORKER_PROTOCOL_VERSION as typeof WORKER_PROTOCOL_VERSION, requestId: randomUUID(), workerId: 'w1',
       registrationGeneration: f.registered.registration.registrationGeneration, ...body });
     transport.send(message({ kind: 'connect' as const, version: packageVersion, canExecute: false, active: [] }));
     if (removed) {
@@ -547,7 +550,10 @@ isolatedWorkerTest('executes daemon-only assets through the public worker CLI an
       const hook = join(home, 'provider-hook.mjs');
       writeFileSync(hook, `
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { createServer as createHttpServer, request } from 'node:http';
+import { RemoteTaskLifecycle } from '../infra/task/remoteTaskLifecycle.js';
+import { runRemoteWorker } from '../features/workerPool/remoteWorker.js';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { MockProvider } from ${JSON.stringify(pathToFileURL(join(process.cwd(), 'dist/infra/providers/mock.js')).href)};
@@ -1004,16 +1010,33 @@ isolatedWorkerTest.each(['requeue', 'retry'] as const)('resumes a failed clone o
   } finally { worker.releaseAll(); await f.close(); }
 });
 
-isolatedWorkerTest('removes the failed workspace before reporting removal and reuses the worker slot', async () => {
+isolatedWorkerTest('G7 retains the failed workspace before reporting removal and reuses the worker slot', async () => {
   const f = await fixture({ workerConcurrency: 1 });
   const worker = controlledRealWorker(f);
   try {
     const failed = await failDuringVerification(f, worker);
     worker.recover();
+    const video = join(failed.verification.cwd, 'render.mp4');
+    const bytes = Buffer.from([0, 1, 255, 42]);
+    writeFileSync(video, bytes);
+    const started = performance.now();
     const result = await removeTaktGoalTask({ cwd: f.project, goalId: goalRecord().id,
       taskName: f.task.name, reason: 'Discard failed remote work', discardUnmerged: true }, {}, new AbortController().signal);
     expect(result.isError, firstTextContent(result.content)).not.toBe(true);
-    expect(existsSync(failed.verification.cwd)).toBe(false);
+    expect(performance.now() - started).toBeLessThan(60_000);
+    expect(existsSync(failed.verification.cwd)).toBe(true);
+    expect(readFileSync(video)).toEqual(bytes);
+    const body = JSON.parse(firstTextContent(result.content));
+    expect(body.worktreeKept).toEqual({ remoteWorker: true });
+    expect(body.keptCloneNotes).toEqual(["The work clone is kept in the remote worker's workspace. Check its contents on the worker before deleting it."]);
+    expect(firstTextContent(result.content)).not.toContain(failed.verification.cwd);
+    const reply = f.requests.find(message => message.kind === 'workspace' && message.operation === 'remove');
+    if (reply?.kind !== 'workspace' || !reply.cleanupId) throw new Error('Missing removal acknowledgement');
+    expect(reply).toMatchObject({ retirement: 'kept' });
+    const beforeReplay = f.store.read();
+    const ack = { kind: 'cleanup' as const, assignment: reply.assignment, cleanupId: reply.cleanupId, retained: true };
+    await new RemoteTaskLifecycle(f.project, f.store, () => {}).request(ack, 1);
+    expect(f.store.read()).toEqual(beforeReplay);
     expect(f.store.read().tasks.some((task) => task.name === f.task.name)).toBe(false);
     const waiting = new TaskRunner(f.project).addTask('After removal', { goal_id: goalRecord().id,
       base_branch: goalRecord().branch, workflow: 'remote-fixture', worktree: false });
@@ -1022,6 +1045,154 @@ isolatedWorkerTest('removes the failed workspace before reporting removal and re
     await vi.waitFor(() => expect(worker.calls().some((call) => call.pid !== failed.first.pid && call.denied === 'EPERM'))
       .toBe(true), { timeout: 10_000 });
   } finally { worker.releaseAll(); await f.close(); }
+});
+
+isolatedWorkerTest.each(['absent', 'unreadable'] as const)('G7 handles an %s worker workspace', async state => {
+  const f = await fixture({ workerConcurrency: 1 });
+  const worker = controlledRealWorker(f);
+  let parent: string | undefined;
+  try {
+    const failed = await failDuringVerification(f, worker);
+    worker.recover();
+    const root = dirname(failed.verification.cwd);
+    expect(root).toBe(join(worker.config, 'worker-executions', failed.assignment.workLocation ?? failed.assignment.executionId));
+    if (state === 'absent') renameSync(root, root + '-saved');
+    else {
+      parent = dirname(root);
+      chmodSync(parent, 0o000);
+    }
+    const started = performance.now();
+    const removal = removeTaktGoalTask({ cwd: f.project, goalId: goalRecord().id,
+      taskName: f.task.name, reason: 'Retire remote task', discardUnmerged: true }, {}, new AbortController().signal);
+    if (state === 'unreadable') {
+      await vi.waitFor(() => expect(f.requests).toContainEqual(expect.objectContaining({
+        kind: 'workspace', operation: 'remove', error: expect.any(String),
+      })), { timeout: 15_000 });
+      const pending = f.store.read().tasks.find(t => t.name === f.task.name);
+      expect(pending?.deletion?.id).toBeTruthy();
+      expect(pending?.deletion?.remote_ack).not.toBe(true);
+    }
+    const result = await removal;
+    if (state === 'absent') {
+      expect(result.isError).not.toBe(true);
+      expect(performance.now() - started).toBeLessThan(60_000);
+      const body = JSON.parse(firstTextContent(result.content));
+      expect(body).not.toHaveProperty('worktreeKept');
+      expect(body).not.toHaveProperty('keptCloneNotes');
+      expect(f.requests).toContainEqual(expect.objectContaining({ kind: 'workspace', operation: 'remove', retirement: 'none' }));
+      expect(f.store.read().tasks).toHaveLength(0);
+    } else {
+      expect(result.isError).toBe(true);
+      expect(performance.now() - started).toBeGreaterThanOrEqual(59_900);
+      const remaining = f.store.read().tasks.find(t => t.name === f.task.name);
+      expect(remaining?.status).toBe('failed');
+      expect(remaining?.deletion).toBeUndefined();
+    }
+  } finally {
+    if (parent) chmodSync(parent, 0o700);
+    worker.releaseAll();
+    await f.close();
+  }
+});
+
+isolatedWorkerTest('G7 replaying the same acknowledgement keeps the reserved record identical', async () => {
+  const f = await fixture({ workerConcurrency: 1 });
+  const worker = controlledRealWorker(f);
+  try {
+    const { assignment } = await failDuringVerification(f, worker);
+    await f.stopDaemon();
+    const cleanupId = randomUUID();
+    f.store.update(current => ({ tasks: current.tasks.map(task => ({ ...task,
+      deletion: { id: cleanupId, owner_pid: process.pid },
+    })) }));
+    const project = new RemoteTaskLifecycle(f.project, f.store, () => {});
+    const ack = { kind: 'cleanup' as const, assignment: executionIdentity(assignment), cleanupId, retained: true };
+    await project.request(ack, 1);
+    const after = f.store.read();
+    expect(after.tasks[0]).toMatchObject({ status: 'failed', deletion: { id: cleanupId, remote_ack: true, remote_retained: true },
+      remote_assignment: { retryReservation: false } });
+    await project.request(ack, 1);
+    expect(f.store.read()).toEqual(after);
+  } finally { worker.releaseAll(); await f.close(); }
+});
+
+function pendingWorkspaceRemoval(workerId: string, registrationGeneration: string) {
+  const identity = { workerId, registrationGeneration, requestId: 'pending-cleanup' };
+  const assignment = RemoteAssignmentSchema.parse({ ...identity, projectId: 'fixture', taskName: 'failed',
+    executionId: randomUUID(), assignmentGeneration: 1, workerName: workerId, originalSha: 'a'.repeat(40),
+    origin: 'fixture', branch: 'result', leaseExpiresAt: 60_000, lastAcknowledgedLogSequence: 0,
+    controlSequence: 0, workLocation: null, retryReservation: false });
+  return { ...identity, kind: 'workspace' as const, operation: 'remove' as const, assignment, cleanupId: 'reservation' };
+}
+
+it('G7 rejects a version-one worker before dispatching workspace removal', async () => {
+  const runtime = { authenticate: async () => {}, disconnect: () => {},
+    receive: vi.fn(async (_token: string, message: WorkerRequest, sink: WorkerConnectionSink) => {
+      sink.send({ protocolVersion: WORKER_PROTOCOL_VERSION, ...pendingWorkspaceRemoval(message.workerId, message.registrationGeneration) });
+      sink.close();
+    }) };
+  const server = await createWorkerServer({ host: '127.0.0.1', port: 0, runtime, onError: () => {} });
+  try {
+    const frame = { kind: 'connect', protocolVersion: 1, requestId: 'old-connect', workerId: 'w1',
+      registrationGeneration: randomUUID(), version: packageVersion, canExecute: true, active: [] };
+    const replies = await new Promise<unknown[]>((resolve, reject) => {
+      const socket = request({ hostname: '127.0.0.1', port: server.port, path: '/worker', method: 'POST',
+        headers: { authorization: 'Bearer ' + 'fake'.repeat(4) } }, response => {
+        let data = '';
+        response.on('data', chunk => { data += chunk; });
+        response.on('end', () => resolve(data.trim().split('\n').filter(Boolean).map(line => JSON.parse(line))));
+        response.on('error', reject);
+      });
+      socket.on('error', reject);
+      socket.end(JSON.stringify(frame) + '\n');
+    });
+    expect(replies).toEqual([{ kind: 'rejected', reason: 'Invalid worker protocol message' }]);
+    expect(runtime.receive).not.toHaveBeenCalled();
+  } finally { await server.close(); }
+});
+
+it('G7 a version-one daemon rejects the current worker before delivering a remove command', async () => {
+  const versions: number[] = [];
+  const server = createHttpServer((req, res) => {
+    let bytes = '';
+    req.on('data', chunk => {
+      bytes += chunk;
+      if (!bytes.includes('\n') || res.writableEnded) return;
+      const frame = JSON.parse(bytes.split('\n')[0]!);
+      versions.push(frame.protocolVersion);
+      if (frame.protocolVersion !== 1) {
+        res.end(JSON.stringify({ kind: 'rejected', reason: 'Invalid worker protocol message' }) + '\n');
+        return;
+      }
+      const envelope = { workerId: frame.workerId, registrationGeneration: frame.registrationGeneration,
+        requestId: frame.requestId, protocolVersion: 1 };
+      const replies = [
+        { ...envelope, kind: 'connected', concurrency: 0, running: [], stop: [] },
+        { ...envelope, ...pendingWorkspaceRemoval(frame.workerId, frame.registrationGeneration) },
+        { kind: 'rejected', reason: 'End of version-one fixture session' },
+      ];
+      res.end(replies.map(reply => JSON.stringify(reply)).join('\n') + '\n');
+    });
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('Missing fixture port');
+  const controller = new AbortController();
+  const workspace = vi.fn(async () => false);
+  const token = Buffer.from(JSON.stringify({ workerId: 'w1', registrationGeneration: randomUUID() })).toString('base64url')
+    + '.' + 'fake'.repeat(3);
+  try {
+    await expect(runRemoteWorker({ url: `http://127.0.0.1:${address.port}`, token, version: packageVersion,
+      executor: { workspace, execute: async () => ({ success: false }) }, signal: controller.signal }))
+      .rejects.toThrow('Invalid worker protocol message');
+    expect(versions).toEqual([WORKER_PROTOCOL_VERSION]);
+    expect(versions[0]).not.toBe(1);
+    expect(workspace).not.toHaveBeenCalled();
+  } finally {
+    controller.abort();
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
 });
 
 isolatedWorkerTest('restarts on another worker from the saved SHA with a new generation after registration removal', async () => {
@@ -1151,7 +1322,10 @@ async function configuredRealWorker(f: Awaited<ReturnType<typeof fixture>>, opti
     const hook = join(home, 'configured-provider.mjs');
     writeFileSync(hook, `
 import { appendFileSync, writeFileSync, mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { createServer as createHttpServer, request } from 'node:http';
+import { RemoteTaskLifecycle } from '../infra/task/remoteTaskLifecycle.js';
+import { runRemoteWorker } from '../features/workerPool/remoteWorker.js';
 import { randomUUID } from 'node:crypto';
 import { MockProvider } from ${JSON.stringify(pathToFileURL(join(process.cwd(), 'dist/infra/providers/mock.js')).href)};
 import { GitHubProvider } from ${JSON.stringify(pathToFileURL(join(process.cwd(), 'dist/infra/github/GitHubProvider.js')).href)};

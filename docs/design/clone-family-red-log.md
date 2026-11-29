@@ -188,3 +188,42 @@ G1 の16条件は削除や meta の書き換えを1つでも戻すとディレ�
 - `npm run build` と `npx tsc -p tsconfig.tests.json --noEmit` は終了コード0。`npm test -- src/__tests__/releaseVerificationWiring.test.ts` は単独で98件実行、失敗0件。
 - 最終判定に採用した対象は、同じケースの再実行を1件と数えて1,505件。228件が失敗し、1,277件が成功した。このうち98件は分類の確認。最終コミットで確かめ直した分は798件に上記の2件・9件と分類98件を加えた907件で、失敗80件。
 - PR-1 の G1〜G6・G10・G11、T1〜T13、R1〜R23 に試験を置いた。新しい関数と lint 規則はこの基点に存在せず、それらを実装した後の green は未検証。
+
+## PR-2　遠隔 worker の作業場所（#271）
+
+基点は f02baa61b。G7 は loopback の一時ポートを使い、実 worker のプロセス・作業場所・daemon の台帳はテスト専用ディレクトリに置いた。G8 は本番の WorkerRequestSchema と RemoteProjectRequestSchema を通す。
+
+| ファイル（src/__tests__ 内） | 実行 | 失敗 | 観測 |
+|---|---:|---:|---|
+| it-worker-pool-remote.test.ts の G7 | 6 | 5 | 現行の remove は mp4 ごとクローンを消す。作業場所が既に無いときの返事に retirement が無く、予約に remote_retained が保存されない |
+| 同ファイルの通信・認証・接続維持と子 worker の既存ケース | 16 | 0 | 版定数を使った正常入力が従来どおり通る |
+| worker-pool-remote-protocol.test.ts | 30 | 8 | G8 の12ケースのうち8件失敗。inspect の正常形、error の正常形、禁止された組合せを含む |
+| worker-pool-remote-client.test.ts | 10 | 0 | クライアントの接続・割当・停止 |
+| worker-pool-remote-runtime.test.ts | 95 | 0 | daemon の状態遷移と実行の照合 |
+| worker-pool-remote-post-save.test.ts | 2 | 0 | 保存後の応答 |
+| worker-pool-remote-task.test.ts | 35 | 0 | 古い予約 ID の ack は無視し、正しい予約の ack が書かれる |
+| 計（再実行を除く） | 194 | 13 | G7・G8 自体は18件中13件失敗 |
+
+G7 の互換性試験では、版1の接続フレームを本番のサーバーへ送ると、拒否を期待した場所で remove が届いて失敗した。逆方向は、版1のハンドシェイクだけを受け付ける試験用サーバーに本番の runRemoteWorker が接続する。現行 worker は版1なので接続が成立し、remove を含む旧版の応答を受け取って失敗した。テスト用 executor が受信を観測する。worker の親ディレクトリを一時的に読めなくしたケースは現行でも成功し、エラー受信後の予約と記録、ack の不在、60秒後の予約解除と記録の保持を確認した。
+
+### PR-2 の移行表
+
+行番号は f02baa61b のもの。版の正常入力は設計2.8節の版上げに追随させ、版1の拒否だけを独立した G7 で固定した。
+
+| ファイル・行 | 元の入力・期待 | 新しい入力・期待 | 理由 |
+|---|---|---|---|
+| worker-pool-remote-protocol.test.ts:51 | connect の版は1 | WORKER_PROTOCOL_VERSION | canExecute の検査を維持 |
+| worker-pool-remote-protocol.test.ts:66 | pull の正常版は1 | WORKER_PROTOCOL_VERSION | 正常な pull の全文一致を維持 |
+| worker-pool-remote-protocol.test.ts:68 | 未知版2を拒否 | WORKER_PROTOCOL_VERSION + 1 を拒否 | 版上げ後も未知版を検査 |
+| worker-pool-remote-protocol.test.ts:73 | complete の版は1 | WORKER_PROTOCOL_VERSION | 成果物の無い完了が拒否される理由を維持 |
+| worker-pool-remote-runtime.test.ts:103 | 正常な envelope の版は1 | WORKER_PROTOCOL_VERSION | 状態遷移の比較を維持 |
+| worker-pool-remote-post-save.test.ts:89 | 正常な envelope の版は1 | WORKER_PROTOCOL_VERSION | 保存後の応答の比較を維持 |
+| worker-pool-remote-client.test.ts:34 | 正常な envelope の版は1 | WORKER_PROTOCOL_VERSION | 接続・割当の比較を維持 |
+| fixtures/worker-pool-remote-process.ts:32 | 子 worker が版1を送る | WORKER_PROTOCOL_VERSION | 子プロセスを使う正常系を維持 |
+| it-worker-pool-remote.test.ts:85 | 通信失敗の入力は版1 | WORKER_PROTOCOL_VERSION | 認証拒否との区別を維持 |
+| it-worker-pool-remote.test.ts:192 | 接続継続試験の版は1 | WORKER_PROTOCOL_VERSION | 状態保存の成否と TCP 接続の比較を維持 |
+| it-worker-pool-remote.test.ts:440 | 無効トークンの送信フレームは版1 | WORKER_PROTOCOL_VERSION | 認証の理由で接続を拒否する期待を維持 |
+| it-worker-pool-remote.test.ts:478 | 登録の再確認に使う版は1 | WORKER_PROTOCOL_VERSION | 登録を外した場合の比較を維持 |
+| it-worker-pool-remote.test.ts:1016 | 失敗した作業場所が消える | ディレクトリと mp4 のバイト列が残り、記録だけが外れる。返事・60秒未満・次のタスクの実行も確認 | (A)、2.8・7.2・G7 |
+| worker-pool-remote-task.test.ts:83 | 予約 ID が異なる cleanup に retained が無い | retained: true の正常な形式で ID だけを変える | 2.8・G8。予約 ID の比較を維持 |
+| worker-pool-remote-task.test.ts:85 | 正しい予約 ID の cleanup に retained が無い | 同じ ack に正しい ID と retained: true を渡す | 2.8・G8。remote_ack と retryReservation の比較を維持 |

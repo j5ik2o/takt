@@ -11,7 +11,7 @@ import { RemoteWorkerRuntime } from '../features/workerPool/remoteWorkerRuntime.
 import { RemoteTaskLifecycle } from '../infra/task/remoteTaskLifecycle.js';
 import { TaskStore } from '../infra/task/store.js';
 import { TasksFileSchema, type TasksFileData } from '../infra/task/schema.js';
-import { WorkerRejectedError, executionIdentity, type RemoteProjectRequest, type RemoteTaskRecord, type WorkerRegistration,
+import { WORKER_PROTOCOL_VERSION, WorkerRejectedError, executionIdentity, type RemoteProjectRequest, type RemoteTaskRecord, type WorkerRegistration,
   type WorkerRequest, type WorkerResponse } from '../core/worker-pool/remoteProtocol.js';
 import { goalRecord } from './helpers/goal-fixtures.js';
 
@@ -86,7 +86,7 @@ function fixture() {
   doubles.workers.set(token, { registration, registered: true });
   const messages: WorkerResponse[] = [];
   const sink = { send: (response: WorkerResponse) => { messages.push(response); }, close: vi.fn(), fail: vi.fn() };
-  const message = <T extends object>(body: T) => ({ protocolVersion: 1 as const, requestId: randomUUID() as string,
+  const message = <T extends object>(body: T) => ({ protocolVersion: WORKER_PROTOCOL_VERSION as typeof WORKER_PROTOCOL_VERSION, requestId: randomUUID() as string,
     workerId: 'w1', registrationGeneration: registration.registrationGeneration, ...body });
   const runtime = new RemoteWorkerRuntime({ directory: '/config', dispatcher: pool, version: '1.0', now: () => 1000 });
   const send = (request: WorkerRequest) => runtime.receive(token, request, sink);

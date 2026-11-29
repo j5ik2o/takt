@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { randomUUID } from 'node:crypto';
-import { validateWorkerUrl, WorkerRequestSchema, executionIdentity, sameExecution } from '../core/worker-pool/remoteProtocol.js';
+import { WORKER_PROTOCOL_VERSION, RemoteProjectRequestSchema, validateWorkerUrl, WorkerRequestSchema, executionIdentity, sameExecution } from '../core/worker-pool/remoteProtocol.js';
 import { RemoteControlSchema, RemoteInputManifestSchema, RemoteRecordSchema, isRemoteRunArtifactPath } from '../core/worker-pool/remoteExecutionProtocol.js';
 
 describe('remote worker protocol', () => {
@@ -48,7 +48,7 @@ describe('remote worker protocol', () => {
     }
   });
   it.each([false, true])('requires explicit execution capability canExecute=%s at connection', (canExecute) => {
-    const connect = { kind: 'connect', protocolVersion: 1, requestId: 'connect', workerId: 'w1',
+    const connect = { kind: 'connect', protocolVersion: WORKER_PROTOCOL_VERSION, requestId: 'connect', workerId: 'w1',
       registrationGeneration: randomUUID(), version: '1.0', active: [], canExecute };
     expect(WorkerRequestSchema.parse(connect)).toEqual(connect);
     for (const value of [undefined, null, 'true']) {
@@ -63,14 +63,14 @@ describe('remote worker protocol', () => {
     expect(() => validateWorkerUrl('https://name:secret@example.test')).toThrow('Daemon URL must not contain credentials, query or fragment');
   });
   it('validates pull identities and rejects unknown protocol versions', () => {
-    const pull = { kind: 'pull', protocolVersion: 1, requestId: 'r1', workerId: 'w1', registrationGeneration: randomUUID() };
+    const pull = { kind: 'pull', protocolVersion: WORKER_PROTOCOL_VERSION, requestId: 'r1', workerId: 'w1', registrationGeneration: randomUUID() };
     expect(WorkerRequestSchema.parse(pull)).toEqual(pull);
-    expect(WorkerRequestSchema.safeParse({ ...pull, protocolVersion: 2 }).success).toBe(false);
+    expect(WorkerRequestSchema.safeParse({ ...pull, protocolVersion: WORKER_PROTOCOL_VERSION + 1 }).success).toBe(false);
     expect(WorkerRequestSchema.safeParse({ ...pull, requestId: '' }).success).toBe(false);
   });
   it('rejects a successful completion without artifact identity and final run sequence', () => {
     const identity = { workerId: 'w1', registrationGeneration: randomUUID() };
-    expect(WorkerRequestSchema.safeParse({ ...identity, protocolVersion: 1, requestId: 'complete', kind: 'complete',
+    expect(WorkerRequestSchema.safeParse({ ...identity, protocolVersion: WORKER_PROTOCOL_VERSION, requestId: 'complete', kind: 'complete',
       assignment: { ...identity, projectId: '/project', taskName: 'task', executionId: randomUUID(), assignmentGeneration: 1 },
       success: true }).success).toBe(false);
   });
@@ -83,5 +83,37 @@ describe('remote worker protocol', () => {
       { registrationGeneration: randomUUID() }, { executionId: randomUUID() }, { assignmentGeneration: 1 }]) {
       expect(sameExecution(current, { ...current, ...changed })).toBe(false);
     }
+  });
+});
+
+describe('G8 remote workspace retirement messages', () => {
+  const worker = { workerId: 'w1', registrationGeneration: randomUUID() };
+  const assignment = { ...worker, projectId: 'p', taskName: 't', executionId: randomUUID(), assignmentGeneration: 1 };
+  const workspace = { ...worker, protocolVersion: WORKER_PROTOCOL_VERSION, requestId: 'reply',
+    kind: 'workspace', assignment, exists: true };
+  const remove = { operation: 'remove', cleanupId: 'reservation' };
+
+  it.each([
+    ['error and retirement', { ...remove, error: 'failed', retirement: 'kept' }],
+    ['neither error nor retirement', remove],
+    ['missing cleanup ID', { operation: 'remove', error: 'failed' }],
+    ['empty cleanup ID', { ...remove, cleanupId: '', error: 'failed' }],
+    ['retirement during inspect', { operation: 'inspect', retirement: 'none' }],
+  ] as const)('rejects %s', (_name, fields) => {
+    expect(WorkerRequestSchema.safeParse({ ...workspace, ...fields }).success).toBe(false);
+  });
+
+  it.each([
+    { operation: 'inspect' }, { ...remove, retirement: 'kept' },
+    { ...remove, exists: false, retirement: 'none' }, { ...remove, error: 'failed' },
+  ])('accepts workspace reply %j', fields => {
+    const message = { ...workspace, ...fields };
+    expect(WorkerRequestSchema.parse(message)).toEqual(message);
+  });
+
+  it.each([true, false, undefined])('requires the retained boolean in cleanup (retained=%s)', retained => {
+    const message = { kind: 'cleanup', assignment, cleanupId: 'reservation',
+      ...(retained === undefined ? {} : { retained }) };
+    expect(RemoteProjectRequestSchema.safeParse(message).success).toBe(retained !== undefined);
   });
 });
