@@ -2473,6 +2473,36 @@ describe('standalone inquiries through a shared non-manager MCP server', () => {
     expect(await store.get(withoutOrigin.id)).toEqual(withoutOrigin);
   });
 
+  it('tells how to handle a workspace refused for an outside member', async () => {
+    const { memberRoot, repoA } = createNestedMembers();
+    const { outside } = await createWorkspaceWithOutsideMember([memberRoot, repoA]);
+    const foreignRoot = createRepository(join(root, 'foreign-root'));
+    const { outside: otherOutside } = await createWorkspaceWithOutsideMember([foreignRoot]);
+    rmSync(join(foreignRoot, '.git'), { recursive: true });
+    const nested = createForeignWorkTree(foreignRoot);
+
+    await connectAllowing(memberRoot);
+    const rootDiffers = await callStandaloneTool('takt_list_standalone_inquiries', { cwd: repoA });
+    await client.close();
+    await server.close();
+    await connectAllowing(foreignRoot);
+    const rootMatches = await callStandaloneTool('takt_list_standalone_inquiries', { cwd: nested });
+
+    for (const response of [rootDiffers, rootMatches]) {
+      expect(response).toEqual({ isError: true, text: expect.stringContaining(OUTSIDE_MEMBER_ERROR) });
+      expect(response.text).toContain('The workspace registry lists a member outside the directory where takt-mcp was started');
+      // MCP error texts mask absolute paths, so a message that carries a path shows [path].
+      expect(response.text).not.toContain('[path]');
+      for (const directory of [memberRoot, repoA, foreignRoot, outside, otherOutside]) {
+        expect(response.text).not.toContain(directory);
+      }
+    }
+    expect(rootDiffers.text).toContain('To handle this workspace, start takt-mcp at the root of the Git repository that contains cwd.');
+    expect(rootMatches.text).toContain('could not confirm the same work tree and Git directory as Git run in cwd');
+    expect(rootMatches.text).toContain('Starting takt-mcp again at that root does not change this.');
+    expect(rootMatches.text).not.toContain('To handle this workspace');
+  });
+
   it.skipIf(process.platform === 'win32')('does not grant the root exception to a repository path that contains a line break', async () => {
     const memberRoot = createRepository(join(createTemporaryDirectory(), 'line\nbreak'));
     const { store, fromOutside } = await createWorkspaceWithOutsideMember([memberRoot]);
