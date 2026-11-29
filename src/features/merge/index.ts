@@ -22,7 +22,10 @@ import { toLocalBranchRef, toPullRequestBaseRef } from '../../shared/utils/gitBr
 import { createLogger, getErrorMessage } from '../../shared/utils/index.js';
 import { runWorkflowExecution } from '../tasks/execute/workflowExecutionApi.js';
 import type { WorkflowExecutionOptions } from '../tasks/execute/types.js';
-import { TaskRunner, resolveCloneBaseDir } from '../../infra/task/index.js';
+import { TaskRunner, resolveCloneBaseDir, retireClone } from '../../infra/task/index.js';
+import { getLabel } from '../../shared/i18n/index.js';
+import { info } from '../../shared/ui/index.js';
+import { keptCloneFirstLine } from '../tasks/list/keptCloneNotice.js';
 import { createTaskClonePath } from '../../infra/task/clone-path.js';
 import type { TaskInfo } from '../../infra/task/index.js';
 import { withTaskFinishHook } from '../tasks/execute/taskFinishHook.js';
@@ -36,7 +39,6 @@ import {
 import type { GoalBranchSync, GoalTaskResult } from '../../infra/goals/schema.js';
 import { TaskStoppedError } from '../../infra/task/taskStop.js';
 import { GoalBranchSyncError, synchronizeGoalBranch } from '../../infra/goals/branch-sync.js';
-import { hasUnpublishedPrWork } from '../../infra/goals/git-command.js';
 import { GoalStore } from '../../infra/goals/store.js';
 import { sanitizeSensitiveText } from '../../shared/utils/sensitiveText.js';
 import { synchronizeRetryPrHead } from './retry-sync.js';
@@ -224,13 +226,20 @@ export async function executePersistedPrMergeTask(
     }
     runner.completeTask(terminal);
     try {
-      assertReusableWorktreePath(projectCwd, task.worktreePath);
-      if (!await hasUnpublishedPrWork(task.worktreePath, data.branch!, execution.result.headSha, undefined)) {
-        rmSync(task.worktreePath, { recursive: true, force: true });
-        runner.clearCompletedPrMergeWorktree(task.name);
+      const completed = runner.listAllTaskItems().find((item) => item.name === task.name);
+      const retirement = retireClone({
+        projectDir: projectCwd,
+        task: completed ?? { name: task.name, branch: data.branch, worktreePath: task.worktreePath },
+      });
+      const language = resolveConfigValue(projectCwd, 'language');
+      if (retirement.outcome === 'kept' && retirement.location.verified) {
+        info(getLabel('merge.prClonePreserved', language, { path: task.worktreePath }));
+      } else {
+        const line = keptCloneFirstLine(retirement, language);
+        if (line !== undefined) info(line);
       }
     } catch (cleanupError) {
-      log.error('PR workflow clone cleanup failed; the completed task retains its clone path', {
+      log.error('PR workflow clone retirement failed; the completed task retains its clone path', {
         prNumber: data.pr_number, taskName: task.name, error: getErrorMessage(cleanupError),
       });
     }
