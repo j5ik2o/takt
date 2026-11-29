@@ -448,12 +448,29 @@ describe('manager conversation configuration and provider boundary', () => {
   });
 
   it.each([
-    ["ja", "取り消しと記録の片付けは takt_remove_goal_task を使い、未取り込み成果の記録の破棄は discardUnmerged で指定する。takt_remove_goal_task は手元の作業用クローンを消さず、残した場所を worktreeKept で返す。", "takt_remove_goal_task は理由を受け、pending の取消や、停止済み・取り込み済みのタスクの記録の片付けを行います。手元の作業用クローンは消さず、残した場所を worktreeKept で返します。", "中身を確かめずにクローンを消すので"],
-    ["en", "Use takt_remove_goal_task to cancel work and remove task records, specifying discardUnmerged to discard results awaiting integration. takt_remove_goal_task does not delete the local work clone and returns its location in worktreeKept.", "takt_remove_goal_task takes a reason and handles cancellation of pending tasks and removal of records for stopped or integrated work. It does not delete the local work clone and returns its location in worktreeKept.", "deletes a clone without checking its contents"],
-  ] as const)('explains record removal in the %s manager instructions and knowledge', (language, instruction, knowledge, obsolete) => {
+    [
+      'ja',
+      '取り消しと記録の片付けは takt_remove_goal_task を使い、未取り込み成果の記録の破棄は discardUnmerged で指定する。',
+      'takt_remove_goal_task は理由を受け、pending の取消や、停止済み・取り込み済みのタスクの記録の片付けを行います。',
+      'takt_remove_goal_task は手元の作業用クローンを消さない。クローンが残っていれば worktreeKept を返す。場所を置き場の中だと確かめたときだけ path が入り、確かめられないときは pathUnverified、このタスクの物だと確かめられないときは ownershipUnverified も入る。遠隔の worker に割り当てたタスクでは、worker も作業場所を消さずに残し、worktreeKept に remoteWorker が入る。worktreeKept が返った作業用クローンは消さず、片付けは利用者に任せる。',
+      '中身を確かめずにクローンを消すので',
+    ],
+    [
+      'en',
+      'Use takt_remove_goal_task to cancel work and remove task records, specifying discardUnmerged to discard results awaiting integration.',
+      'takt_remove_goal_task takes a reason and handles cancellation of pending tasks and removal of records for stopped or integrated work.',
+      'takt_remove_goal_task does not delete the local work clone. If a clone remains, it returns worktreeKept. path is set only when the location is verified to be inside the worktree directory; otherwise pathUnverified is set, and ownershipUnverified is also set when the clone cannot be verified to belong to this task. For a task assigned to a remote worker, the worker also keeps its workspace and worktreeKept includes remoteWorker. Do not delete a work clone that worktreeKept reports; leave cleanup to the user.',
+      'deletes a clone without checking its contents',
+    ],
+  ] as const)('explains record removal in the %s manager instructions and knowledge', (language, instruction, knowledge, rule, obsolete) => {
+    for (const kind of ['instructions', 'knowledge']) {
+      const facet = readFileSync(join(process.cwd(), 'builtins', language, 'facets', kind, 'manager.md'), 'utf8');
+      expect.soft(facet.replaceAll('`', ''), kind).toContain(rule);
+    }
     const prompt = createManagerConversationPlan(cwd, { language }).strategy.systemPrompt.replaceAll('`', '');
     expect(prompt).toContain(instruction);
     expect(prompt).toContain(knowledge);
+    expect(prompt.split(rule).length - 1).toBeGreaterThanOrEqual(2);
     expect(prompt).not.toContain(obsolete);
   });
 

@@ -227,3 +227,13 @@ G7 の互換性試験では、版1の接続フレームを本番のサーバー�
 | it-worker-pool-remote.test.ts:1016 | 失敗した作業場所が消える | ディレクトリと mp4 のバイト列が残り、記録だけが外れる。返事・60秒未満・次のタスクの実行も確認 | (A)、2.8・7.2・G7 |
 | worker-pool-remote-task.test.ts:83 | 予約 ID が異なる cleanup に retained が無い | retained: true の正常な形式で ID だけを変える | 2.8・G8。予約 ID の比較を維持 |
 | worker-pool-remote-task.test.ts:85 | 正しい予約 ID の cleanup に retained が無い | 同じ ack に正しい ID と retained: true を渡す | 2.8・G8。remote_ack と retryReservation の比較を維持 |
+
+### PR-2 の MCP 説明と manager の案内（#271）
+
+| 試験と行 | 元の期待 | 新しい期待と理由 |
+|---|---|---|
+| mcp-entrypoint.test.ts:813 | 遠隔の worker が作業場所を消すと説明する | 設計 2.8 節に合わせ、worker が作業場所を残し、結果が `worktreeKept: { remoteWorker: true }` を返すと説明する。ほかの文を含め全文一致で照合する。 |
+| it-manager-conversation-plan.test.ts:455（ja） | 手元に残した場所を worktreeKept で返すと案内する | 設計 2.8・7 節に合わせ、path の検証条件と遠隔で残す場合の remoteWorker を含む指定文を instructions と knowledge の双方で照合する。 |
+| it-manager-conversation-plan.test.ts:462（en） | 手元に残した場所を worktreeKept で返すと英語で案内する | 日本語と同じ条件を英語の指定文で照合し、組み立てたプロンプトにも両方の案内が入ることを確かめる。 |
+
+基点 `9860703f0` の本番で、mcp-entrypoint は114件中1件失敗（説明の遠隔部分）、it-manager-conversation-plan は78件中2件失敗（ja・en とも instructions と knowledge に指定文がない）。releaseVerificationWiring は単独で98件すべて成功し、試験の型検査も通った。
