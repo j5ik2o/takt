@@ -1,7 +1,7 @@
 # 作業用クローンの削除の族：clone.ts の `retireClone` を唯一の関所にする（#284。#230・#269・#270・#271・#272・#281・#282）
 
 - 根の issue：#284。対象：#230・#269・#270・#271・#272・#281・#282。中1件：#230 の残す側の返事 `worktreeKept.path` が後続のクローンを指す（272-outside-repro.md の件1の「別に見つかったこと」）
-- 木：統合ブランチ integration/takt-mcp の `54b2f0c13`（`512929bff` の子孫）。この設計の枝は j5ik2o/takt-clone-family-design。行番号はこの木のもの。`512929bff` から `54b2f0c13` までに、この設計に関わるファイル（`src/features/{mcp,merge,tasks,workerPool,web-ui}`、`src/infra/{task,goals}`、`src/core/worker-pool`）で変わったのは単独の質問の許可範囲の3ファイル（`standaloneInquiryScope.ts`、`inquiry-files.ts`、`standalone-inquiries.ts`）と `gitRepositoryDirectory.ts` の追加だけで、削除の道の行は動いていない
+- 木：統合ブランチ integration/takt-mcp の `54b2f0c13`（`512929bff` の子孫）。この設計の枝は j5ik2o/takt-clone-family-design。行番号はこの木のもの。`512929bff` から `54b2f0c13` までに、この設計に関わるディレクトリ（`src/features/{mcp,merge,tasks,workerPool,web-ui}`、`src/infra/{task,goals}`、`src/core/worker-pool`）で変わったのは7ファイルである。単独の質問の許可範囲の4ファイル（`standaloneInquiryScope.ts`、`standaloneInquiryOperations.ts`、`inquiry-files.ts`、`standalone-inquiries.ts`）と `gitRepositoryDirectory.ts` の追加のほかに、`src/features/mcp/server.ts`（358-370行の3行の置き換え）と `src/features/mcp/schemas.ts`（1行の置き換え）がある。どれも行の数を変えない置き換えか、削除の道の外のファイルなので、この設計が引く行番号は `512929bff` と同じである
 - 取り込む元（枝は変えていない）：#230 は枝 j5ik2o/takt-226-230-design の `15f3413e9`（設計 `docs/design/issue-226-230-manager-merge-safety.md` と、red の T1〜T13、muse の本番の直し）。#272 は枝 j5ik2o/takt-272-design の `a485fc520`（設計 `docs/design/issue-272-cleanup-kept-clones.md`、red の R1〜R23 と muse の M1〜M7 の表。本番の直しは無い）
 - 決め：元帥の 11/29 の決め。直す順を族の単位にし、clone.ts の削除を唯一の関所にする。既定は消さない。#230 の「数えずに残す」と #272 の「片付けの道具は一切消さない」を引き継ぐ。消すのは今の決めで消すと決まっている道（`preserve_goal_worktree: false` を明示した取り込み）だけ
 - Quint：採らない。関所は1回の同期の呼び出しの中で判定と削除を終え、並んで動く処理との順番を新しく持たない（8節の後の「Quint」）
@@ -10,7 +10,7 @@
 
 作業用クローンを消す道は、今は少なくとも9つの入口に散っていて、それぞれが別の確認（置き場の境界だけ、`hasUnpublishedPrWork` だけ、何も見ない）をしてから `rmSync` か `cleanupOrphanedClone` を呼ぶ。直すたびに別の入口で同じ穴が見つかったのは、この散らばりが根だからである（#284）。
 
-この設計では、`src/infra/task/clone.ts` に `retireClone` を1つ置き、タスクの作業用クローンを手放すすべての道をそこへ通す。`retireClone` は同期の関数で、Git を呼ばず、待たず、例外を投げない。タスクの記録の `worktree_path` を持ち主の主張とし、枝名の clone meta はその照合にだけ使う。結果は「残した（場所を確かめた）」「残した（場所を確かめられない）」「所有が分からないので残した」「消した」の4つと「何も無い」で返す。「人が破棄を承認した」は型に席だけを置き、作れないようにする（#279）。
+この設計では、`src/infra/task/clone.ts` に `retireClone` を1つ置き、タスクの作業用クローンを手放すすべての道をそこへ通す。`retireClone` は同期の関数で、Git を呼ばず、待たず、例外を投げない。タスクの記録の `worktree_path` を持ち主の主張とし、枝名の clone meta はその照合にだけ使う。結果は「残した（場所を確かめた）」「残した（場所を確かめられない）」「所有が分からないので残した」「消した」の4つと「何も無い」で返す。「人が破棄を承認した」（`discarded-with-approval`）は結果の型に入れるが、作る道をどこにも置かない（#279）。
 
 消すのは、取り込みで `preserve_goal_worktree: false` を明示したときだけである。そのときも、記録の `worktree_path` と meta の指す先が同じ実体で、置き場の中のディレクトリで、ほかのタスクの記録がその場所を指しておらず、同じ枝で pending・running のタスクが無いことを、関所の中で確かめてから消す。どれかが言えなければ消さずに残す。これで #281（meta をたどって別のタスクのクローンを消す）と、中1件（残す側の返事が別のクローンを指す）が同じ処理で塞がる。
 
@@ -43,7 +43,7 @@ PR は3つに分ける。1つ目に、関所、lint、#230・#272・#270・#269�
 | 13 | Web UI の delete と merge（中央の実行） | `task-actions.ts:700-718,885-894` → `cleanupCentralResources`（同 545-566）の 561行 `rm(worktreePath)` | 中央の所有の確認（`assertCentralWorktreeOwnership`）と枝の確認 | 中央の置き場のクローンと中央の meta、`branch -D` | #282、#284 | `retireClone`（残す。中央の置き場と meta の置き場を渡す）（PR-3） |
 | 14 | 同じ、続けて | `CentralTaskRepository.deleteTask`（`centralStateRepository.ts:1748-1779`）の 1775行 `rm(runPath)` | `runsDirectory` の中か | `task.runIds` の run のディレクトリ（レポートは中央にだけある） | #282 | 消さない。run の削除の繰り返しを外す（PR-3）。クローンではないので関所には入れない（2.7節） |
 | 15 | クローンの作成の失敗（`createSharedClone`・`createSharedCloneAbortable`） | `clone.ts:252,394` の `this.removeClone` | 同じ呼び出しで作ったパス | 作りかけのクローン | 無い | clone.ts の中のまま |
-| 16 | 作成の直後の呼び返しの失敗 | `resolveTask.ts:384` の `removeClone(result.path)` と `removeCloneMeta` | 同じ呼び出しで作った結果 | 作ったばかりのクローンと meta | 無い | clone.ts の `discardFreshClone(result)` を呼ぶ。`createSharedClone*` だけが返す型を受ける（2.6節） |
+| 16 | 作成の直後の `onCloneCreated` のコールバックの失敗 | `resolveTask.ts:384` の `removeClone(result.path)` と `removeCloneMeta` | 同じ呼び出しで作った結果 | 作ったばかりのクローンと meta | 無い | clone.ts の `discardFreshClone(result)` を呼ぶ。`createSharedClone*` だけが返す型を受ける（2.6節） |
 | 17 | 作り直しの前の後始末 | `clone-exec.ts:143-147` `cleanupPartialClone` | 作る前に宛先が無かったこと（`ENOENT`） | 同じ呼び出しが作り始めた宛先 | 無い | 許可の一覧 |
 | 18 | system の PR の同期 | `system-pr-sync-worktree.ts:31,83` の `removeClone` | 同じ処理で作った一時のクローン | 一時のクローン | 無い | `discardFreshClone` を通せないので（`cloneAndIsolate` を直に呼ぶ）、許可の一覧。`removeClone` の代わりに自分の `rmSync` を持つ |
 | 19 | Caccia の一時のクローン | `caccia/index.ts:52,87` | OS の一時ディレクトリに `mkdtemp` で作った物 | 一時のクローン（エージェントの出力も含む） | 無い | 許可の一覧。上げる点の10 |
@@ -79,8 +79,8 @@ export type CloneRetirement =
   | { readonly outcome: 'kept'; readonly location: { readonly verified: true; readonly path: string; readonly name: string } | { readonly verified: false };
       readonly removalFailed?: true }
   | { readonly outcome: 'kept-ownership-unknown' }
-  | { readonly outcome: 'removed' };
-// 'discarded-with-approval' は #279 で決める。今は型に足さない（上げる点の11）
+  | { readonly outcome: 'removed' }
+  | { readonly outcome: 'discarded-with-approval' }; // #279。今は返す道が無い（上げる点の11）
 
 export function retireClone(request: CloneRetirementRequest): CloneRetirement;
 ```
@@ -99,8 +99,14 @@ export function retireClone(request: CloneRetirementRequest): CloneRetirement;
    - 枝名の meta があり、その実パスが記録の実パスと違う（#281 の形。meta は後続のクローン B を指している）
    - `tasks.yaml` に、名前の違う別の記録で、`worktree_path` の実パスが同じものがある
    - `policy` が `remove-after-integration` で、同じ枝を持つ別の記録が pending か running である
-4. **場所を確かめる。** #230 の M5（`inspectKeptCloneLocation`）の5つの確認をそのまま使う。ただし入力は meta でなく記録のパスにする。置き場（`placement.cloneBaseDir` か `CloneManager.resolveCloneBaseDir`）の実パスの中にあり、置き場そのものでなく、実パスがディレクトリで、置き場からの相対パスが `[A-Za-z0-9._-]` の1〜128字の1つの名前であること。満たせば「確かめた」、満たさなければ「確かめられない」
-5. **消すかを決める。** `policy` が `keep` なら `kept` を返す。`remove-after-integration` で、4 が「確かめた」なら、そのディレクトリを消し、meta を読み直してまだ同じ実パスを指しているときだけ meta を外し、`removed` を返す。4 が「確かめられない」なら消さずに `kept`（確かめられない）を返す。消す途中で失敗したら `kept` に `removalFailed` を付けて返す。部分的に消えていることがある
+   - `tasks.yaml` が読めない、または形が壊れている（どちらも、照合ができないので所有が分からない側にする）
+
+   `placement` を渡す Web UI の中央の実行では、ほかの記録はプロジェクトの `tasks.yaml` でなく中央の台帳にあり、台帳を読む処理は非同期である。そこで、中央では「別の記録」の照合を行わず、中央の meta の置き場の meta と、中央の所有の確認（`assertCentralWorktreeOwnership`）が先に済んでいることだけを使う。中央の道は `keep` だけなので、照合を省いても消える物は無く、場所を書くかどうかだけに効く
+4. **場所を確かめる。** #230 の M5（`inspectKeptCloneLocation`）の5つの確認を、2つに分けて使う。入力は meta でなく記録のパスにする
+   - 境界：置き場（`placement.cloneBaseDir` か `CloneManager.resolveCloneBaseDir`）の実パスの中にあり、置き場そのものでなく、実パスがディレクトリであること（M5 の1〜4）。これは消してよいかの条件にも使う
+   - 名前：置き場からの相対パスが `[A-Za-z0-9._-]` の1〜128字の1つの名前であること（M5 の5）。これは作業記録と通知（Slack にも送る）に名前を書いてよいかだけの条件で、消してよいかには使わない
+   境界と名前の両方を満たせば「確かめた」、どちらかを満たさなければ「確かめられない」
+5. **消すかを決める。** `policy` が `keep` なら `kept` を返す。`remove-after-integration` で、4 の境界を満たし、3 で所有が言えたなら、そのディレクトリを消し、meta を読み直してまだ同じ実パスを指しているときだけ meta を外し、`removed` を返す。名前の条件は見ないので、置き場の2段下に作られたクローン（`worktree` に置き場の中のパスを指定したタスク）も、今と同じく消える。境界を満たさなければ消さずに `kept`（確かめられない）を返す。消す途中で失敗したら `kept` に `removalFailed` を付けて返す。部分的に消えていることがある
 
 中身は数えない。Git に保存されていない物を数える形は、#230 の d4199fe69 への読みで数え落としと、数えた物と消す物のずれが出たので戻さない。明示の false で消すときも中身は見ない。false を書いた人は消えることを選んだと読む、という #230 の 3.2節の決めを引き継ぐ。
 
@@ -115,6 +121,7 @@ export function retireClone(request: CloneRetirementRequest): CloneRetirement;
 | `kept`（確かめられない） | 残した。場所を書けない | `worktreeKept: { pathUnverified: true }` | 場所を書かずに、残したことだけを書く |
 | `kept-ownership-unknown` | このタスクの物だと言えないので残した。meta が別の場所を指す、別の記録が同じ場所を指す、など | `worktreeKept: { pathUnverified: true, ownershipUnverified: true }` | 場所を書かず、持ち主を確かめられなかったことを書く。meta が指す別のクローンの名前も書かない |
 | `removed` | 明示の false で消した | 何も足さない（今と同じ） | 何も足さない（今と同じ） |
+| `discarded-with-approval` | #279 で作る。今は返らない | — | — |
 | `kept` に `removalFailed` | 消そうとして失敗した | `cleanupWarning: { reason: "The work clone could not be removed and was kept." }`。`path` は「確かめた」ときだけ | 何も足さない（今と同じ） |
 
 今の `cleanupWarning` は `meta.clonePath` と例外の文をそのまま返す（`integration.ts:60-61`）。直した後は、確かめた場所と決まった文だけにする。
@@ -144,7 +151,7 @@ export function retireClone(request: CloneRetirementRequest): CloneRetirement;
 `retireClone` には入れない。入れると、中身を調べてから消す形を関所に持ち込むことになり、2.2節の「数えない」と食い違うからである。
 
 - 作成の失敗（1節の15）は clone.ts の中のまま
-- 作成の直後の呼び返しの失敗（16）は、`discardFreshClone(result: FreshClone)` を clone.ts に置いて呼ぶ。`FreshClone` は `createSharedClone`・`createSharedCloneAbortable` の戻り値にだけ付く型の印で、ほかの場所からは作れない。実行の時に確かめる札ではなく、型で入口を絞るだけの物である
+- 作成の直後の `onCloneCreated` のコールバックの失敗（16）は、clone.ts に置く `discardFreshClone(result: FreshClone)` を呼ぶ。`FreshClone` は、`createSharedClone`・`createSharedCloneAbortable` の戻り値にだけ付く branded type（区別のための目印の型）で、ほかの場所からは作れない。実行の時には何も確かめず、呼べる場所を型で限るだけである
 - 17〜20・22・23 は、lint の許可の一覧に理由と一緒に置く
 - 12（準備のやり直し）は、今の確認のまま許可の一覧に置き、stash と HEAD 以外の ref を見ないことを台帳に書く。準備が済む前に止まったクローンの中身は、`cloneAndIsolate` と準備の手順が作った物に限られる。消さずに残す形にすると、止まった準備を自動でやり直せなくなる（上げる点の2）
 
@@ -158,10 +165,11 @@ worker の上で、関所と同じ「既定は残す」の判定を行ってか�
 
 - clone.ts に `retireWorkerWorkspace(workspaceRoot: string): 'kept' | 'none'` を置く。中身を読まず、消さない。`lstat` で有無だけを見る
 - `remoteTaskExecutor.ts:31-35` の `operation === 'remove'` は、`rm(root)` の代わりにこれを呼ぶ
-- worker の返事（`remoteProtocol.ts:55-56` の `workspace`）に `retirement: z.enum(['kept', 'none']).optional()` を足す
-- daemon（`remoteWorkerRuntime.ts:205-212`）は、`remove` で `retirement` があれば、`exists` によらず cleanup の要求を出す。`remoteTaskLifecycle.ts:74-79` は `deletion` に `remote_ack: true` と `remote_retained: retirement === 'kept'` を書く。今の `request.operation === 'remove' && request.exists` で返る行は、`retirement` が無いときだけに当てる。これを変えないと、残した worker の返事で ack が書かれず、ホストは60秒で失敗する
+- worker の返事（`remoteProtocol.ts:55-56` の `workspace`）に `retirement: z.enum(['kept', 'none'])` を足し、`operation` が `remove` のときは必須にする（`superRefine` で確かめる）。版を上げるので、`retirement` の無い `remove` の返事を出す worker は接続できない
+- daemon（`remoteWorkerRuntime.ts:205-212`）は、`remove` の返事なら `exists` によらず cleanup の要求を出す。`remoteTaskLifecycle.ts:74-79` は `deletion` に `remote_ack: true` と `remote_retained: retirement === 'kept'` を書く。今の `request.operation === 'remove' && request.exists` で返る条件は外す。外さないと、残した worker の返事で ack が書かれず、ホストは60秒で失敗する
 - `deleteRemoteTask`（`taskDeletionService.ts:51-66`）は、`remote_retained` を戻り値で返す。`removeTaktGoalTask` は、それが true なら返事に `worktreeKept: { remoteWorker: true }` と決まった1文（6節）を足す。パスは worker の上にあり、ホストでは確かめられないので返さない
-- `WORKER_PROTOCOL_VERSION` を上げる。封筒の `protocolVersion` は `z.literal`（`remoteProtocol.ts:46`）なので、古い worker は新しい daemon に接続できず、`remove` を受け取って消すことも無い。古い daemon と新しい worker の組も接続できない。worker と daemon を同時に上げる必要がある（上げる点の6）
+- worker は `worker-executions/<id>` の全体（`clone`、`input`、`control`、`tmp`、`attempts/*`）を残す。TAKT が worker に渡す認証情報は環境変数で渡り（`remoteTaskExecutor.ts:73-83`）、TAKT がファイルに書くことは無い。ただし、`tmp` はエージェントの子プロセスの `TMPDIR` なので、provider の CLI がそこに何を書くかは確かめていない（上げる点の6）
+- `WORKER_PROTOCOL_VERSION` を上げる。メッセージの `envelope` の `protocolVersion` は `z.literal`（`remoteProtocol.ts:46`）なので、古い worker は新しい daemon に接続できず、`remove` を受け取って消すことも無い。古い daemon と新しい worker の組も接続できない。worker と daemon を同時に上げる必要がある（上げる点の6）
 
 ## 3. 関所を通らない削除を機械で見つける
 
@@ -243,7 +251,7 @@ worker の上で、関所と同じ「既定は残す」の判定を行ってか�
 | #230 M4（manager の指示と MCP の説明） | 取り込みは既定でクローンを残す、`worktreeKept` が返ったクローンは manager が消さない、通知を重ねない、決まった一文 | `takt_remove_goal_task` の文は #272 の 3.5節の文に置き換える（#272 の付録のとおり） |
 | #230 M5（`inspectKeptCloneLocation(projectDir, branch)`） | 境界・ディレクトリ・名前の5つの確認 | 入力を meta から記録のパスに変え、`retireClone` の中の判定の4つ目にする。export しない。中1件はここで塞がる |
 | #230 の文書（`docs/configuration*.md`、変更履歴） | 既定の変更、`worktreeKept` の条件、明示の false で消える物 | 明示の false でも、所有を確かめられないときは残すことを足す |
-| #230 の台帳（`15f3413e9` の `docs/known-gaps.md` に足した「manager の合流と作業用クローンの片付け」の節、13行） | approve の行、手で書いた `merge.prepare_workflow` の行 | `takt list` と MCP の2つが消す行は外す。明示の false の行は、所有の照合を入れた形に書き直す。この枝の台帳の節（7節の後）と1つの節に合わせる |
+| #230 の台帳（`15f3413e9` の `docs/known-gaps.md` に足した「manager の合流と作業用クローンの片付け」の節、13行） | approve の行、手で書いた `merge.prepare_workflow` の行 | `takt list` と MCP の2つが消す行は外す。明示の false の行は、所有の照合を入れた形に書き直す。この枝の台帳の節（「台帳」の節）と1つの節に合わせる |
 | #272 2.1節〜3.1節（消す呼び出しを外す） | 外す4か所と、`cleanupBranchIfPresent` の `lstatSync`・`assertReusableWorktreePath` を残すこと | 外した所に、呼び出し側から `retireClone`（`keep`）を1回呼ぶ。`inspectKeptClone` は作らない |
 | #272 3.2節（周りの物） | そのまま。meta には触れない | — |
 | #272 3.3節（返事と表示の文、決まった失敗の文、i18n の鍵） | そのまま | 所有が分からないときの場所の行を1つ足す（鍵 `taskDeletion.worktreeKeptOwnershipUnverified`） |
@@ -338,7 +346,7 @@ worker の上で、関所と同じ「既定は残す」の判定を行ってか�
 | G5 | `recursiveRemovalLint.test.ts`（新。unit） | 3.3節の4つ | PR-1 |
 | G6 | `clone.test.ts` ほか、`removeClone`・`cleanupOrphanedClone` を import している試験（`runAllTasks-concurrency`、`it-system-pr-sync-effects`、`cli-worktree`、`system-pr-sync-worktree`、`goal-integration-state`、`clone-metadata-central`、`system-step-services`、`taskBranchLifecycleActions`） | export を外した後に、作成の失敗と一時のクローンの削除が今と同じく消すことを、公開の関数（`createSharedClone`・`discardFreshClone`・PR の同期）を通して確かめる形に直す | PR-1 |
 | G7 | `it-worker-pool-remote.test.ts`（heavy） | #271：遠隔のタスクを `takt_remove_goal_task` で外すと、worker の `worker-executions/<id>/clone` と mp4 が残り、記録が外れ、返事に `worktreeKept: { remoteWorker: true }` と決まった文がある。60秒待たずに返る | PR-2 |
-| G8 | `remote-protocol.test.ts` か同等の unit | 版の違う worker の接続が拒まれる。`retirement` の無い `remove` の返事は今と同じ扱い | PR-2 |
+| G8 | `remote-protocol.test.ts` か同等の unit | 版の違う worker の接続が拒まれる。`retirement` の無い `remove` の返事が形の検査で拒まれる | PR-2 |
 | G9 | `web-ui.integration.test.ts`（既存の 2743-2761行を置き換え） | #282：Web UI の delete と merge の後に、中央のクローンとコミット済みのファイル、`runs/<runId>/reports/review.md` が残り、タスクの記録が外れる。確認の文が 6.2節と一致する。272-outside-repro.md の件2の手順 | PR-3 |
 
 red の件数は、#230 の T1〜T13 の13件（組み直し T8・T12、足し T5・T10・T11）、#272 の R1〜R23 の23件（組み直し R3・R12・R17）、足す G1〜G9 の9件で、合わせて45件である。
@@ -390,26 +398,26 @@ PR-2 と PR-3 は、どちらが先でもよい。どちらも PR-1 の後に出
 1. **`hasUnpublishedPrWork` を削除の条件にしなかった。** 因果の地図の4節の表は「`hasUnpublishedPrWork` を内容確認の部品にする」と書く。既定は残すので、中身で消すかを決める場面が無く、使うと「数えずに残す」と食い違う。`takt_remove_goal_task` で PR のマージ用のタスクを外すときの `hasUnpublishedPrWork` の断り（`goalTaskRemovalOperations.ts:27-34`）は、消さなくなった後も今のまま残る。断りの文は「破棄するなら discardUnmerged を」と言うが、指定しても何も消えない。文を変えるか、断り自体を外すかは決めていない
 2. **準備が済む前に止まった PR のクローンの作り直し（`merge/index.ts:324`）は、関所に入れずに消すまま残した。** 今の確認は stash と HEAD 以外の ref を見ない。残す形にすると、止まった準備を自動でやり直せなくなる。台帳に1行書いた
 3. **#269 の直しで、PR のマージ用のタスクのクローンがすべて残る。** `clearCompletedPrMergeWorktree` を呼ばなくなるので、完了した PR のタスクは `worktree_path` を持ち続け、`takt list` の対話の画面では `Work clone: <path>`（#272 の文）が出る。置き場は、取り込みと片付けの分に加えて、PR のマージの分もふくらむ。手で消す案内（#272 の 6.2節）に PR のクローンを足す
-4. **所有の照合で、同じ `worktree_path` を持つ別の記録を「所有が分からない」とした。** 再実行や作り直しで、同じ場所を2つの記録が指すことがあるかは確かめていない。あれば、明示の false でも消えずに残る側に倒れる
+4. **所有の照合で、同じ `worktree_path` を持つ別の記録を「所有が分からない」とした。** TAKT 自身はこの形を作らない。再実行・requeue・instruct は同じ名前の記録を書き換え（`taskLifecycleService.ts:845,882`、`taskRetryPreparation.ts:82-91`）、新しい記録を足す所（同 166・184・292行）は、PR のマージ用のタスクの新しいパス（166行）のほかは `worktree_path` を写さない。この形になるのは、利用者が `tasks.yaml` を手で書いたときだけで、そのときは明示の false でも消えずに残る
 5. **明示の false の利用者で、記録に `worktree_path` の無い古いタスクは、消えずに残る。** 今は meta だけで消している。所有を言えないので残す側に変えた。利用者向けの文書と変更履歴に書く
-6. **遠隔の worker は、作業場所をいつまでも残す。** worker のディスクが増え続け、消すのは worker の上の手だけになる。プロトコルの版を上げるので、daemon と worker を同時に上げないと、遠隔の実行そのものが止まる。古い worker が消し続ける形を避けるために、こちらを選んだ。版を上げずに、`retirement` の無い返事を受けた daemon が ack を書かない形もあるが、その場合は古い worker がもう消した後になる
+6. **遠隔の worker は、作業場所をいつまでも残す。** worker のディスクが増え続け、消すのは worker の上の手だけになる。プロトコルの版を上げるので、daemon と worker を同時に上げないと、遠隔の実行そのものが止まる。古い worker が消し続ける形を避けるために、こちらを選んだ。版を上げずに、`retirement` の無い返事を受けた daemon が ack を書かない形もあるが、その場合は古い worker がもう消した後になる。worker の `tmp` は残るので、provider の CLI が一時のファイルに認証の情報を書くなら、それも残る
 7. **Web UI の delete でも、中央の run のレポートを消さなくした。** 今の delete の確認の文と既存の試験は、run を消すことを意図している。merge だけ残す形もあるが、「既定は消さない」と #272 の「片付けは記録だけを外す」に合わせた。中央の run は、手で消すまで増え続ける
 8. **MCP の返事に `ownershipUnverified` と `remoteWorker` を足す。** #230 の `worktreeKept` の形が増える。manager の指示の文（#230 の M4）は「`worktreeKept` が返ったクローンは消さない」なので、形が増えても指示は同じでよいとした
 9. **lint の許可の一覧が30前後のファイルになる見込み。** 一覧を足すときの読みが守りの一部になる。テストのファイル、シェル、rename、Git の削除は規則に見えない（3.3節）
 10. **Caccia の一時のクローンは、エージェントの出力ごと消すまま残した。** OS の一時ディレクトリに `mkdtemp` で作り、PR へ push した後に消す物で、タスクのクローンではないとした。ignore された出力を残したい使い方があるかは調べていない
-11. **「人が破棄を承認した」の結果は、型に足していない。** #279 で安全に消す道を作るときに足す。型の席を先に作ると、作れない結果を扱う分岐を全部の呼び出し側が持つことになるので、足さないほうを選んだ。依頼の文の「区別して返す」の4つ目は、この形で満たしていない
+11. **「人が破棄を承認した」の結果は、型にだけ入れた。** `discarded-with-approval` を `CloneRetirement` に入れ、返す道をどこにも置かない。呼び出し側は、この結果を「消えた」と同じに扱う分岐を持つ。#279 で安全に消す道を作るときに、この結果を返す処理と、承認を何で表すかを決める
 12. **明示の false で消すときも、中身は見ない。** #230 の決めを引き継いだ。ignore された成果物、コミットしていない変更、run の記録、stash は、所有の照合を通れば消える
 13. **見積もりが因果の地図より1大きい。** 遠隔のプロトコルの版と Web UI の run を族に入れた分である
+14. **明示の false で、記録と meta が同じ所を指していれば、クローンでないただのディレクトリも消す。** 272-outside-repro.md の 1b の形のうち、そのタスク自身が自分の場所として記録した所は、消してよい側にした。`.git` がディレクトリとしてあること（`lstat`）を消す条件に足せば、クローンでないディレクトリは残せる。足すと、`.git` を消してしまったクローンも残る
 
 ## 確かめていないこと
 
 - 本番のコードも試験も書いていない。試作もしていない。2節の形は、`54b2f0c13` と `15f3413e9` のコードを読んだことだけによる
 - 1節の行番号は `54b2f0c13` で読んだ。再現は 230-otherpaths-repro.md（`15aa25e36`）と 272-outside-repro.md（`512929bff`・`15f3413e9`・本家 main `1b1e6bb7c`）の記録のままで、この木では流していない
-- 普通のゴールのタスクの記録に、取り込みの時点でいつも `worktree_path` が入っていること。`taskLifecycleService.ts:744,778` が実行の結果の `worktreePath` を保存することを読んだだけで、worker pool と遠隔の道で確かめていない。入っていない道があれば、その道の取り込みは「所有が分からない」で残る
+- 遠隔のタスクの記録の `worktree_path` の扱い。手元のタスクは、実行を始めたとき（`taskLifecycleService.ts:845`）と終わったとき（同 744・778・882行）に `worktree_path` を書くことを読んで確かめた。遠隔のタスクは手元にクローンが無く、2.8節の道を通るので、関所の判定には入らない
 - 3.2節の規則を実際に書いて `src/` に流していない。許可の一覧のファイルの数は見込みである。`RuleTester` の使い方と、`eslint.config.js` に独自の規則を2つ並べられることは、`catch-lint-rules.mjs` の形から推しただけ
 - `WORKER_PROTOCOL_VERSION` を上げたときに、接続の拒否がどの文で利用者に見えるか
 - Web UI の確認の文が `i18n.js` のほかに無いこと。英語の確認の文の今の形（355・358行の英語側）は読んでいない
 - `takt merge`（`merge/index.ts:94-100`）の端末で、場所の行を出す所が成功の表示の後に置けること
-- 同じ `worktree_path` を2つの記録が指す形が、再実行や作り直しで実際にできるか（上げる点の4）
-- `discardFreshClone` を `resolveTask.ts:384` に当てたときに、`createSharedCloneAbortable` の戻り値の型が呼び返しまで届くこと
+- `discardFreshClone` を `resolveTask.ts:384` に当てたときに、`createSharedCloneAbortable` の戻り値の型が `onCloneCreated` のコールバックまで届くこと
 - 本家の main での同じ形
