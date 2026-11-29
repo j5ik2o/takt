@@ -1,5 +1,5 @@
-import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync, spawn, type ChildProcess } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -70,6 +70,16 @@ function saveRecords(directory: string, records: TaskRecord[]): void {
 
 function names(directory: string): string[] {
   return new TaskRunner(directory).listAllTaskItems().map((task) => task.name);
+}
+
+function snapshotClone(clone: string, meta: string) {
+  const head = join(clone, '.git', 'HEAD');
+  const originalHead = readFileSync(head);
+  const originalMeta = readFileSync(meta);
+  return () => {
+    expect(readFileSync(head)).toEqual(originalHead);
+    expect(readFileSync(meta)).toEqual(originalMeta);
+  };
 }
 
 function cloneResources(directory: string, branch: string) {
@@ -148,7 +158,7 @@ describe('non-interactive filtered deletion with real task resources', () => {
     expect(claim.claimed).toEqual(first === 'delete' ? ['other'] : ['race']);
     if (first === 'delete') {
       expect(deletion).toEqual({ success: true });
-      expect(existsSync(clone)).toBe(false);
+      expect(readFileSync(join(clone, 'sentinel'), 'utf8')).toBe('keep');
       expect(new TaskRunner(project).listAllTaskItems().map((task) => ({ name: task.name, kind: task.kind })))
         .toEqual([{ name: 'other', kind: 'running' }]);
     } else {
@@ -161,6 +171,7 @@ describe('non-interactive filtered deletion with real task resources', () => {
   describe.each([1, 2, 3])('selection/claim comparison %s', () => {
     it.each([false, true])('observes deletion after claim=%s', async (claim) => {
       const resources = cloneResources(project, 'feature/race');
+      const expectRetained = snapshotClone(resources.clone, resources.meta);
       saveRecords(project, [record('race', 'pending', { goal_id: undefined,
         branch: 'feature/race', worktree_path: resources.clone })]);
       const runner = new TaskRunner(project);
@@ -175,19 +186,24 @@ describe('non-interactive filtered deletion with real task resources', () => {
       if (claim) await expect(operation).rejects.toThrow('exit');
       else await operation;
       expect(cleanup).toHaveBeenCalledTimes(claim ? 0 : 1);
-      for (const file of Object.values(resources)) expect(existsSync(file)).toBe(claim);
+      expect(existsSync(resources.session)).toBe(claim);
+      expect(existsSync(resources.clone)).toBe(true);
+      expectRetained();
       if (claim) expect(git(project, ['branch', '--format=%(refname:short)']).split('\n')).toContain('feature/race');
       expect(runner.listAllTaskItems().map((task) => task.kind)).toEqual(claim ? ['running'] : []);
     });
   });
   it('deletes the root branch, session, metadata and record for a missing clone within the allowed base', async () => {
     const resources = cloneResources(project, 'feature/missing');
+    const metaBytes = readFileSync(resources.meta);
     rmSync(resources.clone, { recursive: true });
     saveRecords(project, [record('missing', 'completed', { branch: 'feature/missing', worktree_path: resources.clone })]);
 
     await listTasksNonInteractive(project, { enabled: true, action: 'delete', branch: 'feature/missing', yes: true });
 
-    for (const file of Object.values(resources)) expect(existsSync(file)).toBe(false);
+    expect(existsSync(resources.clone)).toBe(false);
+    expect(existsSync(resources.session)).toBe(false);
+    expect(readFileSync(resources.meta)).toEqual(metaBytes);
     expect(names(project)).toEqual([]);
     expect(git(project, ['for-each-ref', '--format=%(refname)', 'refs/heads/feature/missing'])).toBe('');
     expect(output.warn).not.toHaveBeenCalled();
@@ -213,6 +229,7 @@ describe('non-interactive filtered deletion with real task resources', () => {
 
   it('removes selected clone resources and records with yes while preserving unrelated records and artifacts', async () => {
     const resources = cloneResources(project, 'feature/cleanup');
+    const expectRetained = snapshotClone(resources.clone, resources.meta);
     const taskArtifact = join(project, '.takt', 'tasks', 'saved-order', 'order.md');
     const runArtifact = join(project, '.takt', 'runs', 'saved-run', 'report.md');
     for (const file of [taskArtifact, runArtifact]) {
@@ -227,11 +244,46 @@ describe('non-interactive filtered deletion with real task resources', () => {
     await listTasksNonInteractive(project, { enabled: true, action: 'delete',
       branch: 'feature/cleanup', yes: true });
 
-    for (const file of Object.values(resources)) expect(existsSync(file)).toBe(false);
+    expect(existsSync(resources.clone)).toBe(true);
+    expect(existsSync(resources.session)).toBe(false);
+    expectRetained();
+    expect(output.info).toHaveBeenCalledWith('Kept the work clone without deleting it. Its location could not be verified inside the worktree directory, so it is not shown.');
     expect(git(project, ['for-each-ref', '--format=%(refname)', 'refs/heads/feature/cleanup'])).toBe('');
     expect(names(project)).toEqual(['other-goal', 'running']);
     for (const file of [taskArtifact, runArtifact]) expect(readFileSync(file, 'utf8')).toBe('keep this artifact');
     expect(process.exit).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])('deletes a direct-child clone record through the CLI with a failed neighbor=%s', failed => {
+    const owner = 'feature/record';
+    const clone = join(root, 'worktrees', 'saved-work');
+    mkdirSync(dirname(clone), { recursive: true });
+    git(project, ['branch', owner]);
+    git(project, ['clone', '--quiet', '-b', owner, project, clone]);
+    writeFileSync(join(clone, 'saved.mp4'), 'fake'.repeat(4));
+    saveCloneMeta(project, owner, clone);
+    const marker = 'Zq24Zq'.repeat(3);
+    const outside = join(root, marker);
+    mkdirSync(outside);
+    saveRecords(project, [record('record', 'completed', { branch: owner, worktree: true, worktree_path: clone }),
+      ...(failed ? [record('broken', 'completed', { branch: 'main', base_branch: 'main', worktree: true,
+        worktree_path: outside, merge_task: true, source: 'pr_review', pr_number: 1, merge_method: 'merge',
+        merge_head_repository_url: project, merge_head_repository_push_urls: [project], merge_initial_head_sha: git(project, ['rev-parse', 'HEAD']),
+        merge_threat_check_max_diff_bytes: 1000, merge_clone_prepared: true })] : [])]);
+    const result = spawnSync(process.execPath, [join(process.cwd(), 'dist/app/cli/index.js'), 'list', '--non-interactive',
+      '--action', 'delete', '--status', 'completed', '--yes'], { cwd: project, encoding: 'utf8', timeout: 30000,
+      env: { ...process.env, NO_UPDATE_NOTIFIER: '1', GIT_ALLOW_PROTOCOL: 'file' } });
+    const text = result.stdout + result.stderr;
+    expect(result.status, text).toBe(failed ? 1 : 0);
+    expect(names(project)).toEqual(failed ? ['broken'] : []);
+    expect(readFileSync(join(clone, 'saved.mp4'), 'utf8')).toBe('fake'.repeat(4));
+    expect(existsSync(getCloneMetaPath(project, owner))).toBe(true);
+    expect(text).toContain(`Kept the work clone without deleting it: ${realpathSync(clone)}`);
+    for (const command of ['status --short', 'stash list', 'status --short --ignored', 'branch --no-merged HEAD']) {
+      expect(text).toContain(`git -C <clone> ${command}`);
+    }
+    expect(text).not.toContain(marker);
+    if (failed) expect(text).toContain(i18n.getLabel('taskDeletion.failed', 'en', { name: 'broken' }));
   });
 
   it('deletes a root Git branch and task record when no worktree is recorded', async () => {
@@ -305,6 +357,7 @@ describe('non-interactive filtered deletion with real task resources', () => {
 
   it('cleans a leftover clone while preserving the branch of a failed task without a recorded worktree', async () => {
     const resources = cloneResources(project, 'feature/clone-without-worktree');
+    const expectRetained = snapshotClone(resources.clone, resources.meta);
     rmSync(resources.session);
     saveRecords(project, [record('clone-without-worktree', 'failed', {
       branch: 'feature/clone-without-worktree', worktree: true,
@@ -314,8 +367,9 @@ describe('non-interactive filtered deletion with real task resources', () => {
       enabled: true, action: 'delete', status: ['failed'], yes: true,
     });
 
-    expect(existsSync(resources.clone)).toBe(false);
-    expect(existsSync(resources.meta)).toBe(false);
+    expect(existsSync(resources.clone)).toBe(true);
+    expectRetained();
+    expect(output.info).toHaveBeenCalledWith("Kept the work clone without deleting it. It could not be confirmed as this task's clone, so its location is not shown.");
     expect(git(project, ['for-each-ref', '--format=%(refname)', 'refs/heads/feature/clone-without-worktree']))
       .toBe('refs/heads/feature/clone-without-worktree');
     expect(names(project)).toEqual([]);
@@ -374,13 +428,14 @@ describe('non-interactive filtered deletion with real task resources', () => {
     await listTasksNonInteractive(project, { enabled: true, action: 'delete', yes: true,
       status: ['failed'], goal: goalId });
 
-    expect(existsSync(clone)).toBe(false);
+    expect(git(clone, ['rev-parse', 'HEAD'])).toBe(git(project, ['rev-parse', 'HEAD']));
     expect(git(project, ['branch', '--format=%(refname:short)']).split('\n')).toEqual(['main']);
     expect(names(project)).toEqual([]);
   });
 
   it('resolves deletion ownership from the task file rather than the caller cwd', async () => {
     const resources = cloneResources(project, 'feature/owner');
+    const expectRetained = snapshotClone(resources.clone, resources.meta);
     saveRecords(project, [record('same-name', 'completed', {
       branch: 'feature/owner', worktree_path: resources.clone,
     })]);
@@ -393,7 +448,8 @@ describe('non-interactive filtered deletion with real task resources', () => {
 
     await listTasksNonInteractive(caller, { enabled: true, action: 'delete', yes: true, branch: 'feature/owner' });
 
-    for (const file of Object.values(resources)) expect(existsSync(file)).toBe(false);
+    expectRetained();
+    expect(existsSync(resources.session)).toBe(false);
     expect(names(project)).toEqual([]);
     expect(readFileSync(join(caller, '.takt', 'tasks.yaml'), 'utf8')).toBe(originalCaller);
   });

@@ -230,7 +230,6 @@ export const auditedIntegrationBoundaryTestFiles = Object.freeze([
 // node:fs with a test double. File-level routing intentionally keeps mixed
 // files together so no filesystem case can leak back into the unit gate.
 export const fileSystemIntegrationTestFiles = Object.freeze([
-  'src/__tests__/clone-retirement.test.ts',
   'src/__tests__/allow-git-commit.test.ts',
   'src/__tests__/analytics-metrics.test.ts',
   'src/__tests__/analytics-purge.test.ts',
@@ -249,6 +248,7 @@ export const fileSystemIntegrationTestFiles = Object.freeze([
   'src/__tests__/cli-update-check.test.ts',
   'src/__tests__/clipboardImage.test.ts',
   'src/__tests__/clone-metadata-central.test.ts',
+  'src/__tests__/clone-retirement.test.ts',
   'src/__tests__/codex-client-retry.test.ts',
   'src/__tests__/codex-compaction.test.ts',
   'src/__tests__/codex-interactive-session-recovery.integration.test.ts',
@@ -513,6 +513,9 @@ export const lightIntegrationTestFiles = Object.freeze([
 ]);
 
 export const heavyParallelIntegrationTestFiles = Object.freeze([
+  'src/__tests__/listNonInteractive-completedActions.test.ts',
+  'src/__tests__/listTasksInteractiveStatusActions.test.ts',
+  'src/__tests__/taskBranchLifecycleActions.test.ts',
   'src/__tests__/it-goal-run-specifications.test.ts',
   'src/__tests__/it-pr-merge-goal-specifications.test.ts',
   'src/__tests__/tool-activity-runner-exit.integration.test.ts',

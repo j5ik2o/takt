@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
+import { existsSync, readFileSync, mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
@@ -305,11 +305,17 @@ describe('branch deletion', () => {
     const task = runner.listAllTaskItems()[0]!;
     expect(task).toMatchObject({ kind: 'completed', branch: fixture.branch, worktreePath: fixture.worktreeDir });
     for (const path of [fixture.worktreeDir, ...Object.values(resources)]) expect(existsSync(path)).toBe(true);
+    const deck = join(fixture.worktreeDir, 'slides/deck.md');
+    const deckBytes = readFileSync(deck);
+    const metadataBytes = readFileSync(resources.meta);
 
     const result = deleteTaskResources(task);
 
     expect(result).toBe(true);
-    for (const path of [fixture.worktreeDir, ...Object.values(resources)]) expect(existsSync(path)).toBe(false);
+    expect(existsSync(fixture.worktreeDir)).toBe(true);
+    expect(readFileSync(deck)).toEqual(deckBytes);
+    expect(readFileSync(resources.meta)).toEqual(metadataBytes);
+    expect(existsSync(resources.session)).toBe(false);
     expect(runner.listAllTaskItems()).toEqual([]);
     expect(git(fixture.rootDir, ['for-each-ref', '--format=%(refname)', `refs/heads/${fixture.branch}`])).toBe('');
     expect(mockWarn).not.toHaveBeenCalled();
@@ -338,10 +344,16 @@ describe('branch deletion', () => {
     expect(git(fixture.worktreeDir, ['branch', '--show-current']))
       .toBe(head === 'detached' ? '' : head === 'matching' ? recordedBranch : fixture.branch);
     for (const path of [fixture.worktreeDir, ...Object.values(resources)]) expect(existsSync(path)).toBe(true);
+    const deck = join(fixture.worktreeDir, 'slides/deck.md');
+    const deckBytes = readFileSync(deck);
+    const metadataBytes = readFileSync(resources.meta);
 
     expect(deleteTaskResources(task)).toBe(true);
 
-    for (const path of [fixture.worktreeDir, ...Object.values(resources)]) expect(existsSync(path)).toBe(false);
+    expect(existsSync(fixture.worktreeDir)).toBe(true);
+    expect(readFileSync(deck)).toEqual(deckBytes);
+    expect(readFileSync(resources.meta)).toEqual(metadataBytes);
+    expect(existsSync(resources.session)).toBe(false);
     expect(runner.listAllTaskItems()).toEqual([]);
     expect(git(fixture.rootDir, ['rev-parse', fixture.branch])).toBe(originalHead);
     const remainingRef = git(fixture.rootDir, ['for-each-ref', '--format=%(refname)', `refs/heads/${recordedBranch}`]);
@@ -367,11 +379,17 @@ describe('branch deletion', () => {
     const task = runner.listAllTaskItems()[0]!;
     expect(task).toMatchObject({ kind: 'completed', branch: fixture.branch, worktreePath: fixture.worktreeDir });
     for (const path of [fixture.worktreeDir, ...Object.values(resources)]) expect(existsSync(path)).toBe(true);
+    const deck = join(fixture.worktreeDir, 'slides/deck.md');
+    const deckBytes = readFileSync(deck);
+    const metadataBytes = readFileSync(resources.meta);
 
     const result = deleteTaskResources(task);
 
     expect(result).toBe(true);
-    for (const path of [fixture.worktreeDir, ...Object.values(resources)]) expect(existsSync(path)).toBe(false);
+    expect(existsSync(fixture.worktreeDir)).toBe(true);
+    expect(readFileSync(deck)).toEqual(deckBytes);
+    expect(readFileSync(resources.meta)).toEqual(metadataBytes);
+    expect(existsSync(resources.session)).toBe(false);
     expect(runner.listAllTaskItems()).toEqual([]);
     expect(git(fixture.rootDir, ['rev-parse', fixture.branch])).toBe(publishedHead);
     expect(mockWarn).toHaveBeenCalledWith(expect.stringContaining(fixture.branch));
