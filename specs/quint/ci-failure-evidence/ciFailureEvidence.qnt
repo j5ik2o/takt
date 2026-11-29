@@ -1,5 +1,5 @@
 // -*- mode: Bluespec; -*-
-// CI failure evidence and the recovery routing that reads it (issue j5ik2o/takt#116).
+// CI failure evidence and recovery routing (issues j5ik2o/takt#116 and #256).
 //
 // Sources modelled:
 //   src/infra/github/pr-ci.ts                    collectPrCiFailure  -> `complete`
@@ -8,11 +8,11 @@
 //
 // Each failed check is abstracted to the kind of evidence it can yield:
 //   Diagnosable  an Actions job that ran and whose failed log was read
-//   NotStarted   an Actions job cancelled before any step ran (steps = [], no log exists)
+//   NotStarted   an Actions job cancelled before any step ran, with no log
 //   External     a failed status with no Actions log (commit status, third-party check)
-//   Missing      an Actions job that ran but whose evidence could not be obtained
+//   Missing      other unavailable Actions evidence, including a cancelled job with no log
 //
-// `FIXED = false` is the code before the fix, `FIXED = true` the code after it.
+// `FIXED = false` models the baseline before #116; `FIXED = true` models #256.
 module ciFailureEvidence {
   const FIXED: bool
 
@@ -34,10 +34,11 @@ module ciFailureEvidence {
 
   // collectPrCiFailure: `complete = checks.length > 0 && unavailable.length === 0`.
   // Before the fix every kind except Diagnosable lands in `unavailable`.
-  // After the fix only Missing does; NotStarted stays in `checks`, External is listed apart.
+  // With #256, missing job logs make the evidence incomplete even for NotStarted.
+  // External checks are listed separately from unavailable Actions evidence.
   pure def isComplete(checks: Set[Evidence]): bool =
     if (FIXED)
-      not(checks.contains(Missing)) and (checks.contains(Diagnosable) or checks.contains(NotStarted))
+      not(checks.contains(Missing)) and not(checks.contains(NotStarted)) and checks.contains(Diagnosable)
     else
       checks == Set(Diagnosable)
 
@@ -126,23 +127,23 @@ module ciFailureEvidence {
   // How `ci.passed` is computed from the checks is outside this model; `failed` is taken as given.
   val mergeOnlyWhenNothingFailed = phase == Merged implies failed == Set()
 
-  // Recovery never acts while evidence that should exist is missing.
+  // Recovery never acts while any failed Actions job lacks evidence.
   val missingEvidenceBlocksRecovery =
-    (phase == FixCi or phase == RerunCi) implies not(failed.contains(Missing))
+    (phase == FixCi or phase == RerunCi) implies
+      (not(failed.contains(Missing)) and not(failed.contains(NotStarted)))
 
   // A fix needs a diagnosed log.
   val fixNeedsDiagnosis = phase == FixCi implies failed.contains(Diagnosable)
 
-  // A rerun needs an Actions job to rerun.
+  // A rerun needs an Actions job with a log.
   val rerunNeedsActionsJob =
-    phase == RerunCi implies (failed.contains(Diagnosable) or failed.contains(NotStarted))
+    phase == RerunCi implies failed.contains(Diagnosable)
 
-  // Issue #116: recovery stops for incomplete evidence only when evidence is really missing
-  // or when no Actions job is left to judge. Another check being NotStarted or External is
-  // not a reason.
+  // Recovery stops for incomplete evidence when an Actions job lacks evidence
+  // or there is no Actions log. External checks do not make otherwise complete evidence incomplete.
   val incompleteStopIsJustified =
     (phase == Stopped and stopReason == IncompleteEvidence) implies
-      (failed.contains(Missing) or not(failed.contains(Diagnosable) or failed.contains(NotStarted)))
+      (failed.contains(Missing) or failed.contains(NotStarted) or not(failed.contains(Diagnosable)))
 
   val bounded = fixRounds <= MAX_FIX_ROUNDS and rerunCount <= 1
 
@@ -152,9 +153,12 @@ module ciFailureEvidence {
   }
 
   // --- Witnesses (reachable when the count is above 0) ---
+  val collected = phase == Investigate
+  val investigated = phase == Refresh
   val fixReachedWithExternalBeside = phase == FixCi and failed.contains(External)
-  val rerunReachedForNotStartedOnly = phase == RerunCi and failed == Set(NotStarted)
-  val stoppedForMissing = phase == Stopped and failed.contains(Missing)
+  val stoppedForMissing = phase == Stopped and stopReason == IncompleteEvidence and failed.contains(Missing)
+  val fixedOnce = fixRounds > 0
+  val reranOnce = rerunCount > 0
   val merged = phase == Merged
 }
 
