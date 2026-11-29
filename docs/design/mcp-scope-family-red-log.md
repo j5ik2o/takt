@@ -25,6 +25,8 @@
 
 - tools/list は、`all`・`read-only`・`manager` を stdio で、`requestDaemon` と `goalExecutionConnection` を渡す manager と director をプロセス内の接続で読む。登録表は `server` の値で2つに分かれ、片方が通常サーバーの実名の和、もう片方が director の13名と一致する
 - 用途の文字列は設計に無いので、値は固定しない。`takt_list_goals`・`takt_get_goal`・`takt_create_goal` の3つが互いに違い、全登録の用途がこの3つのどれかであることを見る
+- 登録表の名前はサーバーごとに重複を除いて比べる。設計の表は view=workspace と通常の `takt_tell_run` を別の行にしていて、通常サーバーは70経路・68名である。登録表が68行でも70行でも通る。同じ名前の行が複数あるときは、承認イベントの用途がそのどれかであればよい
+- 登録の行には toolSet の欄が無いので、toolSet ごとの対応は見ない。4つの読み方の実名の和が、通常サーバーの名前の集合と一致することを見る
 - 要求 ID は、MCP の JSON-RPC の ID と同じとは決めない。1回の呼出しの中で1つで、呼出しごとに違うことを見る
 - 承認イベントは、今の本番で成功する呼出しだけで確かめる。呼出しに使うために、`ensureManagerRun`・`ensureDaemon`・登録案の IPC の client を差し替える。daemon には接続しない
 
@@ -170,3 +172,12 @@ PR-1 の7行で60件を走らせ、31件が落ち、29件が通る。軽い IT �
 - 1行目：関所から reader までのうち、観測するのは関所が出す承認イベントまでである。reader の側の観測口は設計に無い
 - 25行目：「関所を迂回する変更を検出する」の節にある brand の型アサーションと、直す場所の表にある reader の未 await I/O の禁止は、25行目の負例に無いので書いていない。許可一覧が完全一致で、ディレクトリ単位の例外が無いことも、負例では見ていない
 - 21行目：toolSet は `all` だけである
+
+## 試験が本番に課していて、設計に明記の無い契約
+
+設計の判断が違うときは、試験の側を直す必要がある。
+
+- 1行目と19行目：呼び出した道具は、どれも関所で承認イベントを1件以上出す。director の `takt_fire_manager` と `takt_set_goal_question_route` は、MCP の層では状態の操作（`DirectorStateActions`）を呼ぶだけで、試験はその操作を差し替える。承認を操作の中だけで発行する実装は、MCP の層でイベントが0件になって落ちる。設計は「実際に発行した承認だけを通知する」と書くが、どの道具が承認を発行するかは道具ごとに決めていない
+- 18行目：view=workspace の要求が `ledger` の承認を出し、manager の `takt_list_goals` の要求が `ledger` 以外の承認も出し、通知は要求の `AsyncLocalStorage` の中で同期に呼ぶ
+- 19行目：`takt_notify_human` は `target` を付けた呼出しで承認を出す。`target` の無い呼出しは見ない
+- 25行目：規則は `takt` という名前の plugin に登録し、option を指定しなくても診断する

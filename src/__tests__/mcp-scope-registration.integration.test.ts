@@ -179,8 +179,9 @@ describe('登録名と読取り用途がそろう', () => {
     expect(registry).toMatchObject({ MCP_TOOL_REGISTRATIONS: expect.any(Array) });
     const registrations = [...registry.MCP_TOOL_REGISTRATIONS as readonly ToolRegistration[]];
     const servers = [...new Set(registrations.map((entry) => entry.server))];
-    const namesByServer = servers.map((server) => registrations.filter((entry) => entry.server === server)
-      .map((entry) => entry.name).sort());
+    // view と同名の tell を別の登録にするかは決まっていないので、同じ名前の複数の行は1つに数える。
+    const namesByServer = servers.map((server) => [...new Set(registrations.filter((entry) => entry.server === server)
+      .map((entry) => entry.name))].sort());
     const normal = [...new Set([...all, ...readOnly, ...manager, ...conditional])].sort();
     expect(namesByServer).toHaveLength(2);
     expect(namesByServer).toEqual(expect.arrayContaining([normal, director]));
@@ -227,8 +228,10 @@ describe('登録名と読取り用途がそろう', () => {
     const registrations = registry.MCP_TOOL_REGISTRATIONS as readonly ToolRegistration[];
     const normalServer = registrations.find((candidate) => candidate.name === 'takt_create_goal')!.server;
     for (const { tool, events: emitted } of observed) {
-      const purpose = registrations.find((candidate) => candidate.server === normalServer && candidate.name === tool)?.purpose;
-      expect(emitted.map((event) => event.purpose), tool).toContain(purpose);
+      const purposes = registrations.filter((candidate) => candidate.server === normalServer && candidate.name === tool)
+        .map((candidate) => candidate.purpose);
+      expect(emitted.filter((event) => purposes.includes(event.purpose)).length, `${tool}: ${purposes.join(', ')}`)
+        .toBeGreaterThan(0);
       for (const event of emitted) {
         expect(APPROVAL_KINDS, tool).toContain(event.kind);
         expect(event.target, tool).toBeTypeOf('object');
