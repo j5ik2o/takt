@@ -1,4 +1,4 @@
-import type { TaskFileData, TaskFailure } from './schema.js';
+import type { TaskFileData, TaskFailure, TaskRecord } from './schema.js';
 import type { TaskInfo, TaskResult, TaskListItem, TaskState } from './types.js';
 import type { TaskStatus } from './schema.js';
 import { TaskStore } from './store.js';
@@ -57,6 +57,10 @@ export class TaskRunner {
 
   failUnreadableGoalTask(taskName: string): TaskState | undefined {
     return this.lifecycle.failUnreadableGoalTask(taskName);
+  }
+
+  failGoalTaskSetup(taskName: string, setupFailureReason: (task: TaskRecord) => string | undefined): TaskState | undefined {
+    return this.lifecycle.failGoalTaskSetup(taskName, setupFailureReason);
   }
 
   setPendingWaitingReason(taskNames: readonly string[], reason: string | undefined): void {
