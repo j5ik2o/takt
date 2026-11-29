@@ -721,7 +721,7 @@ manager は `takt_list_runtime_assignments` で候補と使い分けの説明を
 
 上記3の方法でゴールが一時停止中（`executionStatus` が `paused`）の場合は、積み直す前にゴールを再開してください。`takt_enqueue_goal_task` と retry・requeue は、一時停止中のゴールを拒否します。`takt_resume_goal` を使うか、TUI で Ctrl+G を押してゴールを選ぶと再開できます。
 
-`takt_remove_goal_task` はタスクの記録を外し、手元の作業用クローンとそのメタ情報を残します。クローンを手で消す前に、中身を確認してください。遠隔の worker に割り当てたタスクを外すと、worker 側の作業場所はクローンごと消えます。この動作は PR-2 で変更する予定です（#271）。
+`takt_remove_goal_task` はタスクの記録を外し、手元の作業用クローンとそのメタ情報を残します。クローンを手で消す前に、中身を確認してください。遠隔のタスクを外しても、worker 側にはクローンを含む作業場所が残ります。作業場所が残っているときは、応答に `worktreeKept: { remoteWorker: true }` が入ります。手で削除する前に、worker 側で中身を確認してください。
 
 `pending` タスクを取り除けるのは goal の状態が `created` のときだけです。PR の merge タスクは `awaiting_merge` のときにも取り除けます。`running` のタスクは取り除けません。
 

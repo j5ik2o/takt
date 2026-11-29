@@ -29,7 +29,7 @@ manager.main_merge はプロジェクト設定から解決されます。approve
 - takt_requeue_goal_task は failed / exceeded を保存位置から続けます。failed は startStep も指定でき、exceeded は保存位置からの再開を使います。保存位置の利用可否、理由、開始候補が応答に返ります。
 - takt_retry_goal_task は指示を更新し、同じ failed タスクを pending に戻します。
 - takt_publish_pr_failed_goal_task は、ワークフローは成功したが PR 作成か push だけが失敗した pr_failed のタスクを、ワークフローを再実行せず公開し直して completed にします。残りの worktree 変更を commit し、ブランチを公開し、既存の PR があれば再利用し、なければ作成します。公開に失敗した場合は pr_failed のまま理由を返します。ゴールの作業ログだけ保存できなかった場合は、completed、PR の URL、workLogError を返します。pr_failed 以外のタスク、別ゴールの作業、一時停止中・中止済みのゴールは拒否します。
-- takt_remove_goal_task は理由を受け、pending の取消や、停止済み・取り込み済みのタスクの記録の片付けを行います。手元の作業用クローンは消さず、残した場所を worktreeKept で返します。一時停止中の pending も取消対象です。未取り込みの完了成果の破棄には discardUnmerged: true を使います。実行中タスクの停止には takt_stop_goal_task を使います。cleanup の失敗は操作結果に現れます。
+- takt_remove_goal_task は理由を受け、pending の取消や、停止済み・取り込み済みのタスクの記録の片付けを行います。takt_remove_goal_task は手元の作業用クローンを消さない。クローンが残っていれば worktreeKept を返す。場所を置き場の中だと確かめたときだけ path が入り、確かめられないときは pathUnverified、このタスクの物だと確かめられないときは ownershipUnverified も入る。遠隔の worker にタスクの作業場所が残った場合は、worktreeKept に remoteWorker: true が入る。worktreeKept が返った作業用クローンは消さず、片付けは利用者に任せる。一時停止中の pending も取消対象です。未取り込みの完了成果の破棄には discardUnmerged: true を使います。実行中タスクの停止には takt_stop_goal_task を使います。cleanup の失敗は操作結果に現れます。
 - takt_stop_goal_task は goalId、taskName、executionId、生存 PID を照合して停止要求を保存します。保存済み開始時刻も照合に使われます。worker が要求を観測して停止し、それまでは running が残ります。
 - takt_tell_run は cwd、goalId、taskName、content で追加指示を送り、原文を作業記録に保存します。
 - takt_pause_goal / takt_resume_goal / takt_abort_goal は cwd、goalId を使い、中止には理由を受けます。一時停止で止まったタスクは `Goal <id> was paused` の失敗として残り、開始前なら位置や run の情報が空の場合もあります。再開後は保存状態に応じて同じタスクを続けられます。中止は未実行を無効化し、実行中を中断して記録とブランチを保持します。completed は完成済みの記録として参照します。
@@ -41,6 +41,8 @@ manager.main_merge はプロジェクト設定から解決されます。approve
 
 通常タスクの成果はゴールブランチへ集め、そこから取り込み先へ反映します。
 
+takt_merge_goal_task は作業用クローンを残し、残した場所を worktreeKept で返します。worktreeKept が返った作業用クローンは消さず、片付けは利用者に任せる。
+
 takt_complete_goal は expectedSha、証拠付き summary、PR 用の humanChecks を受けます。awaiting_merge ではブランチを push し、保存された取り込み先を base に PR を作成または再利用します。GitHub、origin、PR の head/base を照合し、pullRequest に番号と URL を保存します。取り込み先に内容が未反映なら、PR 保存済みの同じ SHA の再申請で completion の summary と PR 本文を更新できます。PR 未保存で準備を再試行する場合、保存済み humanChecks を優先します。入力した値は未保存欄の補完にだけ使い、その場合は保存済み summary を維持します。humanChecks を省略すれば保存済み値を再利用し、入力 summary を保存できます。保存値も入力値もない場合は、PR 準備前にエラーになります。再申請前にゴールブランチ先端を確認して検証し、保存済み goalSha から進んでいれば新しい先端を確認し直し、その expectedSha、summary、humanChecks で再申請します。既存 PR 本文の読み取りや更新だけが失敗した場合、保存 PR は保持され pullRequestBodyError が返ります。
 
 保存済みの完成記録を訂正・確認する方法は、申請済み SHA と現在のゴールブランチ先端に応じて選びます。
@@ -50,7 +52,7 @@ takt_complete_goal は expectedSha、証拠付き summary、PR 用の humanCheck
 - 申請済み SHA が取り込み先に反映済みで、現在のゴールブランチ先端も同じ SHA の場合は、同じ expectedSha と訂正済み summary で takt_complete_goal を呼び、根拠を訂正します。反映済み SHA に takt_reopen_goal は使いません。
 - 申請済み SHA が取り込み先に反映済みで、根拠の訂正が不要な場合は、takt_check_goal_completion で完成を確認します。
 
-takt_merge_goal_pr は cwd、goalId、保存 PR に一致する prNumber、until を受け、マージ用タスクを pending に積んでタスク名を返します。until: prepare は merge.prepare_workflow（既定は merge-prepare）、until: merge は merge.workflow（既定は merge-review-fix-simple）を使います。保存 PR、awaiting_merge、停止状態が照合されます。takt_merge_goal_task は作業用クローンを残し、残した場所を worktreeKept で返します。worktreeKept が返った作業用クローンは消さず、片付けは利用者に任せる。
+takt_merge_goal_pr は cwd、goalId、保存 PR に一致する prNumber、until を受け、マージ用タスクを pending に積んでタスク名を返します。until: prepare は merge.prepare_workflow（既定は merge-prepare）、until: merge は merge.workflow（既定は merge-review-fix-simple）を使います。保存 PR、awaiting_merge、停止状態が照合されます。
 
 マージ用タスクは PR ブランチへ直接 push します。手元のゴールブランチが祖先なら fast-forward し、分岐やチェックアウト中の作業コピーは元の内容を保持して結果に記録します。workflow が COMPLETE で終わり、PR が準備段階にある場合は、成功・prepared として届きます。
 

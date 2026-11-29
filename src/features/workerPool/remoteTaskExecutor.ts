@@ -1,11 +1,12 @@
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
-import { mkdir, open, readFile, lstat, rm } from 'node:fs/promises';
+import { mkdir, open, readFile, lstat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod/v4';
 import { getGlobalConfigDir } from '../../infra/config/paths.js';
 import { remoteFilePath } from '../../infra/task/remoteExecutionStore.js';
+import { retireWorkerWorkspace } from '../../infra/task/clone.js';
 import { REMOTE_CHUNK_BYTES, RemoteExecutionResultFields, RemoteInterventionDeliverySchema, RemoteControlSchema } from '../../core/worker-pool/remoteExecutionProtocol.js';
 import type { RemoteTaskExecutor } from './remoteWorker.js';
 import { RemoteRunSender } from './remoteRunSender.js';
@@ -30,10 +31,7 @@ export function createRemoteTaskExecutor(environment: NodeJS.ProcessEnv): Remote
   const workspace = (id: string): string => join(getGlobalConfigDir(), 'worker-executions', z.string().uuid().parse(id));
   return { async workspace(assignment, operation) {
     const root = workspace(assignment.workLocation ?? assignment.executionId);
-    if (operation === 'remove') {
-      await rm(root, { recursive: true, force: true });
-      return false;
-    }
+    if (operation === 'remove') return retireWorkerWorkspace(root) === 'kept';
     try { return (await lstat(join(root, 'clone', '.git'))).isDirectory(); }
     catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error; }
   }, async execute(assignment, signal, port) {

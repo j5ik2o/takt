@@ -48,20 +48,22 @@ export class TaskDeletionService {
     return this.finish(name, status, deletionId, cleanupSucceeded);
   }
 
-  async deleteRemoteTask(name: string, status: DeletableTaskStatus, signal: AbortSignal, cleanup?: () => void): Promise<void> {
+  async deleteRemoteTask(name: string, status: DeletableTaskStatus, signal: AbortSignal, cleanup?: () => void): Promise<boolean> {
     const deletionId = this.reserve(name, status);
     try {
       const deadline = Date.now() + 60_000;
+      let retained = false;
       for (;;) {
         signal.throwIfAborted();
         const task = this.store.read().tasks.find((task) => task.name === name && task.deletion?.id === deletionId);
         if (task === undefined) throw new Error('Remote deletion reservation was lost');
-        if (task.deletion?.remote_ack) break;
+        if (task.deletion?.remote_ack) { retained = task.deletion.remote_retained === true; break; }
         if (Date.now() >= deadline) throw new Error('Worker did not acknowledge workspace deletion within 60 seconds');
         await new Promise<void>((resolve) => setTimeout(resolve, 100));
       }
       cleanup?.();
       this.finish(name, status, deletionId, true);
+      return retained;
     } catch (error) { this.clearDeletionReservation(name, status, deletionId); throw error; }
   }
 
