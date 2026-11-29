@@ -21,6 +21,11 @@ module goalRegistrationRecoveryCore {
   const EXPLICIT_REVERIFY: bool
   // true models the reverted commit d6871605f: every retry re-runs verification by itself.
   const IMPLICIT_REVERIFY: bool
+  // true: verification runs before the registration locks, and the writes start only after the
+  // conditions are checked again under them (issues #249 and #251). A changed condition ends the
+  // turn before any write: the reservation is released, and the proposal is cleared when the
+  // approved manager no longer owns the repository.
+  const RECHECK_BEFORE_WRITES: bool
 
   type Approval = NoApproval | Reserved | Registered
   // goal.json registrationVerification. `Unpassed` is completed with verdict failed or error,
@@ -32,7 +37,7 @@ module goalRegistrationRecoveryCore {
   type Pc =
     | Idle
     | ReservationSaved   // approval=reserved is durable; registerReservedGoal not yet called
-    | Creating           // createGoal: verification done, nothing written yet
+    | Creating           // verification done, nothing written yet (the gap the recheck covers)
     | BranchCreated
     | GoalStored
     | Reverifying        // existing goal: about to run the verifier
@@ -55,6 +60,7 @@ module goalRegistrationRecoveryCore {
     pc: Pc,
     turnReverify: bool,
     confirmedByReverify: bool,
+    abortedBeforeWrites: bool,  // ghost: the recheck stopped a turn after a passed verification
   }
 
   var s: State
@@ -83,7 +89,7 @@ module goalRegistrationRecoveryCore {
     approval: NoApproval, proposalPending: true, goalExists: false, verification: NoRecord,
     branch: false, registeredEvents: 0, goalCreates: 0, passedLogs: 0, freshRuns: 0,
     explicitRuns: 0, implicitRuns: 0, verificationRequired: required, pc: Idle,
-    turnReverify: false, confirmedByReverify: false,
+    turnReverify: false, confirmedByReverify: false, abortedBeforeWrites: false,
   }
 
   /// A fresh proposal, or a registration that an earlier release left interrupted:
@@ -164,6 +170,19 @@ module goalRegistrationRecoveryCore {
     s' = { ...s, pc: Idle, approval: NoApproval },
   }
 
+  /// The recheck under the locks found a change. Nothing was written, so the reservation is released.
+  action abortBeforeWritesWith(clearProposal: bool): bool = all {
+    RECHECK_BEFORE_WRITES,
+    s.pc == Creating,
+    s' = { ...s, approval: NoApproval, proposalPending: s.proposalPending and not(clearProposal), pc: Idle,
+      abortedBeforeWrites: true },
+  }
+
+  action abortBeforeWrites = {
+    nondet clearProposal = Set(true, false).oneOf()
+    abortBeforeWritesWith(clearProposal)
+  }
+
   action createBranch = all {
     s.pc == Creating,
     s' = { ...s, branch: true, pc: BranchCreated },
@@ -235,6 +254,7 @@ module goalRegistrationRecoveryCore {
     rejectOrphanBranch,
     verifyBeforeCreate,
     rejectReverifyWithoutGoal,
+    abortBeforeWrites,
     createBranch,
     storeGoal,
     storeGoalFails,
@@ -294,19 +314,22 @@ module goalRegistrationRecoveryCore {
   val registeredFresh = s.approval == Registered and not(s.confirmedByReverify) and s.freshRuns == 1
   val reverificationRejected = s.pc == Idle and s.approval == Reserved and s.explicitRuns >= 1 and needsVerification(s.verification)
   val reservationReleased = s.approval == NoApproval and s.freshRuns >= 1
+  val releasedAfterPassedVerification = s.abortedBeforeWrites and s.approval == NoApproval
+  val registeredAfterAbort = s.abortedBeforeWrites and s.approval == Registered
 }
 
 /// integration/takt-mcp before the fix (f6c0d505b).
 module currentCode {
-  import goalRegistrationRecoveryCore(EXPLICIT_REVERIFY = false, IMPLICIT_REVERIFY = false).*
+  import goalRegistrationRecoveryCore(EXPLICIT_REVERIFY = false, IMPLICIT_REVERIFY = false, RECHECK_BEFORE_WRITES = false).*
 }
 
 /// The fix: verification of a saved goal runs only for approve_summary with reverifyRegistration.
+/// It also carries the recheck before the writes from docs/design/upstream-sync-20261129-lock-fix.md.
 module fixedCode {
-  import goalRegistrationRecoveryCore(EXPLICIT_REVERIFY = true, IMPLICIT_REVERIFY = false).*
+  import goalRegistrationRecoveryCore(EXPLICIT_REVERIFY = true, IMPLICIT_REVERIFY = false, RECHECK_BEFORE_WRITES = true).*
 }
 
 /// The reverted fix d6871605f: every retry re-runs verification without being asked.
 module revertedRetryFix {
-  import goalRegistrationRecoveryCore(EXPLICIT_REVERIFY = false, IMPLICIT_REVERIFY = true).*
+  import goalRegistrationRecoveryCore(EXPLICIT_REVERIFY = false, IMPLICIT_REVERIFY = true, RECHECK_BEFORE_WRITES = false).*
 }

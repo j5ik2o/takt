@@ -4,7 +4,7 @@
 
 /// integration/takt-mcp before the fix: the reservation cannot leave the interrupted state.
 module currentCodeTest {
-  import goalRegistrationRecoveryCore(EXPLICIT_REVERIFY = false, IMPLICIT_REVERIFY = false).* from "./goalRegistrationRecovery"
+  import goalRegistrationRecoveryCore(EXPLICIT_REVERIFY = false, IMPLICIT_REVERIFY = false, RECHECK_BEFORE_WRITES = false).* from "./goalRegistrationRecovery"
 
   run pendingReservationStaysBlockedTest =
     initWith(true, true, Pending, 1)
@@ -30,7 +30,7 @@ module currentCodeTest {
 }
 
 module fixedCodeTest {
-  import goalRegistrationRecoveryCore(EXPLICIT_REVERIFY = true, IMPLICIT_REVERIFY = false).* from "./goalRegistrationRecovery"
+  import goalRegistrationRecoveryCore(EXPLICIT_REVERIFY = true, IMPLICIT_REVERIFY = false, RECHECK_BEFORE_WRITES = true).* from "./goalRegistrationRecovery"
 
   run plainRetryNeverVerifiesTest =
     initWith(true, true, Pending, 1)
