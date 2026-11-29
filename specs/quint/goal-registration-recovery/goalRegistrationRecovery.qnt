@@ -16,8 +16,9 @@
 // A crash or an aborted turn can stop a turn between any two durable writes.
 // Not modelled: other conversations writing the same goal, task/work-log evidence of delivery
 // (folded into `registeredEvents >= 1`), and changes to the verification configuration mid-trace.
-// A recheck that finds such a change ends in `abortBeforeWrites` (RECHECK_BEFORE_WRITES); what it
-// checks and the locks it holds are modelled in ../goal-registration-lock/.
+// A recheck that finds such a change on a new goal ends in `abortBeforeWrites` (RECHECK_BEFORE_WRITES).
+// The setting recheck for a saved goal, what the recheck reads, and the locks it holds are modelled
+// in ../goal-registration-lock/.
 
 module goalRegistrationRecoveryCore {
   // false: the retry path as it is on integration/takt-mcp before the fix.
@@ -64,7 +65,7 @@ module goalRegistrationRecoveryCore {
     pc: Pc,
     turnReverify: bool,
     confirmedByReverify: bool,
-    abortedBeforeWrites: bool,  // ghost: the recheck stopped a turn after a passed verification
+    abortedBeforeWrites: bool,  // ghost: the recheck stopped a turn after preparation (verified or not required)
   }
 
   var s: State
@@ -318,7 +319,8 @@ module goalRegistrationRecoveryCore {
   val registeredFresh = s.approval == Registered and not(s.confirmedByReverify) and s.freshRuns == 1
   val reverificationRejected = s.pc == Idle and s.approval == Reserved and s.explicitRuns >= 1 and needsVerification(s.verification)
   val reservationReleased = s.approval == NoApproval and s.freshRuns >= 1
-  val releasedAfterPassedVerification = s.abortedBeforeWrites and s.approval == NoApproval
+  val releasedAfterPassedVerification = s.abortedBeforeWrites and s.approval == NoApproval and s.verificationRequired
+  val releasedWithoutVerification = s.abortedBeforeWrites and s.approval == NoApproval and not(s.verificationRequired)
   val registeredAfterAbort = s.abortedBeforeWrites and s.approval == Registered
 }
 

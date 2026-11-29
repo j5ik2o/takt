@@ -26,7 +26,7 @@ All three instances are checked against the same six invariants. None was weaken
 
 ## Runs
 
-All runs used `quint` 0.32.0 with `quint run goalRegistrationRecovery.qnt --seed=0x84`. "Reproduce seed" is the seed that Quint printed for the violating sample. The table was rerun on 2026-11-29 after the constant `RECHECK_BEFORE_WRITES` and the ghost field `abortedBeforeWrites` were added (see "The recheck before the writes"). The new field changes the sampled traces, so the reproduce seeds differ from the first runs; the results are the same.
+All runs used `quint` 0.32.0 with `quint run goalRegistrationRecovery.qnt --seed=0x84`. "Reproduce seed" is the seed that Quint printed for the violating sample. The table was rerun on 2026-11-29 after the constant `RECHECK_BEFORE_WRITES` and the ghost field `abortedBeforeWrites` were added (see "The recheck before the writes"), and again after the witness `releasedAfterPassedVerification` was split by `verificationRequired`. The new field changes the sampled traces, so the reproduce seeds differ from the first runs; the results are the same.
 
 | `--main` | `--invariant` | Samples | `--max-steps` | Result |
 |---|---|---|---|---|
@@ -40,7 +40,7 @@ All runs used `quint` 0.32.0 with `quint run goalRegistrationRecovery.qnt --seed
 | `revertedRetryFix` | `interruptedVerificationRecoverable` | 10000 | 30 | No violation found |
 | `fixedCode` | `safety` (all six) | 100000 | 40 | No violation found |
 
-Every trace reached the step limit (31 or 41 states), so no run stopped in a deadlock.
+Every trace reached the step limit (31 or 41 states). `otherCommand` and the probes keep a step enabled in every state, so this does not show that a reservation can always finish; `interruptedVerificationRecoverable` is the property for that.
 
 The `fixedCode` run also passed `--witnesses`. Each witness was reached, so the invariants do not hold vacuously:
 
@@ -50,7 +50,8 @@ The `fixedCode` run also passed `--witnesses`. Each witness was reached, so the 
 | `registeredFresh` | 209 |
 | `reverificationRejected` | 9096 |
 | `reservationReleased` | 9639 |
-| `releasedAfterPassedVerification` | 6766 |
+| `releasedAfterPassedVerification` | 1834 |
+| `releasedWithoutVerification` | 4932 |
 | `registeredAfterAbort` | 88 |
 
 `quint test goalRegistrationRecovery_test.qnt --main=currentCodeTest` passed 3 tests, and `--main=fixedCodeTest` passed 9 tests.
@@ -76,7 +77,7 @@ The reverted commit d6871605f made every retry run the verifier. `revertedRetryF
 
 ## The recheck before the writes (issues #249 and #251)
 
-After the upstream sync of 2026-11-29, the registration verification ran inside the lifecycle lock of the repository manager. The fix in `docs/design/upstream-sync-20261129-lock-fix.md` runs it before the locks, and checks the conditions again under them. When a condition changed, the turn ends before any write and releases the reservation; the proposal is also cleared when the approved manager no longer owns the repository. The constant `RECHECK_BEFORE_WRITES` adds this ending as `abortBeforeWrites`, from `Creating` (verification done, nothing written yet). Only `fixedCode` sets it.
+After the upstream sync of 2026-11-29, the registration verification ran inside the lifecycle lock of the repository manager. The fix in `docs/design/upstream-sync-20261129-lock-fix.md` runs it before the locks, and checks the conditions again under them. When a condition changed on a new goal, the turn ends before any write and releases the reservation; the proposal is also cleared when the approved manager no longer owns the repository. The constant `RECHECK_BEFORE_WRITES` adds this ending as `abortBeforeWrites`, from `Creating` (preparation done, nothing written yet). Only `fixedCode` sets it. `Creating` is also reached when the setting does not require verification, so the witness is split: `releasedAfterPassedVerification` requires `verificationRequired`, and `releasedWithoutVerification` covers the other case. A stop on a saved goal keeps the reservation; that path, the setting recheck, and the locks are modelled in `../goal-registration-lock/`.
 
 The six invariants were not changed. A mutation of a temporary copy that lets `abortBeforeWrites` start from `BranchCreated` instead of `Creating` violates `reservationMatchesArtifacts` (`fixedCode`, 10000 samples, 30 steps, reproduce seed `0x1160a`). The recheck must therefore come before the first write. The locks and the other operations that can run during the verification are modelled in `../goal-registration-lock/`.
 
