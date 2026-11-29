@@ -95,9 +95,10 @@ export function removeTaktGoalTask(input: RemoveGoalTaskInput, deps: McpOperatio
     if (task === undefined || task.kind !== target.status) throw new Error('Task is not available for removal');
     const language = resolveConfigValue(input.cwd, 'language');
     let retirement: CloneRetirement = { outcome: 'none' };
+    let remoteRetained = false;
     if (task.remoteAssignment !== undefined) {
       try {
-        await new TaskDeletionService(new TaskStore(input.cwd)).deleteRemoteTask(task.name, task.kind, signal, () => {
+        remoteRetained = await new TaskDeletionService(new TaskStore(input.cwd)).deleteRemoteTask(task.name, task.kind, signal, () => {
           if (task.branch !== undefined && !deleteBranch(input.cwd, { ...task, worktreePath: undefined },
             { quiet: true, requireCleanupSuccess: true, resume: true })) throw new Error('Task branch cleanup failed');
         });
@@ -120,6 +121,9 @@ export function removeTaktGoalTask(input: RemoveGoalTaskInput, deps: McpOperatio
       result.worktreeKept = kept;
       const firstLine = keptCloneFirstLine(retirement, language);
       if (firstLine !== undefined) result.keptCloneNotes = [firstLine, ...keptCloneCheckLines(language)];
+    } else if (remoteRetained) {
+      result.worktreeKept = { remoteWorker: true };
+      result.keptCloneNotes = ['The work clone is kept in the remote worker\'s workspace. Check its contents on the worker before deleting it.'];
     }
     const workLog = GoalWorkLogInputSchema.parse({
       summary: removalSummary(input.taskName, input.discardUnmerged === true, input.reason, keptCloneSuffix(retirement)),

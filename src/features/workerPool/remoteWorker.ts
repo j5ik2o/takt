@@ -117,7 +117,8 @@ export async function runRemoteWorker(input: {
             exists = await input.executor.workspace(message.assignment, message.operation);
           } catch (failure) { error = sanitizeSensitiveText(failure instanceof Error ? failure.message : String(failure)); }
           if (connected && !ending) transport!.send({ ...envelope(), kind: 'workspace', assignment: executionIdentity(message.assignment),
-            operation: message.operation, cleanupId: message.cleanupId, exists, error });
+            operation: message.operation, cleanupId: message.cleanupId, exists, error,
+            ...(message.operation === 'remove' && error === undefined ? { retirement: exists ? 'kept' as const : 'none' as const } : {}) });
         })();
         break;
       }
