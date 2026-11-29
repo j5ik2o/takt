@@ -33,20 +33,27 @@ describe('Claude SDK runtime preflight', () => {
     });
   });
 
-  it('inspects the native executable bundled with the takt-managed SDK when no CLI override is configured', async () => {
+  it('launches the CLI path returned by the integrity check', async () => {
+    doubles.inspect.mockResolvedValue({ state: 'ready', directory: '/managed/sdk', cliPath: '/managed/sdk-real/claude' });
+
     await assertClaudeSdkRuntime({ cwd: '/repo', tools: ['Read'], strictMcpConfig: true });
-    expect(doubles.origins).toEqual([join('/managed/sdk', 'node_modules', '@anthropic-ai', 'claude-agent-sdk', 'package.json')]);
-    expect(doubles.resolve).toHaveBeenCalledWith(expect.stringContaining('@anthropic-ai/claude-agent-sdk-'));
-    expect(doubles.execFile).toHaveBeenCalledWith('/sdk/claude', ['--help'], expect.objectContaining({ cwd: '/repo' }), expect.any(Function));
+
+    expect(doubles.inspect).toHaveBeenCalledExactlyOnceWith('claude-sdk');
+    expect(doubles.execFile).toHaveBeenCalledExactlyOnceWith('/managed/sdk-real/claude', ['--help'], expect.objectContaining({ cwd: '/repo' }), expect.any(Function));
     expect(doubles.inspect.mock.invocationCallOrder[0]).toBeLessThan(doubles.execFile.mock.invocationCallOrder[0]!);
+    expect(doubles.origins).toEqual([]);
+    expect(doubles.resolve).not.toHaveBeenCalled();
   });
 
-  it('rejects missing optional native packages before launching a process', async () => {
-    doubles.resolve.mockImplementation(() => {
-      throw Object.assign(new Error('missing'), { code: 'MODULE_NOT_FOUND' });
+  it('asks for takt install claude-sdk when the integrity check returns no CLI path', async () => {
+    doubles.inspect.mockResolvedValue({ state: 'ready', directory: '/managed/sdk' });
+
+    await expect(assertClaudeSdkRuntime({})).rejects.toMatchObject({
+      message: 'Claude SDK is not installed or failed an integrity check. Run `takt install claude-sdk`.',
     });
-    await expect(assertClaudeSdkRuntime({})).rejects.toThrow('claude_cli_path');
+
     expect(doubles.execFile).not.toHaveBeenCalled();
+    expect(doubles.resolve).not.toHaveBeenCalled();
   });
 
   it('asks for takt install claude-sdk when the managed SDK is missing', async () => {
@@ -72,9 +79,9 @@ describe('Claude SDK runtime preflight', () => {
   });
 
   it('accepts a stale installation that passed its integrity check, as the query does', async () => {
-    doubles.inspect.mockResolvedValue({ state: 'stale', directory: '/managed/sdk' });
+    doubles.inspect.mockResolvedValue({ state: 'stale', directory: '/managed/sdk-old', cliPath: '/managed/sdk-old/claude' });
     await expect(assertClaudeSdkRuntime({})).resolves.toBeUndefined();
-    expect(doubles.execFile).toHaveBeenCalledOnce();
+    expect(doubles.execFile).toHaveBeenCalledExactlyOnceWith('/managed/sdk-old/claude', ['--help'], expect.any(Object), expect.any(Function));
   });
 
   it('runs a configured JavaScript CLI with Node and the resolved environment', async () => {
@@ -114,5 +121,27 @@ describe('Claude SDK runtime preflight', () => {
     expect(doubles.execFile).not.toHaveBeenCalled();
     expect(doubles.inspect).not.toHaveBeenCalled();
     expect(doubles.resolve).not.toHaveBeenCalled();
+  });
+
+  it('does not launch the help probe when aborted while the integrity check is pending', async () => {
+    let finishInspection!: (installation: unknown) => void;
+    doubles.inspect.mockReturnValue(new Promise((resolve) => { finishInspection = resolve; }));
+    const controller = new AbortController();
+    const reason = new Error('turn cancelled');
+
+    const running = assertClaudeSdkRuntime({}, controller.signal);
+    await vi.waitFor(() => expect(doubles.inspect).toHaveBeenCalledOnce());
+    controller.abort(reason);
+    finishInspection({ state: 'ready', directory: '/managed/sdk', cliPath: '/managed/sdk-real/claude' });
+
+    await expect(running).rejects.toBe(reason);
+    expect(doubles.execFile).not.toHaveBeenCalled();
+  });
+
+  it('does not inspect the managed SDK when claude_cli_path is configured', async () => {
+    await assertClaudeSdkRuntime({ pathToClaudeCodeExecutable: '/configured/claude' });
+
+    expect(doubles.inspect).not.toHaveBeenCalled();
+    expect(doubles.execFile).toHaveBeenCalledExactlyOnceWith('/configured/claude', ['--help'], expect.any(Object), expect.any(Function));
   });
 });
