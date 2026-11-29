@@ -1543,6 +1543,29 @@ describe('local goal integration and inspection through manager MCP', () => {
       });
     });
 
+    it.each(['remove', 'cleanup', 'list delete', 'list merge'] as const)('retains integrated artifacts after %s removes the record', async route => {
+      const task = await saveResult({ 'result.txt': 'integrated work\n' });
+      const clone = saveNamedTaskClone(task);
+      const files = addIgnoredArtifacts(clone.path, task.sha);
+      await withServer(cwd, 'manager', client => integrate(client, task));
+      expectIncluded(task.sha, branch);
+      if (route === 'remove' || route === 'cleanup') {
+        await withServer(cwd, 'all', async client => {
+          const result = route === 'remove'
+            ? await call(client, 'takt_remove_goal_task', { taskName: task.taskName, reason: 'Done' })
+            : await call(client, 'takt_cleanup_tasks', { branch: task.source, confirm: true, reason: 'Done' });
+          expect(result.isError, firstTextContent(result.content)).not.toBe(true);
+        });
+      } else {
+        const { listTasksNonInteractive } = await import('../features/tasks/list/listNonInteractive.js');
+        await listTasksNonInteractive(cwd, { enabled: true, action: route === 'list delete' ? 'delete' : 'merge',
+          branch: task.source, yes: true });
+      }
+      expect(new TaskRunner(cwd).listAllTaskItems().map(item => item.name)).not.toContain(task.taskName);
+      expectArtifactsKept(files);
+      expect(readFileSync(join(clone.path, 'task-owned.txt'), 'utf8')).toBe(task.taskName);
+    });
+
     it('keeps a clone that holds nothing unsaved', async () => {
       const task = await saveResult({ 'result.txt': 'integrated work\n' });
       const clone = saveNamedTaskClone(task);

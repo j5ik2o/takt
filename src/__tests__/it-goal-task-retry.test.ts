@@ -1,7 +1,7 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { execFileSync } from 'node:child_process';
-import { cpSync,existsSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,realpathSync,rmSync,writeFileSync } from 'node:fs';
+import { cpSync,existsSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,renameSync,realpathSync,rmSync,writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach,beforeEach,describe,expect,it,vi } from 'vitest';
@@ -31,13 +31,14 @@ import { executeAndCompleteTask,executeTaskAndCompleteWithResult } from '../feat
 import { persistFailedTaskRetry } from '../features/tasks/taskRetryPersistence.js';
 import { buildFailedTaskRetryStartContext,prepareFailedTaskRetry,resolveFailedTaskRetryStart } from '../features/tasks/taskRetryPreparation.js';
 import * as retryPreparation from '../features/tasks/taskRetryPreparation.js';
-import { invalidateGlobalConfigCache } from '../infra/config/global/globalConfig.js';
+import { invalidateGlobalConfigCache, saveGlobalConfig } from '../infra/config/global/globalConfig.js';
 import { invalidateAllResolvedConfigCache,loadWorkflowByIdentifier } from '../infra/config/index.js';
 import { readManagerEvents } from '../infra/goals/events.js';
 import { GoalStore } from '../infra/goals/store.js';
 import { resetScenario,setMockScenario } from '../infra/mock/index.js';
 import { MockProvider } from '../infra/providers/mock.js';
 import { TaskRunner } from '../infra/task/runner.js';
+import { getCloneMetaPath, saveCloneMeta } from '../infra/task/clone-meta.js';
 import { TaskStore } from '../infra/task/store.js';
 import { confirm } from '../shared/prompt/index.js';
 import { DebugLogger } from '../shared/utils/debug.js';
@@ -748,6 +749,151 @@ describe('goal task retry through manager MCP and persistent task execution', ()
     }, 'read-only');
   });
 
+  const checks = [
+    'Before deleting it, check uncommitted changes and untracked files: git -C <clone> status --short',
+    'Before deleting it, check stashed changes: git -C <clone> stash list',
+    'Before deleting it, check ignored files such as rendered videos: git -C <clone> status --short --ignored',
+    'Before deleting it, check branches with commits that HEAD does not contain: git -C <clone> branch --no-merged HEAD',
+  ];
+  const unverifiedSuffix = ' Kept its work clone, but could not verify its location, so the location is not recorded.';
+  const unknownSuffix = ' Kept a work clone, but could not confirm that it belongs to this task, so the location is not recorded.';
+  const marker = 'Zq24Zq'.repeat(3);
+  function remove(reason: string) {
+    return withClient(client => client.callTool({ name: 'takt_remove_goal_task', arguments: { cwd, goalId, taskName, reason } }));
+  }
+  function noResult() {
+    new TaskStore(cwd).update(({ tasks }) => ({ tasks: tasks.map(task => ({ ...task, completion: undefined })) }));
+  }
+  function configureBase() {
+    saveGlobalConfig({ language: 'en', autoFetch: false, worktreeDir: join(cwd, '.takt/worktrees') });
+    invalidateAllResolvedConfigCache();
+  }
+
+  it('removes the integrated completed record and keeps ignored, untracked and modified files', async () => {
+    configureBase();
+    new TaskStore(cwd).update(({ tasks }) => ({ tasks: tasks.map(task => ({ ...task, status: 'completed',
+      failure: undefined, completion: { success: true, interrupted: false, branch, sha: resultSha } })) }));
+    git(cwd, ['update-ref', `refs/heads/${goalBranch}`, resultSha]);
+    mkdirSync(join(clone, '.git/info'), { recursive: true });
+    writeFileSync(join(clone, '.git/info/exclude'), '*.mp4\n');
+    const files = ['final.mp4', 'untracked.txt', 'README.md'];
+    for (const file of files) writeFileSync(join(clone, file), marker);
+    expect(git(clone, ['check-ignore', 'final.mp4'])).toBe('final.mp4');
+    const reply = await remove('Finished');
+    expect(reply.isError).toBeUndefined();
+    const payload = JSON.parse(firstTextContent(reply.content));
+    expect(payload).toEqual({ taskName, tasksFile: join(cwd, '.takt/tasks.yaml'), status: 'removed',
+      worktreeKept: { path: clone }, keptCloneNotes: [`Kept the work clone without deleting it: ${clone}`, ...checks] });
+    expect(runner.listTaskStateItems()).toEqual([]);
+    for (const file of files) expect(readFileSync(join(clone, file), 'utf8')).toBe(marker);
+    expect((await store.get(goalId)).workLog.at(-1)?.summary).toBe(`Removed ${taskName}: Finished Kept its work clone goal-work in the worktree directory; check its contents before deleting it.`);
+  });
+
+  it.each([
+    ['absent', 'ignored'], ['absent', 'untracked'], ['absent', 'modified'], ['absent', 'local commit'],
+    ['goal tip', 'ignored'], ['goal tip', 'untracked'], ['goal tip', 'modified'],
+  ])('keeps failed work with %s result SHA and %s content', async (sha, kind) => {
+    configureBase();
+    if (sha === 'absent') noResult();
+    else git(cwd, ['update-ref', `refs/heads/${goalBranch}`, resultSha]);
+    const file = kind === 'ignored' ? 'render.mp4' : kind === 'modified' ? 'README.md' : 'untracked.txt';
+    mkdirSync(join(clone, '.git/info'), { recursive: true });
+    if (kind === 'ignored') writeFileSync(join(clone, '.git/info/exclude'), '*.mp4\n');
+    writeFileSync(join(clone, file), marker);
+    if (kind === 'local commit') {
+      git(clone, ['add', file]);
+      git(clone, ['commit', '-m', 'clone-only result']);
+    }
+    const head = git(clone, ['rev-parse', 'HEAD']);
+    if (kind === 'local commit') expect(() => git(cwd, ['cat-file', '-e', head])).toThrow();
+    const reply = await remove('Retire unsuccessful task');
+    expect(reply.isError).toBeUndefined();
+    expect(runner.listTaskStateItems()).toEqual([]);
+    expect(readFileSync(join(clone, file), 'utf8')).toBe(marker);
+    expect(git(clone, ['cat-file', '-e', head])).toBe('');
+  });
+
+  it.each(['metadata disagreement', 'outside configured directory'] as const)('withholds the clone path for %s', async shape => {
+    noResult();
+    const other = join(cwd, '.takt/worktrees', marker);
+    if (shape === 'metadata disagreement') {
+      configureBase();
+      git(root, ['clone', clone, other]);
+    } else {
+      renameSync(clone, other);
+      clone = other;
+      new TaskStore(cwd).update(({ tasks }) => ({ tasks: tasks.map(task => ({ ...task, worktree_path: clone })) }));
+    }
+    saveCloneMeta(cwd, branch, other);
+    const meta = getCloneMetaPath(cwd, branch);
+    const bytes = readFileSync(meta);
+    writeFileSync(join(other, 'marker'), marker);
+    const reply = await remove('Finished');
+    expect(reply.isError, firstTextContent(reply.content)).toBeUndefined();
+    const text = firstTextContent(reply.content);
+    expect(text).not.toContain(marker);
+    const payload = JSON.parse(text);
+    const unknown = shape === 'metadata disagreement';
+    expect(payload.worktreeKept).toEqual(unknown ? { pathUnverified: true, ownershipUnverified: true } : { pathUnverified: true });
+    expect(payload.keptCloneNotes).toEqual([unknown
+      ? "Kept the work clone without deleting it. It could not be confirmed as this task's clone, so its location is not shown."
+      : 'Kept the work clone without deleting it. Its location could not be verified inside the worktree directory, so it is not shown.', ...checks]);
+    expect((await store.get(goalId)).workLog.at(-1)?.summary).toBe(`Removed ${taskName}: Finished${unknown ? unknownSuffix : unverifiedSuffix}`);
+    expect(runner.listTaskStateItems()).toEqual([]);
+    expect(readFileSync(meta)).toEqual(bytes);
+    expect(readFileSync(join(clone, 'result.txt'), 'utf8')).toBe('reviewed fixture result\n');
+    expect(readFileSync(join(other, 'marker'), 'utf8')).toBe(marker);
+  });
+
+  it.each(['outside PR path', 'branch cleanup', 'work-log write', 'unpublished PR changes'])(
+    'returns the bounded removal error for %s', async failure => {
+      noResult();
+      if (failure === 'outside PR path' || failure === 'unpublished PR changes') {
+        const outside = join(root, marker);
+        if (failure === 'outside PR path') mkdirSync(outside);
+        writeFileSync(join(clone, 'unpublished.txt'), marker);
+        new TaskStore(cwd).update(({ tasks }) => ({ tasks: tasks.map(task => ({ ...task,
+          worktree_path: failure === 'outside PR path' ? outside : clone,
+          base_branch: 'main', merge_task: true, source: 'pr_review', pr_number: 123, merge_method: 'merge',
+          merge_head_repository_url: cwd, merge_head_repository_push_urls: [cwd],
+          merge_initial_head_sha: resultSha, merge_threat_check_max_diff_bytes: 1000, merge_clone_prepared: true,
+        })) }));
+      } else if (failure === 'branch cleanup') {
+        vi.spyOn(TaskRunner.prototype, 'deleteTaskWithCleanup').mockReturnValue(false);
+      } else {
+        vi.spyOn(GoalStore.prototype, 'update').mockRejectedValueOnce(new Error(marker));
+      }
+      const reply = await remove('Finished');
+      const text = firstTextContent(reply.content);
+      expect(reply.isError).toBe(true);
+      expect(text).not.toContain(marker);
+      if (failure === 'work-log write') {
+        const payload = JSON.parse(text);
+        expect(Object.keys(payload).sort()).toEqual(['keptCloneNotes','status','taskName','tasksFile','workLogError','worktreeKept']);
+        expect(payload.worktreeKept).toEqual({ pathUnverified: true });
+        expect(payload.workLogError).toBe('The task record was removed and its work clone is kept, but the goal work log could not be saved.');
+        expect(runner.listTaskStateItems()).toEqual([]);
+        expect(existsSync(clone)).toBe(true);
+      } else {
+        const reason = failure === 'branch cleanup' ? 'Task branch cleanup failed' : failure === 'unpublished PR changes'
+          ? 'PR merge task has unpublished changes. Use discardUnmerged to remove the task record. The local work clone is kept.'
+          : 'The task could not be removed. Check its state with takt_list_tasks before retrying.';
+        expect(text).toBe(`Goal task removal failed: ${reason}`);
+        expect(runner.listTaskStateItems()).toHaveLength(1);
+      }
+    });
+
+  it('shortens the removal reason on a grapheme boundary before appending the location note', async () => {
+    noResult();
+    const prefix = `Removed ${taskName}: `;
+    const emoji = '👨‍👩‍👧‍👦';
+    const kept = 'x'.repeat(131072 - prefix.length - unverifiedSuffix.length - emoji.length + 1);
+    const reply = await remove(kept + emoji);
+    expect(reply.isError).toBeUndefined();
+    expect(runner.listTaskStateItems()).toEqual([]);
+    expect((await store.get(goalId)).workLog.at(-1)?.summary).toBe(prefix + kept + '…' + unverifiedSuffix);
+  });
+
   it('cancels a pending task while paused without resuming its goal', async () => {
     expect((await call('requeue')).isError).toBeUndefined();
     await store.update(goalId, (goal) => ({ ...goal, executionStatus: 'paused' }));
@@ -758,7 +904,7 @@ describe('goal task retry through manager MCP and persistent task execution', ()
     expect(runner.listTaskStateItems()).toEqual([]);
     expect((await store.get(goalId)).executionStatus).toBe('paused');
     expect((await store.get(goalId)).workLog.at(-1)!.summary).toContain('Cancel obsolete planned work');
-    expect(existsSync(clone)).toBe(false);
+    expect(readFileSync(join(clone, 'result.txt'), 'utf8')).toBe('reviewed fixture result\n');
   });
 
   it('requires an explicit discard flag before deleting an unintegrated completed result', async () => {
@@ -776,7 +922,7 @@ describe('goal task retry through manager MCP and persistent task execution', ()
       expect(result.isError, firstTextContent(result.content)).toBeUndefined();
     });
     expect(runner.listTaskStateItems()).toEqual([]);
-    expect(existsSync(clone)).toBe(false);
+    expect(readFileSync(join(clone, 'result.txt'), 'utf8')).toBe('reviewed fixture result\n');
     expect((await store.get(goalId)).workLog.at(-1)!.summary).toContain('discardUnmerged: true');
   });
 
@@ -807,7 +953,7 @@ describe('goal task retry through manager MCP and persistent task execution', ()
         if (text.nextOffset === null) break;
         textOffset = text.nextOffset;
       }
-      if (kind === 'remove') expect(summary).toBe(`Removed ${taskName} (discardUnmerged: true): ${reason}`);
+      if (kind === 'remove') expect(summary).toBe(`Removed ${taskName} (discardUnmerged: true): ${reason} Kept its work clone, but could not verify its location, so the location is not recorded.`);
       else expect(summary).toContain(`${kind === 'retry' ? 'Retried with corrected instructions' : 'Requeued'} ${taskName}`);
       const tasks = await client.callTool({ name: 'takt_list_tasks', arguments: { cwd, limit: 1 } });
       expect(tasks.isError).toBeUndefined();
