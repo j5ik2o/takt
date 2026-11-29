@@ -50,12 +50,15 @@
 
 使い捨ての clone で `src/features/mcp/server.ts` を壊して流した。このリポジトリの本番は変えていない。
 
-| 壊し方 | 落ちた守り（red の5件はどの壊し方でも落ちる） |
+| 壊し方 | 落ちた守り（red の5件は上の4つの壊し方では落ちたままで、最後の壊し方では通る） |
 |---|---|
 | `operation` の cwd の照合の前に `withWorkflowConfig` を呼ぶ | 外の cwd の拒否：manager の3件。成功：manager の `takt_list_workflows`・`takt_list_runtime_assignments` |
 | cwd の拒否の `catch` でも `ensureManagerRun` を呼ぶ | 外の cwd の拒否：manager の2件と all の3件 |
 | `finally` の `launchAfterOperation` の条件を外す | 成功：all の `takt_list_goal_questions` |
 | `finally` の `readOnly` の条件を外す | 成功：read-only の `takt_get_run`・`takt_list_goals` |
+| `finally` で `ensureManagerRun` を呼ばない | 成功：autoRun を1回と期待する8件 |
+
+5つの壊し方を合わせて、守りの17件はそれぞれ1回以上落ちた。
 
 操作がエラーを返したら `ensureManagerRun` を呼ばない仮の直しを同じ clone に入れると、22件すべて通った。この仮の直しは試験が緑になれることの確認で、実装の案ではない。
 
