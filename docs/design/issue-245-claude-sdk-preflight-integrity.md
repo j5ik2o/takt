@@ -4,13 +4,13 @@
 - 穴を入れた直し：https://github.com/j5ik2o/takt/pull/146 （`takt install claude-sdk` で入れた SDK の CLI を、起動前の確認でも見つける）。本家へのドラフトの準備では `7bee15afb`
 - 材料：本家へのドラフト G1 を開く前の読み `~/.orca/bots/takt/memory/handoff/upstream-drafts/G1-146-read.md`、元帥の線での分け直し `reclassify-20261129.md` の G1 の節
 - 木：統合ブランチ integration/takt-mcp の `274dbf02a`。行番号はこの木のもの。本家の main は `1b1e6bb7c`
-- Quint：使わない（4 節）
+- Quint: `specs/quint/claude-sdk-preflight/`
 
 ## 結論
 
-3つとも、隔離した場所で再現した。1 と 2 は守りの仕組み（管理 SDK の完全性の照合）を素通りするので重い。3 は、中断済みのシグナルで CLI のプロセスが生成されることは再現したが、20 回流して 20 回とも CLI が最初の1行を実行する前に止められた。元帥の線の重い4つのどれにも当たらないので中とする。ただし直しは 1 で書き直す関数の中の1行なので、同じ直しに入れる。
+3つとも、隔離した場所で再現した。1 と 2 は守りの仕組み（管理 SDK の完全性の照合）を素通りするので重い。3 は、中断済みのシグナルで CLI のプロセスが生成されることは再現したが、20 回流して 20 回とも CLI が最初の1行を実行する前に止められた。元帥の線の重い4つのどれにも当たらないので中とする。ただし直しは 1 で書き直す関数の中の1行なので、同じ直しに入れる。1 と同じずれは問い合わせの側にもあり、本物の SDK 0.3.300 で再現した。
 
-直しは3つある。
+直しは3つある。中断と起動の順は Quint のモデルで確かめた（4 節）。
 
 1. 照合の側（`inspectManagedProvider`）が、ハッシュを取った CLI の実パスを `cliPath` として返す。起動前の確認はそのパスを起動し、パッケージ解決をやめる。問い合わせ（`QueryExecutor`）も、CLI の明示の設定がなければ同じパスを SDK に渡す。
 2. 照合の途中で SDK を `import()` しない。ハッシュの照合は評価を伴わない処理だけで終え、必須の export の確認は、インストールの最後と、問い合わせで SDK を読み込むときに移す。起動前の確認は SDK を評価しなくなる。
@@ -26,7 +26,7 @@
 
 起動前の確認は、照合が通った後に、SDK のパッケージの場所から Node のパッケージ解決で CLI を探し直す（`src/infra/claude/sdk-runtime.ts:16-33`）。解決は、SDK のパッケージの下の `node_modules`、ネイティブパッケージの `package.json` の `exports`、管理世代より上の `node_modules` を見る。どれも照合の対象外である。照合の対象になるマニフェストは、管理用の `package.json` の `dependencies` に書いた `@anthropic-ai/claude-agent-sdk` のものだけで（`:98-101`）、ネイティブパッケージの `package.json` は入らない。
 
-問い合わせの側も同じずれを持つ。`QueryExecutor.execute`（`src/infra/claude/executor.ts:140-142`）は管理 SDK を読み込むが、CLI の明示の設定がなければ `pathToClaudeCodeExecutable` を渡さない（`src/infra/claude/options-builder.ts:198-200`）。そのとき SDK 0.3.300 は、自分のファイルの場所から `createRequire(import.meta.url).resolve('<ネイティブパッケージ>/claude')` で CLI を探す（`node_modules/@anthropic-ai/claude-agent-sdk/sdk.mjs` の `FY` 関数と、`Q_=d.pathToClaudeCodeExecutable;if(!Q_){...}` の箇所）。これはコードを読んだだけで、本物の SDK の問い合わせは流していない。
+問い合わせの側も同じずれを持つ。`QueryExecutor.execute`（`src/infra/claude/executor.ts:140-142`）は管理 SDK を読み込むが、CLI の明示の設定がなければ `pathToClaudeCodeExecutable` を渡さない（`src/infra/claude/options-builder.ts:198-200`）。そのとき SDK 0.3.300 は、自分のファイルの場所から `createRequire(import.meta.url).resolve('<ネイティブパッケージ>/claude')` で CLI を探す（`node_modules/@anthropic-ai/claude-agent-sdk/sdk.mjs` の `FY` 関数と、`Q_=d.pathToClaudeCodeExecutable;if(!Q_){...}` の箇所）。本物の SDK 0.3.300 の `query()` を、一時の `node_modules` で流して確かめた（1-4 の後半）。
 
 ### 1-2. 照合の前に SDK を評価する
 
@@ -54,6 +54,15 @@
 Node の素の動きも確かめた。中断済みのシグナルで `execFile(process.execPath, ['-e', ''])` を呼ぶと、`pid` が付き、`spawn` イベントが出て、コールバックは `AbortError` を受け取った。
 
 parent-copy が再現しないのは、固定パスの CLI が照合に通るには管理世代の中に実在する必要があり、パッケージ解決はそれを上の `node_modules` より先に見つけるからである。この形は範囲から外す。ただし 3 節の直しでパッケージ解決そのものをやめるので、直しの後もこの形は起きない。
+
+問い合わせの側は、本物の SDK 0.3.300 を一時の `node_modules` に写し、exports-remap と同じ形の偽のネイティブパッケージを置いて `query()` を呼んだ。`env` は `PATH` だけにした。偽の CLI は自分の名前と引数を記録して終わる。
+
+| 場合 | 入力 | 起動された CLI |
+|---|---|---|
+| unset | `pathToClaudeCodeExecutable` を渡さない | **`exports` が指す CLI**（`alt --output-format stream-json --verbose --input-format stream-json`）。固定パスの CLI は起動されない |
+| explicit | `pathToClaudeCodeExecutable` に別の偽の CLI を渡す | 渡した CLI（`explicit --output-format stream-json ...`） |
+
+どちらも、偽の CLI が終了コード 1 で終わるので `Claude Code process exited with code 1` で拒まれた。SDK は、パスを渡されるとそのパスをそのまま起動する。3-1 で問い合わせに `cliPath` を渡せば、問い合わせのずれも無くなる。
 
 Linux の libc の候補は流していない。コードからは次のように読める。照合は1つの候補だけを見る（glibc なら無印、musl なら `-musl`、`package.ts:112`）。起動前の確認は2つの候補を順に試し（`sdk-runtime.ts:21-22`）、最初の候補の解決が `MODULE_NOT_FOUND` なら次の候補に進む。照合した側の `package.json` の `exports` を、無いファイルを指すように書き換えると、照合していない別の libc の候補が起動されうる。exports-remap と同じ種類の素通りで、3 節の直しで同時に無くなる。
 
@@ -90,7 +99,7 @@ Linux の libc の候補は流していない。コードからは次のよう�
 
 `verify` は、マーカーとの照合とファイルのハッシュの照合だけになる。照合の後でしか評価しないので、起動前の確認は SDK を評価しなくなり、問い合わせとタスクの前の確認でも、照合に落ちた SDK は評価されない。
 
-この形にすると、`inspectManagedProvider` の `ready` は「ファイルがマーカーと一致する」だけを意味し、「import できる」までは含まなくなる。`ready` を見る呼び出し元は、`checkManagedProviders`（`preflight.ts:18-19`）、`installManagedSdk` の入れ直しの省略（`package.ts:181`）、`takt` の状態の表示（`commands.ts:212`）である。マーカーは export を確かめたインストールでしか書かれないので、takt が入れた世代では、この違いが表に出ることはない。
+この形にすると、`inspectManagedProvider` の `ready` は「ファイルがマーカーと一致する」だけを意味し、「import できる」までは含まなくなる。`ready` と `stale` を見る呼び出し元は、`checkManagedProviders`（`preflight.ts:18-19`）、`installManagedSdk` の入れ直しの省略（`package.ts:181`）、`takt update` の入れ直しの判定（`commands.ts:212`。`stale` のときだけ入れ直す）である。マーカーは export を確かめたインストールでしか書かれないので、takt が入れた世代では、この違いが表に出ることはない。
 
 `installationFiles` は codex・opencode・pi でも使う。この3つも、照合の前に SDK を評価しなくなる。
 
@@ -111,15 +120,20 @@ Linux の libc の候補は流していない。コードからは次のよう�
 
 ## 4. 状態遷移と Quint
 
-中断と起動の順に触れるが、Quint の模型は作らない。
+中断と起動の順に触れるので、`specs/quint/claude-sdk-preflight/` にモデルを置いた。1回の `assertClaudeSdkRuntime` の呼び出しを、開始・ハッシュ・照合と起動・help の終わりの4つの action と、いつでも割り込める中断で表す。入力は、CLI の明示の設定、書き換えた SDK、パッケージ解決が別の CLI を指すこと、の3つを init で選ぶ。不変条件は、中断した呼び出しが CLI のプロセスを生成しない（`noSpawnAfterAbort`）、明示の設定が無ければ照合したファイルを起動する（`launchesHashedCli`）、照合で拒む SDK を評価しない（`noEvalOfRejectedSdk`）の3つである。
 
-`assertClaudeSdkRuntime` の中で中断が割り込めるのは、照合を待つ `await` の1か所だけである。中断の時点は次の3つに分かれ、どれも直しの後の動きが1つに決まる。
+中断の時点は次の3つに分かれ、直しの後はどれも動きが1つに決まる。
 
 1. 呼ぶ前に中断済み：最初の `throwIfAborted()` が投げる。照合も起動もしない（既存の試験 `does not launch a help probe when already aborted`）
 2. 照合を待つあいだに中断：起動の直前の `throwIfAborted()` が投げる。起動しない（5 節の R10）
 3. 起動の後に中断：`execFile` に渡したシグナルが子のプロセスを止める。Node の動きで、今と同じ
 
-2 つ目の確認から `execFile` までは同期の処理なので、JavaScript では割り込みが起きない。共有の状態、再試行、ほかの actor との並行も無い。探索する状態の空間が無いので、模型を作っても上の3つを書き写すだけになる。(a) から (d) の確認は当てはまらない。
+4つの確認の結果は次のとおり。コマンドと出力は spec の README にある。
+
+- (a) 壊した版で違反する：直しを1つずつ外した版（`noSecondAbortCheck`・`noVerifiedPath`・`evalBeforeCompare`）は、それぞれ自分の不変条件だけに違反する。`current` は3つとも違反する。`quint verify` でも `noSecondAbortCheck` は反例を返し、`fixed` は8手まで違反が無い
+- (b) 各 action に届く：`fixed` で7つの witness がすべて届いた。開始・照合・help の終わりの分岐をすべて通る
+- (c) 本番との対応表：README の「Correspondence to the code」
+- (d) 範囲：1回の呼び出しだけ。問い合わせ（`QueryExecutor`）の中断の扱い、照合から起動・import までの隙、インストールと読み込みでの export の確認は入れていない
 
 ## 5. red の試験と本番の直し
 
@@ -139,7 +153,7 @@ Linux の libc の候補は流していない。コードからは次のよう�
 | R8 | `src/__tests__/claude-sdk-runtime.test.ts` | `launches the CLI path returned by the integrity check` | `inspect` の mock が `cliPath: '/managed/sdk-real/claude'` を返す。`execFile` の第1引数がそのパスで、`/managed` からの `createRequire` が呼ばれない（`doubles.origins` が空） | 3-1 の `sdk-runtime.ts` |
 | R9 | 同上 | `asks for takt install claude-sdk when the integrity check returns no CLI path` | `inspect` が `{ state: 'ready', directory }` だけを返す。`Run \`takt install claude-sdk\`.` で拒み、`execFile` を呼ばない。今の `rejects missing optional native packages before launching a process` と置き換える | 3-1 の `sdk-runtime.ts`（`cliPath` が無いときの分岐） |
 | R10 | 同上 | `does not launch the help probe when aborted while the integrity check is pending` | `inspect` を外から解決できる Promise にし、待っているあいだに中断してから解決する。`signal.reason` で拒み、`execFile` を呼ばない | 3-3 の `throwIfAborted()` |
-| R11 | `src/__tests__/claude-executor.test.ts` | `passes the integrity-checked CLI path to the SDK query when claude_cli_path is not set` | `helpers/managed-sdk.ts` の `loadManagedSdk` が `cliPath` を返すようにし、`query` に渡る `pathToClaudeCodeExecutable` がそのパスになる | 3-1 の `executor.ts` |
+| R11 | `src/__tests__/claude-executor.test.ts` | `passes the integrity-checked CLI path to the SDK query when claude_cli_path is not set` | この試験の中でだけ、`helpers/managed-sdk.ts` の `loadManagedSdk` が `cliPath` を返すようにする（helper の既定は変えない。helper は claude・codex・opencode・pi の試験が共有していて、既定で返すと既存の試験の SDK の options の期待が変わる）。`query` に渡る `pathToClaudeCodeExecutable` がそのパスになる | 3-1 の `executor.ts` |
 | R12 | 同上 | `keeps the configured claude_cli_path over the managed CLI path` | `pathToClaudeCodeExecutable` を設定したとき、`query` に設定のパスが渡る。今も通る試験 | `executor.ts` で `loaded.cliPath` を設定より優先する |
 
 `claude-sdk-runtime.test.ts` の `inspects the native executable bundled with the takt-managed SDK when no CLI override is configured` は、パッケージ解決の mock を前提にしているので、R8 の形に書き直す。直しの後に要らなくなる `node:module` と `node:fs` の mock は、muse の直しの後に Sonnet か muse が外す。
@@ -155,20 +169,20 @@ Linux の libc の候補は流していない。コードからは次のよう�
 
 ## 6. 本家の main（`1b1e6bb7c`）
 
-`package.ts`、`loader.ts`、`executor.ts` は、本家の main とこの木で同じである（`git diff 1b1e6bb7c 274dbf02a` で差は `sdk-runtime.ts` だけ）。
+`src/infra/claude/`、`src/infra/managed-providers/`、`managed/claude-sdk/`、`src/infra/providers/claude.ts` を `git diff --stat 1b1e6bb7c 274dbf02a` で比べると、差は `sdk-runtime.ts` だけだった。管理 SDK の版も同じ 0.3.300 である。リポジトリ全体の差は比べていない。
 
 - 起動前の確認の3つの穴は、本家の main には無い。本家の `sdk-runtime.ts:6-27` は takt 自身の `node_modules` から CLI を探して起動し、管理 SDK を照合しない。`:30` の `throwIfAborted()` から `:34` の `execFile` まで `await` も無い。3つとも #146（`7bee15afb`）で入る。
 - 照合の前の SDK の評価（1-2）は、本家の main の問い合わせとタスクの前の確認にある（`package.ts:103-110,136`）。
-- 問い合わせの CLI のずれ（1-1 の後半）も、本家の main にある。`executor.ts` は明示の設定が無ければ `pathToClaudeCodeExecutable` を渡さず、SDK が自分でパッケージ解決をする。コードを読んだだけで、流していない。
+- 問い合わせの CLI のずれ（1-1 の後半）も、本家の main にある。`options-builder.ts:198-200` は明示の設定が無ければ `pathToClaudeCodeExecutable` を渡さず、同じ版の SDK が自分でパッケージ解決をする。本物の SDK で流したのは 1-4 の後半のとおりで、本家の main の takt を通しては流していない。
 
 G1 を出し直すときは、#245 の直しを #146 と一緒に入れ、本文で「起動前の確認の3つは #146 が持ち込む穴で、同じ PR で塞いだ」「照合の前の評価と、問い合わせが照合していない CLI を起動しうることは本家の main からあり、同じ直しで塞がる」と分けて書く。
 
 ## 7. 決めたこと
 
 - 3 を中とした。元帥の分け直しの重と違う。測った結果（20 回のうち CLI が動いたのは 0 回）による。直しには入れる
-- 問い合わせの CLI のずれも、この直しに入れた（3-1 の `executor.ts`）。起動前の確認だけを直すと、確認で照合した CLI を確かめた後に、問い合わせが別の CLI を起動する。本家の main からある穴だが、同じ `cliPath` で塞がる
+- 問い合わせの CLI のずれも、この直しに入れた（3-1 の `executor.ts`）。本物の SDK で再現した。起動前の確認だけを直すと、確認で照合した CLI を確かめた後に、問い合わせが別の CLI を起動する。本家の main からある穴だが、同じ `cliPath` で塞がる
 - 照合の順の直し（3-2）を、起動前の確認だけでなく `inspectManagedProvider` 全体に当てた。起動前の確認にだけ「評価しない」の切り替えを足す案もあるが、照合の前の評価は問い合わせとタスクの前の確認にも残り、切り替えの引数が1つ増える。export の確認をインストールと読み込みに移すほうが単純で、codex・opencode・pi の照合の順も同時に直る
-- Quint を使わなかった（4 節）
+- 3 の直しを入れるので、中断と起動の順を Quint で確かめた（4 節）
 - 照合からファイルを起動・import するまでのあいだにファイルを差し替えられる隙は、設計の対象にしない。takt は手元の道具で、改ざんへの耐性はうたわない（CLAUDE.md の約束）。known-gaps の行の案に回す
 
 ## 8. known-gaps の行の案
@@ -180,13 +194,14 @@ G1 を出し直すときは、#245 の直しを #146 と一緒に入れ、本文
 | 管理 SDK の照合は、エントリーのファイル、各パッケージの `package.json`、CLI だけを見る。エントリーが読み込むほかのファイルは照合されずに評価される | 中 | 本家の main から。codex・opencode・pi・claude-sdk | `package.ts:90-130` |
 | 照合した後、ファイルを起動・import するまでのあいだに差し替えられる | 中 | 本家の main から | `package.ts:94-96` のハッシュと、起動・import が別の読み込み |
 | 問い合わせで、中断済みのシグナルでも SDK の `query()` を作ってから interrupt する。CLI のプロセスが生成されうる | 中（流していない） | 本家の main から | `executor.ts:361-364` |
+| 起動前の確認で、照合を待つあいだに中断しても help の CLI のプロセスを生成する。次の tick で止められる（3 の直しを外す場合だけ） | 中 | #146 から | `sdk-runtime.ts:38-46`、1-4 の abort-during-inspect |
 
 ## 9. 確かめていないこと
 
 - Windows と Linux では流していない。libc の候補とジャンクションの扱いはコードから読んだ
-- 本物の SDK の配布物での通し。再現は偽の SDK と偽の CLI で行った。SDK が明示のパスをそのまま起動することは `sdk.mjs` を読んで確かめた
+- 本物の SDK の配布物での takt の通し。起動前の確認の再現は偽の SDK と偽の CLI で行った。問い合わせの再現は本物の SDK の `query()` と偽の CLI で、takt を通していない
 - 3 で、本物の CLI（Bun で作られた大きなバイナリ）が SIGTERM の前に何かするか。偽の shell script では 20 回とも何もしなかった
-- 問い合わせの CLI のずれ（1-1 の後半）と、本家の main の同じ穴は流していない
+- 本家の main の takt を通した再現はしていない
 - 再現の build は load average が 54 のときに始めた（決まりの 50 を超えていた）。その後の再現は軽い node の呼び出しだけで、24〜46 のあいだで流した
 
 ## 付録：再現のスクリプト
@@ -329,4 +344,39 @@ let spawned = false; child.on('spawn', () => { spawned = true; });
 {"case":"abort-during-inspect","input":{},"outcome":"rejected: Cannot inspect Claude SDK CLI before startup | cause: The operation was aborted","ran":[],"execFile":[{"file":"claude","signalAbortedAtCall":true,"spawned":true,"pid":true}]}
 abort-during-inspect を 20 回: {"runs":20,"abortedAtCall":20,"spawned":20,"cliRan":0}
 {"node":"v24.22.3","pidAssigned":true,"spawnEvent":true,"error":"AbortError"}
+```
+
+問い合わせの側の再現（1-4 の後半）。`<w>` は一時の場所、`<repo>` は `npm ci` した作業ツリー。
+
+```sh
+mkdir -p <w>/node_modules/@anthropic-ai
+cp -R <repo>/node_modules/@anthropic-ai/claude-agent-sdk <w>/node_modules/@anthropic-ai/
+N=<w>/node_modules/@anthropic-ai/claude-agent-sdk-darwin-arm64; mkdir -p $N
+for n in hashed alt explicit; do printf '#!/bin/sh\necho "%s $*" >> <w>/launched\nexit 1\n' $n > <w>/$n-claude; chmod 755 <w>/$n-claude; done
+cp <w>/hashed-claude $N/claude; ln -s <w>/alt-claude $N/claude-alt
+echo '{"name":"@anthropic-ai/claude-agent-sdk-darwin-arm64","version":"0.3.300","exports":{"./claude":"./claude-alt"}}' > $N/package.json
+for m in unset explicit; do HOME=<w>/home node q.mjs <w>/node_modules/@anthropic-ai/claude-agent-sdk/sdk.mjs <w>/explicit-claude $m; done
+cat <w>/launched
+```
+
+`q.mjs`：
+
+```js
+import { pathToFileURL } from 'node:url';
+const [sdkEntry, explicit, mode] = process.argv.slice(2);
+const { query } = await import(pathToFileURL(sdkEntry).href);
+const options = { env: { PATH: '/usr/bin:/bin' }, cwd: process.env.TMPDIR, ...(mode === 'explicit' ? { pathToClaudeCodeExecutable: explicit } : {}) };
+try {
+  for await (const _ of query({ prompt: 'x', options })) { /* the fake CLI exits */ }
+  console.log(mode, 'done');
+} catch (e) { console.log(mode, 'error:', String(e.message).slice(0, 160)); }
+```
+
+出力：
+
+```text
+unset error: Claude Code process exited with code 1
+explicit error: Claude Code process exited with code 1
+alt --output-format stream-json --verbose --input-format stream-json
+explicit --output-format stream-json --verbose --input-format stream-json
 ```
