@@ -40,6 +40,11 @@ interface WorkflowEngineStepCoordinatorDeps {
    * `undefined`. Checked before instruction preparation so no prompt is built for a stopped step.
    */
   ciRecoveryPreflight?: (step: WorkflowStep) => string | undefined;
+  /**
+   * #292 trial ledger: re-reads the persisted record on a resume and returns a reason when the step may not
+   * act because a budget is unconfirmed, exhausted, missing or belongs to another run.
+   */
+  ciRecoveryLedgerGate?: (step: WorkflowStep) => string | undefined | Promise<string | undefined>;
   beginReportExecution?: (step: WorkflowStep) => string | undefined;
   finishReportExecution?: (id: string, completed: boolean) => void;
   config: {
@@ -354,7 +359,8 @@ export class WorkflowEngineStepCoordinator {
     workflowCallExecution?: WorkflowCallExecutionToken,
   ): Promise<StepRunResult> {
     const updateSession = this.deps.updatePersonaSession;
-    const ciRecoveryStop = this.deps.ciRecoveryPreflight?.(step);
+    const ciRecoveryStop = this.deps.ciRecoveryPreflight?.(step)
+      ?? await this.deps.ciRecoveryLedgerGate?.(step);
     if (ciRecoveryStop !== undefined) {
       // An agent step stopped here never receives a prompt; a system step never runs its effect.
       const response: AgentResponse = {

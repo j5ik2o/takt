@@ -17,6 +17,12 @@ import { resolveWorkflowStateReference } from '../../../core/workflow/state/work
 import { CI_RECOVERY_STOPPED_MISSING_EVIDENCE } from '../../../core/workflow/engine/system-step-reference-guard.js';
 import { hasCurrentEvidenceContract, hasInvestigationSummary } from './ci-recovery-resume.js';
 import {
+  beginCiRecoveryRun,
+  ciRecoveryOperationId,
+  reserveCiRecoveryOperation,
+  settleCiRecoveryOperation,
+} from './ci-recovery-ledger.js';
+import {
   fetchExistingPr,
   fetchIssueContext,
   fetchPrContext,
@@ -32,6 +38,9 @@ import { resolveConflictsWithAiEffect, syncWithRootEffect } from './system-sync-
 import { resolveIssueListInput, resolveIssueSelectionInput } from './system-issue-input-resolver.js';
 import { resolvePrListInput, resolvePrSelectionInput } from './system-pr-input-resolver.js';
 import { prCiStatusOptions, resolvePrCiFailure, rerunCiEffect } from './system-pr-ci.js';
+
+const CI_FIX_PUSH_STEP = 'push_ci_fix';
+const CI_INVESTIGATION_STEP = 'investigate_ci';
 
 function listQueueTasks(projectCwd: string) {
   return new TaskRunner(projectCwd).listAllTaskItems();
@@ -239,6 +248,47 @@ function assertCiPushRestartAllowed(
   }
 }
 
+/**
+ * #292: `push_ci_fix` consumes one fix slot at the effect boundary *before* the irreversible push, binding the
+ * target HEAD. A reservation that cannot be written stops the push; a reservation whose result is unknown stays
+ * unknown and blocks a retry. A workflow without a CI investigation recorded, or the ordinary `push` step,
+ * keeps the plain `commit_and_push`.
+ */
+async function commitAndPushWithFixReservation(
+  options: SystemStepServicesOptions,
+  effect: WorkflowEffect,
+  payload: Record<string, unknown>,
+  state: WorkflowState,
+): Promise<Record<string, unknown>> {
+  const isCiFixPush = effect.type === 'commit_and_push' && state.currentStep === CI_FIX_PUSH_STEP
+    && state.structuredOutputs.has(CI_INVESTIGATION_STEP);
+  if (!isCiFixPush || options.runPaths === undefined) {
+    return commitAndPushEffect(options, payload as Parameters<typeof commitAndPushEffect>[1]);
+  }
+  const context = options.prExecutionContext;
+  const headSha = typeof payload.headSha === 'string' ? payload.headSha : context?.headSha;
+  if (context === undefined || headSha === undefined) {
+    throw new Error('CI fix push requires the PR execution context');
+  }
+  const record = await beginCiRecoveryRun({
+    runPaths: options.runPaths, recoveryRunId: options.runPaths.slug,
+    repository: context.headRepositoryUrl, prNumber: context.prNumber,
+  });
+  const operationId = ciRecoveryOperationId({ recoveryRunId: record.recoveryRunId, kind: 'fix',
+    generation: record.generation, headSha });
+  const reservation = await reserveCiRecoveryOperation({
+    runPaths: options.runPaths, recoveryRunId: record.recoveryRunId, kind: 'fix',
+    generation: record.generation, headSha, runs: [], operationId,
+  });
+  if (!reservation.ok) throw new Error(`CI fix push blocked: ${reservation.reason}`);
+  const result = await commitAndPushEffect(options, payload as Parameters<typeof commitAndPushEffect>[1]);
+  const succeeded = result.success === true;
+  await settleCiRecoveryOperation({ runPaths: options.runPaths, recoveryRunId: record.recoveryRunId, operationId,
+    status: succeeded ? 'confirmed' : 'unknown',
+    ...(succeeded || typeof result.error !== 'string' ? {} : { error: result.error }) });
+  return result;
+}
+
 async function runEffect(
   options: SystemStepServicesOptions,
   effect: WorkflowEffect,
@@ -254,7 +304,7 @@ async function runEffect(
       if (!options.cacciaService) throw new Error('Caccia execution service is required');
       return options.cacciaService.execute(payload.pr as number);
     case 'commit_and_push':
-      return commitAndPushEffect(options, payload as Parameters<typeof commitAndPushEffect>[1]);
+      return commitAndPushWithFixReservation(options, effect, payload, state);
     case 'enqueue_task':
       return enqueueTaskEffect(options, payload as Parameters<typeof enqueueTaskEffect>[1]);
     case 'comment_pr':

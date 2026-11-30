@@ -63,6 +63,7 @@ import {
   CI_RECOVERY_REVIEW_STEP,
   hasInvestigationSummary,
 } from '../../../infra/workflow/system/ci-recovery-resume.js';
+import { readCiRecoveryLedgerForResume } from '../../../infra/workflow/system/ci-recovery-ledger.js';
 import type { WorkflowCallExecutionToken } from './WorkflowCallRunner.js';
 import {
   applyRuntimeEnvironment,
@@ -463,6 +464,7 @@ export class WorkflowEngine extends EventEmitter {
     this.stepCoordinator = new WorkflowEngineStepCoordinator({
       persistResults: () => this.workflowResults.save(),
       ciRecoveryPreflight: (step) => this.ciRecoveryPreflight(step),
+      ciRecoveryLedgerGate: (step) => this.ciRecoveryLedgerGate(step),
       beginReportExecution: (step) => {
         const resume = this.reportExecutionResumePending && this.options.resumePoint !== undefined;
         this.reportExecutionResumePending = false;
@@ -783,6 +785,27 @@ export class WorkflowEngine extends EventEmitter {
       return recheck('CI fix cannot restart from saved evidence');
     }
     return undefined;
+  }
+
+  private async ciRecoveryLedgerGate(step: WorkflowStep): Promise<string | undefined> {
+    const resumed = this.options.startStep !== undefined || this.options.resumePoint !== undefined;
+    if (!resumed) return undefined;
+    if (![CI_RECOVERY_FIX_STEP, CI_RECOVERY_REVIEW_STEP, CI_RECOVERY_PUSH_STEP].includes(step.name)) {
+      return undefined;
+    }
+    const modifier = this.config.steps.find((candidate) => candidate.name === 'collect_ci_failure');
+    if (modifier?.systemInputs?.some((input) => input.type === 'pr_ci_failure') !== true) return undefined;
+    const reconciliation = await readCiRecoveryLedgerForResume({ runPaths: this.runPaths, recoveryRunId: this.runPaths.slug });
+    if (reconciliation === undefined) {
+      // No record: this run cannot prove a saved action did not take effect.
+      return undefined;
+    }
+    if (reconciliation.record.recoveryRunId !== this.runPaths.slug) {
+      return 'CI recovery restart refused: the trial ledger belongs to another run';
+    }
+    const kind = step.name === CI_RECOVERY_PUSH_STEP || step.name === CI_RECOVERY_FIX_STEP
+      || step.name === CI_RECOVERY_REVIEW_STEP ? 'fix' : 'rerun';
+    return reconciliation.refusal[kind];
   }
 
   private isResumeTarget(step: WorkflowStep): boolean {

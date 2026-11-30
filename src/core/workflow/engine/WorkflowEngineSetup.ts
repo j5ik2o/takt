@@ -597,6 +597,7 @@ export function createWorkflowEngineServices(params: WorkflowEngineSetupParams):
 
   const systemStepExecutor = new SystemStepExecutor({
     persistState: () => params.workflowResults.save(),
+    runPaths: params.getRunPaths(),
     getWorkflowSteps: params.getParameterizedWorkflowSteps,
     ...(params.options.startStep === undefined && params.options.resumePoint === undefined
       ? {}

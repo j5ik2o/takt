@@ -15,10 +15,12 @@ import { PR_STATUS_TIMEOUT_MS, PrStatusTimeoutError, type PrMergeOptions } from 
 import { parseWorkflowRuleCondition } from '../../models/workflow-rule-condition.js';
 import type { ProviderType, StreamCallback } from '../../../shared/types/provider.js';
 import { missingSystemStepReferences } from './system-step-reference-guard.js';
+import type { RunPaths } from '../run/run-paths.js';
 
 interface SystemStepExecutorDeps extends PrMergeOptions {
   readonly task: string;
   readonly projectCwd: string;
+  readonly runPaths?: RunPaths;
   readonly childProcessEnv?: Readonly<Record<string, string>>;
   readonly getCwd: () => string;
   readonly getContextDirectory?: () => string;
@@ -119,6 +121,7 @@ export class SystemStepExecutor {
       task: this.deps.task,
       taskContext: this.deps.taskContext,
       runtimeState: this.runtimeState,
+      ...(this.deps.runPaths === undefined ? {} : { runPaths: this.deps.runPaths }),
       prExecutionContext: this.deps.prExecutionContext,
       ...(this.deps.ciRecoveryResume === undefined ? {} : { ciRecoveryResume: this.deps.ciRecoveryResume }),
       ...(this.ciRecoveryStopDiagnostic === undefined
