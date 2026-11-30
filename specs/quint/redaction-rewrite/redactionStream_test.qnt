@@ -47,10 +47,15 @@ module designWide {
 
   /// P denotes a FAKE word. The first newline is inside a complete
   /// occurrence. The second is held only by the overlapping suffix.
+  /// The last write is pinned to what that write itself produced: the reference commits all five symbols
+  /// (`P⏎PPN`) and the `V` stays pending, and the skipping stream matches it. A cumulative `emitted.length()`
+  /// alone would pass even when earlier writes, not this one, supplied the count.
   run overlappingCompletionTest =
     init.then(write([P, N])).then(write([P, P]))
-      .then(write([N])).expect(skip.heldSkipped and skip.pending.length() == 5 and safety)
-      .then(write([V])).expect(ref.emitted.length() == 5 and safety)
+      .then(write([N])).expect(skip.heldSkipped and skip.pending.length() == 5 and skip.emitted.length() == 0
+        and skip.pending[0] == P and skip.pending[4] == N and safety)
+      .then(write([V])).expect(ref.emitted.length() == 5 and ref.pending.length() == 1 and ref.pending[0] == V
+        and skip.emitted.length() == 5 and skip.pending.length() == 1 and skip.pending[0] == V and safety)
 
   /// M1 (#213): `password='a\⏎--password=''a'⏎<S>'⏎`. The new reading closes the first quote on
   /// line 2 and shows the V on line 3; the previous reading hides it. The union stream holds line 2
