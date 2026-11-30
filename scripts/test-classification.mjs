@@ -254,6 +254,7 @@ export const fileSystemIntegrationTestFiles = Object.freeze([
   'src/__tests__/ci-recovery-ledger-fsync-292.test.ts',
   'src/__tests__/ci-recovery-lineage-292.test.ts',
   'src/__tests__/ci-recovery-managed-entrance-292.test.ts',
+  'src/__tests__/ci-recovery-meta-conflict-292.test.ts',
   'src/__tests__/ci-recovery-partial-send-292.test.ts',
   'src/__tests__/ci-recovery-reference-missing-292.test.ts',
   'src/__tests__/ci-recovery-regression-256.test.ts',
