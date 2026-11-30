@@ -319,6 +319,16 @@ async function commitAndPushWithFixReservation(
       .find((operation) => operation.kind === 'fix' && operation.headSha === headSha);
   }
   if (fixOperation === undefined) throw new Error('CI fix push requires a fix slot before it can push');
+  // #292 "作用結果と試行枠": an effect whose result is already recorded as not confirmed cannot be re-sent by a
+  // later call in the same run. A `confirmed` round may be re-pushed; an `unknown` (or otherwise non-confirmed)
+  // receipt proves the same commit_and_push may have run, so stop before invoking the effect again.
+  // A later call in this run must stop before the effect; returning the terminal unknown result keeps the run's
+  // existing failure handling intact instead of turning a re-invocation into an exception.
+  const recordedReceipt = provenPushReceipt(record, headSha);
+  if (recordedReceipt !== undefined && recordedReceipt.status !== 'confirmed') {
+    return { success: false, failed: true,
+      error: `CI fix push cannot resend: the recorded result of this push is ${recordedReceipt.status}` };
+  }
   const result = await commitAndPushEffect(options, payload as Parameters<typeof commitAndPushEffect>[1]);
   const succeeded = result.success === true;
   // New format: persist the delivery receipt bound to this fix and HEAD so a later restart can prove whether the

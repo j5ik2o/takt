@@ -234,11 +234,13 @@ export async function rerunCiEffect(
       // A head change is confirmed before any send; any other failure may have reached GitHub and stays unknown.
       await settleCiRecoveryOperation({ runPaths: options.runPaths!, recoveryRunId: ledger.recoveryRunId,
         operationId, status: rerun.headChanged === true ? 'failed' : 'unknown',
-        ...(rerun.error === undefined ? {} : { error: rerun.error }) });
+        ...(rerun.error === undefined ? {} : { error: rerun.error }),
+        ...(rerun.runOutcomes === undefined ? {} : { attemptOutcomes: rerun.runOutcomes }) });
       return { ...rerun, rerun: { number: rerun.number, headSha: rerun.headSha, runs: rerun.runs } };
     }
     await settleCiRecoveryOperation({ runPaths: options.runPaths!, recoveryRunId: ledger.recoveryRunId,
-      operationId, status: 'confirmed' });
+      operationId, status: 'confirmed',
+      ...(rerun.runOutcomes === undefined ? {} : { attemptOutcomes: rerun.runOutcomes }) });
     return { ...rerun, rerun: { number: rerun.number, headSha: rerun.headSha, runs: rerun.runs } };
   } catch (error) {
     options.abortSignal?.throwIfAborted();

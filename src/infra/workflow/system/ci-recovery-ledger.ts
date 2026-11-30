@@ -53,7 +53,10 @@ export const CiRecoveryLedgerRecordSchema = z.object({
     kind: z.enum(['fix', 'rerun']),
     status: z.enum(['pending', 'confirmed', 'failed', 'unknown']),
     headSha: z.string().regex(/^[0-9a-f]{40}$/i),
-    attempts: z.array(z.object({ id: z.number().int().positive(), attempt: z.number().int().positive() })),
+    attempts: z.array(z.object({ id: z.number().int().positive(), attempt: z.number().int().positive(),
+      // #292 per-target outcome: the reservation starts without a status; settling records the delivered prefix,
+      // the unknown send and the never-sent suffix so a restart can tell which runs were already applied.
+      status: z.enum(['delivered', 'notSent', 'unknown']).optional() })),
     error: z.string().optional(),
   })),
   // #292 requeue lineage (design `b58876c0`, "作用結果と試行枠"): a fix round's `confirmed` state does not prove
@@ -269,6 +272,9 @@ export async function settleCiRecoveryOperation(input: {
   readonly operationId: string;
   readonly status: 'confirmed' | 'failed' | 'unknown';
   readonly error?: string;
+  /** #292 per-target outcome: each run's delivered/unknown/notSent status to persist on the reservation's attempts. */
+  readonly attemptOutcomes?: ReadonlyArray<{ readonly id: number; readonly attempt: number;
+    readonly status: 'delivered' | 'notSent' | 'unknown' }>;
 }): Promise<CiRecoveryLedgerOutcome> {
   let refusal: string | undefined;
   const { record, committed } = await updateRecord(input.runPaths, (current) => {
@@ -281,11 +287,19 @@ export async function settleCiRecoveryOperation(input: {
       refusal = `CI recovery operation ${input.operationId} already ended as ${existing.status}`;
       return undefined;
     }
+    // #292 per-target outcome: merge each reserved run's delivered/unknown/notSent status by id+attempt so the
+    // persistent record keeps which runs were applied and which were never sent, not just in the effect result.
+    const outcomeById = new Map((input.attemptOutcomes ?? []).map((outcome) => [`${outcome.id}:${outcome.attempt}`, outcome.status]));
+    const attempts = existing.attempts.map((attempt) => {
+      const status = outcomeById.get(`${attempt.id}:${attempt.attempt}`);
+      return status === undefined ? attempt : { ...attempt, status };
+    });
     return {
       ...current,
       version: current.version + 1,
       operations: current.operations.map((operation) => operation.id === input.operationId
-        ? { ...operation, status: input.status, ...(input.error === undefined ? {} : { error: input.error }) }
+        ? { ...operation, status: input.status, attempts,
+          ...(input.error === undefined ? {} : { error: input.error }) }
         : operation),
     };
   });
