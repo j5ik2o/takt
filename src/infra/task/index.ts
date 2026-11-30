@@ -63,7 +63,6 @@ export {
   type FreshClone,
   createTempCloneForBranch,
   saveCloneMeta,
-  removeCloneMeta,
   createBaseBranchIfMissing,
   resolveBaseBranch,
   resolveBaseBranchName,

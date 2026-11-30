@@ -620,6 +620,41 @@ describe('Web UI Retry 本番 DOM 経路', () => {
     await flush();
   });
 
+  it.each([
+    ['delete', 'ja', 'このタスクの記録を削除しますか？作業用クローンと run のレポートは残ります。'],
+    ['delete', 'en', 'Delete this task record? Its work clone and run reports are kept.'],
+    ['merge', 'ja', 'このブランチを merge してタスクの記録を削除しますか？作業用クローンと run のレポートは残ります。'],
+    ['merge', 'en', 'Merge this branch and delete the task record? Its work clone and run reports are kept.'],
+  ] as const)('G9 asks for confirmation before %s in %s', async (action, locale, expected) => {
+    const { setLocale } = await import('../../web-ui/public/i18n.js');
+    setLocale(locale);
+    const confirm = vi.fn(() => false);
+    Object.assign(Reflect.get(globalThis, 'window'), { confirm });
+    const onAction = harness.executionViewOptions?.onAction as
+      (target: typeof task, action: string, button: FakeNode) => void;
+    onAction({ ...task, status: 'completed' }, action, document.createElement('button'));
+    await flush();
+    expect(confirm.mock.calls).toEqual([[expected]]);
+    expect(requests.some(request => request.path.endsWith('/actions/' + action))).toBe(false);
+  });
+
+  it.each([
+    ['ja', 'タスクの記録を削除'],
+    ['en', 'Delete the task record'],
+  ] as const)('renders the delete button title in %s', async (locale, expected) => {
+    const { setLocale } = await import('../../web-ui/public/i18n.js');
+    const { renderTaskNavigator } = await import('../../web-ui/public/task-navigator.js');
+    setLocale(locale);
+    const container = document.createElement('div');
+    renderTaskNavigator({
+      container,
+      empty: document.createElement('p'),
+      tasks: [{ ...task, status: 'completed', actionList: ['delete'] }],
+    });
+
+    expect(container.querySelector('button.task-action-delete')?.title).toBe(expected);
+  });
+
   async function submitChat(text: string) {
     const message = document.nodes.get('#chat-message');
     const form = document.nodes.get('#chat-form');

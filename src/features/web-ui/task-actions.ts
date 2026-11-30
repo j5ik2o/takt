@@ -1,7 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { join } from 'node:path';
-import { rm } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import {
   detectDefaultBranch,
   getCurrentBranch,
@@ -20,7 +19,7 @@ import type {
   CentralTaskLaunchDecision,
   CentralExecutionRequest,
 } from '../../infra/task/centralStateRepository.js';
-import { removeCloneMeta } from '../../infra/task/clone.js';
+import { retireClone } from '../../infra/task/clone.js';
 import {
   pullFromRemote,
   syncBranchWithRoot,
@@ -557,10 +556,11 @@ async function cleanupCentralResources(
   );
   const { branch, worktreePath, metadataDirectory } = ownership;
   assertDeletableCentralBranch(projectDirectory, task, branch);
-  if (existsSync(worktreePath)) {
-    await rm(worktreePath, { recursive: true, force: true });
-  }
-  removeCloneMeta(projectDirectory, branch, metadataDirectory);
+  retireClone({
+    projectDir: projectDirectory,
+    task: { name: task.task, branch, worktreePath },
+    placement: { cloneBaseDir: dirname(worktreePath), metadataDirectory },
+  });
   if (localBranchExists(projectDirectory, branch)) {
     runCentralGit(projectDirectory, ['branch', '-D', branch], 'Task branch cleanup failed');
   }
