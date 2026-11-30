@@ -257,6 +257,7 @@ export const fileSystemIntegrationTestFiles = Object.freeze([
   'src/__tests__/ci-recovery-regression-256.test.ts',
   'src/__tests__/ci-recovery-requeue-checkpoint-292.test.ts',
   'src/__tests__/ci-recovery-resume-point-292.test.ts',
+  'src/__tests__/ci-recovery-settle-owner-292.test.ts',
   'src/__tests__/claim-lock-release.pbt.test.ts',
   'src/__tests__/claude-headless-client.test.ts',
   'src/__tests__/claude-mcp-config.test.ts',

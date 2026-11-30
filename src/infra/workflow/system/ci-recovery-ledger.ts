@@ -313,17 +313,19 @@ interface ResolvedLedgerTarget {
   readonly runPaths: RunPaths;
   readonly recoveryRunId: string;
   readonly checkpoint: boolean;
+  /** The reference that resolved this target; `undefined` when the target is its own (normal) record. */
+  readonly reference: CiRecoveryReference | undefined;
 }
 
 /**
  * Resolves the ledger a target's actions must use. Without a reference the target is its own record (a normal run).
  * With a reference the target resolves to the canonical source record, but only after matching the storage target
- * (repository/PR), the owner token/generation the source recorded for this exact target, and — when present — the
- * checkpoint hash. A missing, unreadable, old-owner or mismatched reference stops before any action.
+ * (repository/PR) and — when present — the checkpoint hash, and that the owner recorded for this exact target still
+ * is the recorded owner. A missing, unreadable, old-owner or mismatched reference stops before any action.
  */
 async function resolveLedgerTarget(runPaths: RunPaths, recoveryRunId: string): Promise<ResolvedLedgerTarget> {
   const reference = readReference(runPaths);
-  if (reference === undefined) return { runPaths, recoveryRunId, checkpoint: true };
+  if (reference === undefined) return { runPaths, recoveryRunId, checkpoint: true, reference: undefined };
   if (reference.targetSlug !== runPaths.slug) {
     throw new CiRecoveryLedgerError('CI recovery reference does not match this run');
   }
@@ -336,17 +338,49 @@ async function resolveLedgerTarget(runPaths: RunPaths, recoveryRunId: string): P
     || source.repository !== reference.repository || source.prNumber !== reference.prNumber) {
     throw new CiRecoveryLedgerError('CI recovery reference does not match its source record');
   }
-  const entry = (source.lineage ?? []).find((candidate) => candidate.sourceSlug === reference.sourceSlug
-    && candidate.targetSlug === reference.targetSlug);
-  if (entry === undefined
-    || entry.ownerToken !== reference.ownerToken || entry.ownerGeneration !== reference.ownerGeneration) {
-    throw new CiRecoveryLedgerError('CI recovery reference owner is not the recorded owner');
-  }
+  const entry = lineageEntryOf(source, reference);
+  if (entry === undefined) throw new CiRecoveryLedgerError('CI recovery reference owner is not the recorded owner');
   if (reference.checkpointHash !== undefined && entry.checkpointHash !== reference.checkpointHash) {
     throw new CiRecoveryLedgerError('CI recovery reference checkpoint does not match the recorded request');
   }
   return { runPaths: sourcePaths, recoveryRunId: reference.recoveryRunId,
-    checkpoint: reference.checkpoint && entry.checkpointHash.length > 0 };
+    checkpoint: reference.checkpoint && entry.checkpointHash.length > 0, reference };
+}
+
+function lineageEntryOf(record: CiRecoveryLedgerRecord, reference: CiRecoveryReference): CiRecoveryLineageEntry | undefined {
+  return (record.lineage ?? []).find((candidate) => candidate.sourceSlug === reference.sourceSlug
+    && candidate.targetSlug === reference.targetSlug);
+}
+
+/**
+ * Re-checks the resolved owner against the canonical record inside its update lock (design "作用の予約・確定":
+ * "実行前と結果保存時に同じ回復 ID、tip、所有 token・世代、改訂、操作 ID を照合する"). The storage target, the
+ * checkpoint hash, the recovery id and the owner token/generation that selected this target must all still be the
+ * recorded ones. Without this, a delayed result from a previous owner — or a selection that changed after
+ * `resolveLedgerTarget` read it — could overwrite the record outside the lock.
+ *
+ * `reserve` checks everything (including the checkpoint, which also proves the continuation). `settle` keeps the
+ * checkpoint check `resolveLedgerTarget` already made and completes a reservation made under the same
+ * token/generation. Returns the refusal, or `undefined` when the same owner may write.
+ */
+function ownerRefusal(target: ResolvedLedgerTarget, record: CiRecoveryLedgerRecord | undefined,
+  mode: 'reserve' | 'settle'): string | undefined {
+  const reference = target.reference;
+  if (reference === undefined) return undefined;
+  if (record === undefined) return 'CI recovery ledger is missing';
+  if (record.recoveryRunId !== target.recoveryRunId) return 'CI recovery ledger belongs to another run';
+  if (record.repository !== reference.repository || record.prNumber !== reference.prNumber) {
+    return 'CI recovery reference does not match its source record';
+  }
+  const entry = lineageEntryOf(record, reference);
+  if (entry === undefined || entry.ownerToken !== reference.ownerToken
+    || entry.ownerGeneration !== reference.ownerGeneration) {
+    return 'CI recovery reference owner is not the recorded owner';
+  }
+  if (mode === 'reserve' && reference.checkpointHash !== undefined && entry.checkpointHash !== reference.checkpointHash) {
+    return 'CI recovery reference checkpoint does not match the recorded request';
+  }
+  return undefined;
 }
 
 function assertContinuationCheckpoint(target: ResolvedLedgerTarget): void {
@@ -388,7 +422,9 @@ export async function reserveCiRecoveryOperation(input: {
   let refusal: string | undefined;
   const { record, committed } = await updateRecord(target.runPaths, (current) => {
     if (current === undefined) { refusal = 'CI recovery ledger is missing'; return undefined; }
-    if (current.recoveryRunId !== target.recoveryRunId) { refusal = 'CI recovery ledger belongs to another run'; return undefined; }
+    // Right before an action, re-check that this target is still the recorded owner under the canonical lock.
+    const owner = ownerRefusal(target, current, 'reserve');
+    if (owner !== undefined) { refusal = owner; return undefined; }
     if (current.generation !== input.generation) { refusal = 'CI recovery generation changed'; return undefined; }
     const ineligible = eligibilityOf(current, input.kind);
     if (ineligible !== undefined) { refusal = ineligible; return undefined; }
@@ -408,7 +444,14 @@ export async function reserveCiRecoveryOperation(input: {
   return { ok: true, record };
 }
 
-/** Records a terminal result for a reserved operation. A `confirmed` result keeps the consumed slot; nothing returns it. */
+/**
+ * Records a terminal result for a reserved operation. A `confirmed` result keeps the consumed slot; nothing returns it.
+ *
+ * A reference-only target settles its operation on the same canonical record its reservation went to: the target
+ * resolves to the source ledger, and the owner token/generation, checkpoint hash and storage target are re-checked
+ * against the record inside its update lock. A delayed result from a previous owner, or a reference whose selection
+ * changed after it was read, is refused and nothing is written.
+ */
 export async function settleCiRecoveryOperation(input: {
   readonly runPaths: RunPaths;
   readonly recoveryRunId: string;
@@ -419,10 +462,29 @@ export async function settleCiRecoveryOperation(input: {
   readonly attemptOutcomes?: ReadonlyArray<{ readonly id: number; readonly attempt: number;
     readonly status: 'delivered' | 'notSent' | 'unknown' }>;
 }): Promise<CiRecoveryLedgerOutcome> {
+  const target = await resolveLedgerTarget(input.runPaths, input.recoveryRunId);
+  // A delayed result for the same operation and status is a no-op success even after the owner moved; anything
+  // else must still be the recorded owner under the canonical lock, so a new owner's state is never overwritten.
+  const address = ledgerPath(target.runPaths);
+  const existing = await withPathMutex(address, () => readRecord(address));
+  const operation = existing?.operations.find((candidate) => candidate.id === input.operationId);
+  if (operation !== undefined && operation.status !== 'pending' && operation.status === input.status) {
+    return { ok: true, record: existing! };
+  }
+  return settleOnResolvedTarget(target, input);
+}
+
+async function settleOnResolvedTarget(
+  target: ResolvedLedgerTarget,
+  input: Parameters<typeof settleCiRecoveryOperation>[0],
+): Promise<CiRecoveryLedgerOutcome> {
   let refusal: string | undefined;
-  const { record, committed } = await updateRecord(input.runPaths, (current) => {
+  const { record, committed } = await updateRecord(target.runPaths, (current) => {
     if (current === undefined) { refusal = 'CI recovery ledger is missing'; return undefined; }
-    if (current.recoveryRunId !== input.recoveryRunId) { refusal = 'CI recovery ledger belongs to another run'; return undefined; }
+    // A reference-only target must still be the recorded owner under this lock before its result lands.
+    const owner = ownerRefusal(target, current, 'settle');
+    if (owner !== undefined) { refusal = owner; return undefined; }
+    if (current.recoveryRunId !== target.recoveryRunId) { refusal = 'CI recovery ledger belongs to another run'; return undefined; }
     const existing = current.operations.find((operation) => operation.id === input.operationId);
     if (existing === undefined) { refusal = 'CI recovery operation was never reserved'; return undefined; }
     if (existing.status !== 'pending') {
