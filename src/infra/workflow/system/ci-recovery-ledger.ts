@@ -489,6 +489,10 @@ Promise<{ readonly target: ResolvedLedgerTarget } | { readonly stop: string }> {
     throw error;
   }
   if (target.reference !== undefined) return { target };
+  // Both spellings of the saved source are read from this run's own execution record. When they disagree, the
+  // continuation cannot be identified (the shared reader would prefer one and hide the other), so no ledger opens.
+  const conflict = readRecordedSourceConflict(runPaths);
+  if (conflict !== undefined) return { stop: conflict };
   const selection = readSelection(runPaths);
   if (selection !== undefined) {
     // The confirmed selection was published but its reference is gone or unreadable: the canonical record this run
@@ -498,6 +502,34 @@ Promise<{ readonly target: ResolvedLedgerTarget } | { readonly stop: string }> {
   if (await ownRecordLink(runPaths, recoveryRunId) !== undefined) return { stop: CONTINUATION_UNRESOLVED };
   if (await canonicalLineageNames(runPaths)) return { stop: CONTINUATION_UNRESOLVED };
   return { target };
+}
+
+/**
+ * A run's execution record may carry the saved run under the persisted form and the camelCase form. The shared
+ * reader takes one of them, so a disagreement — or two spellings that both contradict the run's own confirmed
+ * selection — would silently decide which continuation this run belongs to. Both are read here, independently of
+ * the reference and of the checkpoint. A record that is not this run's own execution record is not evidence of a
+ * normal run either: it must be retried, not downgraded.
+ */
+function readRecordedSourceConflict(runPaths: RunPaths): string | undefined {
+  const snapshot = readPrivateFileState(runPaths.metaAbs);
+  if (!('content' in snapshot)) return undefined;
+  const raw = JSON.parse(snapshot.content.toString('utf8')) as Record<string, unknown>;
+  const persisted = typeof raw.source_run_slug === 'string' ? raw.source_run_slug : undefined;
+  const camel = typeof raw.sourceRunSlug === 'string' ? raw.sourceRunSlug : undefined;
+  if (raw.runSlug !== runPaths.slug
+    && persisted !== undefined && camel !== undefined && persisted !== camel) {
+    // Two different saved runs on a record that is not this run's own: the source is unverifiable.
+    return `CI recovery execution record has an unverifiable run identity and two different saved runs (${persisted} / ${camel}); refusing to continue`;
+  }
+  if (persisted === undefined || camel === undefined || persisted === camel) return undefined;
+  const expected = readSelection(runPaths)?.sourceSlug;
+  // The forms disagree. Either one agreeing with the confirmed selection makes the mismatch a corrupted duplicate
+  // of the same continuation; when neither does, this run's continuation is ambiguous.
+  if (expected === undefined || persisted === expected || camel === expected) {
+    return `CI recovery execution record names two different saved runs (${persisted} / ${camel}); refusing to continue`;
+  }
+  return `CI recovery execution record does not match the confirmed selection ${expected}; refusing to continue`;
 }
 
 /** `undefined` when a fresh record may open; otherwise why this action must stop before any write or send. */
