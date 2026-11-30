@@ -1,12 +1,13 @@
-import { existsSync, lstatSync, readdirSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { existsSync, lstatSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { cloneAndIsolateAbortable, runGitCommandAbortable } from '../../infra/task/clone-exec.js';
 import { buildSafeGitEnvironment } from '../../infra/task/git-environment.js';
 import { createPrCloneGitOperations } from '../../infra/workflow/system/pr-clone-git.js';
 import { toLocalBranchRef } from '../../shared/utils/gitBranchValidation.js';
 import { saveCloneMeta } from '../../infra/task/clone-meta.js';
+import { acquireCloneGateForPath, type CloneGateLease } from './clone-swap-gate.js';
 import {
-  evidenceArguments, swapUnpreparedPrMergeClone,
+  evidenceArguments, findOpenJournal, swapUnpreparedPrMergeClone, unfinishedSwapReport,
   type CloneSwapEvidence, type PrCloneGit,
 } from './pr-merge-clone-swap.js';
 
@@ -24,7 +25,24 @@ export interface CloneSwapPreparationInput {
   readonly baseDiffRef: string;
   readonly abortSignal?: AbortSignal;
   readonly allowGitHooks: boolean;
-  readonly recordPrepared: () => void;
+  /**
+   * The clone gate of the caller when the executing task already holds it. Every call that passes
+   * the lease re-enters the same gate; a call without it takes the gate around this preparation.
+   */
+  readonly gateLease?: CloneGateLease;
+  /** The running execution this preparation belongs to. */
+  readonly recordExecutionId?: string;
+  /** The saved prepared record of this task, read under the gate before any write. */
+  readonly readPreparedRecord?: () => { readonly prepared: boolean | undefined; readonly operationId: string | undefined };
+  /**
+   * Persist `merge_clone_prepared` and the swap operation ID in one store update under the gate,
+   * and return the value read back. Without it a swap cannot prove `prepared` and stops.
+   */
+  readonly recordPreparedForOperation?: (
+    operationId: string,
+  ) => { readonly prepared: boolean; readonly operationId: string | undefined };
+  /** #294: a direct task is created prepared, so this entry replaces an unfinished clone only when true. */
+  readonly allowReplacement?: boolean;
 }
 
 export type CloneSwapPreparationOutcome =
@@ -61,14 +79,11 @@ async function readEvidence(git: Git, directory: string, headBranch: string, prH
  * worktree changes stop before the swap starts.
  */
 export async function assertCloneSwapEligible(input: CloneSwapPreparationInput): Promise<void> {
+  // The swap starts only from a saved non-prepared clone; the caller checks the saved record and
+  // the clone's journal under the gate before this function reads any Git data.
   const git = buildCloneSwapGit(input.projectCwd, input.abortSignal, input.allowGitHooks);
   const gitDirectory = join(input.cwd, '.git');
-  if (!existsSync(gitDirectory)) {
-    if (readdirSync(input.cwd).length > 0) {
-      throw new Error('Incomplete PR merge clone contains files outside Git');
-    }
-    return;
-  }
+  if (!existsSync(gitDirectory)) return;
   if (!lstatSync(gitDirectory).isDirectory()) {
     throw new Error('Incomplete PR merge clone has an invalid Git directory');
   }
@@ -114,10 +129,42 @@ export async function prepareCloneSwapCandidate(
 /**
  * Prepare the replacement of an unfinished PR merge clone through a verified sibling candidate.
  * The caller keeps the PR head check downstream; this function reports how preparation continues.
+ * A resumed operation and the search for swap evidence run before any prepared/cwd decision, and
+ * the prepared record is written with the operation ID under the clone gate.
  */
 export async function preparePrMergeCloneReplacement(
   input: CloneSwapPreparationInput,
 ): Promise<CloneSwapPreparationOutcome> {
+  if (input.allowReplacement !== true) {
+    // The task was created prepared, so this entry keeps its existing clone check and never moves it.
+    await assertCloneSwapEligible(input);
+    return { outcome: 'held', reason: 'This PR merge task does not go through the clone replacement path' };
+  }
+  const gate = await acquireCloneGateForPath(input.projectCwd, input.cwd,
+    input.gateLease === undefined ? {} : { lease: input.gateLease });
+  if (gate.outcome !== 'acquired') {
+    return { outcome: 'held', reason: `PR merge clone gate is unavailable: ${gate.reason}` };
+  }
+  try {
+    return await prepareReplacementUnderGate(input, gate.lease);
+  } finally {
+    await gate.release();
+  }
+}
+
+async function prepareReplacementUnderGate(
+  input: CloneSwapPreparationInput,
+  lease: CloneGateLease,
+): Promise<CloneSwapPreparationOutcome> {
+  // A previous attempt may have stopped after it moved the clone aside: its journal is read and
+  // reported before the prepared flag or the cwd decides anything.
+  const inFlight = findOpenJournal(input.projectCwd, dirname(input.cwd), input.cwd);
+  if (inFlight.outcome === 'unfinished') {
+    return { outcome: 'unfinished', report: unfinishedSwapReport(inFlight.operation, inFlight.stage) };
+  }
+  if (inFlight.outcome === 'unknown') {
+    return { outcome: 'held', reason: inFlight.reason };
+  }
   await assertCloneSwapEligible(input);
   const git = buildCloneSwapGit(input.projectCwd, input.abortSignal, input.allowGitHooks);
   const result = await swapUnpreparedPrMergeClone({
@@ -126,17 +173,32 @@ export async function preparePrMergeCloneReplacement(
     headRepositoryUrl: input.headRepositoryUrl, headRepositoryPushUrls: input.headRepositoryPushUrls,
     baseRepositoryUrl: input.baseRepositoryUrl, abortSignal: input.abortSignal,
     finalizeCandidate: () => saveCloneMeta(input.projectCwd, input.headBranch, input.cwd),
+    preparedRecord: {
+      ...(input.recordExecutionId === undefined ? {} : { expectedExecutionId: input.recordExecutionId }),
+      read: () => input.readPreparedRecord?.() ?? { prepared: false, operationId: undefined },
+      write: (operationId: string) => {
+        if (input.recordPreparedForOperation === undefined) {
+          throw new Error('The caller cannot record a clone swap operation for this task');
+        }
+        return input.recordPreparedForOperation(operationId);
+      },
+    },
   }, {
-    // The executing task holds the clone gate for the whole preparation, so this only re-reads
-    // state; an unfinished journal is reported before any change is attempted.
-    async gated() {},
-    async recordPrepared() { input.recordPrepared(); },
+    // The gate is held for the whole preparation; the swap re-enters it with the same lease.
+    async gated() { await acquireCloneGateForPath(input.projectCwd, input.cwd, { lease }); },
+    async recordPrepared(operationId) {
+      if (input.recordPreparedForOperation === undefined) {
+        throw new Error('The caller cannot record a clone swap operation for this task');
+      }
+      input.recordPreparedForOperation(operationId);
+    },
     evidence: (directory, checkedOutBranch) => readEvidence(git, directory, checkedOutBranch, input.headSha),
     async prepareCandidate(candidatePath) {
       await cloneAndIsolateAbortable(input.projectCwd, candidatePath, undefined, input.abortSignal);
       await prepareCloneSwapCandidate(git, candidatePath, input);
+      input.abortSignal?.throwIfAborted();
     },
   });
-  if (result.outcome === 'held') return result;
-  return { outcome: 'replaced', git: result.git, evidence: result.evidence };
+  return result.outcome === 'held' ? { outcome: 'held', reason: result.reason }
+    : { outcome: 'replaced', git: result.git, evidence: result.evidence };
 }

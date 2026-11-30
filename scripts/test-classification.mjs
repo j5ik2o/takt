@@ -496,6 +496,11 @@ export const lightNamedIntegrationTestFiles = Object.freeze([
   'src/__tests__/opencode-mcp-pool-identity.test.ts',
   'src/__tests__/pi-builtin-override.integration.test.ts',
   'src/__tests__/pi-sdk-compat.integration.test.ts',
+  // Clone gate, journal and prepared-record contracts (#294): real files and lock files.
+  'src/__tests__/prMergeCloneGate.test.ts',
+  'src/__tests__/prMergeCloneJournal.test.ts',
+  'src/__tests__/prMergeClonePreparedRecord.test.ts',
+  'src/__tests__/prMergeCloneRetryGate.test.ts',
   'src/__tests__/repertoire/add-integration.test.ts',
   'src/__tests__/repertoire/remove-integration.test.ts',
   'src/__tests__/runtime-assignment.integration.test.ts',

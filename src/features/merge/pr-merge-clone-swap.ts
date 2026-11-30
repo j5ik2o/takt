@@ -107,13 +107,26 @@ export type CloneSwapRequest = {
   readonly abortSignal?: AbortSignal;
   /** Runs once the journal is closed; the candidate metadata of the new clone is written here. */
   readonly finalizeCandidate?: () => void;
+  /**
+   * The task store record that proves this swap. Without it the swap stops before the prepared
+   * step and keeps both copies: an operation ID cannot be inferred from an older boolean alone.
+   */
+  readonly preparedRecord?: {
+    readonly expectedExecutionId?: string;
+    readonly read: () => { readonly prepared: boolean | undefined; readonly operationId: string | undefined };
+    readonly write: (operationId: string) => { readonly prepared: boolean; readonly operationId: string | undefined };
+  };
 };
 
 export interface CloneSwapHooks {
   /** Run before every change to the clone pair; this is the clone gate of the executing task. */
   gated(): Promise<void>;
   /** Persist `merge_clone_prepared` for the running task and wait until the store is durable. */
-  recordPrepared(): Promise<void>;
+  recordPrepared(operationId: string): Promise<void>;
+  /** The saved prepared record of this task, read under the gate before any write. */
+  readPreparedRecord?: () => { readonly prepared: boolean | undefined; readonly operationId: string | undefined };
+  /** Persist a swapped clone's `prepared` and operation ID in one update and read it back. */
+  writePreparedRecord?: (operationId: string) => { readonly prepared: boolean; readonly operationId: string | undefined };
   /** Evidence of a clone; `checkedOutBranch` is the branch its HEAD refers to. */
   evidence(cwd: string, checkedOutBranch: string): Promise<CloneSwapEvidence>;
   /** Prepare the candidate exactly as the old clone is prepared, then return its evidence. */
@@ -272,8 +285,10 @@ export function findOpenJournal(projectDir: string, cloneBaseDir: string, record
   if (!existsSync(cloneBaseDir)) return { outcome: 'none' };
   if (isSymlink(cloneBaseDir)) return { outcome: 'unknown', reason: 'Clone parent is a symlink' };
   const prefix = `${basename(recordedPath)}--`;
+  // A journal is named `<clone>--journal-<operation ID>`, so the ID itself proves it belongs here.
+  const journalSuffix = /^--journal-([0-9a-f]{32})$/u;
   const directories = readdirSync(cloneBaseDir)
-    .filter((name) => name.startsWith(prefix) && name.endsWith('--journal'))
+    .filter((name) => name.startsWith(prefix) && journalSuffix.test(name.slice(basename(recordedPath).length)))
     .map((name) => join(cloneBaseDir, name));
   if (directories.length === 0) return { outcome: 'none' };
   if (directories.length > 1) return { outcome: 'unknown', reason: 'Multiple clone swap journals are open for this task' };
@@ -439,6 +454,18 @@ export async function swapUnpreparedPrMergeClone(
       open.outcome === 'unfinished' ? open.stage : undefined);
   }
   const operationId = createOperationId();
+  // #294: a saved prepared value is decided before the current clone is compared or any path is
+  // created. Only a value that still names no operation, or this operation, may be replaced.
+  const savedRecord = (hooks.readPreparedRecord?.() ?? request.preparedRecord?.read()) ?? {
+    prepared: undefined, operationId: undefined,
+  };
+  if (savedRecord.prepared === true) {
+    return held('A clone swap of another operation is saved for this task', undefined,
+      savedRecord.operationId === operationId ? 'preparedWritten' : undefined);
+  }
+  if (savedRecord.operationId !== undefined) {
+    return held('The saved task store has another clone swap value for this clone');
+  }
   const { candidatePath, backupPath, journalDirectory } = cloneSwapSibling(request.cwd, operationId);
   if (existsSync(candidatePath) || existsSync(backupPath) || existsSync(journalDirectory)) {
     return held('Replacement paths are already in use');
@@ -513,7 +540,10 @@ export async function swapUnpreparedPrMergeClone(
 
     journal.append({ type: 'stage', operationId, stage: 'prepareIntent' });
     await hooks.gated();
-    await hooks.recordPrepared();
+    const preparedProof = await writePreparedProof(request, operationId, hooks);
+    if (preparedProof !== undefined) {
+      return held(preparedProof, operation, 'prepareIntent');
+    }
     journal.append({ type: 'stage', operationId, stage: 'preparedWritten' });
 
     if (PR_MERGE_CLONE_BACKUP_REMOVAL_ENABLED) {
@@ -522,6 +552,8 @@ export async function swapUnpreparedPrMergeClone(
         journal.append({ type: 'stage', operationId, stage: 'backupRemoved' });
       }
     }
+    // #294: the record of the completed operation is kept, so a restart can tell a finished swap from
+    // an unfinished one by the same operation ID; only the journal is removed to close the swap.
     journal.append({ type: 'stage', operationId, stage: 'done' });
     journal.close();
     return { outcome: 'replaced', evidence: installed, git: preparedGit };
@@ -534,6 +566,32 @@ export async function swapUnpreparedPrMergeClone(
     }
     throw error;
   }
+}
+
+/**
+ * Prove `prepared` for a swapped clone. Only a record that already names this operation, or one
+ * that is still false or unset, may be written; the same operation ID is written in the same store
+ * update and read back. Any other saved value stops the swap and keeps both copies.
+ */
+async function writePreparedProof(
+  request: CloneSwapRequest, operationId: string, hooks: CloneSwapHooks,
+): Promise<string | undefined> {
+  const record = request.preparedRecord;
+  if (record === undefined) {
+    return 'The task store cannot save a clone swap operation, so the old clone is kept';
+  }
+  const saved = hooks.readPreparedRecord?.() ?? record.read();
+  if (saved.prepared === true && saved.operationId === operationId) return undefined;
+  if (saved.prepared !== true && saved.operationId === undefined) {
+    const written = hooks.writePreparedRecord?.(operationId) ?? record.write(operationId);
+    if (written.prepared === true && written.operationId === operationId) {
+      await hooks.recordPrepared(operationId);
+      return undefined;
+    }
+    return `The prepared record of ${operationId} was not saved for this clone`;
+  }
+  return `The task store has another clone swap value for this clone (${saved.prepared === true ? 'prepared' : 'not prepared'},`
+    + ` ${saved.operationId ?? 'no operation'}), so neither copy is discarded`;
 }
 
 /** A resume reports an unfinished swap to its caller and leaves both copies in place. */

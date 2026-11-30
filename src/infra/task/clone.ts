@@ -653,6 +653,34 @@ export function resolveBaseBranchName(
   return CloneManager.resolveBaseBranchName(projectDir, explicitBaseBranch);
 }
 
+/**
+ * #294: the clone base boundary without creating it. The gate uses this so a check never creates a
+ * configured directory as a side effect; an absent boundary is still the same normalized path.
+ */
+function cloneParentIsWritable(targetDir: string): boolean {
+  try {
+    fs.accessSync(path.dirname(targetDir), fs.constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function cloneBaseDirectoryForGate(projectDir: string): string[] {
+  const worktreeDir = resolveConfigValue(projectDir, 'worktreeDir');
+  // The same decision as `CloneManager.resolveCloneBaseDir`, including the parent-writability
+  // fallback, but without creating anything.
+  const base = worktreeDir
+    ? (path.isAbsolute(worktreeDir) ? worktreeDir : path.resolve(projectDir, worktreeDir))
+    : cloneParentIsWritable(path.join(projectDir, '..', 'takt-worktrees'))
+      ? path.join(projectDir, '..', 'takt-worktrees')
+      : path.join(projectDir, '.takt', 'worktrees');
+  const configuredReal = realPathOrUndefined(projectDir);
+  const roots = [path.resolve(base)];
+  if (configuredReal !== undefined) roots.push(path.join(configuredReal, '.takt', 'worktrees'));
+  return roots;
+}
+
 export function resolveCloneBaseDir(projectDir: string): string {
   return CloneManager.resolveCloneBaseDir(projectDir);
 }

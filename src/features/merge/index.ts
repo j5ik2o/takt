@@ -42,6 +42,9 @@ import { GoalBranchSyncError, synchronizeGoalBranch } from '../../infra/goals/br
 import { GoalStore } from '../../infra/goals/store.js';
 import { sanitizeSensitiveText } from '../../shared/utils/sensitiveText.js';
 import { synchronizeRetryPrHead } from './retry-sync.js';
+import {
+  acquireCloneGateForPath, outsideManagedCloneBoundary, withCloneGate, type CloneGateLease,
+} from './clone-swap-gate.js';
 import { preparePrMergeCloneReplacement } from './pr-merge-clone-preparation.js';
 import { prMergeClonePreparationInput } from './prepare-clone-swap.js';
 
@@ -95,24 +98,103 @@ interface MergeDependencies {
   readonly executePrWorkflow: (request: PrWorkflowRequest) => Promise<PrMergeResult>;
 }
 
+/**
+ * #294: the direct `takt merge` entry. It creates its task as before, then claims the clone gate
+ * of the planned path and holds it for the execution that follows.
+ */
 export async function executePrWorkflow(request: PrWorkflowRequest): Promise<PrMergeResult> {
   const runner = new TaskRunner(request.projectCwd);
-  const task = await createPrMergeTask(request, runner);
-  // `takt merge` runs the saved merge task without the queue's completion path, so it attaches the hook itself.
-  return withTaskFinishHook(request.projectCwd, runner, task.name,
-    () => executePersistedPrMergeTask(task, runner, request.projectCwd, request.abortSignal, request.display),
-    { emitStatusLog: request.display?.outputMode !== 'silent' });
+  const plan = await planPrMergeTask(request);
+  // #294: a planned path has no saved clone yet; its gate serialises the claim of this entry with
+  // every other execution of the same clone path.
+  const gate = await acquirePlannedCloneGate(request.projectCwd, plan);
+  try {
+    const task = await createPrMergeTask(request, runner, undefined, plan);
+    // `takt merge` runs the saved merge task without the queue's completion path, so it attaches the hook itself.
+    let failure: unknown;
+    // #294: the execution takes the gate again with the lease this entry holds; the outermost
+    // release is this entry's.
+    const result = await withTaskFinishHook(request.projectCwd, runner, task.name,
+      () => executePersistedPrMergeTask(task, runner, request.projectCwd, request.abortSignal, request.display,
+        undefined, gate.lease).catch((error: unknown) => {
+        failure = error;
+        throw error;
+      }),
+      { emitStatusLog: request.display?.outputMode !== 'silent' });
+    if (failure !== undefined) await saveDirectPrMergeFailure(task, runner, failure);
+    return result;
+  } finally {
+    await gate.release();
+  }
 }
 
+/**
+ * #294: the clone gate of a planned clone path. The planned path belongs to this entry and is
+ * inside the managed boundary by construction, so the gate only has to order the first store
+ * write; a gate file whose directory cannot be created stops the entry instead of leaving the
+ * clone unprotected.
+ */
+async function acquirePlannedCloneGate(
+  projectCwd: string, plan: PlannedPrMergeTask,
+): Promise<{ readonly lease: CloneGateLease; readonly release: () => Promise<void> }> {
+  const gate = await acquireCloneGateForPath(projectCwd, plan.worktreePath);
+  if (gate.outcome !== 'acquired') {
+    log.warn('PR merge clone gate is unavailable; the merge task is not created', { reason: gate.reason });
+    throw new Error(`PR merge clone gate is unavailable: ${gate.reason}`);
+  }
+  return { lease: gate.lease, release: gate.release };
+}
+
+/**
+ * #294: the direct entry saves the failure of its own running task when the execution failed before
+ * the task's own failure path, so the finish hook and the saved record still show it.
+ */
+async function saveDirectPrMergeFailure(task: TaskInfo, runner: TaskRunner, failure: unknown): Promise<void> {
+  const current = runner.listAllTaskItems().find((item) => item.name === task.name);
+  if (current?.kind !== 'running') return;
+  const reason = sanitizeSensitiveText(getErrorMessage(failure));
+  try {
+    runner.failTask({ task, success: false, response: reason, executionLog: [],
+      startedAt: new Date().toISOString(), completedAt: new Date().toISOString(), branch: task.data?.branch,
+      worktreePath: task.worktreePath });
+  } catch (saveError) {
+    try {
+      log.error('Direct PR merge failure could not be saved', { taskName: task.name, error: getErrorMessage(saveError) });
+    } catch {
+      // A logger must not hide the attempt that is already saved as failed.
+    }
+  }
+}
+
+/**
+ * #294: the manager goal merge. The task is queued under the goal execution lock while this call
+ * holds the clone gate of its planned path; the gate is released after the queue write and the
+ * execution takes the gate again before it claims the task.
+ */
 export async function enqueuePrMergeTask(request: PrWorkflowRequest, goal: {
   id: string; branch: string; integrationBranch: string;
 }): Promise<TaskInfo> {
-  return createPrMergeTask(request, new TaskRunner(request.projectCwd), goal);
+  const runner = new TaskRunner(request.projectCwd);
+  const plan = await planPrMergeTask(request, goal);
+  // The planned path is separate from any existing clone; the gate only orders the queue write.
+  const gate = await acquireCloneGateForPath(request.projectCwd, plan.worktreePath);
+  if (gate.outcome !== 'acquired') throw new Error(`PR merge clone gate is unavailable: ${gate.reason}`);
+  try {
+    return await createPrMergeTask(request, runner, goal, plan);
+  } finally {
+    await gate.release();
+  }
 }
 
-async function createPrMergeTask(request: PrWorkflowRequest, runner: TaskRunner, goal?: {
+interface PlannedPrMergeTask {
+  readonly details: Awaited<ReturnType<NonNullable<ReturnType<typeof getGitProvider>['fetchPrDetails']>>>;
+  readonly worktreePath: string;
+}
+
+/** Read the PR and allocate the planned clone path; no task record and no clone is created. */
+async function planPrMergeTask(request: PrWorkflowRequest, goal?: {
   id: string; branch: string; integrationBranch: string;
-}): Promise<TaskInfo> {
+}): Promise<PlannedPrMergeTask> {
   const provider = request.pullRequest === undefined ? getGitProvider() : new GitHubProvider(request.pullRequest);
   const cli = provider.checkCliStatus(request.projectCwd);
   if (!cli.available) throw new Error(cli.error);
@@ -129,6 +211,13 @@ async function createPrMergeTask(request: PrWorkflowRequest, runner: TaskRunner,
   mkdirSync(cloneBase, { recursive: true });
   const worktreePath = createTaskClonePath(cloneBase, new Date().toISOString().replace(/[-:.]/gu, '').slice(0, 13),
     undefined, `merge-pr-${request.prNumber}`);
+  return { details, worktreePath };
+}
+
+async function createPrMergeTask(request: PrWorkflowRequest, runner: TaskRunner, goal: {
+  id: string; branch: string; integrationBranch: string;
+} | undefined, plan: PlannedPrMergeTask): Promise<TaskInfo> {
+  const { details, worktreePath } = plan;
   const input = {
     ...(request.pullRequest === undefined ? {} : { prUrl: request.pullRequest.url }),
     prNumber: request.prNumber, headBranch: details.headBranch, baseBranch: details.baseBranch,
@@ -145,16 +234,55 @@ async function createPrMergeTask(request: PrWorkflowRequest, runner: TaskRunner,
     : runner.enqueuePrMergeTask({ ...input, goalId: goal.id });
 }
 
+/**
+ * #294: run one saved PR merge task. Without a lease this is a direct call: it takes the clone gate
+ * of the saved path. A caller that already holds the gate hands its lease in and the execution
+ * re-enters the same gate, so no claim or save happens before the clone is checked.
+ */
 export async function executePersistedPrMergeTask(
   task: TaskInfo, runner: TaskRunner, projectCwd: string,
   abortSignal?: AbortSignal, display?: MergeDisplayOptions,
   publishesGoalCompletion?: true,
+  cloneGateLease?: CloneGateLease,
 ): Promise<PrMergeResult> {
   const data = task.data;
   if (data?.merge_task !== true || data.pr_number === undefined || data.workflow === undefined
     || data.merge_method === undefined || task.worktreePath === undefined) {
     throw new Error(`Task ${task.name} is not a saved PR merge task`);
   }
+  // #294: a saved swap keeps its operation ID only while the prepared flag stays true.
+  if (data.merge_clone_prepared !== true && data.merge_clone_prepared_operation_id !== undefined) {
+    throw new Error(`Task ${task.name} saves a clone swap operation without its prepared flag;`
+      + ' the old and new clone copies are kept for a manual check');
+  }
+  if (cloneGateLease !== undefined) {
+    return withCloneGate({ projectCwd, key: cloneGateLease.key, held: cloneGateLease }, () =>
+      executePersistedPrMergeTaskInScope(task, runner, projectCwd, abortSignal, display,
+        publishesGoalCompletion, cloneGateLease));
+  }
+  // Only a saved clone inside the managed boundary owns a gate; any other path keeps its checks.
+  const gate = outsideManagedCloneBoundary(projectCwd, task.worktreePath)
+    ? undefined : await acquireCloneGateForPath(projectCwd, task.worktreePath);
+  if (gate !== undefined && gate.outcome !== 'acquired') {
+    throw new Error(`PR merge clone gate is unavailable: ${gate.reason}`);
+  }
+  try {
+    return await executePersistedPrMergeTaskInScope(task, runner, projectCwd, abortSignal, display,
+      publishesGoalCompletion, gate?.outcome === 'acquired' ? gate.lease : undefined);
+  } finally {
+    if (gate?.outcome === 'acquired') await gate.release();
+  }
+}
+
+async function executePersistedPrMergeTaskInScope(
+  task: TaskInfo, runner: TaskRunner, projectCwd: string,
+  abortSignal: AbortSignal | undefined, display: MergeDisplayOptions | undefined,
+  publishesGoalCompletion: true | undefined, cloneGateLease: CloneGateLease | undefined,
+): Promise<PrMergeResult> {
+  const data = task.data!;
+  const saved = data as typeof data & { pr_number: number; workflow: string;
+    merge_method: NonNullable<typeof data.merge_method> };
+  const worktreePath = task.worktreePath!;
   const startedAt = new Date().toISOString();
   const runSlug = generateExecutionReportDir(projectCwd, task.name);
   const runningTask = runner.updateRunningTaskExecution(task.name, {
@@ -176,34 +304,35 @@ export async function executePersistedPrMergeTask(
       const goal = await new GoalStore(projectCwd).get(data.goal_id);
       if (goal.status !== 'awaiting_merge' || goal.executionStatus !== 'active'
         || goal.branch !== data.branch || goal.integrationBranch !== data.base_branch
-        || goal.pullRequest?.number !== data.pr_number || task.prUrl === undefined
+        || goal.pullRequest?.number !== saved.pr_number || task.prUrl === undefined
         || parseGitHubPullRequestTarget(goal.pullRequest.url).url !== parseGitHubPullRequestTarget(task.prUrl).url) {
         throw new Error('Goal is no longer available for this PR merge task');
       }
     }
     const settings = resolveMergeSettings(resolveConfigValue(projectCwd, 'merge'));
     const execution = await runPrMergeWorkflow({
-      projectCwd, prNumber: data.pr_number, workflow: data.workflow,
+      projectCwd, prNumber: saved.pr_number, workflow: saved.workflow,
       ...(task.prUrl === undefined ? {} : { pullRequest: parseGitHubPullRequestTarget(task.prUrl) }),
-      settings: { ...settings, method: data.merge_method,
+      settings: { ...settings, method: saved.merge_method,
         concurrency: data.merge_concurrency ?? settings.concurrency,
         threatCheckMaxDiffBytes: data.merge_threat_check_max_diff_bytes ?? settings.threatCheckMaxDiffBytes },
       abortSignal: signal, display,
-    }, runningTask, runner, runSlug).then(
+    }, runningTask, runner, runSlug, { ...(cloneGateLease === undefined ? {} : { gateLease: cloneGateLease }),
+      ...(runningTask.executionId === undefined ? {} : { runningExecutionId: runningTask.executionId }) }).then(
       (result) => ({ ok: true as const, result }),
       (error: unknown) => ({ ok: false as const, error }),
     );
     if (execution.ok) mergeOutcome = execution.result.outcome;
     workflowFailure = !execution.ok ? getErrorMessage(execution.error)
       : execution.result.success ? undefined : execution.result.failureReason
-        ?? `PR #${data.pr_number} has unresolved work; inspect ${task.name} with takt list`;
+        ?? `PR #${saved.pr_number} has unresolved work; inspect ${task.name} with takt list`;
     if (data.goal_id !== undefined) {
       const goal = await new GoalStore(projectCwd).get(data.goal_id);
       if (goal.branch !== data.branch) throw new Error('Goal branch changed during PR merge execution');
       if (!(execution.ok && execution.result.cacciaGitHubTimedOut)) {
         branchSynchronization = await synchronizeGoalBranch(projectCwd, goal.branch, undefined,
           execution.ok && execution.result.merged && execution.result.headSha !== undefined
-            ? { cwd: task.worktreePath, sha: execution.result.headSha } : undefined);
+            ? { cwd: worktreePath, sha: execution.result.headSha } : undefined);
       }
     }
     if (!execution.ok) throw execution.error;
@@ -236,7 +365,7 @@ export async function executePersistedPrMergeTask(
       const language = resolveConfigValue(projectCwd, 'language');
       if (display?.outputMode !== 'silent') {
         if (retirement.outcome === 'kept' && retirement.location.verified) {
-          info(getLabel('merge.prClonePreserved', language, { path: task.worktreePath }));
+          info(getLabel('merge.prClonePreserved', language, { path: worktreePath }));
         } else {
           const line = keptCloneFirstLine(retirement, language);
           if (line !== undefined) info(line);
@@ -244,7 +373,7 @@ export async function executePersistedPrMergeTask(
       }
     } catch (cleanupError) {
       log.error('PR workflow clone retirement failed; the completed task retains its clone path', {
-        prNumber: data.pr_number, taskName: task.name, error: getErrorMessage(cleanupError),
+        prNumber: saved.pr_number, taskName: task.name, error: getErrorMessage(cleanupError),
       });
     }
     return { ...result, completion, runSlug };
@@ -292,7 +421,9 @@ export async function executePersistedPrMergeTask(
 
 async function runPrMergeWorkflow(
   request: PrWorkflowRequest, task: TaskInfo, runner: TaskRunner, runSlug: string,
+  context: { readonly gateLease?: CloneGateLease; readonly runningExecutionId?: string } = {},
 ): Promise<PrMergeResult & { headSha?: string; failureReason?: string; cacciaGitHubTimedOut?: true }> {
+  const { gateLease, runningExecutionId } = context;
   const provider = request.pullRequest === undefined ? getGitProvider() : new GitHubProvider(request.pullRequest);
   if (!provider.fetchPrDetails || !provider.fetchPrStatus) throw new Error('The VCS provider does not support PR merge workflow execution');
   const details = await provider.fetchPrDetails(request.prNumber, request.projectCwd, request.abortSignal);
@@ -317,7 +448,18 @@ async function runPrMergeWorkflow(
       cwd, headBranch: details.headBranch, baseBranch: details.baseBranch, headSha: details.headSha,
       headRepositoryUrl: details.headRepositoryUrl, headRepositoryPushUrls: details.headRepositoryPushUrls,
       baseRepositoryUrl: baseUrl, baseDiffRef: prContext.baseDiffRef!,
-      recordPrepared: () => runner.recordPrMergeClonePrepared(task.name),
+      ...(gateLease === undefined ? {} : { gateLease }),
+      ...(runningExecutionId === undefined ? {} : { recordExecutionId: runningExecutionId }),
+      allowReplacement: isRetry || !data.merge_clone_prepared,
+      readPreparedRecord: () => {
+        const savedSwap = runner.readPrMergeCloneSwapRecord(task.name);
+        return { prepared: savedSwap?.prepared, operationId: savedSwap?.operationId };
+      },
+      recordPreparedForOperation: (operationId: string) =>
+        runner.recordPrMergeClonePreparedForOperation(task.name, {
+          operationId, prNumber: request.prNumber, cwd,
+          ...(runningExecutionId === undefined ? {} : { executionId: runningExecutionId }),
+        }),
     }));
     if (prepared.outcome === 'unfinished') {
       return { success: false, merged: false, outcome: 'unresolved', failureReason: sanitizeSensitiveText(prepared.report) };

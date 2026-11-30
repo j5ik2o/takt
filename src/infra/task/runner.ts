@@ -55,6 +55,17 @@ export class TaskRunner {
     return this.lifecycle.claimTask(taskName, workerName);
   }
 
+  /** #294: claim only the named pending tasks the caller already holds clone gates for. */
+  claimTasksForClaimedClones(
+    owned: readonly { readonly taskName: string; readonly clonePath: string }[],
+    goalSetupGuard?: GoalTaskSetupGuard,
+    onSetupFailed?: (task: TaskState) => void,
+    workerName?: string,
+  ): { claimed: TaskInfo[]; failed: TaskState[] } {
+    return this.lifecycle.claimTasksForClaimedClones(owned,
+      workerName === undefined ? undefined : { workerName }, goalSetupGuard, onSetupFailed);
+  }
+
   failUnreadableGoalTask(taskName: string): TaskState | undefined {
     return this.lifecycle.failUnreadableGoalTask(taskName);
   }
@@ -86,8 +97,8 @@ export class TaskRunner {
     return this.lifecycle.addTask(content, options);
   }
 
-  startPrMergeTask(input: PrMergeTaskInput & { parentTaskName?: string }): TaskInfo {
-    return this.lifecycle.startPrMergeTask(input);
+  startPrMergeTask(input: PrMergeTaskInput & { parentTaskName?: string }, gateLease?: unknown): TaskInfo {
+    return this.lifecycle.startPrMergeTask(input, gateLease);
   }
 
   enqueuePrMergeTask(input: PrMergeTaskInput & { goalId: string }): TaskInfo {
@@ -100,6 +111,36 @@ export class TaskRunner {
 
   recordPrMergeClonePrepared(taskName: string): void {
     this.lifecycle.recordPrMergeClonePrepared(taskName);
+  }
+
+  /**
+   * #294: record `merge_clone_prepared` and its clone swap operation ID in one store update.
+   * The update compares the saved task, PR, clone path and running execution, waits for the
+   * write to complete, and reads the same record back.
+   */
+  recordPrMergeClonePreparedForOperation(
+    taskName: string,
+    operation: {
+      readonly operationId: string; readonly prNumber: number; readonly cwd: string;
+      readonly executionId?: string;
+    },
+  ): { readonly prepared: boolean; readonly operationId: string | undefined } {
+    return this.lifecycle.recordPrMergeClonePrepared(taskName, operation);
+  }
+
+  /** #294: the saved clone swap record of one task, read without changing it. */
+  readPrMergeCloneSwapRecord(taskName: string): {
+    readonly prepared: boolean | undefined;
+    readonly operationId: string | undefined;
+    readonly status: string;
+    readonly prNumber: number | undefined;
+    readonly cwd: string | undefined;
+  } | undefined {
+    const task = this.store.read().tasks.find((candidate) => candidate.name === taskName);
+    if (task === undefined) return undefined;
+    return { prepared: task.merge_clone_prepared,
+      operationId: task.merge_clone_prepared_operation_id,
+      status: task.status, prNumber: task.pr_number, cwd: task.worktree_path };
   }
 
   recordPrMergeKnownRemoteHead(taskName: string, headSha: string): void {
@@ -135,6 +176,19 @@ export class TaskRunner {
 
   failInterruptedRunningTasks(goalId?: string, onRecovered?: (task: TaskState) => void): number {
     return this.lifecycle.failInterruptedRunningTasks(goalId, onRecovered);
+  }
+
+  /** #294: the stale running tasks a caller may re-check under their clone gates before saving. */
+  staleInterruptedTaskCandidates(goalId?: string): TaskRecord[] {
+    return this.lifecycle.staleInterruptedTaskCandidates(goalId);
+  }
+
+  isStaleInterruptedCandidateCurrent(candidate: TaskRecord): boolean {
+    return this.lifecycle.isStaleInterruptedCandidateCurrent(candidate);
+  }
+
+  saveInterruptedRunningTasks(names: readonly string[], onRecovered?: (task: TaskState) => void): number {
+    return this.lifecycle.saveInterruptedRunningTasks(names, onRecovered);
   }
 
   clearCompletionPublicationPending(
@@ -209,7 +263,7 @@ export class TaskRunner {
 
   autoRequeueFailedTask(
     taskRef: string,
-    options: { maxAttempts: number; restartOnlyAborts?: AutoRequeueRestartCheck },
+    options: { maxAttempts: number; restartOnlyAborts?: AutoRequeueRestartCheck; cloneGate?: unknown },
   ): AutoRequeueResult {
     return this.retry.autoRequeueFailedTask(taskRef, options);
   }

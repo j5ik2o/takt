@@ -16,8 +16,9 @@ import {
   markNormalCompletionPublicationPending,
 } from './taskRecordMutations.js';
 import { findActiveTaskTargetConflict } from './activeTaskTarget.js';
-import { TASK_RESTART_POINT_KEY } from './taskExecutionSchemas.js';
+import { TASK_RESTART_POINT_KEY, MERGE_CLONE_OPERATION_ID_PATTERN } from './taskExecutionSchemas.js';
 import { randomUUID } from 'node:crypto';
+import { resolve as resolvePath } from 'node:path';
 import { getErrorMessage } from '../../shared/utils/error.js';
 import { createLogger } from '../../shared/utils/debug.js';
 
@@ -43,6 +44,8 @@ export interface PrMergeTaskInput {
   workflow: string; method: MergeMethod; worktreePath: string;
   threatCheckMaxDiffBytes: number;
   concurrency?: number;
+  /** #294: the caller's clone gate lease; the direct entry takes it before the first store write. */
+  gateLease?: unknown;
 }
 
 export type TaskClaimLockFailureCode = 'ENOSPC' | 'TIMEOUT';
@@ -69,6 +72,11 @@ export type TaskClaimResult =
 
 function formatGoalList(items: readonly string[]): string {
   return items.map((item) => `- ${item.replace(/\r?\n/g, '\n  ')}`).join('\n');
+}
+
+/** The same path comparison everywhere: both sides are resolved against the working directory. */
+export function normalizeClonePath(clonePath: string): string {
+  return resolvePath(clonePath);
 }
 
 /**
@@ -113,8 +121,13 @@ export class TaskLifecycleService {
     private readonly goalTasksOnly?: boolean,
   ) {}
 
-  startPrMergeTask(input: PrMergeTaskInput & { parentTaskName?: string }): TaskInfo {
-    return this.createPrMergeTask(input, 'running');
+  /**
+   * #294: create the direct `takt merge` task. The caller holds the clone gate of the planned path
+   * and passes its lease; the first store write then carries the claim of the same update, so the
+   * task is never left pending or claimed without the gate its clone needs.
+   */
+  startPrMergeTask(input: PrMergeTaskInput & { parentTaskName?: string }, gateLease?: unknown): TaskInfo {
+    return this.createPrMergeTask({ ...input, gateLease }, 'running');
   }
 
   enqueuePrMergeTask(input: PrMergeTaskInput & { goalId: string }): TaskInfo {
@@ -131,7 +144,8 @@ export class TaskLifecycleService {
   }
 
   private createPrMergeTask(
-    input: PrMergeTaskInput & { parentTaskName?: string; goalId?: string }, status: 'pending' | 'running', goal?: Goal,
+    input: PrMergeTaskInput & { parentTaskName?: string; goalId?: string; gateLease?: unknown },
+    status: 'pending' | 'running', goal?: Goal,
   ): TaskInfo {
     const content = [
       `Evaluate pull request #${input.prNumber} using this workflow. Review the cumulative PR diff and record the outcome on the PR.`,
@@ -156,8 +170,9 @@ export class TaskLifecycleService {
         throw new Error(`Linked merge parent task is no longer running on ${input.headBranch}`);
       }
       const slug = `merge-pr-${input.prNumber}`;
+      const name = generateTaskName(slug, current.tasks.map((task) => task.name));
       const record = TaskRecordSchema.parse({
-        name: generateTaskName(slug, current.tasks.map((task) => task.name)),
+        name,
         slug, summary: `Merge PR #${input.prNumber}`, content,
         status, created_at: nowIso(), started_at: status === 'running' ? nowIso() : null, completed_at: null,
         owner_pid: status === 'running' ? process.pid : null,
@@ -193,17 +208,70 @@ export class TaskLifecycleService {
     }));
   }
 
-  recordPrMergeClonePrepared(taskName: string): void {
+  /**
+   * #294: persist `merge_clone_prepared` for the running task. Without `operation` this is the
+   * initial clone path: the flag becomes true and carries no swap operation. With `operation` the
+   * same store update checks the saved running execution, PR and clone path, accepts only `false`,
+   * an unset value, or the same operation's `true`, writes the flag and the operation ID together,
+   * and reads the same record back from this process's own read of the store.
+   */
+  recordPrMergeClonePrepared(
+    taskName: string,
+    operation?: {
+      readonly operationId: string; readonly prNumber: number; readonly cwd: string; readonly executionId?: string;
+    },
+  ): { readonly prepared: boolean; readonly operationId: string | undefined } {
+    if (operation === undefined) {
+      this.store.update((current) => {
+        const index = current.tasks.findIndex((task) => task.name === taskName);
+        const task = current.tasks[index];
+        if (task?.status !== 'running' || task.merge_task !== true) {
+          throw new Error(`Running PR merge task not found: ${taskName}`);
+        }
+        const tasks = [...current.tasks];
+        tasks[index] = { ...task, merge_clone_prepared: true, merge_clone_prepared_operation_id: undefined };
+        return { tasks };
+      });
+      return { prepared: true, operationId: undefined };
+    }
+    if (!MERGE_CLONE_OPERATION_ID_PATTERN.test(operation.operationId)) {
+      throw new Error(`Clone swap operation ID is malformed: ${operation.operationId}`);
+    }
+    let written = false;
     this.store.update((current) => {
       const index = current.tasks.findIndex((task) => task.name === taskName);
       const task = current.tasks[index];
       if (task?.status !== 'running' || task.merge_task !== true) {
         throw new Error(`Running PR merge task not found: ${taskName}`);
       }
+      if (operation.executionId !== undefined && task.execution_id !== operation.executionId) {
+        throw new Error(`Clone swap prepared write is for another execution of ${taskName}`);
+      }
+      if (task.pr_number !== operation.prNumber) {
+        throw new Error(`Clone swap prepared write is for another PR of ${taskName}`);
+      }
+      if (task.worktree_path === undefined || normalizeClonePath(task.worktree_path) !== normalizeClonePath(operation.cwd)) {
+        throw new Error(`Clone swap prepared write is for another clone path of ${taskName}`);
+      }
+      const savedOperationId = task.merge_clone_prepared_operation_id;
+      const alreadySameOperation = task.merge_clone_prepared === true && savedOperationId === operation.operationId;
+      if (!alreadySameOperation && (savedOperationId !== undefined || task.merge_clone_prepared !== false
+        && task.merge_clone_prepared !== undefined)) {
+        throw new Error(`Clone swap prepared write conflicts with the saved value of ${taskName}`);
+      }
       const tasks = [...current.tasks];
-      tasks[index] = { ...task, merge_clone_prepared: true };
+      tasks[index] = {
+        ...task, merge_clone_prepared: true, merge_clone_prepared_operation_id: operation.operationId,
+      };
+      written = true;
       return { tasks };
-    });
+    }, { onWritten: () => { written = true; } });
+    if (!written) throw new Error(`Clone swap prepared write did not reach the store for ${taskName}`);
+    const saved = this.store.read().tasks.find((task) => task.name === taskName);
+    if (saved?.merge_clone_prepared !== true || saved.merge_clone_prepared_operation_id !== operation.operationId) {
+      throw new Error(`Clone swap prepared record could not be read back for ${taskName}`);
+    }
+    return { prepared: true, operationId: saved.merge_clone_prepared_operation_id };
   }
 
   recordPrMergeKnownRemoteHead(taskName: string, headSha: string): void {
@@ -319,6 +387,100 @@ export class TaskLifecycleService {
     if (result.claimed[0] !== undefined) return { kind: 'claimed', task: result.claimed[0] };
     if (result.failed[0] !== undefined) return { kind: 'failed', task: result.failed[0] };
     return { kind: 'declined' };
+  }
+
+  /**
+   * #294: claim only the named pending tasks whose clone gates the caller already holds. The store
+   * update re-checks the pending status, the deletion mark, the saved clone path and, for a saved
+   * swap, that the prepared flag and its operation ID still agree. A task that no longer matches
+   * stays pending for the next read; the claim never moves on to a task the caller did not name.
+   */
+  claimTasksForClaimedClones(
+    owned: readonly { readonly taskName: string; readonly clonePath: string; readonly lease?: unknown }[],
+    selection?: { readonly workerName: string },
+    goalSetupGuard?: GoalTaskSetupGuard,
+    onSetupFailed?: (task: TaskState) => void,
+  ): { claimed: TaskInfo[]; failed: TaskState[] } {
+    const ownedByTask = new Map(owned.map((entry) => [entry.taskName, normalizeClonePath(entry.clonePath)]));
+    const claimed: TaskInfo[] = [];
+    const setupFailures: TaskRecord[] = [];
+    const failed = new Set<string>();
+    let written = false;
+    let saved: { tasks: TaskRecord[] } | undefined;
+    try {
+      saved = withGoalExecutionLock(this.projectDir, () => this.store.update((current) => {
+        const goalStore = new GoalStore(this.projectDir);
+        const blockedByGoal = new Map<string, boolean>();
+        let changed = false;
+        const tasks = current.tasks.map((task) => {
+          const ownedPath = ownedByTask.get(task.name);
+          if (ownedPath === undefined) return task;
+          if (task.status !== 'pending' || task.deletion !== undefined || task.remote_assignment !== undefined) {
+            return task;
+          }
+          if (task.worktree_path === undefined || normalizeClonePath(task.worktree_path) !== ownedPath) return task;
+          if (task.merge_task === true && task.merge_clone_prepared !== true
+            && task.merge_clone_prepared_operation_id !== undefined) return task;
+          if (task.goal_id !== undefined) {
+            try {
+              let blocked = blockedByGoal.get(task.goal_id);
+              if (blocked === undefined) {
+                const goal = goalStore.getSync(task.goal_id);
+                blocked = isGoalPaused(goal) || goal.executionStatus === 'aborted';
+                blockedByGoal.set(task.goal_id, blocked);
+              }
+              if (blocked) return task;
+            } catch (error) {
+              this.onWarning?.(`Cannot read goal for task ${task.name}: ${sanitizeSensitiveText(getErrorMessage(error))}`);
+              return task;
+            }
+          }
+          const next = selection === undefined
+            ? buildClaimedTaskRecord(task)
+            : { ...buildClaimedTaskRecord(task), worker_name: selection.workerName, waiting_reason: undefined };
+          let info: TaskInfo;
+          try {
+            info = toTaskInfo(this.projectDir, this.tasksFile, next);
+          } catch (error) {
+            if (task.goal_id === undefined) throw error;
+            failed.add(task.name);
+            const record = this.buildSetupFailedTaskRecord(task, next, sanitizeSensitiveText(getErrorMessage(error)));
+            setupFailures.push(record);
+            changed = true;
+            return record;
+          }
+          if (task.goal_id !== undefined) {
+            const reason = goalSetupGuard?.setupFailureReason(info);
+            if (reason !== undefined) {
+              this.onWarning?.(`Task ${task.name} cannot run: ${sanitizeSensitiveText(reason)}`);
+              failed.add(task.name);
+              const record = this.buildSetupFailedTaskRecord(task, next, reason);
+              setupFailures.push(record);
+              changed = true;
+              return record;
+            }
+          }
+          claimed.push(info);
+          changed = true;
+          return next;
+        });
+        return changed ? { tasks } : undefined;
+      }, { onWritten: () => { written = true; } }));
+    } catch (error) {
+      if (!written) throw error;
+      this.warnLockReleaseAfterWrite(error);
+    }
+    for (const task of setupFailures) {
+      try {
+        onSetupFailed?.(toTaskState(this.tasksFile, task));
+      } catch (error) {
+        this.warnSetupFailureReport(task.name, error);
+      }
+    }
+    return {
+      claimed,
+      failed: (saved?.tasks ?? []).filter((task) => failed.has(task.name)).map((task) => toTaskState(this.tasksFile, task)),
+    };
   }
 
   failUnreadableGoalTask(taskName: string): TaskState | undefined {
@@ -578,57 +740,81 @@ export class TaskLifecycleService {
     if (releaseFailed) throw releaseError;
   }
 
-  failInterruptedRunningTasks(goalId?: string, onRecovered?: (task: TaskState) => void): number {
-    const snapshot = this.store.read();
-    const candidates = new Map(snapshot.tasks
-      .filter((task) => task.status === 'running'
-        && (this.goalTasksOnly !== true || task.goal_id !== undefined)
-        && (goalId === undefined || task.goal_id === goalId)
-        && this.isRunningTaskStale(task))
-      .map((task) => [task.name, task]));
-    if (candidates.size === 0) return 0;
+  /**
+   * #294: pick the stale running tasks before any write. The caller takes each saved PR merge
+   * clone's gate and re-checks this snapshot under it, then saves the failures through
+   * `saveInterruptedRunningTasks`.
+   */
+  staleInterruptedTaskCandidates(goalId?: string): TaskRecord[] {
+    return this.store.read().tasks.filter((task) => task.status === 'running'
+      && (this.goalTasksOnly !== true || task.goal_id !== undefined)
+      && (goalId === undefined || task.goal_id === goalId)
+      && this.isRunningTaskStale(task));
+  }
 
+  /**
+   * #294: re-read one stale candidate under its clone gate. A different status, owner or saved
+   * swap value means the snapshot no longer describes the task, and nothing is saved for it.
+   */
+  isStaleInterruptedCandidateCurrent(candidate: TaskRecord): boolean {
+    // This re-check is only about the saved record: it does not judge staleness again. The store
+    // update that saves the failure re-checks status, owner and staleness before writing.
+    const current = this.store.read().tasks.find((task) => task.name === candidate.name);
+    return current !== undefined
+      && current.status === candidate.status;
+  }
+
+  /**
+   * Record the stale candidates given by `names` as failed and report each one. The caller has
+   * already re-checked its own candidates under their clone gates, so only those names are saved.
+   */
+  saveInterruptedRunningTasks(
+    names: readonly string[], onRecovered?: (task: TaskState) => void,
+  ): number {
+    const selected = new Set(names);
+    if (selected.size === 0) return 0;
+    // The owner identity of each selected attempt, as it was when the caller judged it stale.
+    const candidateByName = new Map(this.store.read().tasks
+      .filter((task) => selected.has(task.name))
+      .map((task) => [task.name, task]));
     const recovered: TaskRecord[] = [];
     let written = false;
     try {
-    this.store.update((current) => {
-      const tasks = current.tasks.map((task) => {
-        const candidate = candidates.get(task.name);
-        if (candidate === undefined || task.status !== candidate.status
-          || task.owner_pid !== candidate.owner_pid || task.owner_start_time !== candidate.owner_start_time) {
-          return task;
-        }
-        const reason = 'Task was interrupted before this TAKT run started. Requeue it explicitly to run again.';
-        let retryMetadata: ResolvedTaskRetryMetadata;
-        try {
-          retryMetadata = this.readTerminalRetryMetadata(task);
-        } catch (error) {
-          // 補助情報の読込失敗で回復を止めず、保存済みの再試行情報を保持する。
-          retryMetadata = { preserveExisting: true };
-          this.onWarning?.(sanitizeSensitiveText(`Cannot read retry metadata for interrupted task ${task.name}: ${getErrorMessage(error)}`));
-        }
-        const completed = buildTerminalTaskRecord(task, {
-          status: 'failed',
-          completed_at: nowIso(),
-          owner_pid: null,
-          failure: {
-            error: reason,
-          },
-          ...(task.goal_id === undefined ? {} : {
-            run_slug: task.run_slug ?? `setup-${randomUUID()}`,
-            completion_publication_pending: true as const,
-            completion: {
-              success: false, interrupted: true, workflowResult: 'error',
-              branch: task.branch, failureReason: reason,
-              shaUnavailableReason: 'Execution process stopped before saving its result',
-            },
-          }),
-        }, retryMetadata);
-        recovered.push(completed);
-        return completed;
-      });
-      return recovered.length === 0 ? undefined : { tasks };
-    }, { onWritten: () => { written = true; } });
+      this.store.update((current) => {
+        const tasks = current.tasks.map((task) => {
+          // The same attempt is identified by its owner record; the caller judges staleness.
+          const candidate = candidateByName.get(task.name);
+          if (candidate === undefined || !selected.has(task.name) || task.status !== 'running'
+            || task.owner_pid !== candidate.owner_pid || task.owner_start_time !== candidate.owner_start_time) return task;
+          const reason = 'Task was interrupted before this TAKT run started. Requeue it explicitly to run again.';
+          let retryMetadata: ResolvedTaskRetryMetadata;
+          try {
+            retryMetadata = this.readTerminalRetryMetadata(task);
+          } catch (error) {
+            // 補助情報の読込失敗で回復を止めず、保存済みの再試行情報を保持する。
+            retryMetadata = { preserveExisting: true };
+            this.onWarning?.(sanitizeSensitiveText(`Cannot read retry metadata for interrupted task ${task.name}: ${getErrorMessage(error)}`));
+          }
+          const completed = buildTerminalTaskRecord(task, {
+            status: 'failed',
+            completed_at: nowIso(),
+            owner_pid: null,
+            failure: { error: reason },
+            ...(task.goal_id === undefined ? {} : {
+              run_slug: task.run_slug ?? `setup-${randomUUID()}`,
+              completion_publication_pending: true as const,
+              completion: {
+                success: false, interrupted: true, workflowResult: 'error',
+                branch: task.branch, failureReason: reason,
+                shaUnavailableReason: 'Execution process stopped before saving its result',
+              },
+            }),
+          }, retryMetadata);
+          recovered.push(completed);
+          return completed;
+        });
+        return recovered.length === 0 ? undefined : { tasks };
+      }, { onWritten: () => { written = true; } });
     } catch (error) {
       if (!written) throw error;
       this.warnLockReleaseAfterWrite(error);
@@ -641,6 +827,12 @@ export class TaskLifecycleService {
       }
     }
     return recovered.length;
+  }
+
+  failInterruptedRunningTasks(goalId?: string, onRecovered?: (task: TaskState) => void): number {
+    return this.saveInterruptedRunningTasks(
+      this.staleInterruptedTaskCandidates(goalId).map((task) => task.name), onRecovered,
+    );
   }
 
   /**

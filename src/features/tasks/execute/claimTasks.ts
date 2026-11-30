@@ -13,6 +13,11 @@ import { sanitizeTerminalText } from '../../../shared/utils/text.js';
 import { createRuntimeAssignmentSetupGuard } from './runtimeAssignmentGuard.js';
 import { publishAndClearPendingMark } from '../../../infra/task/goalCompletionPublication.js';
 import { saveManagerEvent } from '../../../infra/goals/events.js';
+import {
+  acquireSavedPrMergeCloneGate, isSavedPrMergeTaskState, prMergeCloneHoldReason,
+} from './prMergeCloneClaimGate.js';
+import { logGateHeld, tryAcquireCloneGateFile } from '../../merge/clone-swap-gate.js';
+import { isQuietManagedClonePath } from './prMergeCloneQuietCheck.js';
 
 const log = createLogger('claim-tasks');
 
@@ -31,10 +36,16 @@ export class TaskClaimLockUnavailableError extends Error {
   }
 }
 
+/**
+ * #294: the claim is synchronous when no saved PR merge task is pending, and its promise otherwise.
+ * The only clone gate it must take is on a pending PR merge task, so callers that predate the gate
+ * keep their refusal-before-write behaviour; a caller of a merge task awaits the claim.
+ */
 export function claimTasksWithGoalCompletions(
   taskRunner: TaskRunner, count: number, cwd: string, signal: AbortSignal,
   goalTasksOnly = false,
-): { tasks: TaskInfo[]; setupFailedTasks: TaskState[] } {
+): { tasks: TaskInfo[]; setupFailedTasks: TaskState[] }
+  | Promise<{ tasks: TaskInfo[]; setupFailedTasks: TaskState[] }> {
   if (count <= 0 || signal.aborted) return { tasks: [], setupFailedTasks: [] };
   let taskStates: TaskState[];
   try {
@@ -44,9 +55,20 @@ export function claimTasksWithGoalCompletions(
   }
   const hasPending = taskStates.some((task) => task.status === 'pending'
     && (!goalTasksOnly || task.goalId !== undefined));
+  // #294: only a pending saved PR merge clone inside the managed boundary owns a gate; any other
+  // claimed task keeps the claim it always had.
+  const hasGatedMerge = taskStates.some((task) => task.status === 'pending'
+    && (!goalTasksOnly || task.goalId !== undefined) && isSavedPrMergeTaskState(task)
+    && isQuietManagedClonePath(cwd, task.worktreePath!));
+  if (!hasGatedMerge) return claimTasksWithoutMergeClones(taskRunner, count, cwd, hasPending);
+  return claimTasksUnderCloneGates(taskRunner, count, cwd, hasPending, goalTasksOnly);
+}
+
+/** The claim exactly as it was for a batch without a saved PR merge task. */
+function claimTasksWithoutMergeClones(
+  taskRunner: TaskRunner, count: number, cwd: string, hasPending: boolean,
+): { tasks: TaskInfo[]; setupFailedTasks: TaskState[] } {
   try {
-    // Goal tasks saved as failed while being claimed never reach an execution; the caller runs their
-    // finish hook. The claim reports exactly the setup failures it saved, so tasks.yaml is not read again.
     const setupFailedTasks: TaskState[] = [];
     const tasks = taskRunner.claimNextTasks(
       count,
@@ -60,6 +82,119 @@ export function claimTasksWithGoalCompletions(
   } catch (error) {
     if (hasPending || isClaimLockTimeoutFailure(error)) throw classifyClaimLockFailure(error);
     throw error;
+  }
+}
+
+async function claimTasksUnderCloneGates(
+  taskRunner: TaskRunner, count: number, cwd: string, hasPending: boolean, goalTasksOnly: boolean,
+): Promise<{ tasks: TaskInfo[]; setupFailedTasks: TaskState[] }> {
+  try {
+    // Goal tasks saved as failed while being claimed never reach an execution; the caller runs their
+    // finish hook. The claim reports exactly the setup failures it saved, so tasks.yaml is not read again.
+    const setupFailedTasks: TaskState[] = [];
+    // #294: a saved PR merge clone's gate is taken before the provider path check and the setup
+    // failure save. A competing candidate stays pending; the claim never moves on to another task.
+    const ownedGates = takeSavedCloneGates(taskRunner, cwd, goalTasksOnly);
+    try {
+      const tasks = ownedGates.length === 0
+        ? taskRunner.claimNextTasks(count, createRuntimeAssignmentSetupGuard(cwd), (task) => {
+          setupFailedTasks.push(task);
+          publishSetupFailure(taskRunner, cwd, task);
+        })
+        : taskRunner.claimTasksForClaimedClones(
+          ownedGates.map((gate) => ({ taskName: gate.taskName, clonePath: gate.clonePath, lease: gate })),
+          createRuntimeAssignmentSetupGuard(cwd),
+          (task) => {
+            setupFailedTasks.push(task);
+            publishSetupFailure(taskRunner, cwd, task);
+          },
+        ).claimed;
+      return { tasks, setupFailedTasks };
+    } finally {
+      for (const gate of ownedGates) await gate.release();
+    }
+  } catch (error) {
+    if (hasPending || isClaimLockTimeoutFailure(error)) throw classifyClaimLockFailure(error);
+    throw error;
+  }
+}
+
+/** A clone gate held by this process while the claim runs; released after the store write. */
+interface HeldClaimGate {
+  readonly taskName: string;
+  readonly clonePath: string;
+  readonly lease: unknown;
+  readonly release: () => Promise<void>;
+}
+
+/**
+ * Take each pending saved PR merge clone's gate without waiting and in one batch. A candidate whose
+ * gate another execution holds, or whose saved swap cannot be checked, stays pending and is not
+ * reported as a setup failure.
+ */
+function takeSavedCloneGates(
+  taskRunner: TaskRunner, cwd: string, goalTasksOnly: boolean,
+): HeldClaimGate[] {
+  if (typeof taskRunner.listTaskStateItems !== 'function') return [];
+  const pending = taskRunner.listTaskStateItems().filter((task) => task.status === 'pending'
+    && (!goalTasksOnly || task.goalId !== undefined));
+  const gates: HeldClaimGate[] = [];
+  for (const task of pending) {
+    if (!isSavedPrMergeTaskState(task)) continue;
+    const clonePath = task.worktreePath!;
+    if (!isQuietManagedClonePath(cwd, clonePath)) continue;
+    const reason = prMergeCloneHoldReason(cwd, clonePath);
+    if (reason !== undefined) {
+      logGateHeld(reason);
+      continue;
+    }
+    const gate = tryAcquireCloneGateFile(cwd, clonePath);
+    if (gate.outcome !== 'acquired') {
+      logGateHeld(gate.reason, undefined);
+      continue;
+    }
+    gates.push({
+      taskName: task.name, clonePath, lease: gate.key,
+      release: async () => { gate.release(); },
+    });
+  }
+  return gates;
+}
+
+/**
+ * #294: run a snapshot decision of stale running tasks with each saved PR merge clone's gate
+ * held. A task whose gate another execution holds is left out of the snapshot, so its recovery
+ * is decided again on a later run instead of being saved under a gate this process never held.
+ */
+export async function withStaleSwapCloneGates<Result>(
+  taskRunner: TaskRunner, cwd: string, decide: (names: readonly string[]) => Promise<Result>,
+): Promise<Result> {
+  // A runner without the snapshot port has no saved PR merge recovery to protect.
+  if (typeof taskRunner.staleInterruptedTaskCandidates !== 'function') return decide([]);
+  const candidates = taskRunner.staleInterruptedTaskCandidates();
+  const gates: HeldClaimGate[] = [];
+  const saveable: string[] = [];
+  try {
+    for (const candidate of candidates) {
+      if (candidate.merge_task !== true) {
+        saveable.push(candidate.name);
+        continue;
+      }
+      const gate = await acquireSavedPrMergeCloneGate(cwd, {
+        merge_task: true, worktree_path: candidate.worktree_path,
+        ...(candidate.merge_clone_prepared === undefined ? {} : { merge_clone_prepared: candidate.merge_clone_prepared }),
+        ...(candidate.merge_clone_prepared_operation_id === undefined
+          ? {} : { merge_clone_prepared_operation_id: candidate.merge_clone_prepared_operation_id }),
+      });
+      if (gate.outcome !== 'acquired') continue;
+      gates.push({ taskName: candidate.name, clonePath: candidate.worktree_path ?? '',
+        lease: gate.key, release: gate.release });
+      // #294: the same saved record is read again under the gate before its failure is saved.
+      if (taskRunner.isStaleInterruptedCandidateCurrent(candidate)) saveable.push(candidate.name);
+    }
+    return await decide(saveable);
+  } finally {
+    for (const gate of gates) await gate.release();
   }
 }
 
@@ -149,8 +284,8 @@ export function publishSetupFailure(taskRunner: TaskRunner, cwd: string, task: T
   }
 }
 
-export function failInterruptedTasksWithGoalEvents(taskRunner: TaskRunner, cwd: string): number {
-  return taskRunner.failInterruptedRunningTasks(undefined, (task) => {
+export async function failInterruptedTasksWithGoalEvents(taskRunner: TaskRunner, cwd: string): Promise<number> {
+  const report = (task: TaskState): void => {
     try {
       publishAndClearPendingMark((taskName, identity) => taskRunner.clearCompletionPublicationPending(taskName, identity), cwd, task);
     } catch (error) {
@@ -158,5 +293,12 @@ export function failInterruptedTasksWithGoalEvents(taskRunner: TaskRunner, cwd: 
       warn(`Goal task ${sanitizeTerminalText(task.name)} (goal ${task.goalId ?? 'unknown'}) was recovered as failed in .takt/tasks.yaml, but the manager was not notified: ${detail}`);
       log.error('Recovered goal task completion notification failed', { taskName: task.name, goalId: task.goalId, error: detail });
     }
-  });
+  };
+  // #294: each stale saved PR merge task is re-checked under its clone gate before its failure is
+  // saved. A task another execution holds, or whose clone check fails, stays as it is.
+  if (typeof taskRunner.staleInterruptedTaskCandidates !== 'function') {
+    return taskRunner.failInterruptedRunningTasks(undefined, report);
+  }
+  const saveable = await withStaleSwapCloneGates(taskRunner, cwd, async (names) => names);
+  return taskRunner.saveInterruptedRunningTasks(saveable, report);
 }
