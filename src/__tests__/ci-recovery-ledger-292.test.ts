@@ -62,6 +62,46 @@ function fixture() {
   return { root, runPaths, service, state, rerunPrCi, fetchPrStatus };
 }
 
+/** A service entrance that restarts directly at `push_ci_fix` with the saved results a prior run left. */
+function resumedPushFixture() {
+  const root = mkdtempSync(join(tmpdir(), 'takt-ci-ledger-resume-292-'));
+  const runPaths = buildRunPaths(root, 'run');
+  const workflow = normalizeWorkflowConfig({ name: 'ci-recovery', initial_step: 'collect_ci_failure', steps: [
+    { name: 'collect_ci_failure', mode: 'system', system_inputs: [{ type: 'pr_ci_failure', source: 'current_pr',
+      as: 'failure', head_sha: '{context:wait_ci.status.headSha}' }],
+    rules: [{ condition: 'when(true)', next: 'push_ci_fix' }] },
+    { name: 'push_ci_fix', mode: 'system', effects: [{ type: 'commit_and_push', pr: 123 }],
+      rules: [{ condition: 'when(true)', next: 'COMPLETE' }] },
+  ] }, '/project');
+  const state = createInitialState(workflow, { provider: 'mock', projectCwd: '/project' });
+  const unavailable = [{ name: 'CI', reason: 'CI evidence saved before the resume is not reused' }];
+  state.systemContexts.set('wait_ci', { status: { number: 123, headSha, ci: { finished: true, passed: false } } });
+  state.systemContexts.set('collect_ci_failure', { failure: { number: 123, headSha, complete: false,
+    checks: [], logCount: 0, unavailable, details: JSON.stringify({ unavailable }) } });
+  state.structuredOutputs.set('investigate_ci', { verdict: 'defect', summary: 'Fix it' });
+  state.currentStep = 'push_ci_fix';
+  state.stepIterations.set('push_ci_fix', 1);
+  const service = createDefaultSystemStepServices({ cwd: '/clone', projectCwd: '/project', task: 'Review PR',
+    runPaths,
+    prExecutionContext: { prNumber: 123, headBranch: 'feature/pr', baseBranch: 'main', headSha,
+      headRepositoryUrl: '/remote', headRepositoryPushUrls: ['/remote'] },
+    ciRecoveryResume: { startStep: 'push_ci_fix', sourceWorkflow: workflow },
+  });
+  return { root, runPaths, state, service };
+}
+
+async function seedFixRecord(runPaths: ReturnType<typeof buildRunPaths>,
+  status: 'pending' | 'confirmed' | 'unknown') {
+  const record = await beginCiRecoveryRun({ runPaths, recoveryRunId: 'run', repository: '/remote', prNumber: 123 });
+  const operationId = ciRecoveryOperationId({ recoveryRunId: 'run', kind: 'fix',
+    generation: record.generation, headSha });
+  const reserved = await reserveCiRecoveryOperation({ runPaths, recoveryRunId: 'run', kind: 'fix',
+    generation: record.generation, headSha, runs: [], operationId });
+  if (!reserved.ok) throw new Error(reserved.reason);
+  if (status !== 'pending') await settleCiRecoveryOperation({ runPaths, recoveryRunId: 'run', operationId, status });
+  return operationId;
+}
+
 describe('#292 CI recovery trial ledger', () => {
   let roots: string[];
   beforeEach(() => {
@@ -213,4 +253,32 @@ describe('#292 CI recovery trial ledger', () => {
     expect((await readCiRecoveryLedgerForResume({ runPaths: h.runPaths, recoveryRunId: 'run' }))?.refusal.fix)
       .toContain('fix budget is exhausted');
   });
+
+  // N2: only a confirmed fix record of the same recovery run lets a direct push_ci_fix restart through.
+  it('確定fix記録だけの直接push_ci_fix再開はpushの未送信と適用済みを区別できず作用ゼロで止まる', async () => {
+    const h = resumedPushFixture();
+    roots.push(h.root);
+    await seedFixRecord(h.runPaths, 'confirmed');
+
+    await expect(h.service.executeEffect({ type: 'commit_and_push', pr: 123 },
+      { type: 'commit_and_push', pr: 123 }, h.state)).rejects.toThrow();
+    expect(pushEffect.commitAndPushEffect).not.toHaveBeenCalled();
+    const read = await readCiRecoveryLedgerForResume({ runPaths: h.runPaths, recoveryRunId: 'run' });
+    expect(read?.record).toMatchObject({ consumedFixes: 1, operations: [{ kind: 'fix', status: 'confirmed' }] });
+    expect(read?.record.operations).toHaveLength(1);
+  });
+
+  it.each(['pending', 'unknown'] as const)(
+    '同一回復実行の%s fix記録からの直接push_ci_fix再開は作用ゼロで止まる', async (status) => {
+      const h = resumedPushFixture();
+      roots.push(h.root);
+      await seedFixRecord(h.runPaths, status);
+
+      await expect(h.service.executeEffect({ type: 'commit_and_push', pr: 123 },
+        { type: 'commit_and_push', pr: 123 }, h.state)).rejects.toThrow(/not confirmed/);
+      expect(pushEffect.commitAndPushEffect).not.toHaveBeenCalled();
+      const read = await readCiRecoveryLedgerForResume({ runPaths: h.runPaths, recoveryRunId: 'run' });
+      expect(read?.record).toMatchObject({ consumedFixes: 1, operations: [{ kind: 'fix', status }] });
+    },
+  );
 });

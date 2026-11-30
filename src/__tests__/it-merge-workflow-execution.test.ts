@@ -2088,6 +2088,7 @@ describe('Builtin PR merge workflow execution', () => {
 
   describe('#292 試行台帳のfix枠', () => {
     const defect = { verdict: 'defect' as const, summary: 'Clock-dependent assertion fails' };
+    const external = { verdict: 'external' as const, summary: 'GitHub Actions runner outage confirmed by job log' };
 
     function ledgerPath(): string {
       return join(project, '.takt', 'runs', 'merge-workflow-report', 'ci-recovery-ledger', 'ledger.json');
@@ -2112,6 +2113,29 @@ describe('Builtin PR merge workflow execution', () => {
       const ledger = readLedger();
       expect(ledger?.consumedFixes, JSON.stringify(ledger)).toBe(1);
       expect(ledger?.operations?.filter(({ kind }) => kind === 'fix')).toHaveLength(1);
+    });
+
+    it('修正2周後のpush済み予約を確認済みにし、外部要因の再実行を止めない', async () => {
+      const h = harness('merge-prepare', { ciFailures: [defect, defect, external] });
+      const rerunCiWait = nextStepStart(h.engine, 'wait_ci', 4);
+      const running = h.engine.run();
+      await rerunCiWait;
+      await vi.advanceTimersByTimeAsync(0);
+      expect(h.rerunPrCi).toHaveBeenCalledOnce();
+      for (const [attempt, status, conclusion] of [
+        [1, 'completed', 'failure'], [2, 'in_progress', 'success'], [2, 'completed', 'success'],
+      ] as const) {
+        h.setRerun(attempt, status, conclusion);
+        await vi.advanceTimersByTimeAsync(15_000);
+      }
+
+      expect((await running).status, h.failures.join('; ')).toBe('completed');
+      expect(h.rerunPrCi).toHaveBeenCalledOnce();
+      const ledger = readLedger();
+      expect(ledger?.operations?.filter(({ kind }) => kind === 'fix').map(({ status }) => status))
+        .toEqual(['confirmed', 'confirmed']);
+      expect(ledger?.operations?.filter(({ kind }) => kind === 'rerun').map(({ status }) => status))
+        .toEqual(['confirmed']);
     });
   });
 });

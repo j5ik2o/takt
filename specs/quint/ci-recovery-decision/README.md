@@ -71,3 +71,39 @@
 | `mutantRequiredEventName` | `normalOrder` | `collectedCorrectly`。状態1で原因 ID を照合できる名前省略イベントまで拒む |
 
 `baselineReview` の到達確認では `reviewedAndPushed` が1/1。固定版の比較は #298 の実行前ガード欠落に限定している。 #297 の固定版の証拠分類は、先行する [ci-failure-evidence](../ci-failure-evidence/README.md) を参照。製品試験との対応は[設計の N1〜N6](../../../docs/design/issue-292-ci-recovery-decision.md#実装時の試験と残る判断)に記載した。
+
+## 再キューでの引き継ぎ
+
+[`ciRecoveryLineage.qnt`](./ciRecoveryLineage.qnt) は [再キューの差分設計](../../../docs/design/issue-292-ci-recovery-requeue.md) を扱う。 `observe` は source checkpoint の読取り、`adopt` は照合後に tip と所有権を一つの更新で確定する処理。 `QueueWorker` と `DirectCli` は別プロセスの競合候補で、`recoverOwner` は確定した target を次の所有者で続ける。選択した target が未作成・作成途中・公開済みの状態を区別し、公開後に作用を予約する。 `LegacyConfirmed` は旧形式だけの記録を表す。
+
+`preparePush` と `confirmPush` の間の中断は push を不明にする。次の fix/rerun も `reserveNext` で残り枠と `NextPending` を記録し、確定前に中断すると `NextUnknown` になり、同じ回復の push を止める。消費済みの既存 push は新しい修正枠を使わず、別実行は独立した枠を使う。モデルは単一の引継ぎと次の一作用を扱う。列の各 push/rerun、ローカル commit、要求キーと checkpoint hash の実形式、連続 requeue、移行、ファイルロックと fsync、中断後の公開済みファイルと台帳の照合は製品試験で扱う。
+
+Quint 0.32.0、TypeScript backend。引継ぎ2モジュールの型検査と15テストが成功。 `ciRecoveryLineage_test`、seed `0x292`、5,000サンプル、最大22ステップで、`provenAdoption validHandoffNotRefused noAdoptionAfterWriteFailure soleSuccessor countsCarry neverRepeatPush noStaleWriter unknownBlocksFurtherEffects nextBudgetRequiresFreshEvidence foreignBudgetStartsSeparately publicationPrecedesEffects unknownNextStopsPush` の12不変条件に反例なし。観測した長さは7〜19。
+
+既存の `ciRecoveryDecision_test` は型検査と20テストが成功。seed `0x846`、1,000サンプル、最大24ステップで既存12不変条件に反例なし。
+
+| witness | 到達数（5,000サンプル） |
+|---|---:|
+| `sourceToQueue` / `sourceToDirect` | 897 / 909 |
+| `confirmedSourcePush` / `appliedWithoutResend` / `interruptedAppliedWithoutResend` | 634 / 445 / 1265 |
+| `siblingRefused` / `resumedCommittedTarget` / `oldOwnerRejected` / `unknownStoppedWithoutResend` | 895 / 1806 / 1806 / 83 |
+| `independentStartWithUncertainty` / `freshEvidenceMakesRemainingFixAvailable` / `freshEvidenceMakesRerunAvailable` | 459 / 423 / 869 |
+| `unconfirmedRefused` / `missingRefused` / `generationRefused` / `foreignProofRefused` | 459 / 436 / 473 / 460 |
+| `activeRefused` / `writeFailureRefused` / `legacyRefused` | 458 / 466 / 442 |
+| `fullBudgetExistingPush` | 423 |
+| `republishedAfterInterruption` / `stagedTargetRepublished` / `publishedTargetReopened` | 1380 / 466 / 426 |
+| `unknownFixStopsPush` / `unknownRerunStopsPush` | 3 / 10 |
+
+証明がそろっても target slug しか参照しない場合を表す初期化と、隔離した抽象変異は同じテストモジュールで確認した。seed `0x298`、各1サンプル、最大22ステップ。旧形式しかない実際の試験 fixture は停止対照で、`baselineSlugOnly` の入力は証明を揃えた新形式を仮定する。
+
+| init / step | 違反する不変条件と末尾の状態 |
+|---|---|
+| `baselineSlugOnly` / `queueOrder` | `validHandoffNotRefused`。状態2で証明済み source の継続を拒否 |
+| `mutantMissing` / `mutantGeneration` / `mutantForeign`、いずれも `queueOrder` | `provenAdoption`。各状態2で欠落・世代違い・別回復から継続 |
+| `mutantSplit` / `raceOrder` | `soleSuccessor`。状態4で二つの target が同じ source を継続 |
+| `mutantReset` / `queueOrder` | `countsCarry`。状態2で消費済み枠をゼロにする |
+| `mutantRetry` / `retryOrder` | `unknownBlocksFurtherEffects`。状態9で送信済みか不明な push を再送 |
+| `mutantEpoch` / `epochOrder` | `noStaleWriter`。状態5で前の所有者の結果を受理 |
+| `mutantLegacy` / `queueOrder` | `provenAdoption`。状態2で旧 confirmed fix だけから引継ぎを許す |
+| `mutantUnpublished` / `unpublishedOrder` | `publicationPrecedesEffects`。状態3で target 公開前に push を予約 |
+| `mutantNext` / `nextOrder` | `unknownNextStopsPush`。状態9で次の fix が不明でも push を予約 |
