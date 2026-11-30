@@ -37,8 +37,11 @@ import {
   markCiRecoveryTargetCreated,
 } from '../../../infra/workflow/system/ci-recovery-lineage.js';
 import {
+  beginCiRecoveryRun,
   publishCiRecoveryReference,
+  publishCiRecoverySelection,
   readCiRecoveryLedgerForResume,
+  recordCiRecoveryRunLink,
   selectCiRecoveryTarget,
   type CiRecoveryReference,
 } from '../../../infra/workflow/system/ci-recovery-ledger.js';
@@ -288,6 +291,26 @@ class WorkflowRunLifecycleAdapter {
         reference = { ...referenceBase, ownerToken: selected.entry.ownerToken,
           ownerGeneration: selected.entry.ownerGeneration, checkpointHash, checkpoint: false };
       }
+      // "継続の確定": the confirmed selection is published durably, before the handle exists, so any later action of
+      // this run identifies the continuation even if its reference is never written or is removed. The record is
+      // opened first so its run link (this run, the saved run it restarts) is part of the same confirmed state.
+      await beginCiRecoveryRun({
+        runPaths: managedContinuation.sourceRunPaths, recoveryRunId: ledger.record.recoveryRunId,
+        repository: ledger.record.repository, prNumber: ledger.record.prNumber, runMetaPath: runPaths.metaAbs,
+      });
+      await publishCiRecoverySelection({
+        runPaths,
+        selection: {
+          format: 'takt.ci-recovery-selection/1', sourceSlug: managedContinuation.sourceRunSlug,
+          recoveryRunId: ledger.record.recoveryRunId, targetSlug: runPaths.slug,
+          ownerToken: reference.ownerToken, ownerGeneration: reference.ownerGeneration,
+          checkpoint: reference.checkpoint,
+        },
+      });
+      recordCiRecoveryRunLink({
+        runPaths, runSlug: runPaths.slug, sourceSlug: managedContinuation.sourceRunSlug,
+        resumeMode: input.resumeSource!.resumeMode,
+      });
       await publishCiRecoveryReference({ runPaths, reference });
     }
     const abortController = new AbortController();

@@ -220,6 +220,8 @@ export async function beginCiRecoveryRun(input: {
   readonly recoveryRunId: string;
   readonly repository: string;
   readonly prNumber: number;
+  /** The run's execution record (used for its slug and the saved run it restarts); defaults to the run's own meta. */
+  readonly runMetaPath?: string;
 }): Promise<CiRecoveryLedgerRecord> {
   const target = await resolveLedgerTarget(input.runPaths, input.recoveryRunId);
   // A managed continuation whose reference could not prove the checkpoint must not open a fresh record: that would
@@ -239,12 +241,14 @@ export async function beginCiRecoveryRun(input: {
     }
     // The record is opened by this run: its slug (or the canonical id it resolves to) and the saved run its own
     // execution record names are the continuation's durable identity, independent of the reference file.
-    const sourceRunSlug = readRunMeta(input.runPaths.metaAbs)?.sourceRunSlug;
+    const metaPath = input.runMetaPath ?? input.runPaths.metaAbs;
+    const meta = readRunMeta(metaPath);
+    const sourceRunSlug = meta?.sourceRunSlug;
     return {
       format: 'takt.ci-recovery-ledger/1', recoveryRunId: target.recoveryRunId, repository: input.repository,
       prNumber: input.prNumber, generation: 0, version: 1,
       consumedFixes: 0, consumedReruns: 0, operations: [],
-      runSlug: input.runPaths.slug,
+      runSlug: meta?.runSlug ?? input.runPaths.slug,
       ...(sourceRunSlug === undefined ? {} : { sourceRunSlug }),
     };
   });
@@ -298,6 +302,84 @@ function lstatOrDirectory(path: string): boolean | undefined {
     if (code === 'ENOENT' || code === 'ENOTDIR') return undefined;
     throw error;
   }
+}
+
+/**
+ * #292 "継続の確定": the confirmed selection of a managed continuation, recorded in the target's ledger directory
+ * by the lifecycle before it returns the run handle. It names the source, the owner and whether a saved checkpoint
+ * proves the continuation. It is the durable proof that this run continues another, independent of the reference
+ * file: when the reference is gone or unreadable, a run with a selection stops instead of opening a new record.
+ */
+export const CiRecoverySelectionSchema = z.object({
+  format: z.literal('takt.ci-recovery-selection/1'),
+  sourceSlug: z.string().min(1),
+  recoveryRunId: z.string().min(1),
+  targetSlug: z.string().min(1),
+  ownerToken: z.string().min(1),
+  ownerGeneration: z.number().int().positive(),
+  checkpoint: z.boolean(),
+});
+export type CiRecoverySelection = z.infer<typeof CiRecoverySelectionSchema>;
+
+function selectionPath(runPaths: RunPaths): string {
+  return join(ledgerDirectory(runPaths), 'selection.json');
+}
+
+function readSelection(runPaths: RunPaths): CiRecoverySelection | undefined {
+  const path = selectionPath(runPaths);
+  const directory = dirname(path);
+  const directoryStat = lstatOrDirectory(directory);
+  if (directoryStat !== undefined && !directoryStat) {
+    throw new CiRecoveryLedgerError(`CI recovery selection is unreadable: ${directory} is not a directory`);
+  }
+  const snapshot = readPrivateFileState(path);
+  if (!('content' in snapshot)) return undefined;
+  return CiRecoverySelectionSchema.parse(JSON.parse(snapshot.content.toString('utf8')));
+}
+
+/**
+ * Records on the run's own execution record that it restarts a saved run, before any ledger action. The lifecycle
+ * calls it when it returns the run handle, so the run link exists before the run can execute even if its meta is
+ * not published yet. This is the durable run link that identifies a continuation independent of its reference.
+ */
+export function recordCiRecoveryRunLink(input: {
+  readonly runPaths: RunPaths;
+  readonly runSlug: string;
+  readonly sourceSlug: string;
+  readonly resumeMode: string;
+}): void {
+  const meta = readRunMeta(input.runPaths.metaAbs);
+  const linked = {
+    task: meta?.task ?? input.runSlug,
+    workflow: meta?.workflow ?? '',
+    runSlug: input.runSlug,
+    runRoot: input.runPaths.runRootRel,
+    reportDirectory: input.runPaths.reportsRel,
+    contextDirectory: input.runPaths.contextRel,
+    logsDirectory: input.runPaths.logsRel,
+    status: meta?.status ?? ('running' as const),
+    startTime: meta?.startTime ?? new Date().toISOString(),
+    sourceRunSlug: input.sourceSlug,
+    resumeMode: input.resumeMode,
+  };
+  writePrivateFile(input.runPaths.metaAbs, `${JSON.stringify(linked, null, 2)}\n`);
+}
+
+/**
+ * Publishes the confirmed selection durably. The lifecycle calls it after the target directory is reserved and the
+ * lineage records the target, and before the run handle exists, so any later action of this run finds the
+ * continuation proof even if its reference is never written or is removed afterwards.
+ */
+export async function publishCiRecoverySelection(input: {
+  readonly runPaths: RunPaths;
+  readonly selection: CiRecoverySelection;
+}): Promise<void> {
+  const path = selectionPath(input.runPaths);
+  await withPathMutex(path, () => runPrivateFileExclusive(`${path}.lock`, () => {
+    ensurePrivateDirectory(dirname(path));
+    writePrivateFile(path, `${JSON.stringify(CiRecoverySelectionSchema.parse(input.selection), null, 2)}\n`);
+    fsyncParentDirectory(dirname(path));
+  }));
 }
 
 /**
@@ -368,32 +450,52 @@ async function resolveLedgerTarget(runPaths: RunPaths, recoveryRunId: string): P
 const CONTINUATION_UNRESOLVED = 'CI recovery reference is unreadable: the managed continuation has no reference';
 
 /**
- * Gate for a ledger action that may write. Resolves the target through its reference, exactly like a read. When the
- * reference is absent, the run must not open a fresh record if it is a continuation. A continuation is identified
- * from the durable records alone: the canonical record selected this run as its target, or an earlier record was
- * opened by this same run naming the saved run it restarts. The reference file and the checkpoint are never used to
- * identify it. Returns the record, the stop reason, or `undefined` when there is no record yet.
+ * Gate every ledger entry runs before it acts on a target, except the record's own opener. A target whose
+ * reference is present resolves through it. When the reference is absent, the run must not open a fresh record if it
+ * is a managed continuation; a continuation is identified from durable records only — a confirmed selection the
+ * lifecycle stored in the ledger directory before it returned the run handle, a record the same run opened earlier
+ * that names the saved run it restarts, or the canonical record naming this run as its target. The reference file
+ * and the checkpoint are never used to identify it. Returns the resolved target, or the stop reason.
+ */
+async function guardCiRecoveryTarget(runPaths: RunPaths, recoveryRunId: string):
+Promise<{ readonly target: ResolvedLedgerTarget } | { readonly stop: string }> {
+  let target: ResolvedLedgerTarget;
+  try {
+    target = await resolveLedgerTarget(runPaths, recoveryRunId);
+  } catch (error) {
+    if (error instanceof CiRecoveryLedgerError) return { stop: error.message };
+    throw error;
+  }
+  if (target.reference !== undefined) return { target };
+  const selection = readSelection(runPaths);
+  if (selection !== undefined) {
+    // The confirmed selection was published but its reference is gone or unreadable: the canonical record this run
+    // must continue is unconfirmable, so this run never opens a target record.
+    return { stop: `CI recovery reference is unreadable: continuation ${selection.sourceSlug} -> ${runPaths.slug} has no reference` };
+  }
+  if (await ownRecordLink(runPaths, recoveryRunId) !== undefined) return { stop: CONTINUATION_UNRESOLVED };
+  if (await canonicalLineageNames(runPaths)) return { stop: CONTINUATION_UNRESOLVED };
+  return { target };
+}
+
+/** `undefined` when a fresh record may open; otherwise why this action must stop before any write or send. */
+async function continuationStopFor(runPaths: RunPaths, recoveryRunId: string): Promise<string | undefined> {
+  const guarded = await guardCiRecoveryTarget(runPaths, recoveryRunId);
+  return 'stop' in guarded ? guarded.stop : undefined;
+}
+
+/**
+ * Gate for a ledger action that may write. Returns the record, the stop reason, or `undefined` when there is none.
  */
 export async function withholdCiRecoveryAction(input: {
   readonly runPaths: RunPaths;
   readonly recoveryRunId: string;
 }): Promise<{ readonly record: CiRecoveryLedgerRecord } | { readonly stop: string } | undefined> {
-  let target: ResolvedLedgerTarget;
-  try {
-    target = await resolveLedgerTarget(input.runPaths, input.recoveryRunId);
-  } catch (error) {
-    if (error instanceof CiRecoveryLedgerError) return { stop: error.message };
-    throw error;
-  }
-  if (target.reference === undefined) {
-    const own = await ownRecordLink(input.runPaths, input.recoveryRunId);
-    if (own !== undefined) return { stop: CONTINUATION_UNRESOLVED };
-    if (await canonicalLineageNames(input.runPaths)) return { stop: CONTINUATION_UNRESOLVED };
-  }
-  const path = ledgerPath(target.runPaths);
+  const guarded = await guardCiRecoveryTarget(input.runPaths, input.recoveryRunId);
+  if ('stop' in guarded) return { stop: guarded.stop };
+  const path = ledgerPath(guarded.target.runPaths);
   const record = await withPathMutex(path, () => readRecord(path));
-  if (record === undefined) return undefined;
-  return { record };
+  return record === undefined ? undefined : { record };
 }
 
 /**
@@ -502,9 +604,9 @@ export async function reserveCiRecoveryOperation(input: {
 }): Promise<CiRecoveryLedgerOutcome> {
   // Right before an action is reserved, resolve the target to its canonical record and require the continuation's
   // checkpoint: a managed action with no checkpoints stops instead of consuming a slot on a fresh record.
-  const target = await resolveLedgerTarget(input.runPaths, input.recoveryRunId).catch((error: unknown) => {
-    throw error;
-  });
+  const guarded = await guardCiRecoveryTarget(input.runPaths, input.recoveryRunId);
+  if ('stop' in guarded) return { ok: false, reason: guarded.stop };
+  const target = guarded.target;
   assertContinuationCheckpoint(target);
   let refusal: string | undefined;
   const { record, committed } = await updateRecord(target.runPaths, (current) => {
@@ -549,7 +651,9 @@ export async function settleCiRecoveryOperation(input: {
   readonly attemptOutcomes?: ReadonlyArray<{ readonly id: number; readonly attempt: number;
     readonly status: 'delivered' | 'notSent' | 'unknown' }>;
 }): Promise<CiRecoveryLedgerOutcome> {
-  const target = await resolveLedgerTarget(input.runPaths, input.recoveryRunId);
+  const guarded = await guardCiRecoveryTarget(input.runPaths, input.recoveryRunId);
+  if ('stop' in guarded) return { ok: false, reason: guarded.stop };
+  const target = guarded.target;
   // A delayed result for the same operation and status is a no-op success even after the owner moved; anything
   // else must still be the recorded owner under the canonical lock, so a new owner's state is never overwritten.
   const address = ledgerPath(target.runPaths);
@@ -867,6 +971,8 @@ export async function readCiRecoveryLedgerForResume(input: {
   readonly runPaths: RunPaths;
   readonly recoveryRunId: string;
 }): Promise<CiRecoveryLedgerReconciliation | undefined> {
+  const stop = await continuationStopFor(input.runPaths, input.recoveryRunId);
+  if (stop !== undefined) throw new CiRecoveryLedgerError(stop);
   const target = await resolveLedgerTarget(input.runPaths, input.recoveryRunId);
   const path = ledgerPath(target.runPaths);
   const record = await withPathMutex(path, () => readRecord(path));
