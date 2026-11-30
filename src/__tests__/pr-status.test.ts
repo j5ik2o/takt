@@ -1122,4 +1122,31 @@ describe('PR status acquisition', () => {
     expect(execFile.mock.calls.filter(([, args]) => args[1] === 'rerun').map(([, args]) => args))
       .toEqual([['run', 'rerun', '10', '--failed'], ['run', 'rerun', '11', '--failed']]);
   });
+
+  // #292 N6: one rerun budget is shared by all runs; a failed or unknown send stops the rest.
+  it('複数runの途中で送信結果が不明になれば、残りのrunを送らず全対象と失敗を返す（対照）', async () => {
+    const provider = new GitHubProvider();
+    const headSha = 'a'.repeat(40);
+    const evidence: PrCiFailure = { number: 123, headSha, complete: true, unavailable: [],
+      checks: [10, 11, 12].map((id) => ({ name: 'unit', run: { id, attempt: 1, headSha,
+        url: `https://github.com/org/repo/actions/runs/${id}` },
+        jobs: [{ id: id + 10, name: 'unit', url: `https://github.com/org/repo/actions/runs/${id}/job/${id + 10}`,
+          log: 'runner outage' }] })) };
+    response.mockImplementation(() => {
+      const args = execFile.mock.calls.at(-1)?.[1] as string[];
+      if (args[0] === 'pr') return JSON.stringify({ number: 123, headRefOid: headSha });
+      if (args[1] === 'rerun') {
+        if (args[2] === '11') throw Object.assign(new Error('request timed out'), { code: 'ETIMEDOUT' });
+        return '';
+      }
+      const id = Number(args[2]);
+      return JSON.stringify({ databaseId: id, url: `https://github.com/org/repo/actions/runs/${id}`,
+        headSha, attempt: 1, status: 'completed', conclusion: 'failure', jobs: [] });
+    });
+
+    expect(await provider.rerunPrCi(evidence, '/project')).toMatchObject({ success: false, failed: true,
+      runs: [{ id: 10, attempt: 1 }, { id: 11, attempt: 1 }, { id: 12, attempt: 1 }], error: expect.any(String) });
+    expect(execFile.mock.calls.filter(([, args]) => args[1] === 'rerun').map(([, args]) => args))
+      .toEqual([['run', 'rerun', '10', '--failed'], ['run', 'rerun', '11', '--failed']]);
+  });
 });
