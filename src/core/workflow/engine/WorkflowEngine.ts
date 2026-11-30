@@ -811,9 +811,7 @@ export class WorkflowEngine extends EventEmitter {
       }
       return undefined;
     }
-    if (reconciliation.record.recoveryRunId !== this.runPaths.slug) {
-      return 'CI recovery restart refused: the trial ledger belongs to another run';
-    }
+    // A reference-only target resolves to the canonical record, which keeps the recovery id unchanged.
     if (step.name === CI_RECOVERY_PUSH_STEP) {
       const fixRecord = [...reconciliation.record.operations].reverse().find((operation) => operation.kind === 'fix');
       if (fixRecord === undefined) {

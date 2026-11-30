@@ -255,7 +255,8 @@ async function assertCiPushRestartAllowed(
     throw new Error('CI fix push cannot restart: the recovery trial record is unavailable');
   }
   const ledger = await readCiRecoveryLedgerForResume({ runPaths: options.runPaths, recoveryRunId: options.runPaths.slug });
-  if (ledger === undefined || ledger.record.recoveryRunId !== options.runPaths.slug) {
+  // A reference-only target resolves to the canonical record under the same recovery id; no target may open its own.
+  if (ledger === undefined) {
     throw new Error('CI fix push cannot restart: no recovery trial record for this run');
   }
   const headSha = ledger.record.operations.find((operation) => operation.kind === 'fix')?.headSha;

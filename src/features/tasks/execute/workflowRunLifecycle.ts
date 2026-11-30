@@ -36,7 +36,7 @@ import {
   markCiRecoveryTargetCreated,
 } from '../../../infra/workflow/system/ci-recovery-lineage.js';
 import {
-  inheritCiRecoveryState,
+  publishCiRecoveryReference,
   readCiRecoveryLedgerForResume,
 } from '../../../infra/workflow/system/ci-recovery-ledger.js';
 export interface WorkflowRunExecutionContext {
@@ -224,16 +224,36 @@ class WorkflowRunLifecycleAdapter {
       });
     }
     if (managedContinuation !== undefined) {
-      // Inherit the source's recovery identity and consumed state into the target's record so the target's actions
-      // see the lineage-wide counts. A failure here stops before any action starts.
-      const inherited = await inheritCiRecoveryState({
-        sourceRunPaths: managedContinuation.sourceRunPaths,
-        sourceRecoveryRunId: managedContinuation.sourceRunSlug,
-        targetRunPaths: runPaths, targetRecoveryRunId: runPaths.slug,
-        repository: input.recoveryTarget!.repository, prNumber: input.recoveryTarget!.prNumber,
-        checkpoint: input.resumePoint !== undefined,
+      // #292 "回復ごとの単一記録": the target keeps a reference to the canonical source record, never a copy of
+      // its consumption. It is published after the target directory is reserved and before the bootstrap, so the
+      // target's ledger actions resolve to the one record and slots/effects cannot split across targets. A
+      // continuation whose source record or owner proof is missing stops here, before any action.
+      const ledger = await readCiRecoveryLedgerForResume({
+        runPaths: managedContinuation.sourceRunPaths, recoveryRunId: managedContinuation.sourceRunSlug,
       });
-      if (!inherited.ok) throw new Error(`CI recovery continuation refused: ${inherited.reason}`);
+      if (ledger === undefined) throw new Error('CI recovery continuation refused: source record is unavailable');
+      const entry = lineage === undefined
+        ? undefined
+        : (ledger.record.lineage ?? []).find((candidate) => candidate.requestKey === lineage.requestKey
+          && candidate.targetSlug === runPaths.slug && candidate.ownerToken === lineage.ownerToken);
+      if (lineage !== undefined && entry === undefined) {
+        throw new Error('CI recovery continuation refused: selected target is not recorded for this request');
+      }
+      await publishCiRecoveryReference({
+        runPaths,
+        reference: {
+          format: 'takt.ci-recovery-reference/1',
+          sourceSlug: managedContinuation.sourceRunSlug,
+          recoveryRunId: ledger.record.recoveryRunId,
+          repository: ledger.record.repository,
+          prNumber: ledger.record.prNumber,
+          targetSlug: runPaths.slug,
+          ownerToken: lineage?.ownerToken ?? 'unbound',
+          ownerGeneration: entry?.ownerGeneration ?? 1,
+          ...(lineage === undefined ? {} : { checkpointHash: entry!.checkpointHash }),
+          checkpoint: input.resumePoint !== undefined,
+        },
+      });
     }
     const abortController = new AbortController();
     const terminalPublisher = createFileWorkflowRunTerminalPublisher({

@@ -2,6 +2,7 @@ import { closeSync, fsyncSync, lstatSync, openSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { z } from 'zod/v4';
+import { buildRunPathsFromRunsDirectory } from '../../../core/workflow/run/run-paths.js';
 import type { RunPaths } from '../../../core/workflow/run/run-paths.js';
 import { ensurePrivateDirectory, readPrivateFileState, writePrivateFile } from '../../../shared/utils/private-file.js';
 import { runPrivateFileExclusive } from '../../../shared/utils/private-file-lock.js';
@@ -48,13 +49,6 @@ export const CiRecoveryLedgerRecordSchema = z.object({
   consumedReruns: z.number().int().nonnegative(),
   /** Latest saved evidence identity (HEAD + attempts). A change advances the generation, never the totals. */
   evidenceKey: z.string().optional(),
-  // #292 lineage-wide counting (design `b58876c0`, "修正最大2回、再実行最大1回を系譜全体で数え"): a target that
-  // continues a source recovery records which source it inherited and whether a saved checkpoint proved the
-  // continuation. A continuation without a checkpoint stops managed actions instead of counting only its own run.
-  continuation: z.object({
-    sourceRecoveryRunId: z.string().min(1),
-    checkpoint: z.boolean(),
-  }).optional(),
   operations: z.array(z.object({
     id: z.string().min(1),
     kind: z.enum(['fix', 'rerun']),
@@ -218,9 +212,13 @@ export async function beginCiRecoveryRun(input: {
   readonly repository: string;
   readonly prNumber: number;
 }): Promise<CiRecoveryLedgerRecord> {
-  const { record } = await updateRecord(input.runPaths, (current) => {
+  const target = await resolveLedgerTarget(input.runPaths, input.recoveryRunId);
+  // A managed continuation whose reference could not prove the checkpoint must not open a fresh record: that would
+  // re-initialise the lineage to zero. Stop before touching the canonical record.
+  assertContinuationCheckpoint(target);
+  const { record } = await updateRecord(target.runPaths, (current) => {
     if (current !== undefined) {
-      if (current.recoveryRunId !== input.recoveryRunId) {
+      if (current.recoveryRunId !== target.recoveryRunId) {
         throw new CiRecoveryLedgerError('CI recovery ledger belongs to a different recovery run');
       }
       // The recovery-run id already scopes the record; the repository is recorded once from whichever caller
@@ -231,7 +229,7 @@ export async function beginCiRecoveryRun(input: {
       return undefined;
     }
     return {
-      format: 'takt.ci-recovery-ledger/1', recoveryRunId: input.recoveryRunId, repository: input.repository,
+      format: 'takt.ci-recovery-ledger/1', recoveryRunId: target.recoveryRunId, repository: input.repository,
       prNumber: input.prNumber, generation: 0, version: 1,
       consumedFixes: 0, consumedReruns: 0, operations: [],
     };
@@ -241,76 +239,123 @@ export async function beginCiRecoveryRun(input: {
 }
 
 /**
- * #292 lineage-wide counting (design `b58876c0`, "修正最大2回、再実行最大1回を系譜全体で数え"): a target that
- * continues a source recovery inherits the source's consumed fix/rerun counts and operations into its own record,
- * so the target's actions see the lineage-wide state and never re-run an action the source already consumed. The
- * target keeps its own recovery id (its run slug); the inherited source id and whether a saved checkpoint proved
- * the continuation are recorded so a checkpoint-less continuation stops managed actions. The source record is read
- * first, so an unreadable source throws before the target record is touched. Re-opening an already-inherited target
- * is a no-op that keeps its current counts.
+ * #292 "回復ごとの単一記録" (design `b58876c0` "同じ回復を複数プロセスが扱う場合" 1): a target that continues a
+ * source recovery holds only a reference to the canonical source record. The reference names the source slug, the
+ * canonical recovery id, the source's storage target (repository), the owner token/generation that selected the
+ * target, and whether a saved checkpoint proved the continuation. It is written before the target's bootstrap, so
+ * the target's ledger actions resolve to the one canonical record and slots/effects never split across targets.
  */
-export async function inheritCiRecoveryState(input: {
-  readonly sourceRunPaths: RunPaths;
-  readonly sourceRecoveryRunId: string;
-  readonly targetRunPaths: RunPaths;
-  readonly targetRecoveryRunId: string;
-  readonly repository: string;
-  readonly prNumber: number;
-  readonly checkpoint: boolean;
-}): Promise<CiRecoveryLedgerOutcome> {
-  const sourcePath = ledgerPath(input.sourceRunPaths);
-  // Read (not mutate) the source under its mutex; an unreadable source propagates and the target is never created.
-  const source = await withPathMutex(sourcePath, () => readRecord(sourcePath));
-  if (source === undefined) {
-    return { ok: false, reason: 'CI recovery source ledger is unavailable for this continuation' };
+export const CiRecoveryReferenceSchema = z.object({
+  format: z.literal('takt.ci-recovery-reference/1'),
+  sourceSlug: z.string().min(1),
+  recoveryRunId: z.string().min(1),
+  repository: z.string().min(1),
+  prNumber: z.number().int().positive(),
+  targetSlug: z.string().min(1),
+  ownerToken: z.string().min(1),
+  ownerGeneration: z.number().int().positive(),
+  checkpointHash: z.string().min(1).optional(),
+  checkpoint: z.boolean(),
+});
+export type CiRecoveryReference = z.infer<typeof CiRecoveryReferenceSchema>;
+
+function referencePath(runPaths: RunPaths): string {
+  return join(ledgerDirectory(runPaths), 'reference.json');
+}
+
+/** Reads a target's reference, distinguishing "no reference" from an unreadable reference location. */
+function readReference(runPaths: RunPaths): CiRecoveryReference | undefined {
+  const path = referencePath(runPaths);
+  const directory = dirname(path);
+  const directoryStat = lstatOrDirectory(directory);
+  if (directoryStat !== undefined && !directoryStat) {
+    throw new CiRecoveryLedgerError(`CI recovery reference is unreadable: ${directory} is not a directory`);
   }
-  if (source.recoveryRunId !== input.sourceRecoveryRunId) {
-    return { ok: false, reason: 'CI recovery source ledger belongs to another run' };
+  const snapshot = readPrivateFileState(path);
+  if (!('content' in snapshot)) return undefined;
+  return CiRecoveryReferenceSchema.parse(JSON.parse(snapshot.content.toString('utf8')));
+}
+
+function lstatOrDirectory(path: string): boolean | undefined {
+  try {
+    return lstatSync(path).isDirectory();
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return undefined;
+    throw error;
   }
-  let refusal: string | undefined;
-  const { record, committed } = await updateRecord(input.targetRunPaths, (current) => {
-    // Already inherited: keep the target's current counts rather than re-copying the source (which would reset
-    // actions the target consumed after the inheritance).
-    if (current?.continuation?.sourceRecoveryRunId === input.sourceRecoveryRunId) return undefined;
-    const base: CiRecoveryLedgerRecord = current ?? {
-      format: 'takt.ci-recovery-ledger/1',
-      recoveryRunId: input.targetRecoveryRunId, repository: input.repository, prNumber: input.prNumber,
-      generation: 0, version: 1, consumedFixes: 0, consumedReruns: 0, operations: [],
-    };
-    if (current !== undefined && current.recoveryRunId !== input.targetRecoveryRunId) {
-      refusal = 'CI recovery target ledger belongs to another run';
-      return undefined;
-    }
-    return {
-      ...base,
-      // A fresh target record must start at version 1 (updateRecord enforces it); an existing one advances by one.
-      version: current === undefined ? 1 : base.version + 1,
-      consumedFixes: Math.max(base.consumedFixes, source.consumedFixes),
-      consumedReruns: Math.max(base.consumedReruns, source.consumedReruns),
-      operations: base.operations.length === 0 ? [...source.operations] : base.operations,
-      ...(base.evidenceKey === undefined && source.evidenceKey !== undefined
-        ? { evidenceKey: source.evidenceKey } : {}),
-      continuation: { sourceRecoveryRunId: input.sourceRecoveryRunId, checkpoint: input.checkpoint },
-    };
+}
+
+/**
+ * Publishes the target's reference durably. Called after the continuation is confirmed under the canonical ledger
+ * lock and before the target's bootstrap, so a mid-run stop still finds the reference and can never re-initialise a
+ * fresh canonical record. The reference is the only data the target holds.
+ */
+export async function publishCiRecoveryReference(input: {
+  readonly runPaths: RunPaths;
+  readonly reference: CiRecoveryReference;
+}): Promise<void> {
+  const path = referencePath(input.runPaths);
+  await withPathMutex(path, () => writeAtomicReference(path, input.reference));
+}
+
+async function writeAtomicReference(path: string, reference: CiRecoveryReference): Promise<void> {
+  const directory = dirname(path);
+  await runPrivateFileExclusive(`${path}.lock`, () => {
+    ensurePrivateDirectory(directory);
+    const parsed = CiRecoveryReferenceSchema.parse(reference);
+    writePrivateFile(path, `${JSON.stringify(parsed, null, 2)}\n`);
+    fsyncParentDirectory(directory);
   });
-  if (!committed) {
-    if (refusal !== undefined) return { ok: false, reason: refusal };
-    // Already inherited by a previous call: report the current target record as the success.
-    const existing = await withPathMutex(ledgerPath(input.targetRunPaths), () => readRecord(ledgerPath(input.targetRunPaths)));
-    return existing === undefined
-      ? { ok: false, reason: 'CI recovery target ledger could not be read after inheritance' }
-      : { ok: true, record: existing };
+}
+
+interface ResolvedLedgerTarget {
+  readonly runPaths: RunPaths;
+  readonly recoveryRunId: string;
+  readonly checkpoint: boolean;
+}
+
+/**
+ * Resolves the ledger a target's actions must use. Without a reference the target is its own record (a normal run).
+ * With a reference the target resolves to the canonical source record, but only after matching the storage target
+ * (repository/PR), the owner token/generation the source recorded for this exact target, and — when present — the
+ * checkpoint hash. A missing, unreadable, old-owner or mismatched reference stops before any action.
+ */
+async function resolveLedgerTarget(runPaths: RunPaths, recoveryRunId: string): Promise<ResolvedLedgerTarget> {
+  const reference = readReference(runPaths);
+  if (reference === undefined) return { runPaths, recoveryRunId, checkpoint: true };
+  if (reference.targetSlug !== runPaths.slug) {
+    throw new CiRecoveryLedgerError('CI recovery reference does not match this run');
   }
-  if (record === undefined) return { ok: false, reason: refusal ?? 'CI recovery target ledger could not be inherited' };
-  return { ok: true, record };
+  const runsDirectory = dirname(runPaths.runRootAbs);
+  const sourcePaths = buildRunPathsFromRunsDirectory(runsDirectory, reference.sourceSlug);
+  const sourcePath = ledgerPath(sourcePaths);
+  const source = await withPathMutex(sourcePath, () => readRecord(sourcePath));
+  if (source === undefined) throw new CiRecoveryLedgerError('CI recovery reference source record is missing');
+  if (source.recoveryRunId !== reference.recoveryRunId
+    || source.repository !== reference.repository || source.prNumber !== reference.prNumber) {
+    throw new CiRecoveryLedgerError('CI recovery reference does not match its source record');
+  }
+  const entry = (source.lineage ?? []).find((candidate) => candidate.sourceSlug === reference.sourceSlug
+    && candidate.targetSlug === reference.targetSlug);
+  if (entry === undefined
+    || entry.ownerToken !== reference.ownerToken || entry.ownerGeneration !== reference.ownerGeneration) {
+    throw new CiRecoveryLedgerError('CI recovery reference owner is not the recorded owner');
+  }
+  if (reference.checkpointHash !== undefined && entry.checkpointHash !== reference.checkpointHash) {
+    throw new CiRecoveryLedgerError('CI recovery reference checkpoint does not match the recorded request');
+  }
+  return { runPaths: sourcePaths, recoveryRunId: reference.recoveryRunId,
+    checkpoint: reference.checkpoint && entry.checkpointHash.length > 0 };
+}
+
+function assertContinuationCheckpoint(target: ResolvedLedgerTarget): void {
+  if (!target.checkpoint) {
+    throw new CiRecoveryLedgerError('CI recovery continuation has no saved checkpoint to authorise an action');
+  }
 }
 
 function eligibilityOf(record: CiRecoveryLedgerRecord, kind: 'fix' | 'rerun'): string | undefined {
-  // A managed continuation that lacks a saved checkpoint cannot prove it resumes the same frame; managed actions
-  // stop instead of falling back to a fresh run that would re-consume a slot.
-  if (record.continuation !== undefined && !record.continuation.checkpoint) {
-    return `CI recovery continuation from ${record.continuation.sourceRecoveryRunId} has no saved checkpoint`;
-  }
   const unknown = record.operations.find((operation) => operation.status === 'unknown' || operation.status === 'pending');
   if (unknown !== undefined) {
     return `CI recovery has an unconfirmed ${unknown.kind} action (${unknown.id}); it may have taken effect`;
@@ -334,10 +379,16 @@ export async function reserveCiRecoveryOperation(input: {
   readonly runs: ReadonlyArray<{ id: number; attempt: number }>;
   readonly operationId: string;
 }): Promise<CiRecoveryLedgerOutcome> {
+  // Right before an action is reserved, resolve the target to its canonical record and require the continuation's
+  // checkpoint: a managed action with no checkpoints stops instead of consuming a slot on a fresh record.
+  const target = await resolveLedgerTarget(input.runPaths, input.recoveryRunId).catch((error: unknown) => {
+    throw error;
+  });
+  assertContinuationCheckpoint(target);
   let refusal: string | undefined;
-  const { record, committed } = await updateRecord(input.runPaths, (current) => {
+  const { record, committed } = await updateRecord(target.runPaths, (current) => {
     if (current === undefined) { refusal = 'CI recovery ledger is missing'; return undefined; }
-    if (current.recoveryRunId !== input.recoveryRunId) { refusal = 'CI recovery ledger belongs to another run'; return undefined; }
+    if (current.recoveryRunId !== target.recoveryRunId) { refusal = 'CI recovery ledger belongs to another run'; return undefined; }
     if (current.generation !== input.generation) { refusal = 'CI recovery generation changed'; return undefined; }
     const ineligible = eligibilityOf(current, input.kind);
     if (ineligible !== undefined) { refusal = ineligible; return undefined; }
@@ -657,15 +708,20 @@ export interface CiRecoveryLedgerReconciliation {
 /**
  * Reads the record for a resume and reports whether each budgeted action is still eligible. A missing record,
  * a different run id, an unconfirmed action, or a consumption that hides a partial send all refuse.
+ *
+ * A reference-only target resolves to the canonical source record and the same recovery id, so a target never
+ * re-initialises the lineage. A reference that is missing, unreadable, old-owner or mismatched throws: the caller
+ * stops instead of falling back to a target record that would split slots and effects.
  */
 export async function readCiRecoveryLedgerForResume(input: {
   readonly runPaths: RunPaths;
   readonly recoveryRunId: string;
 }): Promise<CiRecoveryLedgerReconciliation | undefined> {
-  const path = ledgerPath(input.runPaths);
+  const target = await resolveLedgerTarget(input.runPaths, input.recoveryRunId);
+  const path = ledgerPath(target.runPaths);
   const record = await withPathMutex(path, () => readRecord(path));
   if (record === undefined) return undefined;
-  if (record.recoveryRunId !== input.recoveryRunId) {
+  if (record.recoveryRunId !== target.recoveryRunId) {
     const refusal = 'CI recovery ledger belongs to another run';
     return { record, refusal: { fix: refusal, rerun: refusal } };
   }
