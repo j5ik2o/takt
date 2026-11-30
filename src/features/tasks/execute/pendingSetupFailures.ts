@@ -17,6 +17,9 @@ import { truncateUtf8 } from '../../../shared/utils/utf8.js';
  */
 export const HOOK_COULD_NOT_START = 'could not start';
 
+/** Fixed text for an aggregated save whose hook side could not read the project configuration. */
+export const HOOK_COULD_NOT_READ_CONFIG = 'could not read project configuration';
+
 /** The daemon log accepts a `message` up to this many UTF-8 bytes (`DaemonLogger`). */
 export const MAX_DUAL_WARNING_BYTES = 16 * 1024;
 
@@ -46,16 +49,20 @@ const HOOK_TRAILER = '). The hook will not be retried.';
 const OVERFLOW_MARGIN_BYTES = 8;
 
 /** The fixed sentences the reduced task name and reason must not cut away. */
-function fixedBytes(): number {
-  return Buffer.byteLength(SAVED_PREFIX + MANAGER_MIDDLE + RETRY_SENTENCE + HOOK_MIDDLE + HOOK_TRAILER, 'utf8');
+function fixedBytes(hookReason: string): number {
+  return Buffer.byteLength(
+    SAVED_PREFIX + MANAGER_MIDDLE + RETRY_SENTENCE + HOOK_MIDDLE + hookReason + HOOK_TRAILER, 'utf8',
+  );
 }
 
 /**
  * Shortens `name` and `reason` from the end so the whole line stays within `limitBytes` UTF-8 bytes.
  * The fixed sentences stay intact. The reason keeps at least half of the budget unless the name is short.
  */
-function truncateParts(name: string, reason: string, limitBytes: number): { name: string; reason: string } {
-  const budget = limitBytes - fixedBytes() - 2;
+function truncateParts(
+  name: string, reason: string, limitBytes: number, hookReason: string,
+): { name: string; reason: string } {
+  const budget = limitBytes - fixedBytes(hookReason) - 2;
   const nameBytes = Buffer.byteLength(name, 'utf8');
   if (nameBytes + Buffer.byteLength(reason, 'utf8') <= budget) return { name, reason };
   const shownName = truncateUtf8(name, Math.min(nameBytes, Math.floor(budget / 2))).value;
@@ -64,22 +71,27 @@ function truncateParts(name: string, reason: string, limitBytes: number): { name
 }
 
 /** The line for the given parts, before the size limit is applied. */
-function assemble(name: string, reason: string): string {
+function assemble(name: string, reason: string, hookReason: string): string {
   return SAVED_PREFIX + `"${name}"` + MANAGER_MIDDLE + reason + RETRY_SENTENCE
-    + HOOK_MIDDLE + HOOK_COULD_NOT_START + HOOK_TRAILER;
+    + HOOK_MIDDLE + hookReason + HOOK_TRAILER;
 }
 
 /** The finished line, sanitized and bounded to `limitBytes` UTF-8 bytes. */
-export function formatDualWarning(taskName: string, reason: string, limitBytes = MAX_DUAL_WARNING_BYTES): string {
+export function formatDualWarning(
+  taskName: string,
+  reason: string,
+  hookReason: string = HOOK_COULD_NOT_START,
+  limitBytes = MAX_DUAL_WARNING_BYTES,
+): string {
   const name = sanitizeTerminalText(sanitizeSensitiveText(taskName));
   // The manager's reason is already sanitized by its own warning; the whole line is sanitized once at
   // the end, and that pass can grow it slightly, so an oversized result is reduced once more.
-  const shown = truncateParts(name, reason, limitBytes);
-  const line = sanitizeTerminalText(sanitizeSensitiveText(assemble(shown.name, shown.reason)));
+  const shown = truncateParts(name, reason, limitBytes, hookReason);
+  const line = sanitizeTerminalText(sanitizeSensitiveText(assemble(shown.name, shown.reason, hookReason)));
   const over = Buffer.byteLength(line, 'utf8') - limitBytes;
   if (over <= 0) return line;
-  const smaller = truncateParts(name, reason, limitBytes - over - OVERFLOW_MARGIN_BYTES);
-  return sanitizeTerminalText(sanitizeSensitiveText(assemble(smaller.name, smaller.reason)));
+  const smaller = truncateParts(name, reason, limitBytes - over - OVERFLOW_MARGIN_BYTES, hookReason);
+  return sanitizeTerminalText(sanitizeSensitiveText(assemble(smaller.name, smaller.reason, hookReason)));
 }
 
 /**

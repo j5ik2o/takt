@@ -17,7 +17,7 @@ import { createLogger, getErrorMessage } from '../../../shared/utils/index.js';
 import { sanitizeSensitiveText } from '../../../shared/utils/sensitive-text.js';
 import { sanitizeTerminalText } from '../../../shared/utils/text.js';
 import {
-  formatDualWarning, type PendingSetupFailures,
+  formatDualWarning, HOOK_COULD_NOT_READ_CONFIG, HOOK_COULD_NOT_START, type PendingSetupFailures,
 } from './pendingSetupFailures.js';
 
 const log = createLogger('task-finish-hook');
@@ -265,7 +265,12 @@ async function runHook(
   }
   if (hook === undefined) return;
   try {
-    await callHook(projectCwd, hook, state, options);
+    const outcome = await callHook(projectCwd, hook, state, options);
+    if (outcome.kind === 'not-started') {
+      // The normal completion path had its own notice before the aggregated warning split the
+      // runner's pre-start result out of `callHook`; restore it with the same options.
+      emitHookFailureNotice(taskName, outcome.detail ?? HOOK_COULD_NOT_START, options);
+    }
   } catch (error) {
     reportLostHook([taskName], error, 'hook-call');
     return;
@@ -307,6 +312,19 @@ export async function runTaskFinishHooks(
   // Side by side: aborting a goal with many pending tasks waits for one timeout, not one per task.
   const results = await Promise.allSettled(states.map((state) => callHook(projectCwd, hook, state, options)));
   reportResults(states, results);
+  reportNotStartedResults(states, results, options);
+}
+
+/** Restore the per-save pre-start notice of the named hook entry points (normal completion, PR publication). */
+function reportNotStartedResults(
+  states: readonly (TaskState & { status: TerminalStatus })[],
+  results: readonly PromiseSettledResult<HookOutcome>[],
+  options: TaskFinishHookOptions | undefined,
+): void {
+  results.forEach((result, index) => {
+    if (result.status !== 'fulfilled' || result.value.kind !== 'not-started') return;
+    emitHookFailureNotice(states[index]!.name, result.value.detail ?? HOOK_COULD_NOT_START, options);
+  });
 }
 
 /** Collects rejected hook calls and hooks that never started into the existing notices. */
@@ -352,9 +370,13 @@ export async function runTaskFinishHooksForStates(
   try {
     hook = loadProjectConfig(projectCwd).taskFinishHook;
   } catch (error) {
-    reportLostHook(terminal.map((state) => state.name), error, 'config-read');
+    // Determine the aggregated saves before the standalone notice: a save the hook side answers
+    // must not also be named by the ordinary configuration-read warning.
+    const answered = aggregatedAnswerNames(terminal, pending, undefined);
+    const separate = terminal.map((state) => state.name).filter((name) => !answered.has(name));
+    if (separate.length > 0) reportLostHook(separate, error, 'config-read');
     // The configuration could not be read, so no hook ran; each held save becomes the aggregated line.
-    answerReceivedSaves(aggregatedAnswerNames(terminal, pending, undefined), pending, options);
+    answerReceivedSaves(answered, pending, options, HOOK_COULD_NOT_READ_CONFIG);
     return;
   }
   if (hook === undefined) {
@@ -402,12 +424,13 @@ function answerReceivedSaves(
   answered: ReadonlySet<string>,
   pending: PendingSetupFailures | undefined,
   options: TaskFinishHookOptions | undefined,
+  hookReason: string = HOOK_COULD_NOT_START,
 ): void {
   if (pending === undefined) return;
   for (const taskName of answered) pending.markAnswered(taskName);
   for (const failure of pending.takeAnswered()) {
     try {
-      const line = formatDualWarning(failure.taskName, failure.reason);
+      const line = formatDualWarning(failure.taskName, failure.reason, hookReason);
       if (options?.onAggregatedWarning === undefined) process.stderr.write(`${line}\n`);
       else options.onAggregatedWarning(line);
     } catch {
