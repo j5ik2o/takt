@@ -290,6 +290,7 @@ export const fileSystemIntegrationTestFiles = Object.freeze([
   'src/__tests__/formalSpecVerifier.test.ts',
   'src/__tests__/global-workflowCategories.test.ts',
   'src/__tests__/goal-completion-inbox-event-id.test.ts',
+  'src/__tests__/goal-driver-lease.test.ts',
   'src/__tests__/goalSpecificationVerification.test.ts',
   'src/__tests__/has-work-pending-publication.test.ts',
   'src/__tests__/image-attachment-store-seal.test.ts',
@@ -435,6 +436,7 @@ export const lightContractIntegrationTestFiles = Object.freeze([
 // precedence over the broad filename globs so these stay in the normal light
 // IT gate instead of being promoted solely because of their names.
 export const lightNamedIntegrationTestFiles = Object.freeze([
+  'src/__tests__/daemon-configuration.integration.test.ts',
   'src/__tests__/daemon-conversation-events.integration.test.ts',
   'src/__tests__/daemon-conversation-ipc.integration.test.ts',
   'src/__tests__/daemon-retired-watch-events.integration.test.ts',

@@ -9,7 +9,7 @@ import type { CallToolResult, RequestId } from '@modelcontextprotocol/sdk/types.
 import { packageVersion } from '../../shared/package-info.js';
 import { conversationId } from '../../infra/conversations/identity.js';
 import { listPendingInquiries } from '../../infra/goals/pending-inquiries.js';
-import type { DirectorNotificationSubject } from '../../infra/daemon/notifications.js';
+import { DirectorNotificationTargetSchema as targetSchema, type DirectorNotificationSubject } from '../../infra/daemon/notifications.js';
 import { listTaktGoals, getTaktGoal, errorResult } from '../mcp/operations.js';
 import { getGoalInputSchema, listGoalsInputSchema, listGoalQuestionsInputSchema, getGoalQuestionInputSchema, answerGoalQuestionInputSchema } from '../mcp/schemas.js';
 import { GoalQuestionRouteSchema } from '../../infra/goals/schema.js';
@@ -17,7 +17,8 @@ import { getTaktGoalQuestion, listTaktGoalQuestions } from '../mcp/goalQuestionO
 import { answerDirectorGoalQuestion, assertDirectorGoalTarget, escalateDirectorGoalQuestion, type DirectorGoalTarget } from './goalQuestions.js';
 import { jsonResult, pagedResult } from '../mcp/response.js';
 import { listDirectorManagers, resolveDirectorManager } from './managers.js';
-import { directorNotificationTargetSchema, resolveDirectorNotificationSubject } from './notificationTarget.js';
+import { resolveDirectorNotificationSubject } from './notificationTarget.js';
+import { DirectorHistory, getDirectorHistorySchema, listDirectorHistorySchema } from './history.js';
 import { DirectorMessageOriginSchema, type DirectorMessageOrigin } from '../../infra/conversations/schema.js';
 import { runApprovalRequest, type ApprovalIssuer, type ObserveApproval } from '../mcp/scope/approval.js';
 
@@ -25,6 +26,7 @@ export const DIRECTOR_MCP_SERVER_NAME = 'takt_director';
 export const DIRECTOR_TOOL_NAMES = [
   'takt_add_manager', 'takt_fire_manager',
   'takt_list_managers', 'takt_list_goals', 'takt_get_goal', 'takt_list_manager_inquiries', 'takt_tell_manager', 'takt_notify_human',
+  'takt_list_director_history', 'takt_get_director_history',
   'takt_list_goal_questions', 'takt_get_goal_question', 'takt_answer_goal_question', 'takt_set_goal_question_route', 'takt_escalate_goal_question',
 ] as const;
 export const DIRECTOR_TOOL_ALLOWLIST = DIRECTOR_TOOL_NAMES.map((name) => `mcp__${DIRECTOR_MCP_SERVER_NAME}__${name}`);
@@ -70,6 +72,7 @@ export function createDirectorMcpServer(configDirectory: string, actions: Direct
     }
   });
   const managerId = z.string().regex(/^manager-[a-f0-9]{64}$/);
+  const history = new DirectorHistory(configDirectory);
   const page = { offset: z.number().int().safe().nonnegative().optional(), limit: z.number().int().min(1).max(50).optional() };
   const guarded = <T>(name: string, action: (value: T, requestSignal: AbortSignal, requestId: RequestId, issuer: ApprovalIssuer) => Promise<CallToolResult>) => async (value: T, extra: { requestId: RequestId }): Promise<CallToolResult> => {
     try {
@@ -145,9 +148,25 @@ export function createDirectorMcpServer(configDirectory: string, actions: Direct
     signal.throwIfAborted();
     return jsonResult(await actions.tellManager(value.managerId, value.text, value.origin));
   });
+  server.registerTool('takt_list_director_history', {
+    description: 'List previous requests sent to managers by this director, in acceptance order, or saved director notifications in newest-first order, ordered by ID when saved at the same time. Set managerResultsOnly for manager result notifications. Read the full result with takt_get_director_history using kind notification and the notification id. managerResultOperationId is for correlation and can refer to a turn without a delegation record. Use offset, limit and nextOffset to page through every entry. Previews can be incomplete. Use takt_get_director_history with a delegation operationId or notification id for full text. These are historical records; check current goal and question state separately.',
+    inputSchema: listDirectorHistorySchema,
+  }, guarded('takt_list_director_history', (input: z.infer<typeof listDirectorHistorySchema>, _active, _requestId, issuer) => {
+    // 既往の記録の列挙を読む前に承認を発行する（用途は登録名から list になる）。
+    issuer.issueForTool();
+    return history.list(input, _active);
+  }));
+  server.registerTool('takt_get_director_history', {
+    description: 'Read a saved director record by ID. For a delegation use its operationId as id and field request (default) or reply. reply has a null page when no result text has been saved. For a notification use its id and read any saved goal or question target. Follow page.nextOffset to retrieve complete UTF-8 text. A watch_observation target describes the event that triggered the turn. It may only be a candidate for the notification target. Historical bodies and observed question IDs describe the past.',
+    inputSchema: getDirectorHistorySchema,
+  }, guarded('takt_get_director_history', (input: z.infer<typeof getDirectorHistorySchema>, _active, _requestId, issuer) => {
+    // 既往の記録の取得を読む前に承認を発行する（用途は登録名から get になる）。
+    issuer.issueForTool();
+    return history.get(input, _active);
+  }));
   registerGuarded('takt_notify_human', { description: 'Save a director notification and show it in the director conversation. New notifications from this turn are grouped into one post when director Slack is configured.',
-    inputSchema: z.object({ message: z.string().min(1), target: directorNotificationTargetSchema.optional() }).strict() },
-  async (value: { message: string; target?: z.infer<typeof directorNotificationTargetSchema> }, _active, _requestId, issuer) => {
+    inputSchema: z.object({ message: z.string().min(1), target: targetSchema.optional() }).strict() },
+  async (value: { message: string; target?: z.infer<typeof targetSchema> }, _active, _requestId, issuer) => {
     const subject = value.target === undefined ? undefined : await resolveDirectorNotificationSubject(configDirectory, value.target);
     issuer.issueForTool();
     signal.throwIfAborted();

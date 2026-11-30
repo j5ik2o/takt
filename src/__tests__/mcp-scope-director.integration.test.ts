@@ -100,6 +100,9 @@ function directorCalls(): Record<(typeof DIRECTOR_TOOL_NAMES)[number], Record<st
     takt_escalate_goal_question: { ...goal, questionId: questions[1] },
     takt_add_manager: { repositoryDirectory: project },
     takt_fire_manager: { managerId },
+    takt_list_director_history: { kind: 'notifications' },
+    // takt_notify_human が同じ試験の中で id が notice の通知を保存する（登録の順でそれより後に呼ぶ）。
+    takt_get_director_history: { kind: 'notification', id: 'notice' },
   };
 }
 
@@ -108,8 +111,8 @@ const DIRECTOR_ONLY_TOOL_NAMES = [
   'takt_notify_human', 'takt_set_goal_question_route', 'takt_escalate_goal_question',
 ];
 
-describe('director の13登録は director の要求を通る', () => {
-  it('13登録の呼出しが、呼出し時の要求 ID を持つ承認イベントを、登録表の director の用途で出す', async () => {
+describe('director の全登録は director の要求を通る', () => {
+  it('全登録の呼出しが、呼出し時の要求 ID を持つ承認イベントを、登録表の director の用途で出す', async () => {
     const calls = Object.entries(directorCalls());
     expect(calls.map(([name]) => name).sort()).toEqual([...DIRECTOR_TOOL_NAMES].sort());
     const observed: { tool: string; events: ObservedApproval[] }[] = [];
@@ -117,8 +120,10 @@ describe('director の13登録は director の要求を通る', () => {
       for (const [name, input] of calls) {
         const before = events.length;
         const result = await client.callTool({ name, arguments: input });
-        // 今の本番でも13件とも成功する。ここで落ちるのは試験の足場の誤り。
-        expect(result.isError ?? false, `${name}: ${resultText(result)}`).toBe(false);
+        // 保存した記録が無いだけで失敗する取得だけは、失敗を許す（承認は照合の後に発行済み）。
+        // それ以外で落ちるのは試験の足場の誤り。
+        const idleMissingRecord = name === 'takt_get_director_history' && resultText(result).includes('No saved director notification');
+        expect(result.isError ?? false, `${name}: ${resultText(result)}`).toBe(idleMissingRecord);
         observed.push({ tool: name, events: events.slice(before) });
       }
     });

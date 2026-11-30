@@ -157,6 +157,16 @@ export function discardFreshClone(defaultCwd: string, result: FreshClone): void 
   removeCloneMetaFile(defaultCwd, result.branch);
 }
 
+export function retireWorkerWorkspace(workspaceRoot: string): 'kept' | 'none' {
+  try {
+    fs.lstatSync(workspaceRoot);
+    return 'kept';
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return 'none';
+    throw err;
+  }
+}
+
 export {
   branchExists,
   createBaseBranchIfMissing,
@@ -551,10 +561,6 @@ export function createTempCloneForBranch(projectDir: string, branch: string): Wo
 
 export function saveCloneMeta(projectDir: string, branch: string, clonePath: string, metadataDirectory?: string): void {
   defaultManager.saveCloneMeta(projectDir, branch, clonePath, metadataDirectory);
-}
-
-export function removeCloneMeta(projectDir: string, branch: string, metadataDirectory?: string): void {
-  defaultManager.removeCloneMeta(projectDir, branch, metadataDirectory);
 }
 
 

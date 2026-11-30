@@ -254,3 +254,73 @@ light IT 全体は257ファイルで6,460件成功、1件失敗。削除の設�
 | 8 | listNonInteractive-completedActions の子プロセスの timeout に scaledMs(30000) を使う | 変更前後とも35件すべて成功 |
 
 変更対象7ファイルで266件中255件成功、11件失敗。releaseVerificationWiring は単独で98件すべて成功した。
+
+## PR-2　遠隔 worker の作業場所（#271）
+
+基点は f02baa61b。G7 は loopback の一時ポートを使い、実 worker のプロセス・作業場所・daemon の台帳はテスト専用ディレクトリに置いた。G8 は本番の WorkerRequestSchema と RemoteProjectRequestSchema を通す。
+
+| ファイル（src/__tests__ 内） | 実行 | 失敗 | 観測 |
+|---|---:|---:|---|
+| it-worker-pool-remote.test.ts の G7 | 6 | 5 | 現行の remove は mp4 ごとクローンを消す。作業場所が既に無いときの返事に retirement が無く、予約に remote_retained が保存されない |
+| 同ファイルの通信・認証・接続維持と子 worker の既存ケース | 16 | 0 | 版定数を使った正常入力が従来どおり通る |
+| worker-pool-remote-protocol.test.ts | 30 | 8 | G8 の12ケースのうち8件失敗。inspect の正常形、error の正常形、禁止された組合せを含む |
+| worker-pool-remote-client.test.ts | 10 | 0 | クライアントの接続・割当・停止 |
+| worker-pool-remote-runtime.test.ts | 95 | 0 | daemon の状態遷移と実行の照合 |
+| worker-pool-remote-post-save.test.ts | 2 | 0 | 保存後の応答 |
+| worker-pool-remote-task.test.ts | 35 | 0 | 古い予約 ID の ack は無視し、正しい予約の ack が書かれる |
+| 計（再実行を除く） | 194 | 13 | G7・G8 自体は18件中13件失敗 |
+
+G7 の互換性試験では、版1の接続フレームを本番のサーバーへ送ると、拒否を期待した場所で remove が届いて失敗した。逆方向は、版1のハンドシェイクだけを受け付ける試験用サーバーに本番の runRemoteWorker が接続する。現行 worker は版1なので接続が成立し、remove を含む旧版の応答を受け取って失敗した。テスト用 executor が受信を観測する。worker の親ディレクトリを一時的に読めなくしたケースは現行でも成功し、エラー受信後の予約と記録、ack の不在、60秒後の予約解除と記録の保持を確認した。
+
+### PR-2 の移行表
+
+行番号は f02baa61b のもの。版の正常入力は設計2.8節の版上げに追随させ、版1の拒否だけを独立した G7 で固定した。
+
+| ファイル・行 | 元の入力・期待 | 新しい入力・期待 | 理由 |
+|---|---|---|---|
+| worker-pool-remote-protocol.test.ts:51 | connect の版は1 | WORKER_PROTOCOL_VERSION | canExecute の検査を維持 |
+| worker-pool-remote-protocol.test.ts:66 | pull の正常版は1 | WORKER_PROTOCOL_VERSION | 正常な pull の全文一致を維持 |
+| worker-pool-remote-protocol.test.ts:68 | 未知版2を拒否 | WORKER_PROTOCOL_VERSION + 1 を拒否 | 版上げ後も未知版を検査 |
+| worker-pool-remote-protocol.test.ts:73 | complete の版は1 | WORKER_PROTOCOL_VERSION | 成果物の無い完了が拒否される理由を維持 |
+| worker-pool-remote-runtime.test.ts:103 | 正常な envelope の版は1 | WORKER_PROTOCOL_VERSION | 状態遷移の比較を維持 |
+| worker-pool-remote-post-save.test.ts:89 | 正常な envelope の版は1 | WORKER_PROTOCOL_VERSION | 保存後の応答の比較を維持 |
+| worker-pool-remote-client.test.ts:34 | 正常な envelope の版は1 | WORKER_PROTOCOL_VERSION | 接続・割当の比較を維持 |
+| fixtures/worker-pool-remote-process.ts:32 | 子 worker が版1を送る | WORKER_PROTOCOL_VERSION | 子プロセスを使う正常系を維持 |
+| it-worker-pool-remote.test.ts:85 | 通信失敗の入力は版1 | WORKER_PROTOCOL_VERSION | 認証拒否との区別を維持 |
+| it-worker-pool-remote.test.ts:192 | 接続継続試験の版は1 | WORKER_PROTOCOL_VERSION | 状態保存の成否と TCP 接続の比較を維持 |
+| it-worker-pool-remote.test.ts:440 | 無効トークンの送信フレームは版1 | WORKER_PROTOCOL_VERSION | 認証の理由で接続を拒否する期待を維持 |
+| it-worker-pool-remote.test.ts:478 | 登録の再確認に使う版は1 | WORKER_PROTOCOL_VERSION | 登録を外した場合の比較を維持 |
+| it-worker-pool-remote.test.ts:1016 | 失敗した作業場所が消える | ディレクトリと mp4 のバイト列が残り、記録だけが外れる。返事・60秒未満・次のタスクの実行も確認 | (A)、2.8・7.2・G7 |
+| worker-pool-remote-task.test.ts:83 | 予約 ID が異なる cleanup に retained が無い | retained: true の正常な形式で ID だけを変える | 2.8・G8。予約 ID の比較を維持 |
+| worker-pool-remote-task.test.ts:85 | 正しい予約 ID の cleanup に retained が無い | 同じ ack に正しい ID と retained: true を渡す | 2.8・G8。remote_ack と retryReservation の比較を維持 |
+
+### PR-2 の MCP 説明と manager の案内（#271）
+
+| 試験と行 | 元の期待 | 新しい期待と理由 |
+|---|---|---|
+| mcp-entrypoint.test.ts:813 | 遠隔の worker が作業場所を消すと説明する | 設計 2.8 節に合わせ、worker が作業場所を残し、結果が `worktreeKept: { remoteWorker: true }` を返すと説明する。ほかの文を含め全文一致で照合する。 |
+| it-manager-conversation-plan.test.ts:455（ja） | 手元に残した場所を worktreeKept で返すと案内する | 設計 2.8・7 節に合わせ、path の検証条件と遠隔で残す場合の remoteWorker を含む指定文を instructions と knowledge の双方で照合する。 |
+| it-manager-conversation-plan.test.ts:462（en） | 手元に残した場所を worktreeKept で返すと英語で案内する | 日本語と同じ条件を英語の指定文で照合し、組み立てたプロンプトにも両方の案内が入ることを確かめる。 |
+
+基点 `9860703f0` の本番で、mcp-entrypoint は114件中1件失敗（説明の遠隔部分）、it-manager-conversation-plan は78件中2件失敗（ja・en とも instructions と knowledge に指定文がない）。releaseVerificationWiring は単独で98件すべて成功し、試験の型検査も通った。
+
+## PR-3　Web UI の delete と merge（#282）
+
+G9 では同じ中央台帳に別々の run のタスクを2つ作った。対象の操作が成功したこと、対象の記録だけが外れたことをまず確認する。delete・merge の両方で対象のクローン、コミットした change.txt、中央の meta、対象と隣の run の reports/review.md を照合する。merge では root の HEAD に取り込まれたファイルも照合する。
+
+| ファイル（src/__tests__ 内） | 実行 | 失敗 | 観測 |
+|---|---:|---:|---|
+| web-ui.integration.test.ts | 4 | 3 | delete・merge は記録を外すが、対象のクローン・meta・レポートも消す。worktree=false でも対象のレポートが消える。未コミット変更・誤ったベース枝などを拒否する守りのケースは通る |
+| it-web-ui-retry-dom.test.ts | 4 | 4 | 本番 app.js のアクションをテスト用 DOM から呼び、window.confirm の引数を全文照合。delete・merge と日本語・英語の4組で旧文面を受け取った |
+| 計 | 8 | 7 | G9 の7件がすべて red |
+
+| 基点のファイル・行 | 元の期待 | 新しい期待 | 理由 |
+|---|---|---|---|
+| web-ui.integration.test.ts:2758 | クローンの lstat が ENOENT | コミットした change.txt が削除前のバイト列と一致する | (A)、2.7・G9 |
+| web-ui.integration.test.ts:2759 | 中央の meta の lstat が ENOENT | meta が削除前のバイト列と一致する | (A)、中央に残るクローンの索引を保つ |
+| web-ui.integration.test.ts:2760 | 対象の run が ENOENT | その run の reports/review.md が元の内容と一致する。対象の記録は外れる | 2.7・G9 |
+| web-ui.integration.test.ts:2815 | worktree=false の run が ENOENT | 同じ run の reports/review.md が元の内容と一致する。プロジェクト保持と記録削除の比較も維持 | 2.7。run はクローンの外にあり、中央台帳の deleteTask で残す |
+
+PR-2・PR-3 の確認では npm run build が成功し、releaseVerificationWiring.test.ts は npm test で単独実行して98件中98件成功した。どちらの PR も既存の分類済みファイルに試験を追加した。
+
+最終ツリーの npx tsc -p tsconfig.tests.json --noEmit は終了コード0。対象の判定は2つの PR を合わせて202件中20件失敗で、独立した配線試験98件を加えると300件中20件失敗だった。

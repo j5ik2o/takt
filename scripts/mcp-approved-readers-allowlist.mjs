@@ -34,6 +34,8 @@ export const MCP_APPROVED_READER_ALLOWLIST = [
   { caller: "src/features/config/ejectBuiltin.ts", callee: "node:fs", symbol: "readFileSync" },
   { caller: "src/features/config/ejectBuiltin.ts", callee: "node:fs", symbol: "readdirSync" },
   { caller: "src/features/config/ejectStepFragments.ts", callee: "node:fs", symbol: "readFileSync" },
+  { caller: "src/features/daemon/configuration.ts", callee: "node:fs/promises", symbol: "lstat" },
+  { caller: "src/features/daemon/configuration.ts", callee: "node:fs/promises", symbol: "realpath" },
   { caller: "src/features/daemon/inbox.ts", callee: "node:fs/promises", symbol: "readFile" },
   { caller: "src/features/daemon/lifecycle.ts", callee: "node:fs/promises", symbol: "realpath" },
   { caller: "src/features/daemon/projects.ts", callee: "node:fs/promises", symbol: "realpath" },

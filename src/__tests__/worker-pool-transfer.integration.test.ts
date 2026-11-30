@@ -767,20 +767,30 @@ it('classifies raw child authentication errors before redacting the network resu
   }
 });
 
-it('inspects and removes only the assignment workspace, including its nested retry attempts', async () => {
+it('reports the retained assignment workspace and preserves its clone, nested retry data and other assignments', async () => {
   const f = fixture();
   const assignment = RemoteAssignmentSchema.parse({ workerId: 'w1', workerName: 'w1', registrationGeneration: randomUUID(),
     projectId: f.cwd, taskName: 'T', executionId: f.executionId, assignmentGeneration: 1, requestId: 'claim',
     originalSha: 'a'.repeat(40), origin: '/unused-origin', branch: 'result', leaseExpiresAt: 1,
     lastAcknowledgedLogSequence: 0, controlSequence: 0, workLocation: null, retryReservation: false });
-  const root = join(getGlobalConfigDir(), 'worker-executions', f.executionId); directories.push(root);
+  const executions = join(getGlobalConfigDir(), 'worker-executions');
+  const root = join(executions, f.executionId);
+  const other = join(executions, randomUUID());
+  directories.push(root, other);
+  const retryId = randomUUID();
+  const input = join(root, 'attempts', retryId, 'input');
   mkdirSync(join(root, 'clone', '.git'), { recursive: true });
-  mkdirSync(join(root, 'attempts', randomUUID(), 'input'), { recursive: true });
+  mkdirSync(input, { recursive: true });
+  mkdirSync(other, { recursive: true });
+  writeFileSync(join(input, 'order.md'), 'retry input');
+  writeFileSync(join(other, 'order.md'), 'other assignment');
   const executor = createRemoteTaskExecutor({});
   expect(await executor.workspace!(assignment, 'inspect')).toBe(true);
-  expect(await executor.workspace!({ ...assignment, executionId: randomUUID(), workLocation: assignment.executionId }, 'remove')).toBe(false);
-  expect(existsSync(root)).toBe(false);
-  expect(await executor.workspace!(assignment, 'inspect')).toBe(false);
+  expect(await executor.workspace!({ ...assignment, executionId: retryId, workLocation: assignment.executionId }, 'remove')).toBe(true);
+  expect(await executor.workspace!(assignment, 'inspect')).toBe(true);
+  expect(readFileSync(join(input, 'order.md'), 'utf8')).toBe('retry input');
+  expect(readFileSync(join(other, 'order.md'), 'utf8')).toBe('other assignment');
+  expect(await executor.workspace!({ ...assignment, executionId: retryId }, 'remove')).toBe(false);
   await expect(executor.workspace!({ ...assignment, workLocation: '../outside' }, 'remove')).rejects.toThrow();
 });
 

@@ -8,6 +8,8 @@
 
 在 `~/.takt/config.yaml` 中配置 TAKT 默认值。首次运行时会自动创建该文件，所有字段均可省略。
 
+daemon 支持全局 `config.yaml` 和项目 `.takt/config.yaml` 指向普通文件的符号链接，包括由 home-manager 或 GNU Stow 管理的配置。目标必须是大小不超过 256 KiB 的普通文件。断开的链接和无效目标会导致错误；配置文件本身不存在时使用默认值。此支持仅限配置文件，不适用于 daemon 的其他私有文件。
+
 ```yaml
 # ~/.takt/config.yaml
 language: en                  # UI 语言：'en' 或 'ja'
@@ -655,7 +657,7 @@ manager 通过 `takt_list_runtime_assignments` 读取候选项及用途说明，
 
 采用上述第3种方法时，如果目标已暂停（`executionStatus` 为 `paused`），请先恢复目标，再重新加入队列。`takt_enqueue_goal_task`、retry 和 requeue 都会拒绝已暂停的目标。可以使用 `takt_resume_goal`，或在 TUI 中按 Ctrl+G，选择目标并恢复。
 
-`takt_remove_goal_task` 会移除任务记录，保留本地工作克隆及其元数据。手动删除克隆前，请先检查其中的内容。对于分配给远程 worker 的任务，移除任务仍会删除 worker 的工作目录及其中的克隆。此行为计划在 PR-2 中更改（#271）。
+`takt_remove_goal_task` 会移除任务记录，保留本地工作克隆及其元数据。手动删除克隆前，请先检查其中的内容。移除远程任务时，worker 会保留工作目录及其中的克隆。如果工作目录仍然存在，响应中会包含 `worktreeKept: { remoteWorker: true }`。手动删除前，请在 worker 上检查目录内容。
 
 只有目标状态为 `created` 时，才能移除 pending 任务。PR 的 merge 任务在目标为 `awaiting_merge` 时也可以移除。不能移除 running 任务。
 

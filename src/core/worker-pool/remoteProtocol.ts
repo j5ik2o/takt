@@ -1,7 +1,7 @@
 import { z } from 'zod/v4';
 import { RemoteArtifactsSchema, RemoteExecutionCommandSchema, RemoteExecutionResponseSchema, RemoteExecutionResultFields } from './remoteExecutionProtocol.js';
 
-export const WORKER_PROTOCOL_VERSION = 1;
+export const WORKER_PROTOCOL_VERSION = 2;
 export const WORKER_HEARTBEAT_MS = 5_000;
 export const WORKER_LEASE_MS = 60_000;
 export const WORKER_ENDPOINT = '/worker';
@@ -53,7 +53,13 @@ export const WorkerRequestSchema = z.discriminatedUnion('kind', [
   z.object({ ...envelope, kind: z.literal('execution'), assignment: RemoteExecutionIdentitySchema,
     command: RemoteExecutionCommandSchema }).strict(),
   z.object({ ...envelope, kind: z.literal('workspace'), assignment: RemoteExecutionIdentitySchema,
-    operation: z.enum(['inspect', 'remove']), cleanupId: z.string().optional(), exists: z.boolean(), error: z.string().optional() }).strict(),
+    operation: z.enum(['inspect', 'remove']), cleanupId: z.string().optional(), exists: z.boolean(), error: z.string().optional(),
+    retirement: z.enum(['kept', 'none']).optional() }).strict()
+    .refine((message) => {
+      if (message.operation === 'inspect') return message.retirement === undefined;
+      return message.cleanupId !== undefined && message.cleanupId.length > 0
+        && (message.error === undefined) !== (message.retirement === undefined);
+    }, 'Workspace removal requires a cleanup ID and exactly one of error and retirement'),
   z.object({ ...envelope, kind: z.literal('complete'), assignment: RemoteExecutionIdentitySchema,
     ...RemoteExecutionResultFields,
     success: z.boolean(), reason: z.string().max(8192).optional(), artifacts: RemoteArtifactsSchema.optional() }).strict()
@@ -96,7 +102,7 @@ export const RemoteProjectRequestSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('fail'), assignment: RemoteExecutionIdentitySchema, reason: z.string() }).strict(),
   z.object({ kind: z.literal('retry-state'), assignment: RemoteExecutionIdentitySchema,
     ready: z.boolean().optional(), waitUntil: z.number().optional(), restartReason: z.string().optional() }).strict(),
-  z.object({ kind: z.literal('cleanup'), assignment: RemoteExecutionIdentitySchema, cleanupId: z.string() }).strict(),
+  z.object({ kind: z.literal('cleanup'), assignment: RemoteExecutionIdentitySchema, cleanupId: z.string(), retained: z.boolean() }).strict(),
 ]);
 export type RemoteProjectRequest = z.infer<typeof RemoteProjectRequestSchema>;
 export const RemoteProjectReplySchema = z.discriminatedUnion('kind', [

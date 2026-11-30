@@ -205,9 +205,10 @@ export class RemoteWorkerRuntime {
           if (request.assignment.workerId !== request.workerId || request.assignment.registrationGeneration !== request.registrationGeneration) {
             throw new WorkerRejectedError('Workspace assignment does not belong to this worker');
           }
-          if (request.error !== undefined || request.operation === 'remove' && request.exists) return;
+          if (request.error !== undefined) return;
+          if (request.operation === 'remove' && request.retirement === undefined) return;
           const result = await this.project(request.assignment.projectId, request.operation === 'remove'
-            ? { kind: 'cleanup', assignment: request.assignment, cleanupId: request.cleanupId ?? '' }
+            ? { kind: 'cleanup', assignment: request.assignment, cleanupId: request.cleanupId ?? '', retained: request.retirement === 'kept' }
             : { kind: 'retry-state', assignment: request.assignment, ...(request.exists ? { ready: true }
               : { restartReason: `Worker ${request.workerId} workspace was lost` }) });
           if (result.kind === 'updated' && result.record !== null) this.updateRecord(result.record);

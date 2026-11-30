@@ -80,9 +80,10 @@ it('requires the current cleanup ID before acknowledging removal of a failed wor
   await f.lifecycle.request({ kind: 'fail', assignment, reason: 'failed' }, 1);
   const cleanupId = randomUUID();
   f.store.update((current) => ({ tasks: current.tasks.map((task) => ({ ...task, deletion: { id: cleanupId, owner_pid: process.pid } })) }));
-  expect(await f.lifecycle.request({ kind: 'cleanup', assignment, cleanupId: randomUUID() }, 1)).toEqual({ kind: 'updated', record: null });
+  const ack = { kind: 'cleanup' as const, assignment, cleanupId, retained: true };
+  expect(await f.lifecycle.request({ ...ack, cleanupId: randomUUID() }, 1)).toEqual({ kind: 'updated', record: null });
   expect(f.state().tasks[0]!.remote_assignment?.retryReservation).toBe(true);
-  await f.lifecycle.request({ kind: 'cleanup', assignment, cleanupId }, 1);
+  await f.lifecycle.request(ack, 1);
   expect(f.state().tasks[0]!.deletion?.remote_ack).toBe(true);
   expect(f.state().tasks[0]!.remote_assignment?.retryReservation).toBe(false);
 });
