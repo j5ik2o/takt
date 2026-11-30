@@ -284,6 +284,7 @@ export const fileSystemIntegrationTestFiles = Object.freeze([
   'src/__tests__/formalSpecVerifier.test.ts',
   'src/__tests__/global-workflowCategories.test.ts',
   'src/__tests__/goal-completion-inbox-event-id.test.ts',
+  'src/__tests__/goal-driver-lease.test.ts',
   'src/__tests__/goalSpecificationVerification.test.ts',
   'src/__tests__/has-work-pending-publication.test.ts',
   'src/__tests__/image-attachment-store-seal.test.ts',
