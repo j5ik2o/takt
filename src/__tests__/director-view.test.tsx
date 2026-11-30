@@ -2,7 +2,7 @@ import { createElement } from 'react';
 import { cleanup, render } from 'ink-testing-library';
 import { afterEach, expect, it, vi } from 'vitest';
 import { DirectorView } from '../features/director/DirectorView.js';
-import { DOWN, ManagerClientDouble } from './helpers/manager-tui-fixtures.js';
+import { DOWN, ENTER, ESC, ManagerClientDouble } from './helpers/manager-tui-fixtures.js';
 import { getLabel } from '../shared/i18n/index.js';
 import { measureWidth } from '../shared/utils/grapheme.js';
 import { stripAnsi } from '../shared/utils/text.js';
@@ -114,6 +114,37 @@ it('hides the proposal controls while a director turn is running with an empty d
 
   client.change({ state });
   await vi.waitFor(() => expect(app.lastFrame()).toContain(hint));
+});
+
+it('interrupts a running Director message without dismissing its pending proposal', async () => {
+  const { client, pending } = proposalClient();
+  const state = client.getSnapshot().state!;
+  const app = render(createElement(DirectorView, { client, startedAt, lang: 'en', onExit: vi.fn() }));
+  const hint = getLabel('director.proposalInputHint', 'en');
+  await vi.waitFor(() => expect(app.lastFrame()).toContain(hint));
+
+  app.stdin.write('Check other work');
+  app.stdin.write(ENTER);
+  const message = { kind: 'message', text: 'Check other work' };
+  await vi.waitFor(() => {
+    expect(client.commands()).toEqual([message]);
+    expect(app.lastFrame()).toContain(hint);
+  });
+  const operationId = await client.operation();
+  const generation = 2;
+  client.change({ state: { ...state, running: { operationId, generation, kind: 'turn' } } });
+  await vi.waitFor(() => expect(app.lastFrame()).toContain(getLabel('tui.ui.thinking', 'en')));
+
+  app.stdin.write(ESC);
+  const abort = { kind: 'abort_turn', operationId, generation };
+  await vi.waitFor(() => expect(client.commands()).toEqual([message, abort]));
+
+  client.change({ state });
+  await vi.waitFor(() => expect(app.lastFrame()).toContain(hint));
+  app.stdin.write(ESC);
+  await vi.waitFor(() => expect(client.commands()).toEqual([message, abort,
+    { kind: 'dismiss_summary', revision: pending.revision, conversationId: state.conversationId },
+  ]));
 });
 
 function humanInquiry(): Extract<SnapshotValue, { kind: 'inquiry' }> {

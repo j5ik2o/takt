@@ -183,6 +183,15 @@ export function DirectorView({ client, lang, onExit, startedAt }: {
       tools.browse(key.ctrl ? 'toggle' : key.pageUp ? 'previous' : 'next', toolHeight);
       return;
     }
+    if (key.escape) {
+      const running = client.getSnapshot().state?.running;
+      if (running?.generation !== undefined) {
+        void client.submit({ kind: 'abort_turn', operationId: running.operationId, generation: running.generation })
+          .then((result) => { if (result.kind === 'error') append(result.message); })
+          .catch((error: unknown) => append(getErrorMessage(error)));
+        return;
+      }
+    }
     if (shownProposal != null && editorRef.current.text.length === 0 && (key.upArrow || key.downArrow || key.return || key.escape)) {
       if (key.upArrow || key.downArrow) {
         proposalChoiceRef.current = { revision: shownProposal.revision, approve: key.upArrow };
@@ -201,13 +210,7 @@ export function DirectorView({ client, lang, onExit, startedAt }: {
       }).catch((error: unknown) => append(getErrorMessage(error))).finally(() => { submittingProposal.current = false; });
       return;
     }
-    if (key.escape) {
-      const running = snapshot.state?.running;
-      if (running !== undefined && running !== null) void client.submit({ kind: 'abort_turn', operationId: running.operationId, generation: running.generation })
-        .then((result) => { if (result.kind === 'error') append(result.message); })
-        .catch((error: unknown) => append(getErrorMessage(error)));
-      return;
-    }
+    if (key.escape) return;
     if (key.return && (key.shift || key.meta)) { edit(applyEditorKey(editorRef.current, { kind: 'newline' })); return; }
     if (key.return) {
       const text = editorRef.current.text.trim();
