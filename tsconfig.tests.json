@@ -83,6 +83,7 @@
     "src/__tests__/childProcessEnv.test.ts",
     "src/__tests__/ci-recovery-292.test.ts",
     "src/__tests__/ci-recovery-ledger-292.test.ts",
+    "src/__tests__/ci-recovery-ledger-fsync-292.test.ts",
     "src/__tests__/ci-recovery-ledger-process-292.integration.test.ts",
     "src/__tests__/ci-recovery-lineage-292.test.ts",
     "src/__tests__/ci-recovery-lineage-process-292.integration.test.ts",
