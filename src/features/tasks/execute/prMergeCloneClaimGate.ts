@@ -7,11 +7,10 @@
  * files only: they never resolve the project's provider or Git settings, so a claim can decide
  * what to do before it takes any gate.
  */
-import { existsSync } from 'node:fs';
 import type { TaskState } from '../../../infra/task/index.js';
 import type { TaskRecord } from '../../../infra/task/schema.js';
 import {
-  acquireCloneGateForPath, acquireCloneGateIfGated, logGateHeld,
+  acquireCloneGateIfGated, logGateHeld,
   type CloneGateKey, type CloneGateLease,
 } from '../../merge/clone-swap-gate.js';
 import { getErrorMessage } from '../../../shared/utils/index.js';
@@ -108,40 +107,9 @@ export async function acquireSavedPrMergeCloneGate(
     logGateHeld(reason);
     return { outcome: 'held', reason };
   }
-  if (acquired.outcome === 'not-gated') {
-    // A clone TAKT placed under a boundary the project config does not name still owns a gate in
-    // this project's area; only a path no managed boundary covers stays without one.
-    return acquireUnnamedManagedCloneGate(projectCwd, clonePath);
-  }
   if (acquired.outcome !== 'acquired') {
     const reason = acquired.outcome === 'unavailable'
       ? acquired.reason : `Clone gate is not available: ${acquired.reason}`;
-    logGateHeld(reason);
-    return { outcome: 'held', reason };
-  }
-  const held = prMergeCloneHoldReason(projectCwd, clonePath);
-  if (held !== undefined) {
-    await acquired.release();
-    logGateHeld(held);
-    return { outcome: 'held', reason: held };
-  }
-  return { outcome: 'acquired', lease: acquired.lease, key: acquired.lease.key, release: acquired.release };
-}
-
-/**
- * #294: the gate of a clone TAKT placed under a boundary this project's config does not name. It
- * is only taken when the clone is a real directory inside such a boundary; a path that points at
- * no clone keeps the existing worktree checks and no gate.
- */
-async function acquireUnnamedManagedCloneGate(
-  projectCwd: string, clonePath: string,
-): Promise<PrMergeCloneGateResult> {
-  if (!existsSync(clonePath)) {
-    return { outcome: 'acquired', lease: undefined, key: undefined, release: async () => undefined };
-  }
-  const acquired = await acquireCloneGateForPath(projectCwd, clonePath, { nonBlocking: true });
-  if (acquired.outcome !== 'acquired') {
-    const reason = acquired.outcome === 'unavailable' ? acquired.reason : `Clone gate is not available: ${acquired.reason}`;
     logGateHeld(reason);
     return { outcome: 'held', reason };
   }

@@ -445,40 +445,15 @@ export async function acquireCloneGateForPath(
 }
 
 /**
- * Whether this path may take a clone gate at all. The managed clone boundary, or, for a path the
- * project config does not name, the legacy boundary and the project's own parent, is required to
- * hold a gate file. Anything else is unmanaged: no swap and no replacement may run there.
- */
-export function isGatedClonePath(projectCwd: string, clonePath: string): boolean {
-  if (isQuietManagedClonePath(projectCwd, clonePath)) return true;
-  const parent = dirname(resolve(clonePath));
-  return parent === resolve(dirname(resolve(projectCwd))) || inside(parent, resolve(dirname(resolve(projectCwd))));
-}
-
-/** Whether another project's clone could use the same path, so this path has no proven owner. */
-function isSharedWithOtherProject(projectCwd: string, clonePath: string): boolean {
-  if (isQuietManagedClonePath(projectCwd, clonePath)) return false;
-  const parent = dirname(resolve(clonePath));
-  const projectParent = resolve(dirname(resolve(projectCwd)));
-  return parent === projectParent || inside(parent, projectParent);
-}
-
-/**
- * The gate of a saved clone path for an entry that must be able to check an unfinished swap. A
- * path outside every managed boundary, or one that another project could reach, is refused as
- * `unavailable`; a busy gate is reported as `busy` and never waited for inside another lock.
+ * The gate of a saved clone path for an entry that must be able to check an unfinished swap. The
+ * key is the clone parent plus its name, which every cooperating entry derives the same way; the
+ * read-only claim/retry check uses it for any recorded path. A busy gate is reported as `busy` and
+ * never waited for inside another lock.
  */
 export async function acquireCloneGateIfGated(
   projectCwd: string, clonePath: string,
   options: { readonly lease?: CloneGateLease; readonly nonBlocking?: boolean; readonly timeoutMs?: number } = {},
-): Promise<{ readonly outcome: 'acquired'; readonly lease: CloneGateLease; readonly release: () => Promise<void> }
-  | { readonly outcome: 'not-gated' }
-  | { readonly outcome: 'busy' | 'unavailable'; readonly reason: string }> {
-  if (isSharedWithOtherProject(projectCwd, clonePath)) {
-    return { outcome: 'unavailable',
-      reason: `Clone path is inside another project's parent and has no proven own lock area: ${clonePath}` };
-  }
-  if (!isGatedClonePath(projectCwd, clonePath)) return { outcome: 'not-gated' };
+): ReturnType<typeof acquireCloneGateForPath> {
   return acquireCloneGateForPath(projectCwd, clonePath, options);
 }
 
@@ -490,9 +465,8 @@ export async function acquireCloneGateIfGated(
  */
 export async function acquirePlannedCloneGateKey(
   projectCwd: string, plannedPath: string,
-): Promise<{ readonly outcome: 'acquired'; readonly lease: CloneGateLease; readonly release: () => Promise<void> }
-  | { readonly outcome: 'busy' | 'unavailable'; readonly reason: string }> {
-  if (isGatedClonePath(projectCwd, plannedPath)) return acquireCloneGateForPath(projectCwd, plannedPath);
+): ReturnType<typeof acquireCloneGateForPath> {
+  if (isQuietManagedClonePath(projectCwd, plannedPath)) return acquireCloneGateForPath(projectCwd, plannedPath);
   const parent = dirname(resolve(plannedPath));
   const configuredBase = resolve(dirname(resolve(projectCwd)), 'takt-worktrees');
   if (parent !== configuredBase) {
