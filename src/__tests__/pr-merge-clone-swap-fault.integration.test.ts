@@ -658,4 +658,47 @@ describe('PR merge clone swap fault injection', () => {
       operationId, prNumber: 123, cwd: clone, executionId: claimed.executionId,
     })).toEqual({ prepared: true, operationId });
   });
+
+  function stashOldClone(fixture: Fixture): string {
+    writeFileSync(join(fixture.cwd, 'stash-note.txt'), 'stash history\n');
+    git(fixture.cwd, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid',
+      'add', '--', 'stash-note.txt');
+    git(fixture.cwd, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid',
+      'stash', 'push', '-m', 'stash history');
+    return git(fixture.cwd, 'rev-parse', 'refs/stash');
+  }
+
+  it('keeps a stashed clone on its normal branch', async () => {
+    const fixture = await makeFixture();
+    const stashOid = stashOldClone(fixture);
+    const result = await swapUnpreparedPrMergeClone(requestFor(fixture), hooksFor(fixture));
+    expect(result).toMatchObject({ outcome: 'held' });
+    expect(existsSync(fixture.cwd)).toBe(true);
+    expect(git(fixture.cwd, 'rev-parse', 'refs/stash')).toBe(stashOid);
+  });
+
+  it('keeps a stashed clone when the checked-out branch is detached', async () => {
+    const fixture = await makeFixture();
+    const stashOid = stashOldClone(fixture);
+    const hooks = { ...hooksFor(fixture), checkedOutBranch: async () => undefined };
+    const result = await swapUnpreparedPrMergeClone(requestFor(fixture), hooks);
+    expect(result).toMatchObject({ outcome: 'held' });
+    expect(existsSync(fixture.cwd)).toBe(true);
+    expect(git(fixture.cwd, 'rev-parse', 'refs/stash')).toBe(stashOid);
+  });
+
+  it('keeps a stashed clone when the checked-out branch cannot be read', async () => {
+    const fixture = await makeFixture();
+    const stashOid = stashOldClone(fixture);
+    const hooks = {
+      ...hooksFor(fixture),
+      checkedOutBranch: async (): Promise<string | undefined> => {
+        throw new Error('branch unavailable');
+      },
+    };
+    const result = await swapUnpreparedPrMergeClone(requestFor(fixture), hooks);
+    expect(result).toMatchObject({ outcome: 'held' });
+    expect(existsSync(fixture.cwd)).toBe(true);
+    expect(git(fixture.cwd, 'rev-parse', 'refs/stash')).toBe(stashOid);
+  });
 });
