@@ -47,13 +47,18 @@ module designWide {
 
   /// P denotes a FAKE word. The first newline is inside a complete
   /// occurrence. The second is held only by the overlapping suffix.
+  /// The third write (`[N]`) is the held write of READ-6: it must skip its attempt. `scanned` keeps where the last
+  /// attempt stopped reading (`redactionStream.qnt`, `attempt`), so a held write leaves it as the previous write left
+  /// it (`2`, after `[P,P]`), and an attempt would move it to `5` (no cut: `t.length()`) or `0` (a cut: `scanned: 0`).
+  /// That pins the scan amount directly, so a version that re-reads the whole window with the same output is red.
   /// The last write is pinned to what that write itself produced: the reference commits all five symbols
   /// (`P⏎PPN`) and the `V` stays pending, and the skipping stream matches it. A cumulative `emitted.length()`
   /// alone would pass even when earlier writes, not this one, supplied the count.
   run overlappingCompletionTest =
     init.then(write([P, N])).then(write([P, P]))
+      .expect(skip.scanned == 2)
       .then(write([N])).expect(skip.heldSkipped and skip.pending.length() == 5 and skip.emitted.length() == 0
-        and skip.pending[0] == P and skip.pending[4] == N and safety)
+        and skip.pending[0] == P and skip.pending[4] == N and skip.scanned == 2 and safety)
       .then(write([V])).expect(ref.emitted.length() == 5 and ref.pending.length() == 1 and ref.pending[0] == V
         and skip.emitted.length() == 5 and skip.pending.length() == 1 and skip.pending[0] == V and safety)
 
