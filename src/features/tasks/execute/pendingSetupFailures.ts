@@ -1,0 +1,151 @@
+/**
+ * One warning for a saved task whose manager notification and task finish hook were both lost
+ * (`docs/design/same-save-dual-warning.md`, #188/#200).
+ *
+ * The save side keeps the failed manager notification as a `PendingSetupFailure` until the hook
+ * side of the same saved state claims it. A local claim and the worker pool share this module so
+ * the line has one shape, one retry-mark sentence, and one UTF-8 size limit.
+ */
+
+import { sanitizeSensitiveText } from '../../../shared/utils/sensitiveText.js';
+import { sanitizeTerminalText } from '../../../shared/utils/text.js';
+import { truncateUtf8 } from '../../../shared/utils/utf8.js';
+
+/**
+ * Fixed text for a hook the runner reports as not started; the executable, arguments and error
+ * text are kept out of the new warning.
+ */
+export const HOOK_COULD_NOT_START = 'could not start';
+
+/** The daemon log accepts a `message` up to this many UTF-8 bytes (`DaemonLogger`). */
+export const MAX_DUAL_WARNING_BYTES = 16 * 1024;
+
+/** A setup failure whose manager notification failed. It belongs to the hook side of one save. */
+export interface PendingSetupFailure {
+  readonly taskName: string;
+  /** The run slug the save wrote (`setup-<uuid>`); a state of another attempt does not match. */
+  readonly runSlug?: string;
+  /** The reason from the manager warning, sanitized with `sanitizeSensitiveText`. */
+  readonly reason: string;
+  /** The usual manager warning, shown when no hook side of the same save speaks for the failure. */
+  readonly managerWarning: string;
+}
+
+/** A failure handed back by `takeAnswered`/`releaseAll`, with whether the hook side answered it. */
+export interface ReleasedSetupFailure extends PendingSetupFailure {
+  readonly claimed: boolean;
+}
+
+const SAVED_PREFIX = 'Saved task ';
+const MANAGER_MIDDLE = '. Initial manager notification failed (';
+const RETRY_SENTENCE = '). A notification retry mark was recorded at save time.';
+const HOOK_MIDDLE = 'Task finish hook was not run (';
+const HOOK_TRAILER = '). The hook will not be retried.';
+
+/** Room left under the limit for the small growth of the final sanitizing pass. */
+const OVERFLOW_MARGIN_BYTES = 8;
+
+/** The fixed sentences the reduced task name and reason must not cut away. */
+function fixedBytes(): number {
+  return Buffer.byteLength(SAVED_PREFIX + MANAGER_MIDDLE + RETRY_SENTENCE + HOOK_MIDDLE + HOOK_TRAILER, 'utf8');
+}
+
+/**
+ * Shortens `name` and `reason` from the end so the whole line stays within `limitBytes` UTF-8 bytes.
+ * The fixed sentences stay intact. The reason keeps at least half of the budget unless the name is short.
+ */
+function truncateParts(name: string, reason: string, limitBytes: number): { name: string; reason: string } {
+  const budget = limitBytes - fixedBytes() - 2;
+  const nameBytes = Buffer.byteLength(name, 'utf8');
+  if (nameBytes + Buffer.byteLength(reason, 'utf8') <= budget) return { name, reason };
+  const shownName = truncateUtf8(name, Math.min(nameBytes, Math.floor(budget / 2))).value;
+  const shownReason = truncateUtf8(reason, budget - Buffer.byteLength(shownName, 'utf8')).value;
+  return { name: shownName, reason: shownReason };
+}
+
+/** The line for the given parts, before the size limit is applied. */
+function assemble(name: string, reason: string): string {
+  return SAVED_PREFIX + `"${name}"` + MANAGER_MIDDLE + reason + RETRY_SENTENCE
+    + HOOK_MIDDLE + HOOK_COULD_NOT_START + HOOK_TRAILER;
+}
+
+/** The finished line, sanitized and bounded to `limitBytes` UTF-8 bytes. */
+export function formatDualWarning(taskName: string, reason: string, limitBytes = MAX_DUAL_WARNING_BYTES): string {
+  const name = sanitizeTerminalText(sanitizeSensitiveText(taskName));
+  // The manager's reason is already sanitized by its own warning; the whole line is sanitized once at
+  // the end, and that pass can grow it slightly, so an oversized result is reduced once more.
+  const shown = truncateParts(name, reason, limitBytes);
+  const line = sanitizeTerminalText(sanitizeSensitiveText(assemble(shown.name, shown.reason)));
+  const over = Buffer.byteLength(line, 'utf8') - limitBytes;
+  if (over <= 0) return line;
+  const smaller = truncateParts(name, reason, limitBytes - over - OVERFLOW_MARGIN_BYTES);
+  return sanitizeTerminalText(sanitizeSensitiveText(assemble(smaller.name, smaller.reason)));
+}
+
+/**
+ * Holds the failed manager notifications of one save batch for the hook side of the same saved
+ * state. The batch is passed to the hook side as an argument, so copying the saved states changes
+ * nothing. The hook side takes the saves it answers with `takeAnswered`; every failure that remains
+ * is reported exactly once by its owner through `releaseAll`.
+ */
+export class PendingSetupFailures {
+  private readonly entries = new Map<string, PendingSetupFailure>();
+  private readonly claimed = new Set<string>();
+
+  add(pending: PendingSetupFailure): void {
+    // A repeated save of the same name in one batch keeps the first failure; a newer save has a new run slug.
+    if (this.entries.has(pending.taskName)) return;
+    this.entries.set(pending.taskName, pending);
+  }
+
+  /** Whether the batch still holds the failed notification of `taskName`. */
+  has(taskName: string): boolean {
+    return this.entries.has(taskName);
+  }
+
+  /**
+   * Whether the hook side answers the save `state`. The hook side answers with the aggregated line
+   * only when the hook did not run; `markAnswered` records that, so the save side states every other
+   * outcome with its usual manager warning.
+   */
+  claim(state: { name: string; runSlug?: string }): PendingSetupFailure | undefined {
+    const pending = this.entries.get(state.name);
+    if (pending === undefined) return undefined;
+    // A save without a run slug never matches an attempt; every save carries the slug it was written with.
+    if (pending.runSlug === undefined || pending.runSlug !== state.runSlug) return undefined;
+    return pending;
+  }
+
+  /** Marks the failure of `taskName` as answered by the aggregated line of its hook side. */
+  markAnswered(taskName: string): void {
+    this.claimed.add(taskName);
+  }
+
+  /**
+   * Takes and forgets the failure the hook side answered with the aggregated line. The saves it did
+   * not answer stay, so their owner still states the usual manager warning exactly once.
+   */
+  takeAnswered(): ReleasedSetupFailure[] {
+    const answered: ReleasedSetupFailure[] = [];
+    for (const [taskName, pending] of this.entries) {
+      if (!this.claimed.has(taskName)) continue;
+      answered.push({ ...pending, claimed: true });
+      this.entries.delete(taskName);
+      this.claimed.delete(taskName);
+    }
+    return answered;
+  }
+
+  /**
+   * Removes and returns every failure left, in insertion order. A failure the hook side answered is
+   * marked claimed and shown by that side; the rest is unclaimed and shown by this caller.
+   */
+  releaseAll(): ReleasedSetupFailure[] {
+    const released = [...this.entries.values()].map((pending) => ({
+      ...pending, claimed: this.claimed.has(pending.taskName),
+    }));
+    this.entries.clear();
+    this.claimed.clear();
+    return released;
+  }
+}
