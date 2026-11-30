@@ -56,7 +56,7 @@ function printNonInteractiveList(tasks: TaskListItem[], format?: string): void {
   }
 }
 
-function deleteFilteredTasks(tasks: TaskListItem[], options: ListNonInteractiveOptions, cwd: string): void {
+async function deleteFilteredTasks(tasks: TaskListItem[], options: ListNonInteractiveOptions, cwd: string): Promise<void> {
   const language = resolveConfigValue(cwd, 'language');
   let targets: TaskListItem[];
   try {
@@ -95,7 +95,7 @@ function deleteFilteredTasks(tasks: TaskListItem[], options: ListNonInteractiveO
     info(getLabel('taskDeletion.empty', language));
     return;
   }
-  const results = executeTaskDeletion(targets);
+  const results = await executeTaskDeletion(targets);
   let printedKeptClone = false;
   for (const result of results) {
     const name = sanitizeTerminalText(result.task.name);
@@ -129,7 +129,7 @@ export async function listTasksNonInteractive(
   const tasks = runner.listAllTaskItems();
 
   if (nonInteractive.action === 'delete') {
-    deleteFilteredTasks(tasks, nonInteractive, cwd);
+    await deleteFilteredTasks(tasks, nonInteractive, cwd);
     return;
   }
 

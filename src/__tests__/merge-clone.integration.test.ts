@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -69,9 +69,1042 @@ describe('Merge PR persistent clone ownership', () => {
   let baseHead: string;
   let executedCwd: string | undefined;
   let reportPath: string;
+  // RED until the approved swap lands: all fetched non-ancestor tags match by full OID.
+  it('未完成cloneの取得済み非祖先タグが同名完全OIDなら再準備して続行する', async () => {
+    vi.stubEnv('GIT_ALLOW_PROTOCOL', 'file');
+    const light = createFetchedTag('v-fetched-light-294');
+    const annotated = createFetchedTag('v-fetched-annotated-294', true);
+    const interrupted = interruptClonePreparation();
+    expect(await run()).toMatchObject({ exitCode: 1 });
+    interrupted.mockRestore();
+    const runner = new TaskRunner(project);
+    const failed = runner.listFailedTasks()[0]!;
+    const localClone = failed.worktreePath!;
+    expect(git(localClone, 'rev-parse', 'refs/tags/v-fetched-light-294')).toBe(light.tagOid);
+    expect(git(localClone, 'rev-parse', 'refs/tags/v-fetched-annotated-294')).toBe(annotated.tagOid);
+    expect(git(localClone, 'status', '--porcelain=v1', '--untracked-files=all')).toBe('');
+    runner.requeueTask(failed.name, ['failed']);
+    const claimed = runner.claimNextTasks(1)[0]!;
+    mocks.status.mockResolvedValue({ number: 123, headSha: prHead, ci: { finished: true, passed: true },
+      mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', reviewDecision: 'APPROVED', merged: true });
+    const execute = mocks.workflow.getMockImplementation()!;
+    mocks.workflow.mockImplementation(async (request: WorkflowExecutionRequest) => ({ ...await execute(request), success: true }));
+    expect(await executePersistedPrMergeTask(claimed, runner, project)).toMatchObject({ success: true, merged: true, outcome: 'merged' });
+    expect(git(localClone, 'rev-parse', 'refs/tags/v-fetched-light-294')).toBe(light.tagOid);
+    expect(git(localClone, 'rev-parse', 'refs/tags/v-fetched-annotated-294')).toBe(annotated.tagOid);
+  });
+
+  it('未完成cloneの固有タグは保持して再作成しない', async () => {
+    vi.stubEnv('GIT_ALLOW_PROTOCOL', 'file');
+    const interrupted = interruptClonePreparation();
+    expect(await run()).toMatchObject({ exitCode: 1 });
+    interrupted.mockRestore();
+    const runner = new TaskRunner(project);
+    const failed = runner.listFailedTasks()[0]!;
+    const localClone = failed.worktreePath!;
+    const identity = ['-c', 'user.name=test', '-c', 'user.email=test@example.invalid'];
+    git(localClone, ...identity, 'checkout', '-b', 'tag-local-294');
+    writeFileSync(join(localClone, 'tag-local.txt'), 'unique tag\n');
+    git(localClone, ...identity, 'add', '--', 'tag-local.txt');
+    git(localClone, ...identity, 'commit', '-m', 'unique tag');
+    const tagOid = git(localClone, 'rev-parse', 'HEAD');
+    git(localClone, 'tag', 'v-unique-294', tagOid);
+    git(localClone, 'checkout', 'main');
+    git(localClone, 'branch', '-D', 'tag-local-294');
+    expect(git(localClone, 'status', '--porcelain=v1', '--untracked-files=all')).toBe('');
+    runner.requeueTask(failed.name, ['failed']);
+    const claimed = runner.claimNextTasks(1)[0]!;
+    await expect(executePersistedPrMergeTask(claimed, runner, project)).rejects.toThrow();
+    expect(existsSync(localClone)).toBe(true);
+    expect(git(localClone, 'rev-parse', 'refs/tags/v-unique-294')).toBe(tagOid);
+    expect(git(localClone, 'show', 'refs/tags/v-unique-294:tag-local.txt').trim()).toBe('unique tag');
+  });
+
+  it('未完成cloneの同名タグが同じcommitでもタグOIDが変われば保持する', async () => {
+    vi.stubEnv('GIT_ALLOW_PROTOCOL', 'file');
+    const tag = 'v-recreated-294';
+    const source = createFetchedTag(tag, true);
+    const interrupted = interruptClonePreparation();
+    expect(await run()).toMatchObject({ exitCode: 1 });
+    interrupted.mockRestore();
+    const runner = new TaskRunner(project);
+    const failed = runner.listFailedTasks()[0]!;
+    const localClone = failed.worktreePath!;
+    expect(git(localClone, 'rev-parse', `refs/tags/${tag}`)).toBe(source.tagOid);
+    git(project, 'tag', '-f', '-a', '-m', 'recreated annotation', tag, source.target);
+    expect(git(project, 'rev-parse', `refs/tags/${tag}`)).not.toBe(source.tagOid);
+    runner.requeueTask(failed.name, ['failed']);
+    const claimed = runner.claimNextTasks(1)[0]!;
+    await expect(executePersistedPrMergeTask(claimed, runner, project)).rejects.toThrow();
+    expect(existsSync(localClone)).toBe(true);
+    expect(git(localClone, 'rev-parse', `refs/tags/${tag}`)).toBe(source.tagOid);
+  });
+
+  it('未完成cloneのタグが一部だけ取得元と一致する場合は保持する', async () => {
+    vi.stubEnv('GIT_ALLOW_PROTOCOL', 'file');
+    const keep = createFetchedTag('v-keep-294');
+    const drop = createFetchedTag('v-drop-294');
+    const interrupted = interruptClonePreparation();
+    expect(await run()).toMatchObject({ exitCode: 1 });
+    interrupted.mockRestore();
+    const runner = new TaskRunner(project);
+    const failed = runner.listFailedTasks()[0]!;
+    const localClone = failed.worktreePath!;
+    expect(git(localClone, 'rev-parse', 'refs/tags/v-keep-294')).toBe(keep.tagOid);
+    expect(git(localClone, 'rev-parse', 'refs/tags/v-drop-294')).toBe(drop.tagOid);
+    git(project, 'tag', '-d', 'v-drop-294');
+    runner.requeueTask(failed.name, ['failed']);
+    const claimed = runner.claimNextTasks(1)[0]!;
+    await expect(executePersistedPrMergeTask(claimed, runner, project)).rejects.toThrow();
+    expect(existsSync(localClone)).toBe(true);
+    expect(git(localClone, 'rev-parse', 'refs/tags/v-keep-294')).toBe(keep.tagOid);
+    expect(git(localClone, 'rev-parse', 'refs/tags/v-drop-294')).toBe(drop.tagOid);
+  });
+
+  it('取得済みタグが一致してもstashがあれば旧クローンを保持する', async () => {
+    vi.stubEnv('GIT_ALLOW_PROTOCOL', 'file');
+    const fetched = createFetchedTag('v-with-stash-294');
+    const interrupted = interruptClonePreparation();
+    expect(await run()).toMatchObject({ exitCode: 1 });
+    interrupted.mockRestore();
+    const runner = new TaskRunner(project);
+    const failed = runner.listFailedTasks()[0]!;
+    const localClone = failed.worktreePath!;
+    writeFileSync(join(localClone, 'stash-note.txt'), 'stash with tag\n');
+    git(localClone, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'add', '--', 'stash-note.txt');
+    git(localClone, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'stash', 'push', '-m', 'stash with tag');
+    const stashOid = git(localClone, 'rev-parse', 'refs/stash');
+    expect(git(localClone, 'status', '--porcelain=v1', '--untracked-files=all')).toBe('');
+    runner.requeueTask(failed.name, ['failed']);
+    const claimed = runner.claimNextTasks(1)[0]!;
+    await expect(executePersistedPrMergeTask(claimed, runner, project)).rejects.toThrow();
+    expect(existsSync(localClone)).toBe(true);
+    expect(git(localClone, 'rev-parse', 'refs/stash')).toBe(stashOid);
+    expect(git(localClone, 'rev-parse', 'refs/tags/v-with-stash-294')).toBe(fetched.tagOid);
+  });
+
+  it('準備済みの再試行はクローンを作り直さない', async () => {
+    vi.stubEnv('GIT_ALLOW_PROTOCOL', 'file');
+    expect(await run()).toMatchObject({ exitCode: 1 });
+    const runner = new TaskRunner(project);
+    const failed = runner.listFailedTasks()[0]!;
+    expect(failed.data?.merge_clone_prepared).toBe(true);
+    const localClone = failed.worktreePath!;
+    const cloneSpy = vi.spyOn(cloneExec, 'cloneAndIsolateAbortable');
+    runner.requeueTask(failed.name, ['failed']);
+    const claimed = runner.claimNextTasks(1)[0]!;
+    mocks.status.mockResolvedValue({ number: 123, headSha: prHead, ci: { finished: true, passed: true },
+      mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', reviewDecision: 'APPROVED', merged: true });
+    const execute = mocks.workflow.getMockImplementation()!;
+    mocks.workflow.mockImplementation(async (request: WorkflowExecutionRequest) => ({ ...await execute(request), success: true }));
+    expect(await executePersistedPrMergeTask(claimed, runner, project)).toMatchObject({ success: true, merged: true, outcome: 'merged' });
+    expect(cloneSpy).not.toHaveBeenCalled();
+    expect(existsSync(localClone)).toBe(true);
+  });
+
+  // RED until the approved swap lands: today the old clone is removed before the replacement.
+  it('再作成に失敗したときは未準備の旧クローンを保持する', async () => {
+    vi.stubEnv('GIT_ALLOW_PROTOCOL', 'file');
+    const interrupted = interruptClonePreparation();
+    expect(await run()).toMatchObject({ exitCode: 1 });
+    interrupted.mockRestore();
+    const runner = new TaskRunner(project);
+    const failed = runner.listFailedTasks()[0]!;
+    const localClone = failed.worktreePath!;
+    const marker = join(localClone, '.git', 'zz-294-marker');
+    writeFileSync(marker, 'marker\n');
+    runner.requeueTask(failed.name, ['failed']);
+    const claimed = runner.claimNextTasks(1)[0]!;
+    const failedClone = vi.spyOn(cloneExec, 'cloneAndIsolateAbortable')
+      .mockRejectedValueOnce(new Error('clone unavailable'));
+    const outcome = await executePersistedPrMergeTask(claimed, runner, project).then(() => 'resolved', () => 'rejected');
+    failedClone.mockRestore();
+    expect(outcome).toBe('rejected');
+    expect(existsSync(localClone)).toBe(true);
+    expect(existsSync(marker)).toBe(true);
+    expect(git(localClone, 'rev-parse', 'HEAD')).toBe(baseHead);
+  });
+
+  it('同じbranchの実行中タスクからの自動起動だけを許可する', async () => {
+    const runner = new TaskRunner(project);
+    const parent = runner.addTask('Build feature', { branch: 'feature/pr', worktree: true });
+    runner.claimNextTasks(1);
+    await expect(executePrWorkflow({ projectCwd: project, prNumber: 123,
+      workflow: 'merge-review-fix-simple', settings: resolveMergeSettings(undefined) }))
+      .rejects.toThrow('Active task target already exists');
+    expect(await executePrWorkflow({ projectCwd: project, prNumber: 123,
+      workflow: 'merge-review-fix-simple', settings: resolveMergeSettings(undefined), parentTaskName: parent.name }))
+      .toMatchObject({ success: false, merged: false, outcome: 'unresolved' });
+    expect(mocks.workflow).toHaveBeenCalledOnce();
+    expect(runner.listFailedTasks().some((task) => task.data?.merge_task === true)).toBe(true);
+  });
+
+  it('相対workflow pathを元リポジトリから解決してclone実行へ渡す', async () => {
+    mocks.workflow.mockResolvedValue({ success: true });
+    mocks.status.mockResolvedValue({ merged: true });
+    expect(await runMerge({ projectCwd: project, prNumber: 123, concurrency: 1,
+      settings: resolveMergeSettings({ workflow: './custom-merge.yaml' }) }))
+      .toMatchObject({ processedCount: 1, preparedCount: 0, mergedCount: 1, exitCode: 0 });
+    expect(mocks.workflow).toHaveBeenCalledWith(expect.objectContaining({
+      workflowIdentifier: join(project, 'custom-merge.yaml'), projectCwd: project,
+    }));
+    const request = mocks.workflow.mock.calls[0]?.[0] as WorkflowExecutionRequest;
+    expectPrFileRetained(request.cwd);
+  });
+
+  it('最終状態取得の期限切れでは失敗を集計してcloneとreportを保持する', async () => {
+    mocks.status.mockRejectedValue(new PrStatusTimeoutError());
+    expect(await run()).toMatchObject({ processedCount: 1, mergedCount: 0, exitCode: 1 });
+    expect(mocks.status).toHaveBeenCalledWith(123, project, { signal: undefined });
+    expect(existsSync(executedCwd!)).toBe(true);
+    expect(existsSync(reportPath)).toBe(true);
+    expect(git(project, 'rev-parse', 'HEAD')).toBe(baseHead);
+  });
+
+  it('最終状態取得中の外部abortを伝播してcloneを保持する', async () => {
+    const controller = new AbortController();
+    mocks.status.mockImplementation((_number, _cwd, options: { signal: AbortSignal }) => {
+      expect(options.signal).toBe(controller.signal);
+      return new Promise((_resolve, reject) => {
+        options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true });
+        controller.abort();
+      });
+    });
+    expect(await runMerge({ projectCwd: project, prNumber: 123, concurrency: 1,
+      settings: resolveMergeSettings({ workflow: 'merge-review-fix-simple' }), abortSignal: controller.signal }))
+      .toMatchObject({ processedCount: 1, mergedCount: 0, exitCode: 1 });
+    expect(existsSync(executedCwd!)).toBe(true);
+    expect(existsSync(reportPath)).toBe(true);
+  });
+
+  it.each([
+    ['smudge', false], ['smudge', true], ['process', false], ['process', true],
+  ] as const)('PR checkoutは%s filterを許可設定%sでも実行しない', async (kind, allowGitFilters) => {
+    const author = join(root, 'author');
+    writeFileSync(join(author, '.gitattributes'), 'code.txt filter=probe\n');
+    git(author, 'add', '.gitattributes');
+    git(author, 'commit', '-m', 'PR filter attribute');
+    git(author, 'push', 'origin', 'HEAD:refs/heads/feature/pr');
+    prHead = git(author, 'rev-parse', 'HEAD');
+    const probe = createCheckoutFilter(root, kind);
+    vi.stubEnv('GIT_CONFIG_GLOBAL', probe.configPath);
+    const control = join(root, 'control');
+    git(root, 'clone', '--no-checkout', fork, control);
+    git(control, 'checkout', 'feature/pr');
+    expect(existsSync(probe.markerPath)).toBe(true);
+    rmSync(probe.markerPath);
+    mkdirSync(join(project, '.takt'), { recursive: true });
+    writeFileSync(join(project, '.takt/config.yaml'), `allow_git_filters: ${allowGitFilters}\n`);
+    mocks.details.mockResolvedValue({ number: 123, headBranch: 'feature/pr', baseBranch: 'main', headSha: prHead,
+      headRepositoryUrl: fork, headRepositoryPushUrls: [fork], sameRepository: false });
+    mocks.status.mockResolvedValue({ number: 123, headSha: prHead, merged: false,
+      ci: { finished: true, passed: true }, mergeable: 'MERGEABLE',
+      mergeStateStatus: 'CLEAN', reviewDecision: 'APPROVED' });
+    mocks.workflow.mockImplementation(async (request: WorkflowExecutionRequest) => {
+      executedCwd = request.cwd;
+      expect(git(request.cwd, 'rev-parse', 'HEAD')).toBe(prHead);
+      expect(readFileSync(join(request.cwd, 'code.txt'), 'utf8')).toBe('PR head\n');
+      expect(existsSync(probe.markerPath)).toBe(false);
+      return { success: true };
+    });
+    await run();
+    expect(mocks.workflow).toHaveBeenCalledOnce();
+    expect(existsSync(probe.markerPath)).toBe(false);
+    expectPrFileRetained(executedCwd!);
+  });
+
+  it('自動起動設定を省略した場合はPRがあってもworkflowを起動しない', async () => {
+    await runLinkedMergeSafely(project, 'https://github.com/org/repo/pull/123');
+    expect(mocks.workflow).not.toHaveBeenCalled();
+    expect(mocks.details).not.toHaveBeenCalled();
+  });
+
+  it('caccia無効でもmerge自動起動設定が有効なら同じPRのworkflowを起動する', async () => {
+    mkdirSync(join(project, '.takt'), { recursive: true });
+    writeFileSync(join(project, '.takt', 'config.yaml'), 'merge:\n  auto_start: true\n  workflow: merge-review-fix-simple\ncaccia:\n  enabled: false\n');
+    await runLinkedMergeSafely(project, 'https://github.com/org/repo/pull/123');
+    expect(mocks.workflow).toHaveBeenCalledOnce();
+    expect(mocks.details.mock.calls[0]?.[0]).toBe(123);
+    expect(mocks.agent).toHaveBeenCalledOnce();
+    expect(existsSync(executedCwd!)).toBe(true);
+  });
+
+  it.each(['terminal', 'silent'] as const)('自動mergeの子workflowへ親の%s表示設定を引き継ぐ', async (outputMode) => {
+    mkdirSync(join(project, '.takt'), { recursive: true });
+    writeFileSync(join(project, '.takt', 'config.yaml'), 'merge:\n  auto_start: true\n  workflow: merge-review-fix-simple\n');
+    const display = { outputMode, taskPrefix: 'parent-task', taskColorIndex: 2, taskDisplayLabel: 'parent-label' };
+
+    await runLinkedMergeSafely(project, 'https://github.com/org/repo/pull/123', undefined, display);
+
+    expect(mocks.workflow).toHaveBeenCalledOnce();
+    expect(mocks.workflow.mock.calls[0]?.[0]).toMatchObject(display);
+    expect(existsSync(executedCwd!)).toBe(true);
+  });
+
+  function observeClone(configure?: (cwd: string) => void) {
+    const paths: string[] = [];
+    const clone = cloneExec.cloneAndIsolateAbortable;
+    vi.spyOn(cloneExec, 'cloneAndIsolateAbortable').mockImplementation(async (...args) => {
+      paths.push(args[1]);
+      await clone(...args);
+      configure?.(args[1]);
+    });
+    return paths;
+  }
+
+  it.each(['reject', 'error', 'safe'] as const)('脅威判定の%s時に中断したらコメント・本体・状態取得を開始せずcloneを保持する', async (outcome) => {
+    const paths = observeClone();
+    const controller = new AbortController();
+    const reason = new Error('cancelled during threat check');
+    mocks.agent.mockImplementation(async (_persona, _instruction, options: { abortSignal: AbortSignal }) => {
+      expect(options.abortSignal).toBe(controller.signal);
+      controller.abort(reason);
+      if (outcome === 'reject') throw new Error('provider failed');
+      return { status: outcome === 'error' ? 'error' : 'done', structuredOutput: {
+        suspicious: false, reason: 'safe', files: [] } };
+    });
+    await expect(executePrWorkflow({ projectCwd: project, prNumber: 123, workflow: 'merge-review-fix-simple',
+      settings: resolveMergeSettings(undefined), abortSignal: controller.signal })).rejects.toBe(reason);
+    expect(mocks.agent).toHaveBeenCalledOnce();
+    expect(mocks.comment).not.toHaveBeenCalled();
+    expect(mocks.workflow).not.toHaveBeenCalled();
+    expect(mocks.status).not.toHaveBeenCalled();
+    expect(paths).toHaveLength(1);
+    expect(existsSync(paths[0]!)).toBe(true);
+  });
+
+  it.each(['reject', 'error'] as const)('未中断の脅威判定%sは確認コメントを投稿してcloneを保持する', async (outcome) => {
+    const paths = observeClone();
+    if (outcome === 'reject') mocks.agent.mockRejectedValue(new Error('provider failed'));
+    else mocks.agent.mockResolvedValue({ status: 'error' });
+    expect(await executePrWorkflow({ projectCwd: project, prNumber: 123, workflow: 'merge-review-fix-simple',
+      settings: resolveMergeSettings(undefined), abortSignal: new AbortController().signal })).toMatchObject({ success: false, merged: false, outcome: 'unresolved' });
+    expect(mocks.comment).toHaveBeenCalledOnce();
+    expect(mocks.comment.mock.calls[0]?.[1]).toContain('人間による確認');
+    expect(mocks.workflow).not.toHaveBeenCalled();
+    expect(mocks.status).not.toHaveBeenCalled();
+    expect(existsSync(paths[0]!)).toBe(true);
+  });
+
+  it.each([[true, true], [false, true], [true, false], [false, false]])(
+    'helperのpassed=%s・中断=%sをコメントと本体の開始前に確認する', async (passed, aborted) => {
+      const paths = observeClone();
+      const controller = new AbortController();
+      const reason = new Error('cancelled after helper');
+      vi.spyOn(threatCheck, 'checkForkThreats').mockImplementation(() => {
+        const result = Promise.resolve(passed ? { passed: true as const } : { passed: false as const, comment: 'review required' });
+        if (aborted) queueMicrotask(() => controller.abort(reason));
+        return result;
+      });
+      const running = executePrWorkflow({ projectCwd: project, prNumber: 123, workflow: 'merge-review-fix-simple',
+        settings: resolveMergeSettings(undefined), abortSignal: controller.signal });
+      if (aborted) await expect(running).rejects.toBe(reason);
+      else expect(await running).toMatchObject({ success: false, merged: false, outcome: 'unresolved' });
+      expect(mocks.comment).toHaveBeenCalledTimes(!aborted && !passed ? 1 : 0);
+      expect(mocks.workflow).toHaveBeenCalledTimes(!aborted && passed ? 1 : 0);
+      expect(mocks.status).toHaveBeenCalledTimes(!aborted && passed ? 1 : 0);
+      expect(paths).toHaveLength(1);
+      expect(existsSync(paths[0]!)).toBe(true);
+    });
+
+  it('自動起動の脅威判定中断でも追加コメントと本体を開始せず未マージを記録する', async () => {
+    const paths = observeClone();
+    const controller = new AbortController();
+    mkdirSync(join(project, '.takt'), { recursive: true });
+    writeFileSync(join(project, '.takt', 'config.yaml'), 'merge:\n  auto_start: true\n  workflow: merge-review-fix-simple\n');
+    mocks.agent.mockImplementation(async () => {
+      controller.abort(new Error('cancelled linked merge'));
+      return { status: 'error' };
+    });
+    await runLinkedMergeSafely(project, 'https://github.com/org/repo/pull/123', controller.signal);
+    expect(mocks.agent).toHaveBeenCalledOnce();
+    expect(mocks.comment).not.toHaveBeenCalled();
+    expect(mocks.workflow).not.toHaveBeenCalled();
+    expect(mocks.status).not.toHaveBeenCalled();
+    expect(mocks.logError).toHaveBeenCalledWith('Linked merge workflow left the PR unmerged', expect.any(Object));
+    expect(paths).toHaveLength(1);
+    expect(existsSync(paths[0]!)).toBe(true);
+  });
+
+  it.each(['test.yml', '@org/team'])('番号指定のforkで累積指示・CI変更%sを安全にコメントし本体を停止する', async (fileName) => {
+    const author = join(root, 'author');
+    const workflowPath = `.github/workflows/${fileName}`;
+    for (const file of ['CLAUDE.md', workflowPath]) {
+      mkdirSync(join(author, file, '..'), { recursive: true });
+      writeFileSync(join(author, file), 'untrusted instructions\n');
+      git(author, 'add', file); git(author, 'commit', '-m', `add ${file}`);
+    }
+    git(author, 'push', 'origin', 'HEAD:refs/heads/feature/pr');
+    prHead = git(author, 'rev-parse', 'HEAD');
+    mocks.details.mockReturnValue({ number: 123, headBranch: 'feature/pr', baseBranch: 'main', headSha: prHead,
+      headRepositoryUrl: fork, headRepositoryPushUrls: [fork], sameRepository: false });
+    const paths = observeClone();
+    expect(await run()).toMatchObject({ processedCount: 1, mergedCount: 0, exitCode: 1 });
+    expect(mocks.comment).toHaveBeenCalledOnce();
+    const [number, comment, cwd] = mocks.comment.mock.calls[0]!;
+    expect(number).toBe(123); expect(cwd).toBe(project);
+    expect(comment).toContain('CLAUDE.md'); expect(comment).toContain(workflowPath.replaceAll('@', '＠'));
+    expect(comment).not.toContain('@');
+    expect(mocks.agent).not.toHaveBeenCalled(); expect(mocks.workflow).not.toHaveBeenCalled();
+    expect(paths).toHaveLength(1); expect(existsSync(paths[0]!)).toBe(true);
+  });
+
+  it('実cloneのcore.sshCommandキーを検出し二層目と本体を呼ばない', async () => {
+    const paths = observeClone((cwd) => git(cwd, 'config', 'core.sshCommand', 'ssh'));
+    await run();
+    expect(mocks.comment.mock.calls[0]?.[1]).toMatch(/core\.sshcommand/iu);
+    expect(mocks.agent).not.toHaveBeenCalled(); expect(mocks.workflow).not.toHaveBeenCalled();
+    expect(existsSync(paths[0]!)).toBe(true);
+  });
+
+  it('同一repositoryはfork検査を省略してcloneで本体を実行する', async () => {
+    mocks.details.mockReturnValue({ number: 123, headBranch: 'feature/pr', baseBranch: 'main', headSha: prHead,
+      headRepositoryUrl: fork, headRepositoryPushUrls: [fork], sameRepository: true });
+    await run();
+    expect(mocks.agent).not.toHaveBeenCalled(); expect(mocks.comment).not.toHaveBeenCalled();
+    expect(mocks.workflow).toHaveBeenCalledOnce(); expect(existsSync(executedCwd!)).toBe(true);
+  });
+
+  it.each([false, true])('merge-review-ciのfork包含=%sで既存の選択と実cloneの脅威検査を通す', async (includeForks) => {
+    const check = vi.spyOn(threatCheck, 'checkForkThreats');
+    mocks.workflow.mockImplementation(async (request: WorkflowExecutionRequest) => {
+      expect(request.workflowIdentifier).toBe('merge-review-ci');
+      expect(request.prExecutionContext?.prNumber).toBe(123);
+      expect(git(request.cwd, 'rev-parse', 'HEAD')).toBe(prHead);
+      expect(check).toHaveResolvedWith(expect.objectContaining({ passed: true }));
+      return { success: true };
+    });
+    const result = await runMerge({ projectCwd: project, concurrency: 1, includeForks,
+      workflow: 'merge-review-ci', settings: resolveMergeSettings(undefined) }, {
+      listOpenPrNumbers: () => [123],
+      fetchPrListItem: (number) => ({ number, author: 'author', labels: [], base_branch: 'main',
+        head_branch: 'feature/pr', managed_by_takt: false, same_repository: false, draft: false, updated_at: '' }),
+      executePrWorkflow,
+    });
+    expect(result).toMatchObject({ processedCount: includeForks ? 1 : 0, mergedCount: 0, exitCode: 0 });
+    expect(check).toHaveBeenCalledTimes(includeForks ? 1 : 0);
+    expect(mocks.agent).toHaveBeenCalledTimes(includeForks ? 1 : 0);
+    expect(mocks.workflow).toHaveBeenCalledTimes(includeForks ? 1 : 0);
+    expect(mocks.comment).not.toHaveBeenCalled();
+  });
+
+  it('merge-review-ciでも脅威検査が拒否した番号指定forkの本体を開始しない', async () => {
+    const check = vi.spyOn(threatCheck, 'checkForkThreats');
+    mocks.agent.mockResolvedValue({ status: 'done', structuredOutput: {
+      suspicious: true, reason: '認証情報を送信する', files: ['code.txt'] } });
+    const result = await runMerge({ projectCwd: project, prNumber: 123, concurrency: 1,
+      workflow: 'merge-review-ci', settings: resolveMergeSettings(undefined) });
+    expect(result).toMatchObject({ processedCount: 1, mergedCount: 0, exitCode: 1 });
+    expect(check).toHaveResolvedWith(expect.objectContaining({ passed: false }));
+    expect(mocks.agent).toHaveBeenCalledOnce();
+    expect(mocks.workflow).not.toHaveBeenCalled();
+    expect(mocks.comment).toHaveBeenCalledExactlyOnceWith(123,
+      expect.stringContaining('認証情報を送信する'), project);
+  });
+
+  it.each(['suspicious', 'invalid', 'overflow'])('%sのforkを未マージとして集計し理由を投稿する', async (kind) => {
+    const paths = observeClone();
+    if (kind === 'suspicious') mocks.agent.mockResolvedValue({ status: 'done', structuredOutput: {
+      suspicious: true, reason: '認証情報を送信する', files: ['code.txt'] } });
+    if (kind === 'invalid') mocks.agent.mockResolvedValue({ status: 'done', content: '安全です' });
+    expect(await runMerge({ projectCwd: project, prNumber: 123, concurrency: 1,
+      settings: resolveMergeSettings({ workflow: 'merge-review-fix-simple', threatCheckMaxDiffBytes: kind === 'overflow' ? 1 : 200_000 }) }))
+      .toMatchObject({ processedCount: 1, mergedCount: 0, exitCode: 1 });
+    expect(mocks.workflow).not.toHaveBeenCalled();
+    expect(mocks.comment.mock.calls[0]?.[1]).toContain(kind === 'suspicious' ? '認証情報を送信する' : '人間による確認');
+    expect(mocks.agent).toHaveBeenCalledTimes(kind === 'overflow' ? 0 : 1);
+    expect(existsSync(paths[0]!)).toBe(true);
+  });
+
+  it('一括のforkコメント失敗後も同一repositoryのPRを実行して集計する', async () => {
+    const paths = observeClone();
+    mocks.agent.mockResolvedValue({ status: 'done', structuredOutput: { suspicious: true, reason: '危険な変更', files: ['code.txt'] } });
+    mocks.comment.mockReturnValue({ success: false, error: 'comment denied' });
+    mocks.details.mockImplementation((number: number) => ({ number, headBranch: 'feature/pr', baseBranch: 'main', headSha: prHead,
+      headRepositoryUrl: fork, headRepositoryPushUrls: [fork], sameRepository: number === 456 }));
+    mocks.status.mockResolvedValue({ merged: true });
+    mocks.workflow.mockImplementation(async (request: WorkflowExecutionRequest) => {
+      expect(request.prContext?.prNumber).toBe(456);
+      expect(request.cwd).not.toBe(project);
+      expect(git(request.cwd, 'rev-parse', 'HEAD')).toBe(prHead);
+      return { success: true };
+    });
+    const result = await runMerge({ projectCwd: project, concurrency: 1,
+      includeForks: true, settings: resolveMergeSettings({ workflow: 'merge-review-fix-simple' }) }, {
+      listOpenPrNumbers: () => [123, 456],
+      fetchPrListItem: (number) => ({ number, author: 'author', labels: [], base_branch: 'main',
+        head_branch: 'feature/pr', managed_by_takt: false, same_repository: number === 456, draft: false, updated_at: '' }),
+      executePrWorkflow,
+    });
+    expect(result).toMatchObject({ processedCount: 2, mergedCount: 1, exitCode: 1 });
+    expect(mocks.agent).toHaveBeenCalledOnce(); expect(mocks.workflow).toHaveBeenCalledOnce();
+    expect(mocks.logError).toHaveBeenCalledWith('PR merge workflow failed', expect.objectContaining({ prNumber: 123, error: 'comment denied' }));
+    expect(paths).toHaveLength(2); expect(existsSync(paths[0]!)).toBe(true); expectPrFileRetained(paths[1]!);
+  });
+
+  describe('goal PR merge tasks through the daemon worker pool', () => {
+    async function queuedGoal(until: 'prepare' | 'merge', trailingSlash = false) {
+      mkdirSync(join(project, '.takt'), { recursive: true });
+      writeFileSync(join(project, '.takt', 'config.yaml'), 'provider: mock\nbranch_name_strategy: romaji\nmanager:\n  auto_run: false\n');
+      git(root, 'config', '--file', join(root, 'gitconfig'), '--unset-all', `url.file://${project}.insteadOf`);
+      git(root, 'config', '--file', join(root, 'gitconfig'), `url.file://${fork}.insteadOf`, 'git@github.com:org/repo.git');
+      git(project, 'remote', 'add', 'origin', 'git@github.com:org/repo.git');
+      git(project, 'fetch', fork, 'refs/heads/feature/pr:refs/heads/feature/pr');
+      const goal = { ...goalRecord(), constraints: ['Preserve the public API'], branch: 'feature/pr', status: 'awaiting_merge' as const,
+        completion: { goalBranch: 'feature/pr', goalSha: prHead, targetBranch: 'main', summary: 'verified', instructions: [],
+          humanChecks: 'Read the result', changeSummary: { filesChanged: 2, additions: 2, deletions: 0,
+            files: [], truncated: false, totalsTruncated: false } },
+        pullRequest: { number: 123, url: `https://github.com/org/repo/pull/123${trailingSlash ? '/' : ''}` } };
+      await new GoalStore(project).create(goal);
+      mocks.details.mockResolvedValue({ number: 123, headBranch: goal.branch, baseBranch: 'main', headSha: prHead,
+        headRepositoryUrl: fork, headRepositoryPushUrls: [fork], sameRepository: true });
+      const queued = await mergeGoalPr(project, goal, until, new AbortController().signal);
+      expect(queued).toMatchObject({ status: 'pending', mergeTask: true, goalId: goal.id });
+      expect(mocks.workflow).not.toHaveBeenCalled();
+      const runner = new TaskRunner(project, { goalTasksOnly: true });
+      expect(runner.listTaskStateItems()[0]).toMatchObject({ mergeTask: true, goalId: goal.id, status: 'pending' });
+      return { goal, runner, queued };
+    }
+
+    it.each(['prepared', 'merged', 'deleted_head', 'unmerged', 'workflow_failed', 'both_failed', 'both_aborted', 'diverged', 'checked_out'] as const)(
+      'delivers %s with the published head and safe branch synchronization', async (scenario) => {
+        const until = scenario === 'merged' || scenario === 'deleted_head' || scenario === 'unmerged' ? 'merge' : 'prepare';
+        const { goal, runner, queued } = await queuedGoal(until);
+        const originalHead = git(project, 'rev-parse', 'HEAD');
+        const originalFile = readFileSync(join(project, 'code.txt'), 'utf8');
+        let localHead = prHead;
+        if (scenario === 'diverged' || scenario === 'both_failed' || scenario === 'both_aborted') {
+          localHead = git(project, 'commit-tree', `${prHead}^{tree}`, '-p', prHead, '-m', 'local goal work');
+          git(project, 'update-ref', 'refs/heads/feature/pr', localHead);
+        }
+        const humanWorktree = join(root, 'human-goal');
+        if (scenario === 'checked_out') git(project, 'worktree', 'add', humanWorktree, goal.branch);
+        let publishedHead = '';
+        mocks.workflow.mockImplementation(async (request: WorkflowExecutionRequest) => {
+          expect(request.workflowIdentifier).toBe(until === 'prepare' ? 'merge-prepare' : 'merge-review-fix-simple');
+          expect(request.prExecutionContext?.preserveHeadBranch).toBe(true);
+          for (const requirement of [...goal.constraints, ...goal.acceptanceCriteria]) {
+            expect(request.taskSpec?.orderContent).toContain(requirement);
+          }
+          expect(git(request.cwd, 'remote', 'get-url', 'origin')).toBe(fork);
+          git(request.cwd, 'config', 'user.name', 'Merge Worker');
+          git(request.cwd, 'config', 'user.email', 'merge@example.com');
+          writeFileSync(join(request.cwd, 'prepared.txt'), 'PR preparation result\n');
+          git(request.cwd, 'add', 'prepared.txt'); git(request.cwd, 'commit', '-m', 'prepare goal PR');
+          publishedHead = git(request.cwd, 'rev-parse', 'HEAD');
+          await request.prGitOperations!.push('HEAD:refs/heads/feature/pr');
+          mocks.status.mockResolvedValue({ merged: scenario === 'merged' || scenario === 'deleted_head', headSha: publishedHead });
+          if (scenario === 'deleted_head') git(fork, 'update-ref', '-d', 'refs/heads/feature/pr');
+          if (scenario === 'both_failed') throw new Error('CI stopped: https://user:fixture-secret@github.com/org/repo.git');
+          if (scenario === 'workflow_failed') throw new Error('CI investigation stopped after push');
+          if (scenario === 'both_aborted') return { success: false, reason: 'CI stopped after workflow rejection' };
+          return { success: true };
+        });
+        const result = await runWithWorkerPool(runner, [], 1, project, { provider: 'mock' }, undefined, 10, 'run');
+        const success = scenario === 'prepared' || scenario === 'merged' || scenario === 'deleted_head' || scenario === 'unmerged';
+        expect(result).toMatchObject({ success: success ? 1 : 0, fail: success ? 0 : 1 });
+        const saved = runner.listTaskStateItems()[0]!;
+        expect(saved.status).toBe(success ? 'completed' : 'failed');
+        if (scenario !== 'deleted_head') expect(git(fork, 'rev-parse', 'feature/pr')).toBe(publishedHead);
+        expect(git(project, 'rev-parse', 'feature/pr')).toBe(
+          scenario === 'diverged' || scenario === 'both_failed' || scenario === 'both_aborted' || scenario === 'checked_out' ? localHead : publishedHead);
+        expect(git(project, 'rev-parse', 'HEAD')).toBe(originalHead);
+        expect(readFileSync(join(project, 'code.txt'), 'utf8')).toBe(originalFile);
+        if (scenario === 'checked_out') {
+          expect(git(humanWorktree, 'rev-parse', 'HEAD')).toBe(prHead);
+          expect(existsSync(join(humanWorktree, 'prepared.txt'))).toBe(false);
+        }
+        const [record] = readManagerEvents(project);
+        expect(record!.event).toMatchObject({ kind: 'completion', goalId: goal.id, taskName: queued.taskName,
+          runSlug: saved.runSlug, result: { success, mergeOutcome: scenario === 'prepared' || scenario === 'unmerged' || scenario === 'diverged' || scenario === 'checked_out' ? 'prepared'
+              : scenario === 'merged' || scenario === 'deleted_head' ? 'merged' : 'unresolved',
+            branchSynchronization: { status: scenario === 'both_failed' || scenario === 'both_aborted' ? 'diverged' : scenario === 'diverged' || scenario === 'checked_out' ? scenario : 'fast_forward',
+              localSha: localHead, remoteSha: publishedHead } } });
+        expect(managerInboxTurnEvent(project, record!.event)).toMatchObject({
+          kind: success ? 'task_completed' : 'task_failed', result: saved.completion,
+        });
+        if (scenario === 'both_failed' || scenario === 'both_aborted') {
+          expect(saved.completion?.failureReason).toContain('CI stopped');
+          expect(saved.completion?.failureReason).toContain('diverged');
+          expect(JSON.stringify(saved)).not.toContain('fixture-secret');
+          expect(JSON.stringify(record)).not.toContain('fixture-secret');
+        }
+        await expect(getGoalTaskSource(project, goal, queued.taskName)).rejects.toThrow();
+        expect((await new GoalStore(project).get(goal.id)).status).toBe('awaiting_merge');
+      },
+    );
+
+    it('normalizes a saved PR URL with a trailing slash before enqueue validation', async () => {
+      const { runner } = await queuedGoal('prepare', true);
+      expect(runner.listPendingTaskItems()).toHaveLength(1);
+    });
+
+    it('does not run an agent after the queued goal has completed', async () => {
+      const { goal, runner } = await queuedGoal('prepare');
+      await new GoalStore(project).update(goal.id, (current) => ({ ...current, status: 'completed',
+        completion: { ...current.completion!, targetSha: baseHead } }));
+      expect(await runWithWorkerPool(runner, [], 1, project, { provider: 'mock' }, undefined, 10, 'run'))
+        .toMatchObject({ success: 0, fail: 1 });
+      expect(mocks.workflow).not.toHaveBeenCalled();
+      expect(runner.listTaskStateItems()[0]?.completion?.success).toBe(false);
+    });
+
+    it.each(['uncommitted', 'staged', 'unpushed', 'untracked-hidden-by-config'] as const)('keeps %s changes after completion until explicitly discarded', async (kind) => {
+      const { goal, runner, queued } = await queuedGoal('prepare');
+      let clone = '';
+      mocks.workflow.mockImplementation(async (request: WorkflowExecutionRequest) => {
+        clone = request.cwd;
+        writeFileSync(join(clone, 'unpublished.txt'), 'retain this result\n');
+        if (kind === 'staged') git(clone, 'add', 'unpublished.txt');
+        if (kind === 'unpushed') {
+          git(clone, 'config', 'user.name', 'Merge Worker');
+          git(clone, 'config', 'user.email', 'merge@example.com');
+          git(clone, 'add', 'unpublished.txt'); git(clone, 'commit', '-m', 'unpublished work');
+        }
+        return { success: true };
+      });
+      expect(await runWithWorkerPool(runner, [], 1, project, { provider: 'mock' }, undefined, 10, 'run'))
+        .toMatchObject({ success: 1, fail: 0 });
+      expect(readFileSync(join(clone, 'unpublished.txt'), 'utf8')).toBe('retain this result\n');
+      expect(runner.listAllTaskItems()[0]?.worktreePath).toBe(clone);
+      if (kind === 'untracked-hidden-by-config') {
+        git(clone, 'config', 'status.showUntrackedFiles', 'no');
+        expect(git(clone, 'status', '--porcelain')).toBe('');
+      }
+      const input = { cwd: project, goalId: goal.id, taskName: queued.taskName, reason: '片付け' };
+      const signal = new AbortController().signal;
+      const before = await new GoalStore(project).get(goal.id);
+      expect((await removeTaktGoalTask(input, {}, signal)).isError).toBe(true);
+      expect(readFileSync(join(clone, 'unpublished.txt'), 'utf8')).toBe('retain this result\n');
+      expect(runner.listAllTaskItems()[0]?.worktreePath).toBe(clone);
+      expect(await new GoalStore(project).get(goal.id)).toEqual(before);
+      expect((await removeTaktGoalTask({ ...input, discardUnmerged: true }, {}, signal)).isError).toBeUndefined();
+      expectPrFileRetained(clone);
+      expect(readFileSync(join(clone, 'unpublished.txt'), 'utf8')).toBe('retain this result\n');
+      expect(runner.listAllTaskItems()).toHaveLength(0);
+      expect((await new GoalStore(project).get(goal.id)).workLog.at(-1)?.summary).toContain('discardUnmerged: true');
+    });
+
+    it('removes a retained PR merge clone without discard after its work is published', async () => {
+      const { goal, runner, queued } = await queuedGoal('prepare');
+      mocks.workflow.mockImplementation(async (request: WorkflowExecutionRequest) => {
+        git(request.cwd, 'config', 'user.name', 'Merge Worker');
+        git(request.cwd, 'config', 'user.email', 'merge@example.com');
+        writeFileSync(join(request.cwd, 'published.txt'), 'publish this result\n');
+        git(request.cwd, 'add', 'published.txt'); git(request.cwd, 'commit', '-m', 'prepared work');
+        return { success: true };
+      });
+      expect(await runWithWorkerPool(runner, [], 1, project, { provider: 'mock' }, undefined, 10, 'run'))
+        .toMatchObject({ success: 1, fail: 0 });
+      const clone = runner.listAllTaskItems()[0]!.worktreePath!;
+      expect(existsSync(clone)).toBe(true);
+      git(clone, 'push', 'origin', 'HEAD:refs/heads/feature/pr');
+      expect((await removeTaktGoalTask({ cwd: project, goalId: goal.id, taskName: queued.taskName, reason: '片付け' },
+        {}, new AbortController().signal)).isError).toBeUndefined();
+      expectPrFileRetained(clone);
+      expect(readFileSync(join(clone, 'published.txt'), 'utf8')).toBe('publish this result\n');
+      expect(runner.listAllTaskItems()).toHaveLength(0);
+    });
+
+    it('refreshes a lagging goal before publication and requires verification of the new tip', async () => {
+      const { goal } = await queuedGoal('prepare');
+      const author = join(root, 'author');
+      writeFileSync(join(author, 'remote.txt'), 'new PR result\n');
+      git(author, 'add', 'remote.txt'); git(author, 'commit', '-m', 'remote goal work');
+      const remoteHead = git(author, 'rev-parse', 'HEAD');
+      git(author, 'push', 'origin', 'HEAD:refs/heads/feature/pr');
+      await expect(completeGoal(project, goal.id, prHead, 'old evidence', 'approve', undefined,
+        { question: true, awaiting_merge: true, completed: true, progress: true, blocked: true, custom: true }, 'Check', 'en')).rejects.toThrow();
+      expect(git(project, 'rev-parse', 'feature/pr')).toBe(remoteHead);
+      expect((await new GoalStore(project).get(goal.id)).completion?.goalSha).toBe(prHead);
+    });
+
+    it('integrates subsequent work on top of the published PR head', async () => {
+      const { goal, runner } = await queuedGoal('prepare');
+      await new GoalStore(project).update(goal.id, (current) => ({ ...current, status: 'created' }));
+      const author = join(root, 'author');
+      writeFileSync(join(author, 'remote.txt'), 'remote review change\n');
+      git(author, 'add', 'remote.txt'); git(author, 'commit', '-m', 'remote review');
+      const remoteHead = git(author, 'rev-parse', 'HEAD'); git(author, 'push', 'origin', 'HEAD:refs/heads/feature/pr');
+      git(project, 'branch', 'task-result', prHead);
+      const taskSha = git(project, 'commit-tree', `${prHead}^{tree}`, '-p', prHead, '-m', 'subsequent task');
+      git(project, 'update-ref', 'refs/heads/task-result', taskSha);
+      const task = runner.addTask('subsequent goal work', { goal_id: goal.id, goal_purpose: 'subsequent work', branch: 'task-result' });
+      new TaskStore(project).update((current) => ({ tasks: current.tasks.map((item) => item.name === task.name
+        ? { ...item, status: 'completed', started_at: new Date().toISOString(), completed_at: new Date().toISOString(), completion: { success: true, interrupted: false, branch: 'task-result', sha: taskSha } } : item) }));
+      expect(await integrateGoalTask(project, goal.id, task.name, taskSha, undefined,
+        { question: true, awaiting_merge: true, completed: true, progress: true, blocked: true, custom: true }, 'en', false)).toMatchObject({ status: 'merged' });
+      const integrated = git(project, 'rev-parse', 'feature/pr');
+      expect(git(project, 'merge-base', remoteHead, integrated)).toBe(remoteHead);
+      expect(git(project, 'merge-base', taskSha, integrated)).toBe(taskSha);
+    });
+
+    it('preserves a locally advanced goal and reports its relationship to origin', async () => {
+      const { goal } = await queuedGoal('prepare');
+      const localHead = git(project, 'commit-tree', `${prHead}^{tree}`, '-p', prHead, '-m', 'local work');
+      git(project, 'update-ref', 'refs/heads/feature/pr', localHead);
+      expect(await synchronizeGoalBranch(project, goal.branch, undefined)).toEqual({ status: 'local_ahead', localSha: localHead, remoteSha: prHead });
+      expect(git(project, 'rev-parse', 'feature/pr')).toBe(localHead);
+    });
+  });
+
+
+  // #294 / PR #309: the product passes the approved fault-injection points it can observe without
+  // a real GitHub. The approved design's full table stays with the fault-injection owner.
+  // #294: a clean worktree says nothing about stashed work or commits reachable only from another ref.
+  it.each([
+    ['stash', 'stash-only history'],
+    ['branch', 'branch-only history'],
+  ] as const)('未完成cloneの%sが固有の履歴を持つ場合は再作成せず保持する', async (kind, marker) => {
+    vi.stubEnv('GIT_ALLOW_PROTOCOL', 'file');
+    const clone = cloneExec.cloneAndIsolateAbortable;
+    const interrupted = vi.spyOn(cloneExec, 'cloneAndIsolateAbortable').mockImplementationOnce(async (...args) => {
+      await clone(...args);
+      throw new Error('clone preparation interrupted');
+    });
+    expect(await run()).toMatchObject({ exitCode: 1 });
+    interrupted.mockRestore();
+    const runner = new TaskRunner(project);
+    const failed = runner.listFailedTasks()[0]!;
+    const localClone = failed.worktreePath!;
+    const identity = ['-c', 'user.name=test', '-c', 'user.email=test@example.invalid'];
+    let retainedSha: string;
+    if (kind === 'stash') {
+      writeFileSync(join(localClone, 'stash-note.txt'), `${marker}\n`);
+      git(localClone, ...identity, 'add', '--', 'stash-note.txt');
+      git(localClone, ...identity, 'stash', 'push', '-m', marker);
+      expect(git(localClone, 'status', '--porcelain=v1', '--untracked-files=all')).toBe('');
+      retainedSha = git(localClone, 'rev-parse', 'refs/stash');
+    } else {
+      git(localClone, ...identity, 'checkout', '-b', 'local-only');
+      writeFileSync(join(localClone, 'branch-note.txt'), `${marker}\n`);
+      git(localClone, ...identity, 'add', '--', 'branch-note.txt');
+      git(localClone, ...identity, 'commit', '-m', marker);
+      retainedSha = git(localClone, 'rev-parse', 'HEAD');
+      git(localClone, 'checkout', 'main');
+      expect(git(localClone, 'status', '--porcelain=v1', '--untracked-files=all')).toBe('');
+      expect(git(localClone, 'rev-parse', 'HEAD')).toBe(baseHead);
+    }
+
+    runner.requeueTask(failed.name, ['failed']);
+    const claimed = runner.claimNextTasks(1)[0]!;
+    await expect(executePersistedPrMergeTask(claimed, runner, project)).rejects.toThrow();
+
+    expect(existsSync(localClone)).toBe(true);
+    if (kind === 'stash') {
+      expect(git(localClone, 'rev-parse', 'refs/stash')).toBe(retainedSha);
+      expect(git(localClone, 'show', 'refs/stash:stash-note.txt').trim()).toBe(marker);
+    } else {
+      let branchSha = '';
+      try {
+        branchSha = git(localClone, 'rev-parse', '--verify', 'refs/heads/local-only');
+      } catch {
+        branchSha = '';
+      }
+      expect(branchSha).toBe(retainedSha);
+      expect(git(localClone, 'show', 'refs/heads/local-only:branch-note.txt').trim()).toBe(marker);
+    }
+  });
+
+  // RED until the approved swap lands: all fetched non-ancestor tags match by full OID.
+
+
+
+
+
+  // RED until the approved swap lands: today the old clone is removed before the replacement.
+
+
+
+
+
+  it.each([
+    ['smudge', false], ['smudge', true], ['process', false], ['process', true],
+  ] as const)('PR checkoutは%s filterを許可設定%sでも実行しない', async (kind, allowGitFilters) => {
+    const author = join(root, 'author');
+    writeFileSync(join(author, '.gitattributes'), 'code.txt filter=probe\n');
+    git(author, 'add', '.gitattributes');
+    git(author, 'commit', '-m', 'PR filter attribute');
+    git(author, 'push', 'origin', 'HEAD:refs/heads/feature/pr');
+    prHead = git(author, 'rev-parse', 'HEAD');
+    const probe = createCheckoutFilter(root, kind);
+    vi.stubEnv('GIT_CONFIG_GLOBAL', probe.configPath);
+    const control = join(root, 'control');
+    git(root, 'clone', '--no-checkout', fork, control);
+    git(control, 'checkout', 'feature/pr');
+    expect(existsSync(probe.markerPath)).toBe(true);
+    rmSync(probe.markerPath);
+    mkdirSync(join(project, '.takt'), { recursive: true });
+    writeFileSync(join(project, '.takt/config.yaml'), `allow_git_filters: ${allowGitFilters}\n`);
+    mocks.details.mockResolvedValue({ number: 123, headBranch: 'feature/pr', baseBranch: 'main', headSha: prHead,
+      headRepositoryUrl: fork, headRepositoryPushUrls: [fork], sameRepository: false });
+    mocks.status.mockResolvedValue({ number: 123, headSha: prHead, merged: false,
+      ci: { finished: true, passed: true }, mergeable: 'MERGEABLE',
+      mergeStateStatus: 'CLEAN', reviewDecision: 'APPROVED' });
+    mocks.workflow.mockImplementation(async (request: WorkflowExecutionRequest) => {
+      executedCwd = request.cwd;
+      expect(git(request.cwd, 'rev-parse', 'HEAD')).toBe(prHead);
+      expect(readFileSync(join(request.cwd, 'code.txt'), 'utf8')).toBe('PR head\n');
+      expect(existsSync(probe.markerPath)).toBe(false);
+      return { success: true };
+    });
+    await run();
+    expect(mocks.workflow).toHaveBeenCalledOnce();
+    expect(existsSync(probe.markerPath)).toBe(false);
+    expectPrFileRetained(executedCwd!);
+  });
+
+
+
+
+
+
+  it.each([[true, true], [false, true], [true, false], [false, false]])(
+    'helperのpassed=%s・中断=%sをコメントと本体の開始前に確認する', async (passed, aborted) => {
+      const paths = observeClone();
+      const controller = new AbortController();
+      const reason = new Error('cancelled after helper');
+      vi.spyOn(threatCheck, 'checkForkThreats').mockImplementation(() => {
+        const result = Promise.resolve(passed ? { passed: true as const } : { passed: false as const, comment: 'review required' });
+        if (aborted) queueMicrotask(() => controller.abort(reason));
+        return result;
+      });
+      const running = executePrWorkflow({ projectCwd: project, prNumber: 123, workflow: 'merge-review-fix-simple',
+        settings: resolveMergeSettings(undefined), abortSignal: controller.signal });
+      if (aborted) await expect(running).rejects.toBe(reason);
+      else expect(await running).toMatchObject({ success: false, merged: false, outcome: 'unresolved' });
+      expect(mocks.comment).toHaveBeenCalledTimes(!aborted && !passed ? 1 : 0);
+      expect(mocks.workflow).toHaveBeenCalledTimes(!aborted && passed ? 1 : 0);
+      expect(mocks.status).toHaveBeenCalledTimes(!aborted && passed ? 1 : 0);
+      expect(paths).toHaveLength(1);
+      expect(existsSync(paths[0]!)).toBe(true);
+    });
+
+
+
+
+
+
+
+
+
+  describe('goal PR merge tasks through the daemon worker pool', () => {
+    async function queuedGoal(until: 'prepare' | 'merge', trailingSlash = false) {
+      mkdirSync(join(project, '.takt'), { recursive: true });
+      writeFileSync(join(project, '.takt', 'config.yaml'), 'provider: mock\nbranch_name_strategy: romaji\nmanager:\n  auto_run: false\n');
+      git(root, 'config', '--file', join(root, 'gitconfig'), '--unset-all', `url.file://${project}.insteadOf`);
+      git(root, 'config', '--file', join(root, 'gitconfig'), `url.file://${fork}.insteadOf`, 'git@github.com:org/repo.git');
+      git(project, 'remote', 'add', 'origin', 'git@github.com:org/repo.git');
+      git(project, 'fetch', fork, 'refs/heads/feature/pr:refs/heads/feature/pr');
+      const goal = { ...goalRecord(), constraints: ['Preserve the public API'], branch: 'feature/pr', status: 'awaiting_merge' as const,
+        completion: { goalBranch: 'feature/pr', goalSha: prHead, targetBranch: 'main', summary: 'verified', instructions: [],
+          humanChecks: 'Read the result', changeSummary: { filesChanged: 2, additions: 2, deletions: 0,
+            files: [], truncated: false, totalsTruncated: false } },
+        pullRequest: { number: 123, url: `https://github.com/org/repo/pull/123${trailingSlash ? '/' : ''}` } };
+      await new GoalStore(project).create(goal);
+      mocks.details.mockResolvedValue({ number: 123, headBranch: goal.branch, baseBranch: 'main', headSha: prHead,
+        headRepositoryUrl: fork, headRepositoryPushUrls: [fork], sameRepository: true });
+      const queued = await mergeGoalPr(project, goal, until, new AbortController().signal);
+      expect(queued).toMatchObject({ status: 'pending', mergeTask: true, goalId: goal.id });
+      expect(mocks.workflow).not.toHaveBeenCalled();
+      const runner = new TaskRunner(project, { goalTasksOnly: true });
+      expect(runner.listTaskStateItems()[0]).toMatchObject({ mergeTask: true, goalId: goal.id, status: 'pending' });
+      return { goal, runner, queued };
+    }
+
+    it.each(['prepared', 'merged', 'deleted_head', 'unmerged', 'workflow_failed', 'both_failed', 'both_aborted', 'diverged', 'checked_out'] as const)(
+      'delivers %s with the published head and safe branch synchronization', async (scenario) => {
+        const until = scenario === 'merged' || scenario === 'deleted_head' || scenario === 'unmerged' ? 'merge' : 'prepare';
+        const { goal, runner, queued } = await queuedGoal(until);
+        const originalHead = git(project, 'rev-parse', 'HEAD');
+        const originalFile = readFileSync(join(project, 'code.txt'), 'utf8');
+        let localHead = prHead;
+        if (scenario === 'diverged' || scenario === 'both_failed' || scenario === 'both_aborted') {
+          localHead = git(project, 'commit-tree', `${prHead}^{tree}`, '-p', prHead, '-m', 'local goal work');
+          git(project, 'update-ref', 'refs/heads/feature/pr', localHead);
+        }
+        const humanWorktree = join(root, 'human-goal');
+        if (scenario === 'checked_out') git(project, 'worktree', 'add', humanWorktree, goal.branch);
+        let publishedHead = '';
+        mocks.workflow.mockImplementation(async (request: WorkflowExecutionRequest) => {
+          expect(request.workflowIdentifier).toBe(until === 'prepare' ? 'merge-prepare' : 'merge-review-fix-simple');
+          expect(request.prExecutionContext?.preserveHeadBranch).toBe(true);
+          for (const requirement of [...goal.constraints, ...goal.acceptanceCriteria]) {
+            expect(request.taskSpec?.orderContent).toContain(requirement);
+          }
+          expect(git(request.cwd, 'remote', 'get-url', 'origin')).toBe(fork);
+          git(request.cwd, 'config', 'user.name', 'Merge Worker');
+          git(request.cwd, 'config', 'user.email', 'merge@example.com');
+          writeFileSync(join(request.cwd, 'prepared.txt'), 'PR preparation result\n');
+          git(request.cwd, 'add', 'prepared.txt'); git(request.cwd, 'commit', '-m', 'prepare goal PR');
+          publishedHead = git(request.cwd, 'rev-parse', 'HEAD');
+          await request.prGitOperations!.push('HEAD:refs/heads/feature/pr');
+          mocks.status.mockResolvedValue({ merged: scenario === 'merged' || scenario === 'deleted_head', headSha: publishedHead });
+          if (scenario === 'deleted_head') git(fork, 'update-ref', '-d', 'refs/heads/feature/pr');
+          if (scenario === 'both_failed') throw new Error('CI stopped: https://user:fixture-secret@github.com/org/repo.git');
+          if (scenario === 'workflow_failed') throw new Error('CI investigation stopped after push');
+          if (scenario === 'both_aborted') return { success: false, reason: 'CI stopped after workflow rejection' };
+          return { success: true };
+        });
+        const result = await runWithWorkerPool(runner, [], 1, project, { provider: 'mock' }, undefined, 10, 'run');
+        const success = scenario === 'prepared' || scenario === 'merged' || scenario === 'deleted_head' || scenario === 'unmerged';
+        expect(result).toMatchObject({ success: success ? 1 : 0, fail: success ? 0 : 1 });
+        const saved = runner.listTaskStateItems()[0]!;
+        expect(saved.status).toBe(success ? 'completed' : 'failed');
+        if (scenario !== 'deleted_head') expect(git(fork, 'rev-parse', 'feature/pr')).toBe(publishedHead);
+        expect(git(project, 'rev-parse', 'feature/pr')).toBe(
+          scenario === 'diverged' || scenario === 'both_failed' || scenario === 'both_aborted' || scenario === 'checked_out' ? localHead : publishedHead);
+        expect(git(project, 'rev-parse', 'HEAD')).toBe(originalHead);
+        expect(readFileSync(join(project, 'code.txt'), 'utf8')).toBe(originalFile);
+        if (scenario === 'checked_out') {
+          expect(git(humanWorktree, 'rev-parse', 'HEAD')).toBe(prHead);
+          expect(existsSync(join(humanWorktree, 'prepared.txt'))).toBe(false);
+        }
+        const [record] = readManagerEvents(project);
+        expect(record!.event).toMatchObject({ kind: 'completion', goalId: goal.id, taskName: queued.taskName,
+          runSlug: saved.runSlug, result: { success, mergeOutcome: scenario === 'prepared' || scenario === 'unmerged' || scenario === 'diverged' || scenario === 'checked_out' ? 'prepared'
+              : scenario === 'merged' || scenario === 'deleted_head' ? 'merged' : 'unresolved',
+            branchSynchronization: { status: scenario === 'both_failed' || scenario === 'both_aborted' ? 'diverged' : scenario === 'diverged' || scenario === 'checked_out' ? scenario : 'fast_forward',
+              localSha: localHead, remoteSha: publishedHead } } });
+        expect(managerInboxTurnEvent(project, record!.event)).toMatchObject({
+          kind: success ? 'task_completed' : 'task_failed', result: saved.completion,
+        });
+        if (scenario === 'both_failed' || scenario === 'both_aborted') {
+          expect(saved.completion?.failureReason).toContain('CI stopped');
+          expect(saved.completion?.failureReason).toContain('diverged');
+          expect(JSON.stringify(saved)).not.toContain('fixture-secret');
+          expect(JSON.stringify(record)).not.toContain('fixture-secret');
+        }
+        await expect(getGoalTaskSource(project, goal, queued.taskName)).rejects.toThrow();
+        expect((await new GoalStore(project).get(goal.id)).status).toBe('awaiting_merge');
+      },
+    );
+
+    it('normalizes a saved PR URL with a trailing slash before enqueue validation', async () => {
+      const { runner } = await queuedGoal('prepare', true);
+      expect(runner.listPendingTaskItems()).toHaveLength(1);
+    });
+
+    it('does not run an agent after the queued goal has completed', async () => {
+      const { goal, runner } = await queuedGoal('prepare');
+      await new GoalStore(project).update(goal.id, (current) => ({ ...current, status: 'completed',
+        completion: { ...current.completion!, targetSha: baseHead } }));
+      expect(await runWithWorkerPool(runner, [], 1, project, { provider: 'mock' }, undefined, 10, 'run'))
+        .toMatchObject({ success: 0, fail: 1 });
+      expect(mocks.workflow).not.toHaveBeenCalled();
+      expect(runner.listTaskStateItems()[0]?.completion?.success).toBe(false);
+    });
+
+    it.each(['uncommitted', 'staged', 'unpushed', 'untracked-hidden-by-config'] as const)('keeps %s changes after completion until explicitly discarded', async (kind) => {
+      const { goal, runner, queued } = await queuedGoal('prepare');
+      let clone = '';
+      mocks.workflow.mockImplementation(async (request: WorkflowExecutionRequest) => {
+        clone = request.cwd;
+        writeFileSync(join(clone, 'unpublished.txt'), 'retain this result\n');
+        if (kind === 'staged') git(clone, 'add', 'unpublished.txt');
+        if (kind === 'unpushed') {
+          git(clone, 'config', 'user.name', 'Merge Worker');
+          git(clone, 'config', 'user.email', 'merge@example.com');
+          git(clone, 'add', 'unpublished.txt'); git(clone, 'commit', '-m', 'unpublished work');
+        }
+        return { success: true };
+      });
+      expect(await runWithWorkerPool(runner, [], 1, project, { provider: 'mock' }, undefined, 10, 'run'))
+        .toMatchObject({ success: 1, fail: 0 });
+      expect(readFileSync(join(clone, 'unpublished.txt'), 'utf8')).toBe('retain this result\n');
+      expect(runner.listAllTaskItems()[0]?.worktreePath).toBe(clone);
+      if (kind === 'untracked-hidden-by-config') {
+        git(clone, 'config', 'status.showUntrackedFiles', 'no');
+        expect(git(clone, 'status', '--porcelain')).toBe('');
+      }
+      const input = { cwd: project, goalId: goal.id, taskName: queued.taskName, reason: '片付け' };
+      const signal = new AbortController().signal;
+      const before = await new GoalStore(project).get(goal.id);
+      expect((await removeTaktGoalTask(input, {}, signal)).isError).toBe(true);
+      expect(readFileSync(join(clone, 'unpublished.txt'), 'utf8')).toBe('retain this result\n');
+      expect(runner.listAllTaskItems()[0]?.worktreePath).toBe(clone);
+      expect(await new GoalStore(project).get(goal.id)).toEqual(before);
+      expect((await removeTaktGoalTask({ ...input, discardUnmerged: true }, {}, signal)).isError).toBeUndefined();
+      expectPrFileRetained(clone);
+      expect(readFileSync(join(clone, 'unpublished.txt'), 'utf8')).toBe('retain this result\n');
+      expect(runner.listAllTaskItems()).toHaveLength(0);
+      expect((await new GoalStore(project).get(goal.id)).workLog.at(-1)?.summary).toContain('discardUnmerged: true');
+    });
+
+    it('removes a retained PR merge clone without discard after its work is published', async () => {
+      const { goal, runner, queued } = await queuedGoal('prepare');
+      mocks.workflow.mockImplementation(async (request: WorkflowExecutionRequest) => {
+        git(request.cwd, 'config', 'user.name', 'Merge Worker');
+        git(request.cwd, 'config', 'user.email', 'merge@example.com');
+        writeFileSync(join(request.cwd, 'published.txt'), 'publish this result\n');
+        git(request.cwd, 'add', 'published.txt'); git(request.cwd, 'commit', '-m', 'prepared work');
+        return { success: true };
+      });
+      expect(await runWithWorkerPool(runner, [], 1, project, { provider: 'mock' }, undefined, 10, 'run'))
+        .toMatchObject({ success: 1, fail: 0 });
+      const clone = runner.listAllTaskItems()[0]!.worktreePath!;
+      expect(existsSync(clone)).toBe(true);
+      git(clone, 'push', 'origin', 'HEAD:refs/heads/feature/pr');
+      expect((await removeTaktGoalTask({ cwd: project, goalId: goal.id, taskName: queued.taskName, reason: '片付け' },
+        {}, new AbortController().signal)).isError).toBeUndefined();
+      expectPrFileRetained(clone);
+      expect(readFileSync(join(clone, 'published.txt'), 'utf8')).toBe('publish this result\n');
+      expect(runner.listAllTaskItems()).toHaveLength(0);
+    });
+
+    it('refreshes a lagging goal before publication and requires verification of the new tip', async () => {
+      const { goal } = await queuedGoal('prepare');
+      const author = join(root, 'author');
+      writeFileSync(join(author, 'remote.txt'), 'new PR result\n');
+      git(author, 'add', 'remote.txt'); git(author, 'commit', '-m', 'remote goal work');
+      const remoteHead = git(author, 'rev-parse', 'HEAD');
+      git(author, 'push', 'origin', 'HEAD:refs/heads/feature/pr');
+      await expect(completeGoal(project, goal.id, prHead, 'old evidence', 'approve', undefined,
+        { question: true, awaiting_merge: true, completed: true, progress: true, blocked: true, custom: true }, 'Check', 'en')).rejects.toThrow();
+      expect(git(project, 'rev-parse', 'feature/pr')).toBe(remoteHead);
+      expect((await new GoalStore(project).get(goal.id)).completion?.goalSha).toBe(prHead);
+    });
+
+    it('integrates subsequent work on top of the published PR head', async () => {
+      const { goal, runner } = await queuedGoal('prepare');
+      await new GoalStore(project).update(goal.id, (current) => ({ ...current, status: 'created' }));
+      const author = join(root, 'author');
+      writeFileSync(join(author, 'remote.txt'), 'remote review change\n');
+      git(author, 'add', 'remote.txt'); git(author, 'commit', '-m', 'remote review');
+      const remoteHead = git(author, 'rev-parse', 'HEAD'); git(author, 'push', 'origin', 'HEAD:refs/heads/feature/pr');
+      git(project, 'branch', 'task-result', prHead);
+      const taskSha = git(project, 'commit-tree', `${prHead}^{tree}`, '-p', prHead, '-m', 'subsequent task');
+      git(project, 'update-ref', 'refs/heads/task-result', taskSha);
+      const task = runner.addTask('subsequent goal work', { goal_id: goal.id, goal_purpose: 'subsequent work', branch: 'task-result' });
+      new TaskStore(project).update((current) => ({ tasks: current.tasks.map((item) => item.name === task.name
+        ? { ...item, status: 'completed', started_at: new Date().toISOString(), completed_at: new Date().toISOString(), completion: { success: true, interrupted: false, branch: 'task-result', sha: taskSha } } : item) }));
+      expect(await integrateGoalTask(project, goal.id, task.name, taskSha, undefined,
+        { question: true, awaiting_merge: true, completed: true, progress: true, blocked: true, custom: true }, 'en', false)).toMatchObject({ status: 'merged' });
+      const integrated = git(project, 'rev-parse', 'feature/pr');
+      expect(git(project, 'merge-base', remoteHead, integrated)).toBe(remoteHead);
+      expect(git(project, 'merge-base', taskSha, integrated)).toBe(taskSha);
+    });
+
+    it('preserves a locally advanced goal and reports its relationship to origin', async () => {
+      const { goal } = await queuedGoal('prepare');
+      const localHead = git(project, 'commit-tree', `${prHead}^{tree}`, '-p', prHead, '-m', 'local work');
+      git(project, 'update-ref', 'refs/heads/feature/pr', localHead);
+      expect(await synchronizeGoalBranch(project, goal.branch, undefined)).toEqual({ status: 'local_ahead', localSha: localHead, remoteSha: prHead });
+      expect(git(project, 'rev-parse', 'feature/pr')).toBe(localHead);
+    });
+  });
+
+
+  // #294 / PR #309: the product passes the approved fault-injection points it can observe without
+  // a real GitHub. The approved design's full table stays with the fault-injection owner.
   function git(cwd: string, ...args: string[]) {
     return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
   }
+  // #294: a fresh swap is looked for next to the saved clone, whichever clone parent the config uses.
+  function normalized(dir: string, value: unknown): unknown {
+    return JSON.parse(JSON.stringify(value ?? null).split(dir).join('<project>'));
+  }
+
   function expectPrFileRetained(clone: string) {
     expect(existsSync(clone)).toBe(true);
     const before = execFileSync('git', ['show', `${prHead}:code.txt`], { cwd: fork });
@@ -146,6 +1179,31 @@ describe('Merge PR persistent clone ownership', () => {
   function run() {
     return runMerge({ projectCwd: project, prNumber: 123, concurrency: 1,
       settings: resolveMergeSettings({ workflow: 'merge-review-fix-simple' }) });
+  }
+
+  // #294 / PR #309: the approved swap keeps the old clone until the replacement is verified.
+  // These tests pin what the product can observe; the approved design's full fault table stays
+  // with the fault-injection owner.
+  function createFetchedTag(tag: string, annotated = false): { target: string; tagOid: string } {
+    const branch = `tag-source-${tag}`;
+    git(project, 'checkout', '-b', branch);
+    writeFileSync(join(project, `${tag}.txt`), `${tag}\n`);
+    git(project, 'add', '--', `${tag}.txt`);
+    git(project, 'commit', '-m', `tag source ${tag}`);
+    const target = git(project, 'rev-parse', 'HEAD');
+    if (annotated) git(project, 'tag', '-a', '-m', `annotate ${tag}`, tag, target);
+    else git(project, 'tag', tag, target);
+    git(project, 'checkout', 'main');
+    git(project, 'branch', '-D', branch);
+    return { target, tagOid: git(project, 'rev-parse', `refs/tags/${tag}`) };
+  }
+
+  function interruptClonePreparation() {
+    const clone = cloneExec.cloneAndIsolateAbortable;
+    return vi.spyOn(cloneExec, 'cloneAndIsolateAbortable').mockImplementationOnce(async (...args) => {
+      await clone(...args);
+      throw new Error('clone preparation interrupted');
+    });
   }
 
   it.each(['skipped_call', 'child_merge', 'failed_child_merge', 'root_merge', 'prepare'] as const)(
@@ -984,531 +2042,132 @@ describe('Merge PR persistent clone ownership', () => {
     writeFileSync(localFile, 'keep this\n');
     runner.requeueTask(failed.name, ['failed']);
     const claimed = runner.claimNextTasks(1)[0]!;
-    await expect(executePersistedPrMergeTask(claimed, runner, project))
-      .rejects.toThrow('Incomplete PR merge clone has local changes');
+    // The clone is held and reported through the attempt's saved failure; the user's file stays.
+    const outcome = await executePersistedPrMergeTask(claimed, runner, project)
+      .then((value) => ({ result: value, text: JSON.stringify(value) }),
+        (error: unknown) => ({ error: String(error), text: String(error) }));
+    const savedFailure = runner.listTaskStateItems().find((task) => task.name === failed.name)?.failure?.error ?? '';
+    expect(`${outcome.text} ${savedFailure}`).toMatch(/Incomplete PR merge clone has local changes/u);
     expect(readFileSync(localFile, 'utf8')).toBe('keep this\n');
   });
 
-  it('同じbranchの実行中タスクからの自動起動だけを許可する', async () => {
-    const runner = new TaskRunner(project);
-    const parent = runner.addTask('Build feature', { branch: 'feature/pr', worktree: true });
-    runner.claimNextTasks(1);
-    await expect(executePrWorkflow({ projectCwd: project, prNumber: 123,
-      workflow: 'merge-review-fix-simple', settings: resolveMergeSettings(undefined) }))
-      .rejects.toThrow('Active task target already exists');
-    expect(await executePrWorkflow({ projectCwd: project, prNumber: 123,
-      workflow: 'merge-review-fix-simple', settings: resolveMergeSettings(undefined), parentTaskName: parent.name }))
-      .toMatchObject({ success: false, merged: false, outcome: 'unresolved' });
-    expect(mocks.workflow).toHaveBeenCalledOnce();
-    expect(runner.listFailedTasks().some((task) => task.data?.merge_task === true)).toBe(true);
-  });
-
-  it('相対workflow pathを元リポジトリから解決してclone実行へ渡す', async () => {
-    mocks.workflow.mockResolvedValue({ success: true });
-    mocks.status.mockResolvedValue({ merged: true });
-    expect(await runMerge({ projectCwd: project, prNumber: 123, concurrency: 1,
-      settings: resolveMergeSettings({ workflow: './custom-merge.yaml' }) }))
-      .toMatchObject({ processedCount: 1, preparedCount: 0, mergedCount: 1, exitCode: 0 });
-    expect(mocks.workflow).toHaveBeenCalledWith(expect.objectContaining({
-      workflowIdentifier: join(project, 'custom-merge.yaml'), projectCwd: project,
-    }));
-    const request = mocks.workflow.mock.calls[0]?.[0] as WorkflowExecutionRequest;
-    expectPrFileRetained(request.cwd);
-  });
-
-  it('最終状態取得の期限切れでは失敗を集計してcloneとreportを保持する', async () => {
-    mocks.status.mockRejectedValue(new PrStatusTimeoutError());
-    expect(await run()).toMatchObject({ processedCount: 1, mergedCount: 0, exitCode: 1 });
-    expect(mocks.status).toHaveBeenCalledWith(123, project, { signal: undefined });
-    expect(existsSync(executedCwd!)).toBe(true);
-    expect(existsSync(reportPath)).toBe(true);
-    expect(git(project, 'rev-parse', 'HEAD')).toBe(baseHead);
-  });
-
-  it('最終状態取得中の外部abortを伝播してcloneを保持する', async () => {
-    const controller = new AbortController();
-    mocks.status.mockImplementation((_number, _cwd, options: { signal: AbortSignal }) => {
-      expect(options.signal).toBe(controller.signal);
-      return new Promise((_resolve, reject) => {
-        options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true });
-        controller.abort();
-      });
-    });
-    expect(await runMerge({ projectCwd: project, prNumber: 123, concurrency: 1,
-      settings: resolveMergeSettings({ workflow: 'merge-review-fix-simple' }), abortSignal: controller.signal }))
-      .toMatchObject({ processedCount: 1, mergedCount: 0, exitCode: 1 });
-    expect(existsSync(executedCwd!)).toBe(true);
-    expect(existsSync(reportPath)).toBe(true);
-  });
-
+  // #294: a clean worktree says nothing about stashed work or commits reachable only from another ref.
   it.each([
-    ['smudge', false], ['smudge', true], ['process', false], ['process', true],
-  ] as const)('PR checkoutは%s filterを許可設定%sでも実行しない', async (kind, allowGitFilters) => {
-    const author = join(root, 'author');
-    writeFileSync(join(author, '.gitattributes'), 'code.txt filter=probe\n');
-    git(author, 'add', '.gitattributes');
-    git(author, 'commit', '-m', 'PR filter attribute');
-    git(author, 'push', 'origin', 'HEAD:refs/heads/feature/pr');
-    prHead = git(author, 'rev-parse', 'HEAD');
-    const probe = createCheckoutFilter(root, kind);
-    vi.stubEnv('GIT_CONFIG_GLOBAL', probe.configPath);
-    const control = join(root, 'control');
-    git(root, 'clone', '--no-checkout', fork, control);
-    git(control, 'checkout', 'feature/pr');
-    expect(existsSync(probe.markerPath)).toBe(true);
-    rmSync(probe.markerPath);
-    mkdirSync(join(project, '.takt'), { recursive: true });
-    writeFileSync(join(project, '.takt/config.yaml'), `allow_git_filters: ${allowGitFilters}\n`);
-    mocks.details.mockResolvedValue({ number: 123, headBranch: 'feature/pr', baseBranch: 'main', headSha: prHead,
-      headRepositoryUrl: fork, headRepositoryPushUrls: [fork], sameRepository: false });
-    mocks.status.mockResolvedValue({ number: 123, headSha: prHead, merged: false,
-      ci: { finished: true, passed: true }, mergeable: 'MERGEABLE',
-      mergeStateStatus: 'CLEAN', reviewDecision: 'APPROVED' });
-    mocks.workflow.mockImplementation(async (request: WorkflowExecutionRequest) => {
-      executedCwd = request.cwd;
-      expect(git(request.cwd, 'rev-parse', 'HEAD')).toBe(prHead);
-      expect(readFileSync(join(request.cwd, 'code.txt'), 'utf8')).toBe('PR head\n');
-      expect(existsSync(probe.markerPath)).toBe(false);
-      return { success: true };
-    });
-    await run();
-    expect(mocks.workflow).toHaveBeenCalledOnce();
-    expect(existsSync(probe.markerPath)).toBe(false);
-    expectPrFileRetained(executedCwd!);
-  });
-
-  it('自動起動設定を省略した場合はPRがあってもworkflowを起動しない', async () => {
-    await runLinkedMergeSafely(project, 'https://github.com/org/repo/pull/123');
-    expect(mocks.workflow).not.toHaveBeenCalled();
-    expect(mocks.details).not.toHaveBeenCalled();
-  });
-
-  it('caccia無効でもmerge自動起動設定が有効なら同じPRのworkflowを起動する', async () => {
-    mkdirSync(join(project, '.takt'), { recursive: true });
-    writeFileSync(join(project, '.takt', 'config.yaml'), 'merge:\n  auto_start: true\n  workflow: merge-review-fix-simple\ncaccia:\n  enabled: false\n');
-    await runLinkedMergeSafely(project, 'https://github.com/org/repo/pull/123');
-    expect(mocks.workflow).toHaveBeenCalledOnce();
-    expect(mocks.details.mock.calls[0]?.[0]).toBe(123);
-    expect(mocks.agent).toHaveBeenCalledOnce();
-    expect(existsSync(executedCwd!)).toBe(true);
-  });
-
-  it.each(['terminal', 'silent'] as const)('自動mergeの子workflowへ親の%s表示設定を引き継ぐ', async (outputMode) => {
-    mkdirSync(join(project, '.takt'), { recursive: true });
-    writeFileSync(join(project, '.takt', 'config.yaml'), 'merge:\n  auto_start: true\n  workflow: merge-review-fix-simple\n');
-    const display = { outputMode, taskPrefix: 'parent-task', taskColorIndex: 2, taskDisplayLabel: 'parent-label' };
-
-    await runLinkedMergeSafely(project, 'https://github.com/org/repo/pull/123', undefined, display);
-
-    expect(mocks.workflow).toHaveBeenCalledOnce();
-    expect(mocks.workflow.mock.calls[0]?.[0]).toMatchObject(display);
-    expect(existsSync(executedCwd!)).toBe(true);
-  });
-
-  function observeClone(configure?: (cwd: string) => void) {
-    const paths: string[] = [];
+    ['stash', 'stash-only history'],
+    ['branch', 'branch-only history'],
+  ] as const)('未完成cloneの%sが固有の履歴を持つ場合は再作成せず保持する', async (kind, marker) => {
+    vi.stubEnv('GIT_ALLOW_PROTOCOL', 'file');
     const clone = cloneExec.cloneAndIsolateAbortable;
-    vi.spyOn(cloneExec, 'cloneAndIsolateAbortable').mockImplementation(async (...args) => {
-      paths.push(args[1]);
+    const interrupted = vi.spyOn(cloneExec, 'cloneAndIsolateAbortable').mockImplementationOnce(async (...args) => {
       await clone(...args);
-      configure?.(args[1]);
+      throw new Error('clone preparation interrupted');
     });
-    return paths;
-  }
-
-  it.each(['reject', 'error', 'safe'] as const)('脅威判定の%s時に中断したらコメント・本体・状態取得を開始せずcloneを保持する', async (outcome) => {
-    const paths = observeClone();
-    const controller = new AbortController();
-    const reason = new Error('cancelled during threat check');
-    mocks.agent.mockImplementation(async (_persona, _instruction, options: { abortSignal: AbortSignal }) => {
-      expect(options.abortSignal).toBe(controller.signal);
-      controller.abort(reason);
-      if (outcome === 'reject') throw new Error('provider failed');
-      return { status: outcome === 'error' ? 'error' : 'done', structuredOutput: {
-        suspicious: false, reason: 'safe', files: [] } };
-    });
-    await expect(executePrWorkflow({ projectCwd: project, prNumber: 123, workflow: 'merge-review-fix-simple',
-      settings: resolveMergeSettings(undefined), abortSignal: controller.signal })).rejects.toBe(reason);
-    expect(mocks.agent).toHaveBeenCalledOnce();
-    expect(mocks.comment).not.toHaveBeenCalled();
-    expect(mocks.workflow).not.toHaveBeenCalled();
-    expect(mocks.status).not.toHaveBeenCalled();
-    expect(paths).toHaveLength(1);
-    expect(existsSync(paths[0]!)).toBe(true);
-  });
-
-  it.each(['reject', 'error'] as const)('未中断の脅威判定%sは確認コメントを投稿してcloneを保持する', async (outcome) => {
-    const paths = observeClone();
-    if (outcome === 'reject') mocks.agent.mockRejectedValue(new Error('provider failed'));
-    else mocks.agent.mockResolvedValue({ status: 'error' });
-    expect(await executePrWorkflow({ projectCwd: project, prNumber: 123, workflow: 'merge-review-fix-simple',
-      settings: resolveMergeSettings(undefined), abortSignal: new AbortController().signal })).toMatchObject({ success: false, merged: false, outcome: 'unresolved' });
-    expect(mocks.comment).toHaveBeenCalledOnce();
-    expect(mocks.comment.mock.calls[0]?.[1]).toContain('人間による確認');
-    expect(mocks.workflow).not.toHaveBeenCalled();
-    expect(mocks.status).not.toHaveBeenCalled();
-    expect(existsSync(paths[0]!)).toBe(true);
-  });
-
-  it.each([[true, true], [false, true], [true, false], [false, false]])(
-    'helperのpassed=%s・中断=%sをコメントと本体の開始前に確認する', async (passed, aborted) => {
-      const paths = observeClone();
-      const controller = new AbortController();
-      const reason = new Error('cancelled after helper');
-      vi.spyOn(threatCheck, 'checkForkThreats').mockImplementation(() => {
-        const result = Promise.resolve(passed ? { passed: true as const } : { passed: false as const, comment: 'review required' });
-        if (aborted) queueMicrotask(() => controller.abort(reason));
-        return result;
-      });
-      const running = executePrWorkflow({ projectCwd: project, prNumber: 123, workflow: 'merge-review-fix-simple',
-        settings: resolveMergeSettings(undefined), abortSignal: controller.signal });
-      if (aborted) await expect(running).rejects.toBe(reason);
-      else expect(await running).toMatchObject({ success: false, merged: false, outcome: 'unresolved' });
-      expect(mocks.comment).toHaveBeenCalledTimes(!aborted && !passed ? 1 : 0);
-      expect(mocks.workflow).toHaveBeenCalledTimes(!aborted && passed ? 1 : 0);
-      expect(mocks.status).toHaveBeenCalledTimes(!aborted && passed ? 1 : 0);
-      expect(paths).toHaveLength(1);
-      expect(existsSync(paths[0]!)).toBe(true);
-    });
-
-  it('自動起動の脅威判定中断でも追加コメントと本体を開始せず未マージを記録する', async () => {
-    const paths = observeClone();
-    const controller = new AbortController();
-    mkdirSync(join(project, '.takt'), { recursive: true });
-    writeFileSync(join(project, '.takt', 'config.yaml'), 'merge:\n  auto_start: true\n  workflow: merge-review-fix-simple\n');
-    mocks.agent.mockImplementation(async () => {
-      controller.abort(new Error('cancelled linked merge'));
-      return { status: 'error' };
-    });
-    await runLinkedMergeSafely(project, 'https://github.com/org/repo/pull/123', controller.signal);
-    expect(mocks.agent).toHaveBeenCalledOnce();
-    expect(mocks.comment).not.toHaveBeenCalled();
-    expect(mocks.workflow).not.toHaveBeenCalled();
-    expect(mocks.status).not.toHaveBeenCalled();
-    expect(mocks.logError).toHaveBeenCalledWith('Linked merge workflow left the PR unmerged', expect.any(Object));
-    expect(paths).toHaveLength(1);
-    expect(existsSync(paths[0]!)).toBe(true);
-  });
-
-  it.each(['test.yml', '@org/team'])('番号指定のforkで累積指示・CI変更%sを安全にコメントし本体を停止する', async (fileName) => {
-    const author = join(root, 'author');
-    const workflowPath = `.github/workflows/${fileName}`;
-    for (const file of ['CLAUDE.md', workflowPath]) {
-      mkdirSync(join(author, file, '..'), { recursive: true });
-      writeFileSync(join(author, file), 'untrusted instructions\n');
-      git(author, 'add', file); git(author, 'commit', '-m', `add ${file}`);
-    }
-    git(author, 'push', 'origin', 'HEAD:refs/heads/feature/pr');
-    prHead = git(author, 'rev-parse', 'HEAD');
-    mocks.details.mockReturnValue({ number: 123, headBranch: 'feature/pr', baseBranch: 'main', headSha: prHead,
-      headRepositoryUrl: fork, headRepositoryPushUrls: [fork], sameRepository: false });
-    const paths = observeClone();
-    expect(await run()).toMatchObject({ processedCount: 1, mergedCount: 0, exitCode: 1 });
-    expect(mocks.comment).toHaveBeenCalledOnce();
-    const [number, comment, cwd] = mocks.comment.mock.calls[0]!;
-    expect(number).toBe(123); expect(cwd).toBe(project);
-    expect(comment).toContain('CLAUDE.md'); expect(comment).toContain(workflowPath.replaceAll('@', '＠'));
-    expect(comment).not.toContain('@');
-    expect(mocks.agent).not.toHaveBeenCalled(); expect(mocks.workflow).not.toHaveBeenCalled();
-    expect(paths).toHaveLength(1); expect(existsSync(paths[0]!)).toBe(true);
-  });
-
-  it('実cloneのcore.sshCommandキーを検出し二層目と本体を呼ばない', async () => {
-    const paths = observeClone((cwd) => git(cwd, 'config', 'core.sshCommand', 'ssh'));
-    await run();
-    expect(mocks.comment.mock.calls[0]?.[1]).toMatch(/core\.sshcommand/iu);
-    expect(mocks.agent).not.toHaveBeenCalled(); expect(mocks.workflow).not.toHaveBeenCalled();
-    expect(existsSync(paths[0]!)).toBe(true);
-  });
-
-  it('同一repositoryはfork検査を省略してcloneで本体を実行する', async () => {
-    mocks.details.mockReturnValue({ number: 123, headBranch: 'feature/pr', baseBranch: 'main', headSha: prHead,
-      headRepositoryUrl: fork, headRepositoryPushUrls: [fork], sameRepository: true });
-    await run();
-    expect(mocks.agent).not.toHaveBeenCalled(); expect(mocks.comment).not.toHaveBeenCalled();
-    expect(mocks.workflow).toHaveBeenCalledOnce(); expect(existsSync(executedCwd!)).toBe(true);
-  });
-
-  it.each([false, true])('merge-review-ciのfork包含=%sで既存の選択と実cloneの脅威検査を通す', async (includeForks) => {
-    const check = vi.spyOn(threatCheck, 'checkForkThreats');
-    mocks.workflow.mockImplementation(async (request: WorkflowExecutionRequest) => {
-      expect(request.workflowIdentifier).toBe('merge-review-ci');
-      expect(request.prExecutionContext?.prNumber).toBe(123);
-      expect(git(request.cwd, 'rev-parse', 'HEAD')).toBe(prHead);
-      expect(check).toHaveResolvedWith(expect.objectContaining({ passed: true }));
-      return { success: true };
-    });
-    const result = await runMerge({ projectCwd: project, concurrency: 1, includeForks,
-      workflow: 'merge-review-ci', settings: resolveMergeSettings(undefined) }, {
-      listOpenPrNumbers: () => [123],
-      fetchPrListItem: (number) => ({ number, author: 'author', labels: [], base_branch: 'main',
-        head_branch: 'feature/pr', managed_by_takt: false, same_repository: false, draft: false, updated_at: '' }),
-      executePrWorkflow,
-    });
-    expect(result).toMatchObject({ processedCount: includeForks ? 1 : 0, mergedCount: 0, exitCode: 0 });
-    expect(check).toHaveBeenCalledTimes(includeForks ? 1 : 0);
-    expect(mocks.agent).toHaveBeenCalledTimes(includeForks ? 1 : 0);
-    expect(mocks.workflow).toHaveBeenCalledTimes(includeForks ? 1 : 0);
-    expect(mocks.comment).not.toHaveBeenCalled();
-  });
-
-  it('merge-review-ciでも脅威検査が拒否した番号指定forkの本体を開始しない', async () => {
-    const check = vi.spyOn(threatCheck, 'checkForkThreats');
-    mocks.agent.mockResolvedValue({ status: 'done', structuredOutput: {
-      suspicious: true, reason: '認証情報を送信する', files: ['code.txt'] } });
-    const result = await runMerge({ projectCwd: project, prNumber: 123, concurrency: 1,
-      workflow: 'merge-review-ci', settings: resolveMergeSettings(undefined) });
-    expect(result).toMatchObject({ processedCount: 1, mergedCount: 0, exitCode: 1 });
-    expect(check).toHaveResolvedWith(expect.objectContaining({ passed: false }));
-    expect(mocks.agent).toHaveBeenCalledOnce();
-    expect(mocks.workflow).not.toHaveBeenCalled();
-    expect(mocks.comment).toHaveBeenCalledExactlyOnceWith(123,
-      expect.stringContaining('認証情報を送信する'), project);
-  });
-
-  it.each(['suspicious', 'invalid', 'overflow'])('%sのforkを未マージとして集計し理由を投稿する', async (kind) => {
-    const paths = observeClone();
-    if (kind === 'suspicious') mocks.agent.mockResolvedValue({ status: 'done', structuredOutput: {
-      suspicious: true, reason: '認証情報を送信する', files: ['code.txt'] } });
-    if (kind === 'invalid') mocks.agent.mockResolvedValue({ status: 'done', content: '安全です' });
-    expect(await runMerge({ projectCwd: project, prNumber: 123, concurrency: 1,
-      settings: resolveMergeSettings({ workflow: 'merge-review-fix-simple', threatCheckMaxDiffBytes: kind === 'overflow' ? 1 : 200_000 }) }))
-      .toMatchObject({ processedCount: 1, mergedCount: 0, exitCode: 1 });
-    expect(mocks.workflow).not.toHaveBeenCalled();
-    expect(mocks.comment.mock.calls[0]?.[1]).toContain(kind === 'suspicious' ? '認証情報を送信する' : '人間による確認');
-    expect(mocks.agent).toHaveBeenCalledTimes(kind === 'overflow' ? 0 : 1);
-    expect(existsSync(paths[0]!)).toBe(true);
-  });
-
-  it('一括のforkコメント失敗後も同一repositoryのPRを実行して集計する', async () => {
-    const paths = observeClone();
-    mocks.agent.mockResolvedValue({ status: 'done', structuredOutput: { suspicious: true, reason: '危険な変更', files: ['code.txt'] } });
-    mocks.comment.mockReturnValue({ success: false, error: 'comment denied' });
-    mocks.details.mockImplementation((number: number) => ({ number, headBranch: 'feature/pr', baseBranch: 'main', headSha: prHead,
-      headRepositoryUrl: fork, headRepositoryPushUrls: [fork], sameRepository: number === 456 }));
-    mocks.status.mockResolvedValue({ merged: true });
-    mocks.workflow.mockImplementation(async (request: WorkflowExecutionRequest) => {
-      expect(request.prContext?.prNumber).toBe(456);
-      expect(request.cwd).not.toBe(project);
-      expect(git(request.cwd, 'rev-parse', 'HEAD')).toBe(prHead);
-      return { success: true };
-    });
-    const result = await runMerge({ projectCwd: project, concurrency: 1,
-      includeForks: true, settings: resolveMergeSettings({ workflow: 'merge-review-fix-simple' }) }, {
-      listOpenPrNumbers: () => [123, 456],
-      fetchPrListItem: (number) => ({ number, author: 'author', labels: [], base_branch: 'main',
-        head_branch: 'feature/pr', managed_by_takt: false, same_repository: number === 456, draft: false, updated_at: '' }),
-      executePrWorkflow,
-    });
-    expect(result).toMatchObject({ processedCount: 2, mergedCount: 1, exitCode: 1 });
-    expect(mocks.agent).toHaveBeenCalledOnce(); expect(mocks.workflow).toHaveBeenCalledOnce();
-    expect(mocks.logError).toHaveBeenCalledWith('PR merge workflow failed', expect.objectContaining({ prNumber: 123, error: 'comment denied' }));
-    expect(paths).toHaveLength(2); expect(existsSync(paths[0]!)).toBe(true); expectPrFileRetained(paths[1]!);
-  });
-
-  describe('goal PR merge tasks through the daemon worker pool', () => {
-    async function queuedGoal(until: 'prepare' | 'merge', trailingSlash = false) {
-      mkdirSync(join(project, '.takt'), { recursive: true });
-      writeFileSync(join(project, '.takt', 'config.yaml'), 'provider: mock\nbranch_name_strategy: romaji\nmanager:\n  auto_run: false\n');
-      git(root, 'config', '--file', join(root, 'gitconfig'), '--unset-all', `url.file://${project}.insteadOf`);
-      git(root, 'config', '--file', join(root, 'gitconfig'), `url.file://${fork}.insteadOf`, 'git@github.com:org/repo.git');
-      git(project, 'remote', 'add', 'origin', 'git@github.com:org/repo.git');
-      git(project, 'fetch', fork, 'refs/heads/feature/pr:refs/heads/feature/pr');
-      const goal = { ...goalRecord(), constraints: ['Preserve the public API'], branch: 'feature/pr', status: 'awaiting_merge' as const,
-        completion: { goalBranch: 'feature/pr', goalSha: prHead, targetBranch: 'main', summary: 'verified', instructions: [],
-          humanChecks: 'Read the result', changeSummary: { filesChanged: 2, additions: 2, deletions: 0,
-            files: [], truncated: false, totalsTruncated: false } },
-        pullRequest: { number: 123, url: `https://github.com/org/repo/pull/123${trailingSlash ? '/' : ''}` } };
-      await new GoalStore(project).create(goal);
-      mocks.details.mockResolvedValue({ number: 123, headBranch: goal.branch, baseBranch: 'main', headSha: prHead,
-        headRepositoryUrl: fork, headRepositoryPushUrls: [fork], sameRepository: true });
-      const queued = await mergeGoalPr(project, goal, until, new AbortController().signal);
-      expect(queued).toMatchObject({ status: 'pending', mergeTask: true, goalId: goal.id });
-      expect(mocks.workflow).not.toHaveBeenCalled();
-      const runner = new TaskRunner(project, { goalTasksOnly: true });
-      expect(runner.listTaskStateItems()[0]).toMatchObject({ mergeTask: true, goalId: goal.id, status: 'pending' });
-      return { goal, runner, queued };
+    expect(await run()).toMatchObject({ exitCode: 1 });
+    interrupted.mockRestore();
+    const runner = new TaskRunner(project);
+    const failed = runner.listFailedTasks()[0]!;
+    const localClone = failed.worktreePath!;
+    const identity = ['-c', 'user.name=test', '-c', 'user.email=test@example.invalid'];
+    let retainedSha: string;
+    if (kind === 'stash') {
+      writeFileSync(join(localClone, 'stash-note.txt'), `${marker}\n`);
+      git(localClone, ...identity, 'add', '--', 'stash-note.txt');
+      git(localClone, ...identity, 'stash', 'push', '-m', marker);
+      expect(git(localClone, 'status', '--porcelain=v1', '--untracked-files=all')).toBe('');
+      retainedSha = git(localClone, 'rev-parse', 'refs/stash');
+    } else {
+      git(localClone, ...identity, 'checkout', '-b', 'local-only');
+      writeFileSync(join(localClone, 'branch-note.txt'), `${marker}\n`);
+      git(localClone, ...identity, 'add', '--', 'branch-note.txt');
+      git(localClone, ...identity, 'commit', '-m', marker);
+      retainedSha = git(localClone, 'rev-parse', 'HEAD');
+      git(localClone, 'checkout', 'main');
+      expect(git(localClone, 'status', '--porcelain=v1', '--untracked-files=all')).toBe('');
+      expect(git(localClone, 'rev-parse', 'HEAD')).toBe(baseHead);
     }
 
-    it.each(['prepared', 'merged', 'deleted_head', 'unmerged', 'workflow_failed', 'both_failed', 'both_aborted', 'diverged', 'checked_out'] as const)(
-      'delivers %s with the published head and safe branch synchronization', async (scenario) => {
-        const until = scenario === 'merged' || scenario === 'deleted_head' || scenario === 'unmerged' ? 'merge' : 'prepare';
-        const { goal, runner, queued } = await queuedGoal(until);
-        const originalHead = git(project, 'rev-parse', 'HEAD');
-        const originalFile = readFileSync(join(project, 'code.txt'), 'utf8');
-        let localHead = prHead;
-        if (scenario === 'diverged' || scenario === 'both_failed' || scenario === 'both_aborted') {
-          localHead = git(project, 'commit-tree', `${prHead}^{tree}`, '-p', prHead, '-m', 'local goal work');
-          git(project, 'update-ref', 'refs/heads/feature/pr', localHead);
-        }
-        const humanWorktree = join(root, 'human-goal');
-        if (scenario === 'checked_out') git(project, 'worktree', 'add', humanWorktree, goal.branch);
-        let publishedHead = '';
-        mocks.workflow.mockImplementation(async (request: WorkflowExecutionRequest) => {
-          expect(request.workflowIdentifier).toBe(until === 'prepare' ? 'merge-prepare' : 'merge-review-fix-simple');
-          expect(request.prExecutionContext?.preserveHeadBranch).toBe(true);
-          for (const requirement of [...goal.constraints, ...goal.acceptanceCriteria]) {
-            expect(request.taskSpec?.orderContent).toContain(requirement);
-          }
-          expect(git(request.cwd, 'remote', 'get-url', 'origin')).toBe(fork);
-          git(request.cwd, 'config', 'user.name', 'Merge Worker');
-          git(request.cwd, 'config', 'user.email', 'merge@example.com');
-          writeFileSync(join(request.cwd, 'prepared.txt'), 'PR preparation result\n');
-          git(request.cwd, 'add', 'prepared.txt'); git(request.cwd, 'commit', '-m', 'prepare goal PR');
-          publishedHead = git(request.cwd, 'rev-parse', 'HEAD');
-          await request.prGitOperations!.push('HEAD:refs/heads/feature/pr');
-          mocks.status.mockResolvedValue({ merged: scenario === 'merged' || scenario === 'deleted_head', headSha: publishedHead });
-          if (scenario === 'deleted_head') git(fork, 'update-ref', '-d', 'refs/heads/feature/pr');
-          if (scenario === 'both_failed') throw new Error('CI stopped: https://user:fixture-secret@github.com/org/repo.git');
-          if (scenario === 'workflow_failed') throw new Error('CI investigation stopped after push');
-          if (scenario === 'both_aborted') return { success: false, reason: 'CI stopped after workflow rejection' };
-          return { success: true };
-        });
-        const result = await runWithWorkerPool(runner, [], 1, project, { provider: 'mock' }, undefined, 10, 'run');
-        const success = scenario === 'prepared' || scenario === 'merged' || scenario === 'deleted_head' || scenario === 'unmerged';
-        expect(result).toMatchObject({ success: success ? 1 : 0, fail: success ? 0 : 1 });
-        const saved = runner.listTaskStateItems()[0]!;
-        expect(saved.status).toBe(success ? 'completed' : 'failed');
-        if (scenario !== 'deleted_head') expect(git(fork, 'rev-parse', 'feature/pr')).toBe(publishedHead);
-        expect(git(project, 'rev-parse', 'feature/pr')).toBe(
-          scenario === 'diverged' || scenario === 'both_failed' || scenario === 'both_aborted' || scenario === 'checked_out' ? localHead : publishedHead);
-        expect(git(project, 'rev-parse', 'HEAD')).toBe(originalHead);
-        expect(readFileSync(join(project, 'code.txt'), 'utf8')).toBe(originalFile);
-        if (scenario === 'checked_out') {
-          expect(git(humanWorktree, 'rev-parse', 'HEAD')).toBe(prHead);
-          expect(existsSync(join(humanWorktree, 'prepared.txt'))).toBe(false);
-        }
-        const [record] = readManagerEvents(project);
-        expect(record!.event).toMatchObject({ kind: 'completion', goalId: goal.id, taskName: queued.taskName,
-          runSlug: saved.runSlug, result: { success, mergeOutcome: scenario === 'prepared' || scenario === 'unmerged' || scenario === 'diverged' || scenario === 'checked_out' ? 'prepared'
-              : scenario === 'merged' || scenario === 'deleted_head' ? 'merged' : 'unresolved',
-            branchSynchronization: { status: scenario === 'both_failed' || scenario === 'both_aborted' ? 'diverged' : scenario === 'diverged' || scenario === 'checked_out' ? scenario : 'fast_forward',
-              localSha: localHead, remoteSha: publishedHead } } });
-        expect(managerInboxTurnEvent(project, record!.event)).toMatchObject({
-          kind: success ? 'task_completed' : 'task_failed', result: saved.completion,
-        });
-        if (scenario === 'both_failed' || scenario === 'both_aborted') {
-          expect(saved.completion?.failureReason).toContain('CI stopped');
-          expect(saved.completion?.failureReason).toContain('diverged');
-          expect(JSON.stringify(saved)).not.toContain('fixture-secret');
-          expect(JSON.stringify(record)).not.toContain('fixture-secret');
-        }
-        await expect(getGoalTaskSource(project, goal, queued.taskName)).rejects.toThrow();
-        expect((await new GoalStore(project).get(goal.id)).status).toBe('awaiting_merge');
-      },
-    );
+    runner.requeueTask(failed.name, ['failed']);
+    const claimed = runner.claimNextTasks(1)[0]!;
+    await expect(executePersistedPrMergeTask(claimed, runner, project)).rejects.toThrow();
 
-    it('normalizes a saved PR URL with a trailing slash before enqueue validation', async () => {
-      const { runner } = await queuedGoal('prepare', true);
-      expect(runner.listPendingTaskItems()).toHaveLength(1);
-    });
-
-    it('does not run an agent after the queued goal has completed', async () => {
-      const { goal, runner } = await queuedGoal('prepare');
-      await new GoalStore(project).update(goal.id, (current) => ({ ...current, status: 'completed',
-        completion: { ...current.completion!, targetSha: baseHead } }));
-      expect(await runWithWorkerPool(runner, [], 1, project, { provider: 'mock' }, undefined, 10, 'run'))
-        .toMatchObject({ success: 0, fail: 1 });
-      expect(mocks.workflow).not.toHaveBeenCalled();
-      expect(runner.listTaskStateItems()[0]?.completion?.success).toBe(false);
-    });
-
-    it.each(['uncommitted', 'staged', 'unpushed', 'untracked-hidden-by-config'] as const)('keeps %s changes after completion until explicitly discarded', async (kind) => {
-      const { goal, runner, queued } = await queuedGoal('prepare');
-      let clone = '';
-      mocks.workflow.mockImplementation(async (request: WorkflowExecutionRequest) => {
-        clone = request.cwd;
-        writeFileSync(join(clone, 'unpublished.txt'), 'retain this result\n');
-        if (kind === 'staged') git(clone, 'add', 'unpublished.txt');
-        if (kind === 'unpushed') {
-          git(clone, 'config', 'user.name', 'Merge Worker');
-          git(clone, 'config', 'user.email', 'merge@example.com');
-          git(clone, 'add', 'unpublished.txt'); git(clone, 'commit', '-m', 'unpublished work');
-        }
-        return { success: true };
-      });
-      expect(await runWithWorkerPool(runner, [], 1, project, { provider: 'mock' }, undefined, 10, 'run'))
-        .toMatchObject({ success: 1, fail: 0 });
-      expect(readFileSync(join(clone, 'unpublished.txt'), 'utf8')).toBe('retain this result\n');
-      expect(runner.listAllTaskItems()[0]?.worktreePath).toBe(clone);
-      if (kind === 'untracked-hidden-by-config') {
-        git(clone, 'config', 'status.showUntrackedFiles', 'no');
-        expect(git(clone, 'status', '--porcelain')).toBe('');
+    expect(existsSync(localClone)).toBe(true);
+    if (kind === 'stash') {
+      expect(git(localClone, 'rev-parse', 'refs/stash')).toBe(retainedSha);
+      expect(git(localClone, 'show', 'refs/stash:stash-note.txt').trim()).toBe(marker);
+    } else {
+      let branchSha = '';
+      try {
+        branchSha = git(localClone, 'rev-parse', '--verify', 'refs/heads/local-only');
+      } catch {
+        branchSha = '';
       }
-      const input = { cwd: project, goalId: goal.id, taskName: queued.taskName, reason: '片付け' };
-      const signal = new AbortController().signal;
-      const before = await new GoalStore(project).get(goal.id);
-      expect((await removeTaktGoalTask(input, {}, signal)).isError).toBe(true);
-      expect(readFileSync(join(clone, 'unpublished.txt'), 'utf8')).toBe('retain this result\n');
-      expect(runner.listAllTaskItems()[0]?.worktreePath).toBe(clone);
-      expect(await new GoalStore(project).get(goal.id)).toEqual(before);
-      expect((await removeTaktGoalTask({ ...input, discardUnmerged: true }, {}, signal)).isError).toBeUndefined();
-      expectPrFileRetained(clone);
-      expect(readFileSync(join(clone, 'unpublished.txt'), 'utf8')).toBe('retain this result\n');
-      expect(runner.listAllTaskItems()).toHaveLength(0);
-      expect((await new GoalStore(project).get(goal.id)).workLog.at(-1)?.summary).toContain('discardUnmerged: true');
-    });
+      expect(branchSha).toBe(retainedSha);
+      expect(git(localClone, 'show', 'refs/heads/local-only:branch-note.txt').trim()).toBe(marker);
+    }
+  });
 
-    it('removes a retained PR merge clone without discard after its work is published', async () => {
-      const { goal, runner, queued } = await queuedGoal('prepare');
-      mocks.workflow.mockImplementation(async (request: WorkflowExecutionRequest) => {
-        git(request.cwd, 'config', 'user.name', 'Merge Worker');
-        git(request.cwd, 'config', 'user.email', 'merge@example.com');
-        writeFileSync(join(request.cwd, 'published.txt'), 'publish this result\n');
-        git(request.cwd, 'add', 'published.txt'); git(request.cwd, 'commit', '-m', 'prepared work');
+  describe('clone swap prepared record and gate (#294)', () => {
+    async function prepareUnpreparedClone(): Promise<{ runner: TaskRunner; name: string; clonePath: string }> {
+      const interrupted = interruptClonePreparation();
+      expect(await run()).toMatchObject({ exitCode: 1 });
+      interrupted.mockRestore();
+      const runner = new TaskRunner(project);
+      const failed = runner.listFailedTasks()[0]!;
+      expect(failed.data?.merge_clone_prepared).toBe(false);
+      const clonePath = failed.worktreePath!;
+      runner.requeueTask(failed.name, ['failed']);
+      return { runner, name: failed.name, clonePath };
+    }
+
+    function savedMergeRecord(name: string) {
+      return new TaskStore(project).read().tasks.find((task) => task.name === name)!;
+    }
+
+    it('writes prepared and the operation ID together before the workflow starts', async () => {
+      vi.stubEnv('GIT_ALLOW_PROTOCOL', 'file');
+      const { runner, name, clonePath } = await prepareUnpreparedClone();
+      const claimed = runner.claimNextTasks(1)[0]!;
+      const seen: Array<{ prepared?: boolean; operationId?: string }> = [];
+      mocks.workflow.mockImplementationOnce(async () => {
+        const saved = savedMergeRecord(name);
+        seen.push({ prepared: saved.merge_clone_prepared, operationId: saved.merge_clone_prepared_operation_id });
         return { success: true };
       });
-      expect(await runWithWorkerPool(runner, [], 1, project, { provider: 'mock' }, undefined, 10, 'run'))
-        .toMatchObject({ success: 1, fail: 0 });
-      const clone = runner.listAllTaskItems()[0]!.worktreePath!;
-      expect(existsSync(clone)).toBe(true);
-      git(clone, 'push', 'origin', 'HEAD:refs/heads/feature/pr');
-      expect((await removeTaktGoalTask({ cwd: project, goalId: goal.id, taskName: queued.taskName, reason: '片付け' },
-        {}, new AbortController().signal)).isError).toBeUndefined();
-      expectPrFileRetained(clone);
-      expect(readFileSync(join(clone, 'published.txt'), 'utf8')).toBe('publish this result\n');
-      expect(runner.listAllTaskItems()).toHaveLength(0);
+      mocks.status.mockResolvedValue({ number: 123, headSha: prHead, ci: { finished: true, passed: true },
+        mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', reviewDecision: 'APPROVED', merged: true });
+      expect(await executePersistedPrMergeTask(claimed, runner, project)).toMatchObject({ success: true });
+      expect(seen).toHaveLength(1);
+      expect(seen[0]?.prepared).toBe(true);
+      expect(seen[0]?.operationId).toMatch(/^[0-9a-f]{32}$/u);
+      expect(git(clonePath, 'rev-parse', 'HEAD')).toBe(prHead);
     });
 
-    it('refreshes a lagging goal before publication and requires verification of the new tip', async () => {
-      const { goal } = await queuedGoal('prepare');
-      const author = join(root, 'author');
-      writeFileSync(join(author, 'remote.txt'), 'new PR result\n');
-      git(author, 'add', 'remote.txt'); git(author, 'commit', '-m', 'remote goal work');
-      const remoteHead = git(author, 'rev-parse', 'HEAD');
-      git(author, 'push', 'origin', 'HEAD:refs/heads/feature/pr');
-      await expect(completeGoal(project, goal.id, prHead, 'old evidence', 'approve', undefined,
-        { question: true, awaiting_merge: true, completed: true, progress: true, blocked: true, custom: true }, 'Check', 'en')).rejects.toThrow();
-      expect(git(project, 'rev-parse', 'feature/pr')).toBe(remoteHead);
-      expect((await new GoalStore(project).get(goal.id)).completion?.goalSha).toBe(prHead);
-    });
-
-    it('integrates subsequent work on top of the published PR head', async () => {
-      const { goal, runner } = await queuedGoal('prepare');
-      await new GoalStore(project).update(goal.id, (current) => ({ ...current, status: 'created' }));
-      const author = join(root, 'author');
-      writeFileSync(join(author, 'remote.txt'), 'remote review change\n');
-      git(author, 'add', 'remote.txt'); git(author, 'commit', '-m', 'remote review');
-      const remoteHead = git(author, 'rev-parse', 'HEAD'); git(author, 'push', 'origin', 'HEAD:refs/heads/feature/pr');
-      git(project, 'branch', 'task-result', prHead);
-      const taskSha = git(project, 'commit-tree', `${prHead}^{tree}`, '-p', prHead, '-m', 'subsequent task');
-      git(project, 'update-ref', 'refs/heads/task-result', taskSha);
-      const task = runner.addTask('subsequent goal work', { goal_id: goal.id, goal_purpose: 'subsequent work', branch: 'task-result' });
-      new TaskStore(project).update((current) => ({ tasks: current.tasks.map((item) => item.name === task.name
-        ? { ...item, status: 'completed', started_at: new Date().toISOString(), completed_at: new Date().toISOString(), completion: { success: true, interrupted: false, branch: 'task-result', sha: taskSha } } : item) }));
-      expect(await integrateGoalTask(project, goal.id, task.name, taskSha, undefined,
-        { question: true, awaiting_merge: true, completed: true, progress: true, blocked: true, custom: true }, 'en', false)).toMatchObject({ status: 'merged' });
-      const integrated = git(project, 'rev-parse', 'feature/pr');
-      expect(git(project, 'merge-base', remoteHead, integrated)).toBe(remoteHead);
-      expect(git(project, 'merge-base', taskSha, integrated)).toBe(taskSha);
-    });
-
-    it('preserves a locally advanced goal and reports its relationship to origin', async () => {
-      const { goal } = await queuedGoal('prepare');
-      const localHead = git(project, 'commit-tree', `${prHead}^{tree}`, '-p', prHead, '-m', 'local work');
-      git(project, 'update-ref', 'refs/heads/feature/pr', localHead);
-      expect(await synchronizeGoalBranch(project, goal.branch, undefined)).toEqual({ status: 'local_ahead', localSha: localHead, remoteSha: prHead });
-      expect(git(project, 'rev-parse', 'feature/pr')).toBe(localHead);
+    it('keeps a clone that still carries an unfinished swap journal before the retry path', async () => {
+      vi.stubEnv('GIT_ALLOW_PROTOCOL', 'file');
+      const { runner, name, clonePath } = await prepareUnpreparedClone();
+      const operationId = 'b'.repeat(32);
+      const journalDirectory = join(clonePath, '..', `${clonePath.split('/').at(-1)}--journal-${operationId}`);
+      mkdirSync(journalDirectory);
+      writeFileSync(join(journalDirectory, '001.json'), JSON.stringify({
+        type: 'start', operationId, projectDir: project, taskName: name, prNumber: 123,
+        headBranch: 'feature/pr', headSha: prHead, baseRepositoryUrl: fork,
+        cwd: clonePath, candidatePath: `${clonePath}--candidate-${operationId}`,
+        backupPath: `${clonePath}--backup-${operationId}`, journalDirectory,
+        checked: { head: baseHead, refs: '', worktree: '', prHead },
+        candidate: { head: prHead, refs: '', worktree: '', prHead },
+        git: { headRepositoryUrl: fork, baseRepositoryUrl: fork },
+      }));
+      writeFileSync(join(journalDirectory, '002.json'),
+        JSON.stringify({ type: 'stage', operationId, stage: 'parked' }));
+      const claimed = runner.claimNextTasks(1)[0]!;
+      const cloneSpy = vi.spyOn(cloneExec, 'cloneAndIsolateAbortable');
+      // The resume report is the failure of this attempt; the old clone and the journal stay.
+      const result = await executePersistedPrMergeTask(claimed, runner, project);
+      expect(result).toMatchObject({ success: false, merged: false, outcome: 'unresolved' });
+      expect(JSON.stringify(result)).toMatch(/stopped at parked/u);
+      expect(cloneSpy).not.toHaveBeenCalled();
+      expect(existsSync(clonePath)).toBe(true);
+      expect(savedMergeRecord(name).merge_clone_prepared_operation_id).toBeUndefined();
     });
   });
 

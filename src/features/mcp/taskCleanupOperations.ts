@@ -58,7 +58,7 @@ function fitsResponse(payload: Record<string, unknown>): boolean {
   return Buffer.byteLength(envelope) <= MCP_RESPONSE_MAX_BYTES;
 }
 
-export function cleanupTaktTasks(input: CleanupTasksInput, deps: McpOperationDependencies): CallToolResult {
+export async function cleanupTaktTasks(input: CleanupTasksInput, deps: McpOperationDependencies): Promise<CallToolResult> {
   try {
     assertCwdAllowedByMcpRoot(input.cwd, deps.allowedProjectRoot);
     const tasks = selectTasksForDeletion(new TaskRunner(input.cwd).listAllTaskItems(), {
@@ -81,7 +81,8 @@ export function cleanupTaktTasks(input: CleanupTasksInput, deps: McpOperationDep
       const candidate = cleanupPayload([...results, worstEntry], tasks.length - results.length - 1,
         anyKept || estimatedKept !== undefined, language);
       if (results.length > 0 && !fitsResponse(candidate)) break;
-      const [result] = executeTaskDeletion([task]);
+      // #294: the deletion takes the clone gate of a saved PR merge task before it reads it.
+      const [result] = await executeTaskDeletion([task]);
       if (result === undefined) break;
       const kept = result.success ? keptClone(result.retirement) : undefined;
       results.push({

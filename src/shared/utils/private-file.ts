@@ -148,11 +148,17 @@ function writeAtomic(path: string, initialContent: string | Buffer, mode: number
         if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new PrivateArtifactPublicationConflictError(`Private artifact file already exists: ${absolute}`, { cause: error });
         throw error;
       }
+      // A new linked entry is durable only after its parent directory is synced.
+      syncParentDirectory(absolute);
     } else {
       // Windows refuses to replace a destination with the read-only attribute.
       const readOnly = process.platform === 'win32' && current !== undefined && (current.mode & 0o200) === 0;
       if (readOnly) chmodSync(absolute, 0o600);
-      try { renameSync(temporary, absolute); }
+      try {
+        renameSync(temporary, absolute);
+        // The replaced entry is durable only after its parent directory is synced.
+        syncParentDirectory(absolute);
+      }
       catch (error) {
         if (readOnly) chmodSync(absolute, current.mode);
         throw error;
@@ -191,6 +197,16 @@ export function writePrivateFileWithModeExpectedGuarded(path: string, content: s
   expected: PrivateFileState, guard: () => PublicationGuardResult): boolean {
   return writeAtomic(path, content, mode, false, guard, expected).published;
 }
+/** Sync the directory of a published file, so the rename or link survives a crash. */
+function syncParentDirectory(target: string): void {
+  const descriptor = openSync(dirname(target), 'r');
+  try {
+    fsyncSync(descriptor);
+  } finally {
+    closeSync(descriptor);
+  }
+}
+
 export function writeNewPrivateFileWithMode(path: string, content: string | Buffer, mode: number): void { writeAtomic(path, content, mode, true); }
 
 export function capturePrivateDirectoryReadSnapshot(path: string): PrivateDirectoryReadSnapshot {
