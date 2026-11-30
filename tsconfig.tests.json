@@ -332,6 +332,7 @@
     "src/__tests__/goal-abort-monitor.test.ts",
     "src/__tests__/goal-activity.test.ts",
     "src/__tests__/goal-completion-inbox-event-id.test.ts",
+    "src/__tests__/goal-driver-lease.test.ts",
     "src/__tests__/goal-execution-operations.test.ts",
     "src/__tests__/goal-execution.test.ts",
     "src/__tests__/goal-finish-operations.test.ts",
