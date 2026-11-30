@@ -142,6 +142,8 @@ class WorkflowRunLifecycleAdapter {
     });
     // #292 requeue lineage: consume the request key and resolve the single target before the directory is created.
     let lineage: { readonly requestKey: string; readonly ownerToken: string; readonly sourceSlug: string } | undefined;
+    let targetSlug = initialRunSlug;
+    let reopenExistingTarget = false;
     if (input.resumeSource?.sourceRunSlug !== undefined && input.recoveryTarget !== undefined) {
       const runsDirectory = this.#runPathsDirectory ?? join(this.#cwd, '.takt', 'runs');
       const sourcePaths = buildRunPathsFromRunsDirectory(runsDirectory, input.resumeSource.sourceRunSlug);
@@ -154,19 +156,22 @@ class WorkflowRunLifecycleAdapter {
         lineage = { requestKey: decision.requestKey, ownerToken: decision.ownerToken,
           sourceSlug: input.resumeSource.sourceRunSlug };
       } else if (decision.kind === 'reuse' && !decision.entry.closed) {
-        // The same request already chose a target: only that target may continue, and it must be reused by name.
-        if (decision.targetSlug !== initialRunSlug) {
-          throw new Error(`CI recovery requeue must resume the recorded target "${decision.targetSlug}"`);
-        }
+        // The same request (queue or direct CLI) resolves to the target it first chose, whatever slug each
+        // entrance proposes; an already published target is reopened instead of reserving a new directory.
+        targetSlug = decision.targetSlug;
+        reopenExistingTarget = decision.entry.targetCreated;
         lineage = { requestKey: decision.requestKey, ownerToken: decision.ownerToken,
           sourceSlug: input.resumeSource.sourceRunSlug };
       }
     }
-    const runPaths = this.reserveRunDirectory({
-      initialRunSlug,
-      task: input.task,
-      requestedRunSlug: input.requestedRunSlug,
-    });
+    const runsDirectoryForTarget = this.#runPathsDirectory ?? join(this.#cwd, '.takt', 'runs');
+    const runPaths = reopenExistingTarget
+      ? buildRunPathsFromRunsDirectory(runsDirectoryForTarget, targetSlug)
+      : this.reserveRunDirectory({
+        initialRunSlug: targetSlug,
+        task: input.task,
+        requestedRunSlug: input.requestedRunSlug === undefined ? undefined : targetSlug,
+      });
     if (lineage !== undefined) {
       await markCiRecoveryTargetCreated({
         runPaths: buildRunPathsFromRunsDirectory(this.#runPathsDirectory ?? join(this.#cwd, '.takt', 'runs'),
