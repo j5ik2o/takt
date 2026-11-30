@@ -288,8 +288,13 @@ async function commitAndPushWithFixReservation(
 ): Promise<Record<string, unknown>> {
   const isCiFixPush = effect.type === 'commit_and_push' && state.currentStep === CI_FIX_PUSH_STEP
     && state.structuredOutputs.has(CI_INVESTIGATION_STEP);
-  if (!isCiFixPush || options.runPaths === undefined) {
+  // An ordinary `push` step, or any non-CI-fix commit, keeps its existing contract and never touches the ledger.
+  if (!isCiFixPush) {
     return commitAndPushEffect(options, payload as Parameters<typeof commitAndPushEffect>[1]);
+  }
+  // #292: the managed CI-fix push needs its trial record; a managed run that cannot open one must not push.
+  if (options.runPaths === undefined) {
+    throw new Error('CI fix push requires the recovery trial record of this run');
   }
   const context = options.prExecutionContext;
   const headSha = typeof payload.headSha === 'string' ? payload.headSha : context?.headSha;
