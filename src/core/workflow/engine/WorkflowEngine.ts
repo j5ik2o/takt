@@ -66,6 +66,7 @@ import {
 import {
   beginCiRecoveryRun,
   ciRecoveryOperationId,
+  provenPushReceipt,
   readCiRecoveryLedgerForResume,
   reserveCiRecoveryOperation,
   settleCiRecoveryOperation,
@@ -815,8 +816,16 @@ export class WorkflowEngine extends EventEmitter {
     }
     if (step.name === CI_RECOVERY_PUSH_STEP) {
       const fixRecord = [...reconciliation.record.operations].reverse().find((operation) => operation.kind === 'fix');
-      if (fixRecord?.status !== 'confirmed') {
+      if (fixRecord === undefined) {
+        return 'CI fix push cannot restart: the recovery has no fix operation to continue from';
+      }
+      // A `confirmed` fix alone cannot tell an unsent push from an applied one; require the new-format receipt.
+      const receipt = provenPushReceipt(reconciliation.record, fixRecord.headSha);
+      if (receipt === undefined) {
         return 'CI fix push cannot restart: the recovery action result is not confirmed';
+      }
+      if (receipt.status !== 'confirmed') {
+        return `CI fix push cannot restart: the recovery action result is not confirmed (${receipt.status})`;
       }
       return reconciliation.refusal.fix;
     }

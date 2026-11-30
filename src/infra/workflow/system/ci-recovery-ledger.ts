@@ -1,8 +1,10 @@
+import { closeSync, fsyncSync, openSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { z } from 'zod/v4';
 import type { RunPaths } from '../../../core/workflow/run/run-paths.js';
 import { ensurePrivateDirectory, readPrivateFileState, writePrivateFile } from '../../../shared/utils/private-file.js';
+import { runPrivateFileExclusive } from '../../../shared/utils/private-file-lock.js';
 
 /**
  * #292 trial budget ledger. The reviewed design (docs/design/issue-292-ci-recovery-decision.md, "試行枠の永続化")
@@ -54,6 +56,16 @@ export const CiRecoveryLedgerRecordSchema = z.object({
     attempts: z.array(z.object({ id: z.number().int().positive(), attempt: z.number().int().positive() })),
     error: z.string().optional(),
   })),
+  // #292 requeue lineage (design `b58876c0`, "作用結果と試行枠"): a fix round's `confirmed` state does not prove
+  // whether its push was never sent or already applied. Only a delivery receipt bound to the same recovery run,
+  // the fix operation and the target HEAD proves an applied push, so a direct `push_ci_fix` restart can resume the
+  // next path without resending. A record without such a receipt stops before any Git action.
+  pushReceipts: z.array(z.object({
+    operationId: z.string().min(1),
+    headSha: z.string().regex(/^[0-9a-f]{40}$/i),
+    status: z.enum(['confirmed', 'failed', 'unknown']),
+    error: z.string().optional(),
+  })).optional(),
 });
 export type CiRecoveryLedgerRecord = z.infer<typeof CiRecoveryLedgerRecordSchema>;
 
@@ -94,7 +106,10 @@ function updateRecord(
   mutate: (record: CiRecoveryLedgerRecord | undefined) => CiRecoveryLedgerRecord | undefined,
 ): Promise<{ readonly record: CiRecoveryLedgerRecord | undefined; readonly committed: boolean }> {
   const path = ledgerPath(runPaths);
-  return withPathMutex(path, () => {
+  // Design "同じ回復を複数プロセスが扱う場合": serialise updates across processes, not just this Node process, so
+  // two targets of the same recovery cannot consume the record concurrently. The in-process mutex only queues
+  // callers that cannot take the file lock in time; the file lock is the authority.
+  return withPathMutex(path, () => runPrivateFileExclusive(`${path}.lock`, () => {
     ensurePrivateDirectory(ledgerDirectory(runPaths));
     const current = readRecord(path);
     const next = mutate(current);
@@ -107,8 +122,22 @@ function updateRecord(
       throw new CiRecoveryLedgerError('CI recovery ledger must start at version 1');
     }
     writePrivateFile(path, `${JSON.stringify(parsed, null, 2)}\n`);
+    fsyncParentDirectory(ledgerDirectory(runPaths));
     return { record: parsed, committed: true };
-  });
+  }));
+}
+
+/** Durably commits the rename of the ledger file by syncing its parent directory (design "保存場所とロック"). */
+function fsyncParentDirectory(directory: string): void {
+  let descriptor: number | undefined;
+  try {
+    descriptor = openSync(directory, 'r');
+    fsyncSync(descriptor);
+  } catch {
+    // Some platforms cannot fsync a directory; the atomic rename still published the file.
+  } finally {
+    if (descriptor !== undefined) closeSync(descriptor);
+  }
 }
 
 function attemptsOf(runIds: ReadonlyArray<{ id: number; attempt: number }>): Array<{ id: number; attempt: number }> {
@@ -244,6 +273,56 @@ export async function recordCiRecoveryEvidenceGeneration(input: {
   if (!committed) return { ok: false, reason: refusal ?? 'CI recovery ledger could not record the evidence generation' };
   if (record === undefined) return { ok: false, reason: 'CI recovery ledger could not record the evidence generation' };
   return { ok: true, record };
+}
+
+/** Records the delivery result of a push bound to the fix operation it completes (new format, design "作用別の結果"). */
+export async function recordCiRecoveryPushReceipt(input: {
+  readonly runPaths: RunPaths;
+  readonly recoveryRunId: string;
+  readonly operationId: string;
+  readonly headSha: string;
+  readonly status: 'confirmed' | 'failed' | 'unknown';
+  readonly error?: string;
+}): Promise<CiRecoveryLedgerOutcome> {
+  let refusal: string | undefined;
+  const { record, committed } = await updateRecord(input.runPaths, (current) => {
+    if (current === undefined) { refusal = 'CI recovery ledger is missing'; return undefined; }
+    if (current.recoveryRunId !== input.recoveryRunId) { refusal = 'CI recovery ledger belongs to another run'; return undefined; }
+    const operation = current.operations.find((candidate) => candidate.id === input.operationId);
+    if (operation === undefined || operation.kind !== 'fix' || operation.headSha !== input.headSha) {
+      refusal = 'CI recovery push receipt has no matching fix operation';
+      return undefined;
+    }
+    const existing = (current.pushReceipts ?? []).find((receipt) => receipt.operationId === input.operationId);
+    if (existing !== undefined) {
+      if (existing.status === input.status) return undefined;
+      refusal = `CI recovery push receipt for ${input.operationId} already ended as ${existing.status}`;
+      return undefined;
+    }
+    return {
+      ...current,
+      version: current.version + 1,
+      pushReceipts: [...(current.pushReceipts ?? []), {
+        operationId: input.operationId, headSha: input.headSha, status: input.status,
+        ...(input.error === undefined ? {} : { error: input.error }),
+      }],
+    };
+  });
+  if (!committed) return { ok: false, reason: refusal ?? 'CI recovery ledger could not record the push receipt' };
+  if (record === undefined) return { ok: false, reason: 'CI recovery ledger could not record the push receipt' };
+  return { ok: true, record };
+}
+
+/**
+ * The receipt that proves the design's `push_ci_fix` restart may continue: a push bound to the latest fix round of
+ * this recovery run for the target HEAD. A `confirmed` fix alone never qualifies; the caller must stop otherwise.
+ */
+export function provenPushReceipt(record: CiRecoveryLedgerRecord, headSha: string):
+  { readonly status: 'confirmed' | 'failed' | 'unknown' } | undefined {
+  const fix = [...record.operations].reverse().find((operation) => operation.kind === 'fix' && operation.headSha === headSha);
+  if (fix === undefined) return undefined;
+  const receipt = (record.pushReceipts ?? []).find((candidate) => candidate.operationId === fix.id && candidate.headSha === headSha);
+  return receipt === undefined ? undefined : { status: receipt.status };
 }
 
 /** Moves the record to a new evidence generation after the previous version was verified. */

@@ -19,7 +19,9 @@ import { hasCurrentEvidenceContract, hasInvestigationSummary } from './ci-recove
 import {
   beginCiRecoveryRun,
   ciRecoveryOperationId,
+  provenPushReceipt,
   readCiRecoveryLedgerForResume,
+  recordCiRecoveryPushReceipt,
   reserveCiRecoveryOperation,
   settleCiRecoveryOperation,
 } from './ci-recovery-ledger.js';
@@ -256,9 +258,18 @@ async function assertCiPushRestartAllowed(
   if (ledger === undefined || ledger.record.recoveryRunId !== options.runPaths.slug) {
     throw new Error('CI fix push cannot restart: no recovery trial record for this run');
   }
-  const fixRecord = [...ledger.record.operations].reverse().find((operation) => operation.kind === 'fix');
-  if (fixRecord?.status !== 'confirmed') {
+  const headSha = ledger.record.operations.find((operation) => operation.kind === 'fix')?.headSha;
+  if (headSha === undefined) {
+    throw new Error('CI fix push cannot restart: the recovery has no fix operation to continue from');
+  }
+  // A `confirmed` fix alone cannot tell "push never sent" from "push already applied", so the restart needs the
+  // new-format delivery receipt bound to that fix and HEAD. Without it the run stops before any Git action.
+  const receipt = provenPushReceipt(ledger.record, headSha);
+  if (receipt === undefined) {
     throw new Error('CI fix push cannot restart: the recovery action result is not confirmed');
+  }
+  if (receipt.status !== 'confirmed') {
+    throw new Error(`CI fix push cannot restart: the recovery action result is not confirmed (${receipt.status})`);
   }
 }
 
@@ -305,6 +316,11 @@ async function commitAndPushWithFixReservation(
   if (fixOperation === undefined) throw new Error('CI fix push requires a fix slot before it can push');
   const result = await commitAndPushEffect(options, payload as Parameters<typeof commitAndPushEffect>[1]);
   const succeeded = result.success === true;
+  // New format: persist the delivery receipt bound to this fix and HEAD so a later restart can prove whether the
+  // push was applied, and a `confirmed` fix alone can never authorize a resend.
+  await recordCiRecoveryPushReceipt({ runPaths: options.runPaths, recoveryRunId: record.recoveryRunId,
+    operationId: fixOperation.id, headSha, status: succeeded ? 'confirmed' : 'unknown',
+    ...(succeeded || typeof result.error !== 'string' ? {} : { error: result.error }) }).catch(() => undefined);
   if (fixOperation.status === 'pending') {
     await settleCiRecoveryOperation({ runPaths: options.runPaths, recoveryRunId: record.recoveryRunId,
       operationId: fixOperation.id, status: succeeded ? 'confirmed' : 'unknown',
