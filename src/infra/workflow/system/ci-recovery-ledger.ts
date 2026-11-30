@@ -1390,11 +1390,8 @@ export function readCiRecoveryTaskCompletion(input: {
  * reference names the request and recovery id, the terminal result carries the content hash. It is written only when
  * all three exist and agree, so no caller can attest a completion that was never produced.
  */
-export function recordCiRecoveryTaskCompletionFromRun(input: {
-  readonly runsDirectory: string;
-  readonly targetSlug: string;
-}): void {
-  const runPaths = buildRunPathsFromRunsDirectory(input.runsDirectory, input.targetSlug);
+export function recordCiRecoveryTaskCompletionFromRun(runPaths: RunPaths): void {
+  const targetSlug = runPaths.slug;
   const reference = readReference(runPaths);
   const saved = readStoredTerminalResult(runPaths);
   if (reference === undefined || saved === undefined || reference.requestKey === undefined
@@ -1402,15 +1399,15 @@ export function recordCiRecoveryTaskCompletionFromRun(input: {
     throw new CiRecoveryLedgerError('CI recovery task completion has no workflow terminal result to reference');
   }
   if (saved.requestKey !== reference.requestKey || saved.recoveryRunId !== reference.recoveryRunId
-    || saved.targetSlug !== input.targetSlug || saved.ownerGeneration !== reference.ownerGeneration) {
+    || saved.targetSlug !== targetSlug || saved.ownerGeneration !== reference.ownerGeneration) {
     throw new CiRecoveryLedgerError('CI recovery task completion does not match the stored workflow terminal');
   }
   recordCiRecoveryTaskCompletion({
-    runsDirectory: input.runsDirectory,
-    targetSlug: input.targetSlug,
+    runsDirectory: dirname(runPaths.runRootAbs),
+    targetSlug: targetSlug,
     evidence: { recoveryRunId: reference.recoveryRunId, requestKey: reference.requestKey,
       resultContentHash: saved.contentHash },
-    runSlug: input.targetSlug,
+    runSlug: targetSlug,
   });
 }
 

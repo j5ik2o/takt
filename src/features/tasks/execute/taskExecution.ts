@@ -4,7 +4,8 @@
 
 import type { TaskRunner, TaskInfo, TaskResult, WorktreeResult } from '../../../infra/task/index.js';
 import { execFileSync } from 'node:child_process';
-import { basename, join } from 'node:path';
+import { dirname } from 'node:path';
+import type { RunPaths } from '../../../core/workflow/run/run-paths.js';
 import { readCiRecoveryTaskCompletion,
   recordCiRecoveryTaskCompletionFromRun } from '../../../infra/workflow/system/ci-recovery-ledger.js';
 import { randomUUID } from 'node:crypto';
@@ -370,8 +371,13 @@ async function executeTaskAndCompleteWithDetailsInScope(
     // the task as done; without it the run stops instead of inventing success and instead of re-firing anything.
     if (taskRunResult.reusedConfirmedResult !== undefined) {
       const evidence = taskRunResult.reusedConfirmedResult;
-      // The runs directory is the project's own; the target named by the evidence is rebuilt under it.
-      const runsDirectory = join(projectRootCwd, '.takt', 'runs');
+      // The verified run paths carried by the execution result are the only accepted location: no project `.takt/runs`
+      // guess, no caller-supplied path. A result without them cannot prove where its evidence lives.
+      const verifiedPaths = taskRunResult.runPaths;
+      if (verifiedPaths === undefined || verifiedPaths.slug !== evidence.targetSlug) {
+        throw new TaskStoppedError(task.name, task.executionId ?? `reuse-${evidence.requestKey}`);
+      }
+      const runsDirectory = dirname(verifiedPaths.runRootAbs);
       const completed = readCiRecoveryTaskCompletion({
         runsDirectory, targetSlug: evidence.targetSlug, evidence, runSlug: evidence.targetSlug,
       });
@@ -492,12 +498,12 @@ async function executeTaskAndCompleteWithDetailsInScope(
     // #292: the finish hook runs after this scope returns, so evidence is issued only once the hook's own outcome is
     // known to be `ran` or `not-configured`. Until then nothing is recorded: an unrun or unknown hook must not be
     // reported as completed, and a repeat then finds no evidence and stops instead of re-firing anything.
-    if (taskRunResult.success && taskResult.success && taskRunResult.runDirectory !== undefined
+    if (taskRunResult.success && taskResult.success && taskRunResult.runPaths !== undefined
       && onHookOutcome !== undefined) {
-      const runDirectory = taskRunResult.runDirectory;
+      const runPaths = taskRunResult.runPaths;
       onHookOutcome((hookOutcome) => {
         if (hookOutcome !== 'ran' && hookOutcome !== 'not-configured') return;
-        recordOriginalTaskCompletion({ projectRootCwd, runDirectory });
+        recordOriginalTaskCompletion({ runPaths });
       });
     }
     return {
@@ -551,14 +557,10 @@ async function executeTaskAndCompleteWithDetailsInScope(
  * the exact saved terminal, so the record can only be written for the run that actually produced it.
  */
 function recordOriginalTaskCompletion(input: {
-  readonly projectRootCwd: string;
-  readonly runDirectory: string;
+  readonly runPaths: RunPaths;
 }): void {
   try {
-    recordCiRecoveryTaskCompletionFromRun({
-      runsDirectory: join(input.projectRootCwd, '.takt', 'runs'),
-      targetSlug: basename(input.runDirectory),
-    });
+    recordCiRecoveryTaskCompletionFromRun(input.runPaths);
   } catch {
     // A failed evidence write must not turn a completed task into a failure; the next repeat stops instead.
   }

@@ -12,6 +12,7 @@ import type {
   WorkflowSystemCommandsConfig,
 } from '../../../core/models/config-types.js';
 import type { ProviderPermissionProfiles } from '../../../core/models/provider-profiles.js';
+import type { RunPaths } from '../../../core/workflow/run/run-paths.js';
 import type { StepProviderOptions } from '../../../core/models/workflow-types.js';
 import type { McpServerConfig, WorkflowRestartPoint, WorkflowResumePoint } from '../../../core/models/index.js';
 import type { ProviderType } from '../../../shared/types/provider.js';
@@ -229,6 +230,12 @@ export interface WorkflowExecutionResult {
     readonly targetSlug: string;
     readonly resultContentHash: string;
   };
+  /**
+   * #292: the run directory this result belongs to, as verified by the lifecycle that produced or read it. Outer
+   * processing uses these paths (and the runs directory derived from them) instead of guessing the project's
+   * `.takt/runs`, so a custom run directory is honoured and an unverified path is never accepted.
+   */
+  runPaths?: RunPaths;
 }
 
 /** Metadata from interactive mode, passed through to NDJSON logging */

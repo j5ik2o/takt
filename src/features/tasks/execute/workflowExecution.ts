@@ -290,6 +290,7 @@ async function executeWorkflowInternal(
       // Marked as reused so the outer task processing never re-fires its post-processing or finish hook for it.
       ...(activeRun.confirmedEvidence === undefined ? {} : { reusedConfirmedResult: {
         ...activeRun.confirmedEvidence, targetSlug: activeRun.runSlug } }),
+      runPaths: activeRun.runPaths,
     };
   }
   const artifactResumeSource = resumeLineage.artifactResumeSource;
@@ -690,6 +691,7 @@ async function executeWorkflowInternal(
         runDirectory: bootstrap.runPaths.runRootAbs,
         reportDirectory: bootstrap.runPaths.reportsAbs,
         ndjsonLogPath: bootstrap.ndjsonLogPath,
+        runPaths: bootstrap.runPaths,
         exceeded: isIterationLimitExceeded,
         ...(isIterationLimitExceeded ? { exceededInfo: eventBridge.state.exceededInfo } : {}),
       };
