@@ -6,7 +6,9 @@ import type { TaskRunner, TaskInfo, TaskResult, WorktreeResult } from '../../../
 import { execFileSync } from 'node:child_process';
 import { dirname } from 'node:path';
 import type { RunPaths } from '../../../core/workflow/run/run-paths.js';
-import { readCiRecoveryTaskCompletion,
+import { advanceCiRecoveryTaskOuterStateForRun,
+  readCiRecoveryTaskCompletion,
+  readCiRecoveryTaskOuterStateForRun,
   recordCiRecoveryTaskCompletionFromRun } from '../../../infra/workflow/system/ci-recovery-ledger.js';
 import { randomUUID } from 'node:crypto';
 import type { GoalTaskResult } from '../../../infra/goals/schema.js';
@@ -129,11 +131,15 @@ export async function executeTaskAndCompleteWithDetails(
   // the saved PR merge task — returns through here, so the finish hook is attached at this one place.
   // The scope installs a callback here; the hook wrapper invokes it with the hook's real outcome after the hook ran,
   // so completion evidence is issued only for a proven hook completion (or no configured hook), never earlier.
-  return withTaskFinishHook(cwd, taskRunner, task.name, (onHookOutcome) => withTaskRuntimeAssignment(
+  let outerStop: { failureReason: string } | undefined;
+  const result = await withTaskFinishHook(cwd, taskRunner, task.name, (onHookOutcome) => withTaskRuntimeAssignment(
     task.data?.runtime_assignment, () => executeTaskAndCompleteWithDetailsInScope(
       task, taskRunner, cwd, taskExecutor, taskExecutionOptions, parallelOptions, taskContext, gitProvider,
       onHookOutcome,
+      (failureReason) => { outerStop = { failureReason }; },
     )), { emitStatusLog: parallelOptions?.outputMode !== 'silent' });
+  // A stopped outer step reports a plain failure: the scope did not throw, so no failure save or hook fires for it.
+  return outerStop === undefined ? result : { success: false, failureReason: outerStop.failureReason };
 }
 
 async function executeTaskAndCompleteWithDetailsInScope(
@@ -146,6 +152,7 @@ async function executeTaskAndCompleteWithDetailsInScope(
   taskContext?: TaskExecutionContextOverride,
   gitProvider?: GitProvider,
   onHookOutcome?: (sink: (hookOutcome: 'ran' | 'not-configured' | 'not-run' | 'failed' | 'unconfirmed') => void) => void,
+  onOuterStop?: (failureReason: string) => void,
 ): Promise<TaskCompletionResult> {
   if (task.data?.merge_task === true) {
     const { executePersistedPrMergeTask } = await import('../../merge/index.js');
@@ -365,6 +372,8 @@ async function executeTaskAndCompleteWithDetailsInScope(
     }
 
     const completedAt = new Date().toISOString();
+    // A continuation proven `not-started` by an earlier attempt resumes the normal post-processing once.
+    let resumingNotStarted: RunPaths | undefined;
     // #292: a reused confirmed workflow result never re-enters the outer task processing. Its post-processing (result
     // save, commit/push) and finish hook already ran for the original attempt, so they must not run twice. Only
     // durable evidence of that completed outer processing for this exact request and terminal result lets us return
@@ -374,39 +383,73 @@ async function executeTaskAndCompleteWithDetailsInScope(
       // The verified run paths carried by the execution result are the only accepted location: no project `.takt/runs`
       // guess, no caller-supplied path. A result without them cannot prove where its evidence lives.
       const verifiedPaths = taskRunResult.runPaths;
+      // A stop here is reported as a plain failure and never re-runs any outer step: no result save, no finish hook,
+      // no post-processing. It is not routed through the normal interruption catch, which would save a failure again.
+      const stop = (failureReason: string): TaskCompletionResult => {
+        onOuterStop?.(failureReason);
+        return { success: false, failureReason };
+      };
       if (verifiedPaths === undefined || verifiedPaths.slug !== evidence.targetSlug) {
-        throw new TaskStoppedError(task.name, task.executionId ?? `reuse-${evidence.requestKey}`);
+        return stop('CI recovery retry stopped: the saved result has no verified run directory');
       }
       const runsDirectory = dirname(verifiedPaths.runRootAbs);
       const completed = readCiRecoveryTaskCompletion({
         runsDirectory, targetSlug: evidence.targetSlug, evidence, runSlug: evidence.targetSlug,
       });
       if (completed === undefined) {
-        // The workflow finished, but nothing proves its outer processing completed for this request: report an
-        // interruption that is not safe to retry automatically, without re-running the post-processing or hook.
-        throw new TaskStoppedError(task.name, task.executionId ?? `reuse-${evidence.requestKey}`);
-      }
-      const completion = snapshot(true);
-      return {
-        success: true,
-        taskResult: {
-          ...buildTaskResult({ task: executionTask, runResult: taskRunResult, startedAt, completedAt,
-            branch, worktreePath }),
+        // Only a durable `not-started` mark proves the earlier attempt failed before any commit/push effect: the one
+        // state safe to resume. `started`, a missing state or a conflicting one is an unknown effect and stops.
+        const outer = readCiRecoveryTaskOuterStateForRun(verifiedPaths);
+        if (outer?.state !== 'not-started') {
+          return stop('CI recovery retry stopped: the previous post-processing result is unknown or unconfirmed');
+        }
+        resumingNotStarted = verifiedPaths;
+      } else {
+        // Already fully completed by the earlier attempt: the same request is done. Nothing runs again.
+        const completion = snapshot(true);
+        return {
+          success: true,
+          taskResult: {
+            ...buildTaskResult({ task: executionTask, runResult: taskRunResult, startedAt, completedAt,
+              branch, worktreePath }),
+            ...(completion === undefined ? {} : { completion }),
+          },
           ...(completion === undefined ? {} : { completion }),
-        },
-        ...(completion === undefined ? {} : { completion }),
-        runSlug: evidence.targetSlug,
-      };
+          runSlug: evidence.targetSlug,
+        };
+      }
     }
     const taskSuccess = taskRunResult.success;
 
     let prUrl: string | undefined;
     let prFailedError: string | undefined;
     let postExecutionTaskError: string | undefined;
+    // #292: the outer effect's state is recorded around it. The original attempt proves `not-started` and reserves
+    // `started` immediately before the effect, so a later attempt can tell "definitely not started" (resume) from
+    // "started, outcome unknown" (never resend). The reservation is written before postExecutionFlow can act.
+    const outerStatePaths = resumingNotStarted ?? taskRunResult.runPaths;
+    if (taskSuccess && isWorktree && outerStatePaths !== undefined) {
+      try {
+        // The original attempt first records that the effect has not begun; only then does it reserve the start.
+        if (resumingNotStarted === undefined) advanceCiRecoveryTaskOuterStateForRun({ runPaths: outerStatePaths, state: 'not-started' });
+        // The pre-effect failures (issue lookup, clone resolution) must leave the durable `not-started` intact; the
+        // reservation to `started` happens after them and immediately before postExecutionFlow.
+      } catch {
+        // Not a managed continuation (no saved terminal result): there is no outer state to track.
+      }
+    }
     if (taskSuccess && isWorktree) {
       const issues = gitProvider === undefined
         ? resolveTaskIssue(issueNumber, projectRootCwd)
         : resolveTaskIssue(issueNumber, projectRootCwd, gitProvider);
+      // Reserve the effect immediately before it can act: from here on the outcome is unknown until it returns.
+      if (outerStatePaths !== undefined) {
+        try {
+          advanceCiRecoveryTaskOuterStateForRun({ runPaths: outerStatePaths, state: 'started' });
+        } catch {
+          // No state to track for a run without a saved terminal result.
+        }
+      }
       const postResult = await postExecutionFlow({
         workflowHasCaccia: taskRunResult.workflowHasCaccia,
         goalId: task.data?.goal_id,
