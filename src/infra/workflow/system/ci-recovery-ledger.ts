@@ -1210,6 +1210,140 @@ export async function readCiRecoveryConfirmedResult(input: {
 }
 
 /**
+ * The outer post-processing state of one continuation, written before and around the effect: `not-started` proves the
+ * effect had not begun (the only state safe to resume), `started` is the reservation taken just before the commit/push
+ * effect (its outcome is unknown until `completed`), and `completed` is the confirmed full completion. Only
+ * `not-started` may be retried and only `completed` may be reported as done; a missing or other state stops.
+ */
+export interface CiRecoveryTaskOuterState {
+  readonly format: 'takt.ci-recovery-task-outer-state/1';
+  readonly recoveryRunId: string;
+  readonly requestKey: string;
+  readonly targetSlug: string;
+  readonly resultContentHash: string;
+  readonly runSlug: string;
+  readonly state: 'not-started' | 'started' | 'completed';
+  readonly updatedAt: string;
+}
+
+function taskOuterStatePath(runPaths: RunPaths): string {
+  return join(runPaths.runRootAbs, 'ci-recovery-task-outer-state.json');
+}
+
+/**
+ * The evidence a target's own stored files prove: its reference names the request and recovery id, its terminal result
+ * carries the content hash. `undefined` when any piece is missing or they disagree.
+ */
+function evidenceFromRun(runPaths: RunPaths): { recoveryRunId: string; requestKey: string; resultContentHash: string } | undefined {
+  const reference = readReference(runPaths);
+  const saved = readStoredTerminalResult(runPaths);
+  if (reference === undefined || saved === undefined || reference.requestKey === undefined
+    || saved.contentHash === undefined) return undefined;
+  if (saved.requestKey !== reference.requestKey || saved.recoveryRunId !== reference.recoveryRunId
+    || saved.targetSlug !== runPaths.slug || saved.ownerGeneration !== reference.ownerGeneration) return undefined;
+  return { recoveryRunId: reference.recoveryRunId, requestKey: reference.requestKey,
+    resultContentHash: saved.contentHash };
+}
+
+/** Reads the outer state of one target; `undefined` when it was never written or does not name the same result. */
+export function readCiRecoveryTaskOuterState(input: {
+  readonly runsDirectory: string;
+  readonly targetSlug: string;
+  readonly evidence: { readonly recoveryRunId: string; readonly requestKey: string; readonly resultContentHash: string };
+}): CiRecoveryTaskOuterState | undefined {
+  const runPaths = buildRunPathsFromRunsDirectory(input.runsDirectory, input.targetSlug);
+  const snapshot = readPrivateFileState(taskOuterStatePath(runPaths));
+  if (!('content' in snapshot)) return undefined;
+  const saved = JSON.parse(snapshot.content.toString('utf8')) as CiRecoveryTaskOuterState;
+  if (saved.format !== 'takt.ci-recovery-task-outer-state/1'
+    || saved.recoveryRunId !== input.evidence.recoveryRunId
+    || saved.requestKey !== input.evidence.requestKey
+    || saved.targetSlug !== input.targetSlug
+    || saved.resultContentHash !== input.evidence.resultContentHash) {
+    return undefined;
+  }
+  return saved;
+}
+
+/** The outer state of a run, derived from the run's own files; `undefined` when unreadable or never written. */
+export function readCiRecoveryTaskOuterStateForRun(runPaths: RunPaths): CiRecoveryTaskOuterState | undefined {
+  const evidence = evidenceFromRun(runPaths);
+  const snapshot = readPrivateFileState(taskOuterStatePath(runPaths));
+  if (!('content' in snapshot)) return undefined;
+  const saved = JSON.parse(snapshot.content.toString('utf8')) as CiRecoveryTaskOuterState;
+  if (evidence === undefined || saved.format !== 'takt.ci-recovery-task-outer-state/1'
+    || saved.recoveryRunId !== evidence.recoveryRunId || saved.requestKey !== evidence.requestKey
+    || saved.resultContentHash !== evidence.resultContentHash || saved.targetSlug !== runPaths.slug) {
+    return undefined;
+  }
+  return saved;
+}
+
+/** Advances the outer state of a run under its lock, deriving the evidence from the run's own files. */
+export function advanceCiRecoveryTaskOuterStateForRun(input: {
+  readonly runPaths: RunPaths;
+  readonly state: 'not-started' | 'started' | 'completed';
+}): void {
+  const evidence = evidenceFromRun(input.runPaths);
+  if (evidence === undefined) {
+    throw new CiRecoveryLedgerError('CI recovery task outer state has no workflow terminal result to reference');
+  }
+  const path = taskOuterStatePath(input.runPaths);
+  const next: CiRecoveryTaskOuterState = {
+    format: 'takt.ci-recovery-task-outer-state/1',
+    recoveryRunId: evidence.recoveryRunId, requestKey: evidence.requestKey,
+    targetSlug: input.runPaths.slug, resultContentHash: evidence.resultContentHash,
+    runSlug: input.runPaths.slug, state: input.state, updatedAt: new Date().toISOString(),
+  };
+  runPrivateFileExclusive(`${path}.lock`, () => {
+    const existing = readCiRecoveryTaskOuterStateForRun(input.runPaths);
+    if (existing !== undefined) {
+      if (existing.state === next.state) return;
+      const order = { 'not-started': 0, started: 1, completed: 2 } as const;
+      if (order[next.state] <= order[existing.state]) {
+        throw new CiRecoveryLedgerError('CI recovery task outer state cannot move backwards');
+      }
+    }
+    ensurePrivateDirectory(dirname(path));
+    writePrivateFile(path, `${JSON.stringify(next, null, 2)}\n`);
+    fsyncParentDirectory(dirname(path));
+  });
+}
+
+/**
+ * Advances the outer state under the target's lock. Forward-only: `not-started` and `started` are written once per
+ * step, `completed` is terminal. A backward or conflicting transition is refused, never overwritten.
+ */
+export function advanceCiRecoveryTaskOuterState(input: {
+  readonly runsDirectory: string;
+  readonly targetSlug: string;
+  readonly evidence: { readonly recoveryRunId: string; readonly requestKey: string; readonly resultContentHash: string };
+  readonly state: 'not-started' | 'started' | 'completed';
+}): void {
+  const runPaths = buildRunPathsFromRunsDirectory(input.runsDirectory, input.targetSlug);
+  const path = taskOuterStatePath(runPaths);
+  const next: CiRecoveryTaskOuterState = {
+    format: 'takt.ci-recovery-task-outer-state/1',
+    recoveryRunId: input.evidence.recoveryRunId, requestKey: input.evidence.requestKey,
+    targetSlug: input.targetSlug, resultContentHash: input.evidence.resultContentHash,
+    runSlug: input.targetSlug, state: input.state, updatedAt: new Date().toISOString(),
+  };
+  runPrivateFileExclusive(`${path}.lock`, () => {
+    const existing = readCiRecoveryTaskOuterState(input);
+    if (existing !== undefined) {
+      if (existing.state === next.state) return;
+      const order = { 'not-started': 0, started: 1, completed: 2 } as const;
+      if (order[next.state] <= order[existing.state]) {
+        throw new CiRecoveryLedgerError('CI recovery task outer state cannot move backwards');
+      }
+    }
+    ensurePrivateDirectory(dirname(path));
+    writePrivateFile(path, `${JSON.stringify(next, null, 2)}\n`);
+    fsyncParentDirectory(dirname(path));
+  });
+}
+
+/**
  * The outer task completion record for one continuation: proof that the task-level post-processing (result save,
  * finish hook) completed for the exact workflow terminal identified by `resultContentHash`. It is written only after
  * that post-processing succeeded, so a repeated request can answer from it instead of re-running the outer steps.
