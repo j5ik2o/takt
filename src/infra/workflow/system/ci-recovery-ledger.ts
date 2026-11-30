@@ -366,7 +366,7 @@ export async function selectCiRecoveryTarget(input: {
   let refusal: string | undefined;
   let selected: CiRecoveryLineageEntry | undefined;
   let reused = false;
-  const { record, committed } = await updateRecord(input.runPaths, (current) => {
+  await updateRecord(input.runPaths, (current) => {
     if (current === undefined) { refusal = 'CI recovery ledger is missing'; return undefined; }
     if (current.recoveryRunId !== input.recoveryRunId) { refusal = 'CI recovery ledger belongs to another run'; return undefined; }
     const lineage = current.lineage ?? [];
@@ -393,8 +393,11 @@ export async function selectCiRecoveryTarget(input: {
     selected = entry;
     return { ...current, version: current.version + 1, lineage: [...lineage, entry] };
   });
-  if (!committed) return { ok: false, reason: refusal ?? 'CI recovery ledger could not record the request key' };
-  if (record === undefined || selected === undefined) {
+  // A key already recorded resolves to its target with no write; that read-reuse is a success, not a refused
+  // update. Only an actual refusal (a different source for this key, or another open target for this source)
+  // leaves `refusal` set and fails.
+  if (refusal !== undefined) return { ok: false, reason: refusal };
+  if (selected === undefined) {
     return { ok: false, reason: 'CI recovery ledger could not record the request key' };
   }
   return { ok: true, entry: selected, reused };
