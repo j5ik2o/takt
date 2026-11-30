@@ -126,9 +126,12 @@ export async function executeTaskAndCompleteWithDetails(
 ): Promise<TaskCompletionResult> {
   // Every exit of a queued task — completed, failed, interrupted, errored, exceeded, pr_failed, and
   // the saved PR merge task — returns through here, so the finish hook is attached at this one place.
-  return withTaskFinishHook(cwd, taskRunner, task.name, () => withTaskRuntimeAssignment(
+  // The scope installs a callback here; the hook wrapper invokes it with the hook's real outcome after the hook ran,
+  // so completion evidence is issued only for a proven hook completion (or no configured hook), never earlier.
+  return withTaskFinishHook(cwd, taskRunner, task.name, (onHookOutcome) => withTaskRuntimeAssignment(
     task.data?.runtime_assignment, () => executeTaskAndCompleteWithDetailsInScope(
       task, taskRunner, cwd, taskExecutor, taskExecutionOptions, parallelOptions, taskContext, gitProvider,
+      onHookOutcome,
     )), { emitStatusLog: parallelOptions?.outputMode !== 'silent' });
 }
 
@@ -141,6 +144,7 @@ async function executeTaskAndCompleteWithDetailsInScope(
   parallelOptions?: TaskExecutionParallelOptions,
   taskContext?: TaskExecutionContextOverride,
   gitProvider?: GitProvider,
+  onHookOutcome?: (sink: (hookOutcome: 'ran' | 'not-configured' | 'not-run' | 'failed' | 'unconfirmed') => void) => void,
 ): Promise<TaskCompletionResult> {
   if (task.data?.merge_task === true) {
     const { executePersistedPrMergeTask } = await import('../../merge/index.js');
@@ -485,8 +489,16 @@ async function executeTaskAndCompleteWithDetailsInScope(
     // #292: only after the original attempt really saved its result does it record the outer completion proof, bound
     // to the workflow terminal's saved content. The finish hook runs after this scope returns, for this one attempt
     // only; a repeat finds this record and never reaches the hook. A missing record on a repeat stays a stop.
-    if (taskRunResult.success && taskResult.success) {
-      recordOriginalTaskCompletion({ projectRootCwd, runDirectory: taskRunResult.runDirectory! });
+    // #292: the finish hook runs after this scope returns, so evidence is issued only once the hook's own outcome is
+    // known to be `ran` or `not-configured`. Until then nothing is recorded: an unrun or unknown hook must not be
+    // reported as completed, and a repeat then finds no evidence and stops instead of re-firing anything.
+    if (taskRunResult.success && taskResult.success && taskRunResult.runDirectory !== undefined
+      && onHookOutcome !== undefined) {
+      const runDirectory = taskRunResult.runDirectory;
+      onHookOutcome((hookOutcome) => {
+        if (hookOutcome !== 'ran' && hookOutcome !== 'not-configured') return;
+        recordOriginalTaskCompletion({ projectRootCwd, runDirectory });
+      });
     }
     return {
       success: taskRunResult.success,
