@@ -283,12 +283,14 @@ export async function executePersistedPrMergeTask(
   const gate = await acquireCloneGateForPath(projectCwd, task.worktreePath, { nonBlocking: true });
   if (gate.outcome !== 'acquired') {
     const reason = `PR merge clone gate is unavailable: ${gate.reason}`;
-    // #294: a clone whose gate cannot be proven (unmanaged or outside the base, a gate another
-    // execution holds, or a place that cannot hold a gate file) is never touched here. The refusal
-    // ends this attempt through the existing failure save, compared with its own execution ID, so
-    // the saved task is not left running and the finish hook reports it once; a newer attempt or a
-    // competing execution never has its state replaced.
-    if (gate.outcome === 'unavailable' || gate.outcome === 'busy') {
+    // #294: a gate that is busy has a legitimate holder (possibly this attempt's own execution),
+    // so the state is left to that holder: nothing is saved and the finish hook does not run, with
+    // or without an execution ID. Only a clone whose gate cannot be proven (unmanaged or outside
+    // the base, a place that cannot hold a gate file) ends this attempt through the existing
+    // failure save, compared with the execution ID it names and only while that attempt is still
+    // running; a competing execution's or a newer attempt's state is never replaced. The clone is
+    // not read, created, moved or deleted here in either case.
+    if (gate.outcome === 'unavailable') {
       saveRefusedAttemptFailure(runner, task, reason);
     }
     throw new Error(reason);

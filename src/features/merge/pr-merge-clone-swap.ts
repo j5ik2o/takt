@@ -1,5 +1,5 @@
 import {
-  closeSync, existsSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, realpathSync,
+  closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync,
   renameSync, statSync, writeSync,
 } from 'node:fs';
 import { randomBytes } from 'node:crypto';
@@ -417,10 +417,9 @@ function branchAt(cwd: string): string {
   return match?.[1] ?? '';
 }
 
-/** Read a file; the reader is bound through getBuiltinModule like the sync calls below. */
 function readFile(target: string): string | undefined {
   try {
-    return String(process.getBuiltinModule('node:fs').readFileSync(target, 'utf-8'));
+    return readFileSync(target, 'utf-8');
   } catch {
     return undefined;
   }
