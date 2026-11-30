@@ -8,7 +8,7 @@
 - 凍った e626 の読み：引用の中で `\` の直後の行の終わりはエスケープされず、値はそこで終わる。次の行は新しく読む（M1 族の根、設計の1節）。
 - 新しい読みは、`\` を含むむき出しの値の後の次の語も値として読む（設計 3.5、#194 の D 族。`NEXT_WORD`）。
 - 強制の切りで窓の全部を確定した後、新しい読みは確定の終わりの状態から続きを読む（設計 5.5、`RESUME_AT_END`）。
-- 行の終わりを含む実行の秘密を1つ（`P⏎PP`、`abc⏎secret` の縮小）置き、窓の末尾がその接頭辞か、出現が切れる所をまたぐ間は切らない（設計 5.3 の 4、`SECRET_ON`）。接頭辞で保留した後は、保留した接頭辞が続く間は改行があっても読まず、続かなくなった write だけ読む（設計 5.3 の 4 の案2、`RECHECK_HELD`・`HELD_ALIVE_CHECK`）。write は秘密を値から外すことがあり（`writeDropping`、1回だけ）、値が最後に読んだときと違う write も読む（`RECHECK_VALUES`）。秘密は保留にだけ使い、伏せには使わない。
+- 行の終わりを含む実行の秘密を1つ（`P⏎PP`、`abc⏎secret` の縮小）置き、窓の末尾がその接頭辞か、出現が切れる所をまたぐ間は切らない（設計 5.3 の 4、`SECRET_ON`）。接頭辞で保留した後は、すべての改行直後が完全一致の内部か末尾の接頭辞に覆われていれば、上限内で読みを省ける（`allCutsHeld`）。write は秘密を値から外すことがあり（`writeDropping`、1回だけ）、値が最後に読んだときと違う write も読む（`RECHECK_VALUES`）。秘密は保留にだけ使い、伏せには使わない。
 - 強制の切りが `\` の直後に来た後、省く判定は `pending` の頭の `\` の連なりを、持ち越した `\` から数える（設計 5.4 の 2、`ESC_CARRY`）。
 
 preview は write のたびに計算して状態に持つ。凍った読みは、`pending` が `PV_SMALL` 以下か、最後に読み直した長さの2倍以上に育ったときだけ読み直し、読み直さない回は `pending` の全部を伏せる（設計 5.6 の重さの上限、比 2）。
@@ -53,7 +53,7 @@ quint typecheck redactionStream_test.qnt
 # 場面の試験
 # 壊した版は、skipUnion（壊していない別の形）を除いて、違反を決まった道で再現する試験を持つ
 for m in design designWide holdNewOnly holdNewOnlyWide emitNewOnly noResume resumeNewOnly resumeNewOnlyWide \
-    previewNewOnly previewStale nextWordNoHold escapeAny newClosersOnly fromLastWrite resumeAtValueStart skipHeldPrefix valuesDropSkipped escapeNoCarry heldNoAliveCheck; do
+    previewNewOnly previewStale nextWordNoHold escapeAny newClosersOnly fromLastWrite resumeAtValueStart skipHeldPrefix valuesDropSkipped escapeNoCarry heldNoAliveCheck releaseCoveredCut; do
   quint test --main=$m redactionStream_test.qnt
 done
 
@@ -83,7 +83,7 @@ quint run redactionStream_test.qnt --main=design --invariant=safety --max-steps=
 | `boundedPending` | 保留は `CAP + 2` を超えない |
 | `noLeak` | 確定した記号のうち、書いた全体の表示が伏せるものは、確定でも伏せている |
 | `previewCovers` | preview（重さの上限つきで計算したもの）は、今 flush したら伏せる記号をどれも伏せる |
-| `skipSound` | 読みを省いた流れは、毎回読む流れと同じ確定と保留を持つ |
+| `skipSound` | 読みを省いた流れは、毎回読む流れと同じ確定・保留・preview を持つ |
 | `safety` | 上の5つ |
 
 ## 見ていないもの
@@ -100,3 +100,9 @@ quint run redactionStream_test.qnt --main=design --invariant=safety --max-steps=
 - PR #299 の追加条件のうち、区切りのない長い語は P6、後続の引用符で保留が解ける J-6 は P8、完全な値と交差する切り候補・通常確定での続きの更新は P11 と次元 14 で検査する。モデルは語を残す部分確定、J-6 の先読み、値の続きの伏せを表現していない。
 - flush の後の write。モデルは flush で終わる。
 - 設計の3回目の直しで足した所：`shadow` の PEM の単位（設計 5.3 の 3。PEM の塊の中では頭を進めない）、3.5 の次の語が無いときの値の語の残りの伏せ（モデルのむき出しの値は語の全部を伏せるので、語の残りに当たる記号が無い）、`sensitiveValues` の3つの入れ物と値の集めを1回にまとめる項（設計 5.7）。モデルは変えていない。P9・P10 と関門の台が見る。
+
+## READ-6 の自己重複
+
+`designWide.overlappingCompletionTest` は、完全一致が最初の改行を覆い、重なる接頭辞が次の改行を保留し、その接頭辞が崩れた write で確定が進む列を調べる。`releaseCoveredCut.prematureCommitTest` は、覆われた改行を早く出す変異で `skipSound` の違反を確認する。両方の流れで同じタイミングに preview を呼び、伏せた位置の列も比較する。
+
+`allCutsHeld` は窓の全改行を列挙した十分条件を表す。実装のキューが余分な候補を残せば通常の読みに戻る。KMP の失敗表・キューの償却量・複数値はモデルの外にあり、設計 5.3 の一時試作と PR 2・4 の台で扱う。
