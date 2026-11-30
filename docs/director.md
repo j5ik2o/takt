@@ -28,7 +28,7 @@ Names such as `takt_add_manager` are tools used by director. As a user, make the
 
 Once the manager is selected, director presents a proposal containing the manager, repository, objective, out-of-scope items, acceptance criteria, and constraints. Review it. If changes are needed, describe them in the conversation and review the revised proposal.
 
-In the TUI, leave the input field empty, use `↑↓` to select “Register goal,” and press `Enter`. The default selection is “Dismiss proposal.” Select it or press `Esc` to dismiss the proposal. Discussing other requests keeps the proposal pending. Use `/clear` to reset the conversation session while keeping the proposal.
+When the TUI is idle and the input field is empty, use `↑↓` to select “Register goal” and press `Enter`. In that state, confirm the default “Dismiss proposal” option or press `Esc` to dismiss the proposal. While a turn is running, `Esc` interrupts the turn even with an empty input field. Interrupting a turn or discussing other requests leaves the proposal pending. Use `/clear` to reset the conversation session while keeping the proposal.
 
 One human confirmation registers the goal with the selected manager. No second confirmation in manager is required. The goal records `director` as its creation origin and saves the approved proposal revision. AI text or a message to manager cannot register it without human confirmation.
 
