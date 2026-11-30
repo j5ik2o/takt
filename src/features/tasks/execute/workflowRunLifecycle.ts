@@ -42,6 +42,7 @@ import {
   publishCiRecoverySelection,
   readCiRecoveryLedgerForResume,
   recordCiRecoveryRunLink,
+  resolveCiRecoveryTipSource,
   selectCiRecoveryTarget,
   type CiRecoveryReference,
 } from '../../../infra/workflow/system/ci-recovery-ledger.js';
@@ -186,25 +187,44 @@ class WorkflowRunLifecycleAdapter {
     // target is created, and the managed engine/system boundaries still stop when an action lacks its record.
     const hasRecoverySource = input.resumeSource?.sourceRunSlug !== undefined && input.recoveryTarget !== undefined;
     const runsDirectoryForTarget = this.#runPathsDirectory ?? join(this.#cwd, '.takt', 'runs');
-    let managedContinuation: { readonly sourceRunPaths: RunPaths; readonly sourceRunSlug: string } | undefined;
+    let managedContinuation: { readonly sourceRunPaths: RunPaths; readonly sourceRunSlug: string;
+      /** The record the selection is made in (the canonical one, even when this run's source is itself a target). */
+      readonly canonicalRunPaths: RunPaths;
+      /** That record's own recovery id (A); never this run's source slug. */
+      readonly canonicalRecoveryRunId: string } | undefined;
     if (hasRecoverySource) {
       const sourceRunSlug = input.resumeSource!.sourceRunSlug!;
       const sourcePaths = buildRunPathsFromRunsDirectory(runsDirectoryForTarget, sourceRunSlug);
-      // Reading first makes an unreadable source throw here, before `reserveRunDirectory` creates a target.
-      const sourceLedger = await readCiRecoveryLedgerForResume({ runPaths: sourcePaths, recoveryRunId: sourceRunSlug });
+      // Reading first makes an unreadable source throw here, before `reserveRunDirectory` creates a target. A source
+      // that is itself a released continuation is admitted only as the origin of the next selection: its own
+      // reference is checked, and the selection then runs in the record under it. Actions keep the closure refusal.
+      const sourceTip = await resolveCiRecoveryTipSource(sourcePaths);
+      const sourceLedger = sourceTip !== undefined
+        ? { record: sourceTip.record, refusal: { fix: undefined, rerun: undefined } }
+        : await readCiRecoveryLedgerForResume({ runPaths: sourcePaths, recoveryRunId: sourceRunSlug });
       if (sourceLedger !== undefined) {
-        managedContinuation = { sourceRunPaths: sourcePaths, sourceRunSlug };
+        const canonicalRunPaths = sourceTip === undefined
+          ? sourcePaths
+          : buildRunPathsFromRunsDirectory(runsDirectoryForTarget, sourceTip.record.recoveryRunId);
+        managedContinuation = { sourceRunPaths: sourcePaths, sourceRunSlug, canonicalRunPaths,
+          canonicalRecoveryRunId: sourceLedger.record.recoveryRunId };
         if (input.resumePoint !== undefined) {
           // A saved checkpoint forms the request key, so the same request resolves the target it first chose and
           // an already published target is reopened instead of reserving a new directory.
           const decision = await decideCiRecoveryRequeue({
-            runPaths: sourcePaths, source: input.resumeSource!, resumePoint: input.resumePoint,
+            runPaths: managedContinuation.canonicalRunPaths, recoveryRunId: managedContinuation.canonicalRecoveryRunId,
+            source: input.resumeSource!, resumePoint: input.resumePoint,
             repository: input.recoveryTarget!.repository, prNumber: input.recoveryTarget!.prNumber,
           }, initialRunSlug);
           if (decision.kind === 'refuse') throw new Error(`CI recovery requeue refused: ${decision.reason}`);
           if (decision.kind === 'select') {
             lineage = { requestKey: decision.requestKey, ownerToken: decision.ownerToken, sourceSlug: sourceRunSlug };
-          } else if (decision.kind === 'reuse' && !decision.entry.closed) {
+          } else if (decision.kind === 'reuse' && decision.entry.closed) {
+            // The same request under the current tip already reached its released result: this run converges on it
+            // and starts nothing. It is not a new target and its closed ownership is not reopened.
+            targetSlug = decision.targetSlug;
+            lineage = { requestKey: decision.requestKey, ownerToken: decision.ownerToken, sourceSlug: sourceRunSlug };
+          } else if (decision.kind === 'reuse') {
             targetSlug = decision.targetSlug;
             reopenExistingTarget = decision.entry.targetCreated;
             lineage = { requestKey: decision.requestKey, ownerToken: decision.ownerToken, sourceSlug: sourceRunSlug };
@@ -234,8 +254,10 @@ class WorkflowRunLifecycleAdapter {
     }
     if (lineage !== undefined) {
       await markCiRecoveryTargetCreated({
-        runPaths: buildRunPathsFromRunsDirectory(runsDirectoryForTarget, lineage.sourceSlug),
-        recoveryRunId: lineage.sourceSlug, requestKey: lineage.requestKey, ownerToken: lineage.ownerToken,
+        runPaths: managedContinuation?.canonicalRunPaths
+          ?? buildRunPathsFromRunsDirectory(runsDirectoryForTarget, lineage.sourceSlug),
+        recoveryRunId: managedContinuation?.canonicalRunPaths.slug ?? lineage.sourceSlug,
+        requestKey: lineage.requestKey, ownerToken: lineage.ownerToken,
       });
     }
     if (managedContinuation !== undefined) {
@@ -243,8 +265,10 @@ class WorkflowRunLifecycleAdapter {
       // its consumption. It is published after the target directory is reserved and before the bootstrap, so the
       // target's ledger actions resolve to the one record and slots/effects cannot split across targets. A
       // continuation whose source record or owner proof is missing stops here, before any action.
+      // The record keeps its own recovery id (A) even when this run starts from a target (B); the decision above
+      // already returned that record, so the ledger is read by the id it carries, never by the caller's slug.
       const ledger = await readCiRecoveryLedgerForResume({
-        runPaths: managedContinuation.sourceRunPaths, recoveryRunId: managedContinuation.sourceRunSlug,
+        runPaths: managedContinuation.canonicalRunPaths, recoveryRunId: managedContinuation.canonicalRecoveryRunId,
       });
       if (ledger === undefined) throw new Error('CI recovery continuation refused: source record is unavailable');
       const owned = lineage;
@@ -257,7 +281,10 @@ class WorkflowRunLifecycleAdapter {
       }
       const referenceBase = {
         format: 'takt.ci-recovery-reference/1' as const,
+        // The saved run the request came from (B) and the physical record that owns it (A) are separate: a
+        // continuation requested from a target still resolves its actions through A's one record.
         sourceSlug: managedContinuation.sourceRunSlug,
+        ledgerSlug: managedContinuation.canonicalRunPaths.slug,
         recoveryRunId: ledger.record.recoveryRunId,
         repository: ledger.record.repository,
         prNumber: ledger.record.prNumber,
@@ -278,13 +305,13 @@ class WorkflowRunLifecycleAdapter {
         const ownerToken = createHash('sha256').update(requestKey).digest('hex').slice(0, 32);
         const checkpointHash = createHash('sha256').update(`continuation-checkpoint:${requestKey}`).digest('hex');
         const selected = await selectCiRecoveryTarget({
-          runPaths: managedContinuation.sourceRunPaths, recoveryRunId: ledger.record.recoveryRunId,
+          runPaths: managedContinuation.canonicalRunPaths, recoveryRunId: ledger.record.recoveryRunId,
           requestKey, sourceSlug: managedContinuation.sourceRunSlug, checkpointHash,
           resumeMode: input.resumeSource!.resumeMode, targetSlug: runPaths.slug, ownerToken,
         });
         if (!selected.ok) throw new Error(`CI recovery continuation refused: ${selected.reason}`);
         await markCiRecoveryTargetCreated({
-          runPaths: managedContinuation.sourceRunPaths, recoveryRunId: ledger.record.recoveryRunId,
+          runPaths: managedContinuation.canonicalRunPaths, recoveryRunId: ledger.record.recoveryRunId,
           requestKey, ownerToken: selected.entry.ownerToken,
         });
         lineage = { requestKey, ownerToken: selected.entry.ownerToken, sourceSlug: managedContinuation.sourceRunSlug };
@@ -294,8 +321,9 @@ class WorkflowRunLifecycleAdapter {
       // "継続の確定": the confirmed selection is published durably, before the handle exists, so any later action of
       // this run identifies the continuation even if its reference is never written or is removed. The record is
       // opened first so its run link (this run, the saved run it restarts) is part of the same confirmed state.
+      // The record keeps its own recovery id; this run's meta only names the saved run it restarts.
       await beginCiRecoveryRun({
-        runPaths: managedContinuation.sourceRunPaths, recoveryRunId: ledger.record.recoveryRunId,
+        runPaths: managedContinuation.canonicalRunPaths, recoveryRunId: ledger.record.recoveryRunId,
         repository: ledger.record.repository, prNumber: ledger.record.prNumber, runMetaPath: runPaths.metaAbs,
       });
       await publishCiRecoverySelection({

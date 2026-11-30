@@ -21,7 +21,14 @@ import {
  * already validated. When the inputs needed for a proof are missing the caller must stop before any Git action.
  */
 export interface CiRecoveryRequeueRequest {
+  /** The physical record that owns this request's keys (A), already opened by the caller. */
   readonly runPaths: RunPaths;
+  /**
+   * The verified canonical recovery id of that record. A continuation's source slug (B) is only the origin of the
+   * request; the ledger it is written in keeps its own id (A), so all ledger calls use this id. Defaults to the source
+   * slug, which is the same id for a first-level requeue.
+   */
+  readonly recoveryRunId?: string;
   readonly source: RunResumeSource;
   readonly resumePoint: WorkflowResumePoint | undefined;
   readonly repository: string;
@@ -74,9 +81,21 @@ export async function decideCiRecoveryRequeue(
   const requestKey = ciRecoveryRequestKey({
     sourceSlug, checkpointHash, resumeMode: request.source.resumeMode,
   });
-  const ledger = await readCiRecoveryLedgerForResume({ runPaths: request.runPaths, recoveryRunId: sourceSlug });
+  // The record keeps its own recovery id (A); the source slug (B) is where the request came from.
+  const recoveryRunId = request.recoveryRunId ?? sourceSlug;
+  let ledger = await readCiRecoveryLedgerForResume({ runPaths: request.runPaths, recoveryRunId });
+  // The physical record owns the request keys. It is opened once here when absent; once a record exists it is never
+  // re-created, and one that belongs to another recovery id is refused rather than replaced.
+  if (ledger === undefined) {
+    await beginCiRecoveryRun({ runPaths: request.runPaths, recoveryRunId,
+      repository: request.repository, prNumber: request.prNumber });
+    ledger = await readCiRecoveryLedgerForResume({ runPaths: request.runPaths, recoveryRunId });
+  }
   if (ledger === undefined) {
     return { kind: 'refuse', reason: 'CI recovery source ledger is unavailable for this requeue' };
+  }
+  if (ledger.record.recoveryRunId !== recoveryRunId) {
+    return { kind: 'refuse', reason: 'CI recovery ledger belongs to a different recovery run' };
   }
   const existing = findCiRecoveryLineage(ledger.record, requestKey);
   if (existing !== undefined) {
@@ -84,10 +103,10 @@ export async function decideCiRecoveryRequeue(
       ownerToken: existing.ownerToken };
   }
   const ownerToken = createHash('sha256').update(`${sourceSlug}\u0000${requestKey}\u0000${proposedTargetSlug}`).digest('hex').slice(0, 32);
-  await beginCiRecoveryRun({ runPaths: request.runPaths, recoveryRunId: sourceSlug,
-    repository: request.repository, prNumber: request.prNumber });
+  // The source slug stays only where it means "where the request came from": the request key and the lineage
+  // source it is recorded under. The record keeps its own recovery id.
   const selected = await selectCiRecoveryTarget({
-    runPaths: request.runPaths, recoveryRunId: sourceSlug, requestKey, sourceSlug,
+    runPaths: request.runPaths, recoveryRunId, requestKey, sourceSlug,
     checkpointHash, resumeMode: request.source.resumeMode, targetSlug: proposedTargetSlug, ownerToken,
   });
   if (!selected.ok) return { kind: 'refuse', reason: selected.reason };

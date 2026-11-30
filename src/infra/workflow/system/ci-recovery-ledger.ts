@@ -103,6 +103,8 @@ export const CiRecoveryLedgerRecordSchema = z.object({
     published: z.boolean(),
     /** tip advanced past this request; a later request re-derives its own key from the new tip. */
     tip: z.string().min(1),
+    /** This released target is the record's current tip: the continuation the next selection starts from. */
+    currentTip: z.boolean().optional(),
     closed: z.boolean(),
   })).optional(),
   migration: z.object({ legacyHash: z.string().regex(/^[0-9a-f]{64}$/i), migratedAt: z.string() }).optional(),
@@ -265,7 +267,14 @@ export async function beginCiRecoveryRun(input: {
  */
 export const CiRecoveryReferenceSchema = z.object({
   format: z.literal('takt.ci-recovery-reference/1'),
+  /** The saved run this continuation was requested from (B); it need not own a ledger of its own. */
   sourceSlug: z.string().min(1),
+  /**
+   * The physical run directory that holds the canonical record. It is the record's own slug (A), which differs from
+   * `sourceSlug` when this continuation was requested from another continuation's target; a first-level reference
+   * omits it because the record's directory is the source run itself.
+   */
+  ledgerSlug: z.string().min(1).optional(),
   recoveryRunId: z.string().min(1),
   repository: z.string().min(1),
   prNumber: z.number().int().positive(),
@@ -448,7 +457,8 @@ async function resolveLedgerTarget(runPaths: RunPaths, recoveryRunId: string): P
     throw new CiRecoveryLedgerError('CI recovery reference does not match this run');
   }
   const runsDirectory = dirname(runPaths.runRootAbs);
-  const sourcePaths = buildRunPathsFromRunsDirectory(runsDirectory, reference.sourceSlug);
+  // The record lives in its own directory (ledgerSlug/A), which is not necessarily the run the request came from (B).
+  const sourcePaths = buildRunPathsFromRunsDirectory(runsDirectory, reference.ledgerSlug ?? reference.sourceSlug);
   const sourcePath = ledgerPath(sourcePaths);
   const source = await withPathMutex(sourcePath, () => readRecord(sourcePath));
   if (source === undefined) throw new CiRecoveryLedgerError('CI recovery reference source record is missing');
@@ -629,6 +639,47 @@ function ownerRefusal(target: ResolvedLedgerTarget, record: CiRecoveryLedgerReco
     return 'CI recovery reference checkpoint does not match the recorded request';
   }
   return undefined;
+}
+
+/**
+ * Design "後続の検索と公開": a released owner is never an action owner, but it is the current tip the next
+ * continuation starts from. Only the selection decision uses this: it resolves the closed target's own reference
+ * (matching the reference's target to this run's slug and its record to the reference's recovery id / PR) to check
+ * that it is finished, then lets the selection check the current tip and unconfirmed actions under the canonical
+ * lock. Actions keep the closure refusal, so no action entrance is loosened. A reference that names another run or
+ * record is a mismatched managed reference: it stops instead of falling back to a normal run.
+ */
+export async function resolveCiRecoveryTipSource(runPaths: RunPaths):
+Promise<{ readonly record: CiRecoveryLedgerRecord; readonly targetSlug: string; readonly closed: boolean } | undefined> {
+  const reference = readReference(runPaths);
+  if (reference === undefined) return undefined;
+  if (reference.targetSlug !== runPaths.slug) {
+    throw new CiRecoveryLedgerError('CI recovery reference does not match this run');
+  }
+  // The parent named by the run's own record is the record the selection continues; it must be the reference's
+  // physical record (the canonical one), not merely the run the request came from.
+  const parent = readRunMeta(runPaths.metaAbs)?.sourceRunSlug;
+  const ledgerSlug = reference.ledgerSlug ?? reference.sourceSlug;
+  if (parent !== undefined && parent !== ledgerSlug) {
+    throw new CiRecoveryLedgerError('CI recovery reference does not match the saved run of this run');
+  }
+  const sourcePaths = buildRunPathsFromRunsDirectory(dirname(runPaths.runRootAbs), ledgerSlug);
+  const sourcePath = ledgerPath(sourcePaths);
+  const record = await withPathMutex(sourcePath, () => readRecord(sourcePath));
+  if (record === undefined) throw new CiRecoveryLedgerError('CI recovery reference source record is missing');
+  if (record.recoveryRunId !== reference.recoveryRunId
+    || record.repository !== reference.repository || record.prNumber !== reference.prNumber) {
+    throw new CiRecoveryLedgerError('CI recovery reference does not match its source record');
+  }
+  const entry = lineageEntryOf(record, reference);
+  if (entry === undefined || entry.ownerToken !== reference.ownerToken
+    || entry.ownerGeneration !== reference.ownerGeneration) {
+    throw new CiRecoveryLedgerError('CI recovery reference owner is not the recorded owner');
+  }
+  if (reference.checkpointHash !== undefined && entry.checkpointHash !== reference.checkpointHash) {
+    throw new CiRecoveryLedgerError('CI recovery reference checkpoint does not match the recorded request');
+  }
+  return { record, targetSlug: entry.targetSlug, closed: entry.closed };
 }
 
 function assertContinuationCheckpoint(target: ResolvedLedgerTarget): void {
@@ -860,10 +911,28 @@ export async function selectCiRecoveryTarget(input: {
       reused = true;
       return undefined;
     }
+    // The record's current tip is the released target it was handed to. A request starting from any other source of
+    // this record is stale and selects nothing. The target it must report is the one this record already selected
+    // for that source (open or released), so a caller never learns of a target it was not given.
+    const tip = lineage.find((entry) => entry.currentTip === true && entry.closed);
+    const selectedForSource = lineage.find((entry) => entry.sourceSlug === input.sourceSlug);
+    if (tip !== undefined && tip.targetSlug !== input.sourceSlug && selectedForSource !== undefined) {
+      refusal = `CI recovery source ${input.sourceSlug} already selected target ${selectedForSource.targetSlug}`;
+      return undefined;
+    }
     const otherForSource = lineage.find((entry) => entry.sourceSlug === input.sourceSlug && !entry.closed);
     if (otherForSource !== undefined) {
       refusal = `CI recovery source ${input.sourceSlug} already selected target ${otherForSource.targetSlug}`;
       return undefined;
+    }
+    // A released tip whose action has not reached a confirmed terminal has not finished its effects: the next
+    // continuation must not take over the record until that result is recorded.
+    if (tip !== undefined && tip.targetSlug === input.sourceSlug) {
+      const unconfirmed = current.operations.find((operation) => operation.status === 'pending' || operation.status === 'unknown');
+      if (unconfirmed !== undefined) {
+        refusal = `CI recovery has an unconfirmed ${unconfirmed.kind} action (${unconfirmed.id}); it may have taken effect`;
+        return undefined;
+      }
     }
     const entry: CiRecoveryLineageEntry = {
       requestKey: input.requestKey, sourceSlug: input.sourceSlug, checkpointHash: input.checkpointHash,
@@ -902,16 +971,21 @@ export async function markCiRecoveryTarget(input: {
     const entry = (current.lineage ?? []).find((candidate) => candidate.requestKey === input.requestKey);
     if (entry === undefined) { refusal = 'CI recovery lineage entry is missing'; return undefined; }
     if (entry.ownerToken !== input.ownerToken) { refusal = 'CI recovery lineage owner changed'; return undefined; }
+    // Design "後続の検索と公開": releasing advances the tip to this target, so the next continuation starts from it.
+    const released = input.closed === true && !entry.closed;
     const next: CiRecoveryLineageEntry = {
       ...entry,
       targetCreated: input.targetCreated ?? entry.targetCreated,
       published: input.published ?? entry.published,
       closed: input.closed ?? entry.closed,
-      tip: input.tip ?? entry.tip,
+      tip: released ? entry.targetSlug : input.tip ?? entry.tip,
+      ...(released ? { currentTip: true } : {}),
     };
     selected = next;
     return { ...current, version: current.version + 1,
-      lineage: (current.lineage ?? []).map((candidate) => candidate.requestKey === input.requestKey ? next : candidate) };
+      lineage: (current.lineage ?? []).map((candidate) => candidate.requestKey === input.requestKey
+        ? next
+        : released && candidate.currentTip === true ? { ...candidate, currentTip: false } : candidate) };
   });
   if (!committed) return { ok: false, reason: refusal ?? 'CI recovery ledger could not update the target' };
   if (selected === undefined) return { ok: false, reason: 'CI recovery ledger could not update the target' };
