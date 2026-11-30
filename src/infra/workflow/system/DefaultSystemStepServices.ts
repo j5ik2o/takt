@@ -18,7 +18,9 @@ import { CI_RECOVERY_STOPPED_MISSING_EVIDENCE } from '../../../core/workflow/eng
 import { hasCurrentEvidenceContract, hasInvestigationSummary } from './ci-recovery-resume.js';
 import {
   beginCiRecoveryRun,
+  ciRecoveryOperationId,
   readCiRecoveryLedgerForResume,
+  reserveCiRecoveryOperation,
   settleCiRecoveryOperation,
 } from './ci-recovery-ledger.js';
 import {
@@ -262,9 +264,10 @@ async function assertCiPushRestartAllowed(
 
 /**
  * #292: the fix slot is consumed before the editable `fix_ci` agent starts (see the engine's
- * `ciRecoveryReserveFix`); completion, review and push add nothing. At the `push_ci_fix` boundary this only
- * requires the run's fix reservation to exist and marks it confirmed once the push succeeds, so a run that never
- * went through the guarded agent start (an old copy or a direct effect call) still cannot push unrecorded.
+ * `ciRecoveryReserveFix`); completion, review and push add nothing. The `push_ci_fix` boundary confirms that
+ * reservation once the push succeeds. A run that never went through the guarded agent start (an old copy or a
+ * direct effect call) holds no reservation yet, so this boundary consumes the slot once before pushing — it
+ * never adds a second one when the engine already reserved it.
  */
 async function commitAndPushWithFixReservation(
   options: SystemStepServicesOptions,
@@ -286,11 +289,20 @@ async function commitAndPushWithFixReservation(
     runPaths: options.runPaths, recoveryRunId: options.runPaths.slug,
     repository: context.headRepositoryUrl, prNumber: context.prNumber,
   });
-  const fixOperation = [...record.operations].reverse()
+  let fixOperation = [...record.operations].reverse()
     .find((operation) => operation.kind === 'fix' && operation.headSha === headSha);
   if (fixOperation === undefined) {
-    throw new Error('CI fix push requires a fix slot recorded before the fix started');
+    const operationId = ciRecoveryOperationId({ recoveryRunId: record.recoveryRunId, kind: 'fix',
+      generation: record.generation, headSha });
+    const reservation = await reserveCiRecoveryOperation({
+      runPaths: options.runPaths, recoveryRunId: record.recoveryRunId, kind: 'fix',
+      generation: record.generation, headSha, runs: [], operationId,
+    });
+    if (!reservation.ok) throw new Error(`CI fix push blocked: ${reservation.reason}`);
+    fixOperation = [...reservation.record.operations].reverse()
+      .find((operation) => operation.kind === 'fix' && operation.headSha === headSha);
   }
+  if (fixOperation === undefined) throw new Error('CI fix push requires a fix slot before it can push');
   const result = await commitAndPushEffect(options, payload as Parameters<typeof commitAndPushEffect>[1]);
   const succeeded = result.success === true;
   if (fixOperation.status === 'pending') {

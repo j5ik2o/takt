@@ -84,16 +84,21 @@ function readRecord(path: string): CiRecoveryLedgerRecord | undefined {
   return CiRecoveryLedgerRecordSchema.parse(JSON.parse(snapshot.content.toString('utf8')));
 }
 
+/**
+ * Applies `mutate` under the per-record mutex. `mutate` returning `undefined` means "no change": the record is
+ * left as it is and `committed` is `false`, so a caller that refused (an expired budget, an unconfirmed action,
+ * a stale generation) can report its refusal instead of mistaking the unchanged record for its own write.
+ */
 function updateRecord(
   runPaths: RunPaths,
   mutate: (record: CiRecoveryLedgerRecord | undefined) => CiRecoveryLedgerRecord | undefined,
-): Promise<CiRecoveryLedgerRecord | undefined> {
+): Promise<{ readonly record: CiRecoveryLedgerRecord | undefined; readonly committed: boolean }> {
   const path = ledgerPath(runPaths);
   return withPathMutex(path, () => {
     ensurePrivateDirectory(ledgerDirectory(runPaths));
     const current = readRecord(path);
     const next = mutate(current);
-    if (next === undefined) return current;
+    if (next === undefined) return { record: current, committed: false };
     const parsed = CiRecoveryLedgerRecordSchema.parse(next);
     if (current !== undefined && parsed.version !== current.version + 1) {
       throw new CiRecoveryLedgerError('CI recovery ledger version did not advance');
@@ -102,7 +107,7 @@ function updateRecord(
       throw new CiRecoveryLedgerError('CI recovery ledger must start at version 1');
     }
     writePrivateFile(path, `${JSON.stringify(parsed, null, 2)}\n`);
-    return parsed;
+    return { record: parsed, committed: true };
   });
 }
 
@@ -119,7 +124,7 @@ export async function beginCiRecoveryRun(input: {
   readonly repository: string;
   readonly prNumber: number;
 }): Promise<CiRecoveryLedgerRecord> {
-  const record = await updateRecord(input.runPaths, (current) => {
+  const { record } = await updateRecord(input.runPaths, (current) => {
     if (current !== undefined) {
       if (current.recoveryRunId !== input.recoveryRunId) {
         throw new CiRecoveryLedgerError('CI recovery ledger belongs to a different recovery run');
@@ -166,7 +171,7 @@ export async function reserveCiRecoveryOperation(input: {
   readonly operationId: string;
 }): Promise<CiRecoveryLedgerOutcome> {
   let refusal: string | undefined;
-  const record = await updateRecord(input.runPaths, (current) => {
+  const { record, committed } = await updateRecord(input.runPaths, (current) => {
     if (current === undefined) { refusal = 'CI recovery ledger is missing'; return undefined; }
     if (current.recoveryRunId !== input.recoveryRunId) { refusal = 'CI recovery ledger belongs to another run'; return undefined; }
     if (current.generation !== input.generation) { refusal = 'CI recovery generation changed'; return undefined; }
@@ -183,7 +188,8 @@ export async function reserveCiRecoveryOperation(input: {
       }],
     };
   });
-  if (record === undefined) return { ok: false, reason: refusal ?? 'CI recovery ledger could not record the reservation' };
+  if (!committed) return { ok: false, reason: refusal ?? 'CI recovery ledger could not record the reservation' };
+  if (record === undefined) return { ok: false, reason: 'CI recovery ledger could not record the reservation' };
   return { ok: true, record };
 }
 
@@ -196,7 +202,7 @@ export async function settleCiRecoveryOperation(input: {
   readonly error?: string;
 }): Promise<CiRecoveryLedgerOutcome> {
   let refusal: string | undefined;
-  const record = await updateRecord(input.runPaths, (current) => {
+  const { record, committed } = await updateRecord(input.runPaths, (current) => {
     if (current === undefined) { refusal = 'CI recovery ledger is missing'; return undefined; }
     if (current.recoveryRunId !== input.recoveryRunId) { refusal = 'CI recovery ledger belongs to another run'; return undefined; }
     const existing = current.operations.find((operation) => operation.id === input.operationId);
@@ -214,7 +220,8 @@ export async function settleCiRecoveryOperation(input: {
         : operation),
     };
   });
-  if (record === undefined) return { ok: false, reason: refusal ?? 'CI recovery ledger could not record the result' };
+  if (!committed) return { ok: false, reason: refusal ?? 'CI recovery ledger could not record the result' };
+  if (record === undefined) return { ok: false, reason: 'CI recovery ledger could not record the result' };
   return { ok: true, record };
 }
 
@@ -228,13 +235,14 @@ export async function recordCiRecoveryEvidenceGeneration(input: {
   readonly evidenceKey: string;
 }): Promise<CiRecoveryLedgerOutcome> {
   let refusal: string | undefined;
-  const record = await updateRecord(input.runPaths, (current) => {
+  const { record, committed } = await updateRecord(input.runPaths, (current) => {
     if (current === undefined) { refusal = 'CI recovery ledger is missing'; return undefined; }
     if (current.recoveryRunId !== input.recoveryRunId) { refusal = 'CI recovery ledger belongs to another run'; return undefined; }
     if (current.evidenceKey === input.evidenceKey) return undefined;
     return { ...current, version: current.version + 1, generation: current.generation + 1, evidenceKey: input.evidenceKey };
   });
-  if (record === undefined) return { ok: false, reason: refusal ?? 'CI recovery ledger could not record the evidence generation' };
+  if (!committed) return { ok: false, reason: refusal ?? 'CI recovery ledger could not record the evidence generation' };
+  if (record === undefined) return { ok: false, reason: 'CI recovery ledger could not record the evidence generation' };
   return { ok: true, record };
 }
 
@@ -246,14 +254,15 @@ export async function advanceCiRecoveryGeneration(input: {
   readonly generation: number;
 }): Promise<CiRecoveryLedgerOutcome> {
   let refusal: string | undefined;
-  const record = await updateRecord(input.runPaths, (current) => {
+  const { record, committed } = await updateRecord(input.runPaths, (current) => {
     if (current === undefined) { refusal = 'CI recovery ledger is missing'; return undefined; }
     if (current.recoveryRunId !== input.recoveryRunId) { refusal = 'CI recovery ledger belongs to another run'; return undefined; }
     if (current.version !== input.expectedVersion) { refusal = 'CI recovery ledger version changed'; return undefined; }
     if (input.generation < current.generation) { refusal = 'CI recovery generation regressed'; return undefined; }
     return { ...current, version: current.version + 1, generation: input.generation };
   });
-  if (record === undefined) return { ok: false, reason: refusal ?? 'CI recovery ledger could not advance its generation' };
+  if (!committed) return { ok: false, reason: refusal ?? 'CI recovery ledger could not advance its generation' };
+  if (record === undefined) return { ok: false, reason: 'CI recovery ledger could not advance its generation' };
   return { ok: true, record };
 }
 
