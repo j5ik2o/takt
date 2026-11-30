@@ -243,7 +243,7 @@ export class TaskLifecycleService {
    */
   failRunningTaskExecution(
     taskName: string,
-    executionId: string,
+    executionId: string | undefined,
     reason: string,
   ): TaskState | undefined {
     const failure = { error: reason };
@@ -251,6 +251,8 @@ export class TaskLifecycleService {
       const index = current.tasks.findIndex((task) => task.name === taskName);
       if (index === -1) return undefined;
       const task = current.tasks[index]!;
+      // #294: a caller that names no execution may save only when the stored record names none
+      // either; it never replaces the state of another attempt that has one.
       if (task.status !== 'running' || task.execution_id !== executionId) return undefined;
       const failed = buildTerminalTaskRecord(task, {
         status: 'failed',

@@ -226,7 +226,7 @@ export class TaskRunner {
   }
 
   /** #294: save the failure of one running attempt, compared with its status and execution ID. */
-  failRunningTaskExecution(taskName: string, executionId: string, reason: string): TaskState | undefined {
+  failRunningTaskExecution(taskName: string, executionId: string | undefined, reason: string): TaskState | undefined {
     return this.lifecycle.failRunningTaskExecution(taskName, executionId, reason);
   }
 

@@ -166,6 +166,26 @@ async function saveDirectPrMergeFailure(task: TaskInfo, runner: TaskRunner, fail
 }
 
 /**
+ * #294: save the failure of the attempt this execution owns when its clone gate cannot be proven.
+ * The save is the existing attempt-scoped failure (`failRunningTaskExecution`), which writes only
+ * while the saved task is still running under the same execution ID; the clone is not read,
+ * created, moved or deleted here.
+ */
+function saveRefusedAttemptFailure(runner: TaskRunner, task: TaskInfo, reason: string): void {
+  try {
+    runner.failRunningTaskExecution(task.name, task.executionId, sanitizeSensitiveText(reason));
+  } catch (saveError) {
+    try {
+      log.error('PR merge clone gate refusal could not be saved', {
+        taskName: task.name, error: getErrorMessage(saveError),
+      });
+    } catch {
+      // A logger must not hide the refusal that is already reported to the caller.
+    }
+  }
+}
+
+/**
  * #294: the manager goal merge. The task is queued under the goal execution lock while this call
  * holds the clone gate of its planned path; the gate is released after the queue write and the
  * execution takes the gate again before it claims the task.
@@ -262,7 +282,16 @@ export async function executePersistedPrMergeTask(
   // before it, so a gate another execution holds is not waited for here.
   const gate = await acquireCloneGateForPath(projectCwd, task.worktreePath, { nonBlocking: true });
   if (gate.outcome !== 'acquired') {
-    throw new Error(`PR merge clone gate is unavailable: ${gate.reason}`);
+    const reason = `PR merge clone gate is unavailable: ${gate.reason}`;
+    // #294: a clone whose gate cannot be proven (unmanaged or outside the base, a gate another
+    // execution holds, or a place that cannot hold a gate file) is never touched here. The refusal
+    // ends this attempt through the existing failure save, compared with its own execution ID, so
+    // the saved task is not left running and the finish hook reports it once; a newer attempt or a
+    // competing execution never has its state replaced.
+    if (gate.outcome === 'unavailable' || gate.outcome === 'busy') {
+      saveRefusedAttemptFailure(runner, task, reason);
+    }
+    throw new Error(reason);
   }
   try {
     return await executePersistedPrMergeTaskInScope(task, runner, projectCwd, abortSignal, display,
