@@ -135,6 +135,15 @@ describe('PR merge clone swap fault injection', () => {
       },
       writePreparedRecord: options.writePreparedRecord,
       syncPreparedRecord: options.syncPreparedRecord ?? (() => undefined),
+      // #294: the fixture reports the branch Git sees in this clone, exactly as the product does.
+      async checkedOutBranch(directory) {
+        try {
+          const branch = git(directory, 'symbolic-ref', '--short', 'HEAD');
+          return branch === '' ? undefined : branch;
+        } catch {
+          return undefined;
+        }
+      },
       async evidence(directory, branch) {
         evidenceCalls += 1;
         return options.evidence?.(directory, branch, evidenceCalls) ?? evidenceFor(directory, branch, fixture.head);
