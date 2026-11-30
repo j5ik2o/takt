@@ -329,6 +329,17 @@ async function runPrMergeWorkflow(
       if (cloneHead !== projectHead && cloneHead !== data.merge_initial_head_sha) {
         throw new Error('Incomplete PR merge clone has local commits');
       }
+      // #294: a clean worktree says nothing about stashed work or commits reachable only from another ref.
+      // Re-preparing the clone drops both, so a clone holding history on any ref keeps it instead.
+      const strayHeads = (await preparationGit([
+        'for-each-ref', '--format=%(refname)', '--count=1', '--no-merged', cloneHead,
+        'refs/heads', 'refs/tags', 'refs/stash',
+      ])).stdout.trim();
+      if (strayHeads !== '' || (await preparationGit([
+        'rev-list', '--count', '--all', '--not', cloneHead,
+      ])).stdout.trim() !== '0') {
+        throw new Error('Incomplete PR merge clone has history outside the PR head');
+      }
     } else if (readdirSync(cwd).length > 0) {
       throw new Error('Incomplete PR merge clone contains files outside Git');
     }
