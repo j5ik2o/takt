@@ -545,6 +545,8 @@ export const heavyParallelIntegrationTestFiles = Object.freeze([
   // #292: two real Node child processes race the trial ledger / requeue target selection against one run directory.
   'src/__tests__/ci-recovery-ledger-process-292.integration.test.ts',
   'src/__tests__/ci-recovery-lineage-process-292.integration.test.ts',
+  // #292: synthetic child processes stubbed to exit after the ledger rename/before fsync and after a send.
+  'src/__tests__/ci-recovery-interruption-292.integration.test.ts',
   // Runs a real finish hook command (a Node child process) after a lock release failure (#169).
   'src/__tests__/it-lock-release-finish-hook.test.ts',
   // Runs `takt run` in a real child process with a preload that fails one lock release (#169).
