@@ -317,10 +317,17 @@ async function commitAndPushWithFixReservation(
   const result = await commitAndPushEffect(options, payload as Parameters<typeof commitAndPushEffect>[1]);
   const succeeded = result.success === true;
   // New format: persist the delivery receipt bound to this fix and HEAD so a later restart can prove whether the
-  // push was applied, and a `confirmed` fix alone can never authorize a resend.
-  await recordCiRecoveryPushReceipt({ runPaths: options.runPaths, recoveryRunId: record.recoveryRunId,
-    operationId: fixOperation.id, headSha, status: succeeded ? 'confirmed' : 'unknown',
-    ...(succeeded || typeof result.error !== 'string' ? {} : { error: result.error }) }).catch(() => undefined);
+  // push was applied, and a `confirmed` fix alone can never authorize a resend. A receipt that cannot be persisted
+  // leaves the run's outcome unknown: report the effect as failed so the caller stops instead of continuing blind.
+  try {
+    await recordCiRecoveryPushReceipt({ runPaths: options.runPaths, recoveryRunId: record.recoveryRunId,
+      operationId: fixOperation.id, headSha, status: succeeded ? 'confirmed' : 'unknown',
+      ...(succeeded || typeof result.error !== 'string' ? {} : { error: result.error }) });
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    return { success: false, failed: true,
+      error: `CI fix push receipt could not be persisted; the push outcome is unknown: ${reason}` };
+  }
   if (fixOperation.status === 'pending') {
     await settleCiRecoveryOperation({ runPaths: options.runPaths, recoveryRunId: record.recoveryRunId,
       operationId: fixOperation.id, status: succeeded ? 'confirmed' : 'unknown',

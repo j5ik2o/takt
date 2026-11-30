@@ -150,13 +150,25 @@ function updateRecord(
 }
 
 /** Durably commits the rename of the ledger file by syncing its parent directory (design "保存場所とロック"). */
+/**
+ * Durably commits the rename of the ledger file by syncing its parent directory (design "保存場所とロック": "親を
+ * fsync してから成功を返す"). A genuine fsync failure means the publication is not known to be durable, so the caller
+ * must treat the update as failed and start no action; only the platform errno values that mean "this filesystem
+ * cannot sync a directory" are tolerated.
+ */
 function fsyncParentDirectory(directory: string): void {
   let descriptor: number | undefined;
   try {
     descriptor = openSync(directory, 'r');
     fsyncSync(descriptor);
-  } catch {
-    // Some platforms cannot fsync a directory; the atomic rename still published the file.
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== 'EINVAL' && code !== 'ENOTSUP' && code !== 'EBADF' && code !== 'EPERM') {
+      throw new CiRecoveryLedgerError(
+        `CI recovery ledger publication is not durable (parent fsync failed${code === undefined ? '' : `: ${code}`})`,
+        { cause: error },
+      );
+    }
   } finally {
     if (descriptor !== undefined) closeSync(descriptor);
   }
