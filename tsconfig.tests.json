@@ -82,6 +82,7 @@
     "src/__tests__/child-process-env.test.ts",
     "src/__tests__/childProcessEnv.test.ts",
     "src/__tests__/ci-recovery-292.test.ts",
+    "src/__tests__/ci-recovery-ledger-292.test.ts",
     "src/__tests__/ci-recovery-regression-256.test.ts",
     "src/__tests__/claim-lock-release.pbt.test.ts",
     "src/__tests__/claude-executor.test.ts",
