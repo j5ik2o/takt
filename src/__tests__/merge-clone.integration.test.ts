@@ -989,6 +989,61 @@ describe('Merge PR persistent clone ownership', () => {
     expect(readFileSync(localFile, 'utf8')).toBe('keep this\n');
   });
 
+  // #294: a clean worktree says nothing about stashed work or commits reachable only from another ref.
+  it.each([
+    ['stash', 'stash-only history'],
+    ['branch', 'branch-only history'],
+  ] as const)('未完成cloneの%sが固有の履歴を持つ場合は再作成せず保持する', async (kind, marker) => {
+    vi.stubEnv('GIT_ALLOW_PROTOCOL', 'file');
+    const clone = cloneExec.cloneAndIsolateAbortable;
+    const interrupted = vi.spyOn(cloneExec, 'cloneAndIsolateAbortable').mockImplementationOnce(async (...args) => {
+      await clone(...args);
+      throw new Error('clone preparation interrupted');
+    });
+    expect(await run()).toMatchObject({ exitCode: 1 });
+    interrupted.mockRestore();
+    const runner = new TaskRunner(project);
+    const failed = runner.listFailedTasks()[0]!;
+    const localClone = failed.worktreePath!;
+    const identity = ['-c', 'user.name=test', '-c', 'user.email=test@example.invalid'];
+    let retainedSha: string;
+    if (kind === 'stash') {
+      writeFileSync(join(localClone, 'stash-note.txt'), `${marker}\n`);
+      git(localClone, ...identity, 'add', '--', 'stash-note.txt');
+      git(localClone, ...identity, 'stash', 'push', '-m', marker);
+      expect(git(localClone, 'status', '--porcelain=v1', '--untracked-files=all')).toBe('');
+      retainedSha = git(localClone, 'rev-parse', 'refs/stash');
+    } else {
+      git(localClone, ...identity, 'checkout', '-b', 'local-only');
+      writeFileSync(join(localClone, 'branch-note.txt'), `${marker}\n`);
+      git(localClone, ...identity, 'add', '--', 'branch-note.txt');
+      git(localClone, ...identity, 'commit', '-m', marker);
+      retainedSha = git(localClone, 'rev-parse', 'HEAD');
+      git(localClone, 'checkout', 'main');
+      expect(git(localClone, 'status', '--porcelain=v1', '--untracked-files=all')).toBe('');
+      expect(git(localClone, 'rev-parse', 'HEAD')).toBe(baseHead);
+    }
+
+    runner.requeueTask(failed.name, ['failed']);
+    const claimed = runner.claimNextTasks(1)[0]!;
+    await expect(executePersistedPrMergeTask(claimed, runner, project)).rejects.toThrow();
+
+    expect(existsSync(localClone)).toBe(true);
+    if (kind === 'stash') {
+      expect(git(localClone, 'rev-parse', 'refs/stash')).toBe(retainedSha);
+      expect(git(localClone, 'show', 'refs/stash:stash-note.txt').trim()).toBe(marker);
+    } else {
+      let branchSha = '';
+      try {
+        branchSha = git(localClone, 'rev-parse', '--verify', 'refs/heads/local-only');
+      } catch {
+        branchSha = '';
+      }
+      expect(branchSha).toBe(retainedSha);
+      expect(git(localClone, 'show', 'refs/heads/local-only:branch-note.txt').trim()).toBe(marker);
+    }
+  });
+
   it('同じbranchの実行中タスクからの自動起動だけを許可する', async () => {
     const runner = new TaskRunner(project);
     const parent = runner.addTask('Build feature', { branch: 'feature/pr', worktree: true });
