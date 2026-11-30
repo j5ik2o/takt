@@ -28,8 +28,10 @@ vi.mock('../shared/utils/bounded-command-runner.js', async (original) => ({
 import { GoalStore } from '../infra/goals/store.js';
 import { TaskRunner } from '../infra/task/index.js';
 import { invalidateAllResolvedConfigCache } from '../infra/config/index.js';
-import { claimTasksWithGoalCompletions } from '../features/tasks/execute/claimTasks.js';
+import { claimTasksWithGoalCompletions, showSetupFailureWarning } from '../features/tasks/execute/claimTasks.js';
+import { PendingSetupFailures } from '../features/tasks/execute/pendingSetupFailures.js';
 import { runTaskFinishHooksForStates } from '../features/tasks/execute/taskFinishHook.js';
+import type { BoundedCommandResult } from '../shared/utils/bounded-command-runner.js';
 import { goalId, goalRecord } from './helpers/goal-fixtures.js';
 
 const VANISHED = 'vanished';
@@ -88,11 +90,35 @@ function warningLines(chunks: readonly string[]): string[] {
     .filter((line) => /manager/i.test(line) || /task finish hook was not run/i.test(line));
 }
 
-/** Claims with the same two calls `claimAvailableTasks` makes, without the rest of the loop. */
+/** Claims with the same calls `claimAvailableTasks` makes, without the rest of the loop. */
 async function claimAndRunFinishHooks(runner: TaskRunner, count: number): Promise<ReturnType<typeof claimTasksWithGoalCompletions>> {
-  const claim = claimTasksWithGoalCompletions(runner, count, projectDir, new AbortController().signal);
-  await runTaskFinishHooksForStates(projectDir, claim.setupFailedTasks);
+  // The save side records each failed manager notification before the claim, and the finish hook of
+  // the same save receives the batch. What no hook side answers keeps the usual manager warning.
+  const pending = new PendingSetupFailures();
+  let claim: ReturnType<typeof claimTasksWithGoalCompletions>;
+  try {
+    claim = claimTasksWithGoalCompletions(
+      runner, count, projectDir, new AbortController().signal, false, pending,
+    );
+    await runTaskFinishHooksForStates(projectDir, claim.setupFailedTasks, undefined, pending);
+  } finally {
+    for (const failure of pending.releaseAll()) showSetupFailureWarning(failure);
+  }
   return claim;
+}
+
+/** The runner's result for a child the OS never started, as the real runner reports a pre-start error. */
+function notStartedResult(): BoundedCommandResult {
+  return {
+    exitCode: null,
+    stdout: '',
+    stderr: 'finish hook command could not be started',
+    timedOut: false,
+    aborted: false,
+    outputLimitExceeded: false,
+    error: new Error('finish hook command could not be started'),
+    startFailed: true,
+  };
 }
 
 function addVanishedGoalTask(runner: TaskRunner, content: string): string {
@@ -128,10 +154,8 @@ beforeEach(async () => {
     throw Object.assign(new Error('ENOSPC: no space left on device, write'), { code: 'ENOSPC' });
   });
   bounded.run.mockReset();
-  // The finish hook is configured, but its command cannot be started.
-  bounded.run.mockImplementation(async () => {
-    throw new Error('finish hook command could not be started');
-  });
+  // The finish hook is configured, but the runner reports that its command never started.
+  bounded.run.mockImplementation(async () => notStartedResult());
 
   stdoutChunks = [];
   stderrChunks = [];
@@ -220,9 +244,11 @@ describe('same save, manager notice and finish hook both lost (#188)', () => {
     // The finish hook runs for the manager-only task, so only its manager notice is lost.
     bounded.run.mockImplementation(async (request: { env?: NodeJS.ProcessEnv }) => {
       if (request.env?.TAKT_FINISH_TASK_NAME === managerOnly) {
-        return { exitCode: 0, timedOut: false, stderr: '' };
+        return {
+          exitCode: 0, stdout: '', stderr: '', timedOut: false, aborted: false, outputLimitExceeded: false,
+        };
       }
-      throw new Error('finish hook command could not be started');
+      return notStartedResult();
     });
 
     const { setupFailedTasks } = await claimAndRunFinishHooks(runner, 2);
