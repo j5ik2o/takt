@@ -203,7 +203,7 @@ describe('#292 task post-processing after a confirmed workflow terminal', () => 
     expect.soft(doubles.runBoundedCommand).toHaveBeenCalledTimes(1);
   });
 
-  it('workflow終端保存後・外側の後処理確定前に中断した初回は成功扱いせず、再試行が後処理を一度だけ完了する', async () => {
+  it('workflow終端保存後・外側の後処理が結果不明の初回は成功扱いせず、再試行も再送・保存・hookを実行しない', async () => {
     const { project, task, runner, completeTask, failTask } = await setup();
     doubles.autoCommitAndPush.mockRejectedValueOnce(
       new TaskStoppedError(task.name, 'exec-1'),
@@ -230,12 +230,13 @@ describe('#292 task post-processing after a confirmed workflow terminal', () => 
       task, runner, project, executeTaskWithResult, undefined, { outputMode: 'silent' },
     );
 
-    // The retry reuses the saved workflow result and completes the post-processing exactly once.
-    expect(second.success).toBe(true);
+    // autoCommitAndPush itself threw, so the push outcome is unknown. The retry reuses the saved workflow
+    // result but must not resend, save again, run the hook again, or report success.
     expect(logsSnapshot(project)).toEqual(logs);
-    expect(doubles.autoCommitAndPush).toHaveBeenCalledTimes(2);
-    expect(completeTask).toHaveBeenCalledTimes(1);
-    expect(failTask).toHaveBeenCalledTimes(1);
-    expect(doubles.runBoundedCommand).toHaveBeenCalledTimes(2);
+    expect.soft(second.success).toBe(false);
+    expect.soft(doubles.autoCommitAndPush).toHaveBeenCalledTimes(1);
+    expect.soft(completeTask).toHaveBeenCalledTimes(0);
+    expect.soft(failTask).toHaveBeenCalledTimes(1);
+    expect.soft(doubles.runBoundedCommand).toHaveBeenCalledTimes(1);
   });
 });
