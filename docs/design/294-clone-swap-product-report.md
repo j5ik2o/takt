@@ -80,8 +80,7 @@
 
 ## 固定コミットと枝
 
-- 製品の入力: `5b75571864c74caf42df34f4edc724fc18d2020a`。枝 `j5ik2o/takt-294-clone-swap-prod` は次の 3 コミットでこの入力を親に持つ。
+- 製品の入力: `5b75571864c74caf42df34f4edc724fc18d2020a`。枝 `j5ik2o/takt-294-clone-swap-prod` は、この入力を親に持つ次の 2 コミットと、その先端の報告書のコミットからなる（報告書のコミットは `git log --oneline -1 -- docs/design/294-clone-swap-product-report.md` で示す）。
   - `12de984b3183b755a539f5812ea31d6d5faa84cf` feat(merge): 製品と分類配線（27 ファイル）
   - `36f9f9fbbee65b672a7e9437e42f445beafd854d` test(merge): 固定試験の調整と 5 件の新規試験（14 ファイル）
-  - `7777777777777777777777777777777777777777` docs(merge): この報告書
 - 固定試験の原本: `ed4801b6bbdfc5b2c1a6382cbef4984fd1bd92bf`（`5b7557186` の親、`takt-294-retention-check` の HEAD と同 SHA）。当該枝とツリーは読取りのみ。
