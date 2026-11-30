@@ -727,12 +727,28 @@ describe('PR status acquisition', () => {
       expect(evidence.checks.find(({ name }) => name === 'e2e')?.jobs[0]).not.toHaveProperty('cancelledBySibling');
     });
 
+    // #292: a check that names a job must be matched to that job. A missing job cannot be replaced by
+    // another failed job of the same run, and a successful job contradicts the failed check.
     it.each([
       ['runのattemptに存在しないjobを指す', `${run}/job/23`],
       ['成功したjobを指す', `${run}/job/22`],
-      ['databaseIdではない番号の/jobs/形式で指す', `${run}/jobs/7`],
-    ] as const)('失敗チェックが%s場合はrunの失敗jobを証拠にする', async (_label, detailsUrl) => {
-      install([{ ...check('COMPLETED', 'FAILURE'), name: 'deploy', detailsUrl }],
+    ] as const)('失敗チェックが%s場合、対象を照合できないためrunの失敗jobで代用せず証拠不足にする',
+      async (_label, detailsUrl) => {
+        install([{ ...check('COMPLETED', 'FAILURE'), name: 'deploy', detailsUrl }],
+          [job(20, 'unit', 'failure', ranStep), job(22, 'lint', 'success', ranStep)], { 20: 'expected 2 to equal 3' });
+
+        const evidence = await failureEvidence() as PrCiFailure;
+        expect(evidence).toMatchObject({ complete: false,
+          unavailable: [{ name: 'deploy', url: detailsUrl, reason: expect.any(String) }] });
+        // The named check is not backed by another failed job. The sibling job remains a separate
+        // run-level entry because the attempt's other failed jobs are still evaluated.
+        expect(evidence.checks.find(({ name }) => name === 'deploy')).toBeUndefined();
+        expect(evidence.checks).toEqual([{ name: 'unit', run: { id: 10, attempt: 1, headSha: 'a'.repeat(40),
+          url: run }, jobs: [{ id: 20, name: 'unit', url: `${run}/job/20`, log: 'expected 2 to equal 3' }] }]);
+      });
+
+    it('databaseIdではない番号の/jobs/形式で指すcheckはrunだけを指すものとして正当な失敗jobを集める', async () => {
+      install([{ ...check('COMPLETED', 'FAILURE'), name: 'deploy', detailsUrl: `${run}/jobs/7` }],
         [job(20, 'unit', 'failure', ranStep), job(22, 'lint', 'success', ranStep)], { 20: 'expected 2 to equal 3' });
 
       expect(await failureEvidence()).toMatchObject({ complete: true, unavailable: [],
