@@ -170,8 +170,17 @@ export function unmatchedOldTags(oldRefs: ReadonlyMap<string, string>, candidate
 }
 
 /** Refs other than the branch currently checked out in the old clone: stash, tags, extra branches or notes. */
+/**
+ * #294: the refs that keep the old clone. The branch the old clone has checked out is the one the
+ * swap re-prepares, so it alone is excluded — but only when the branch is known: a detached HEAD
+ * or an unreadable branch name names none, and excluding every ref would let a clone with stashes
+ * or other history be replaced. With no known branch, nothing is excluded.
+ */
 export function protectedRefNames(oldRefs: ReadonlyMap<string, string>, checkedOutBranch: string): string[] {
-  return [...oldRefs.keys()].filter((name) => checkedOutBranch !== '' && name !== `refs/heads/${checkedOutBranch}`);
+  const names = [...oldRefs.keys()];
+  if (checkedOutBranch === '') return names;
+  const checkedOutRef = `refs/heads/${checkedOutBranch}`;
+  return names.filter((name) => name !== checkedOutRef);
 }
 
 export function ownedSiblingName(recordedName: string, suffix: string, operationId: string): string {
