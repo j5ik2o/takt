@@ -783,6 +783,46 @@ describe('MCP package entrypoint', () => {
     } finally { await client.close(); await server.close(); }
   });
 
+  it('advertises that integration keeps the work clone and that removal keeps the local clone through listTools', async () => {
+    const server = createTaktMcpServer();
+    const client = new Client({ name: 'kept-clone-tools', version: '1' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    try {
+      await server.connect(serverTransport);
+      await client.connect(clientTransport);
+      const { tools } = await client.listTools();
+      const sentences = (name: string) => tools.find((tool) => tool.name === name)!.description!.split(/(?<=\.)\s+/u);
+      const merge = sentences('takt_merge_goal_task');
+      expect(merge).toContain('It keeps the task work clone and returns worktreeKept for a kept clone.');
+      expect(merge).toContainEqual(expect.stringMatching(/worktreeKept/u));
+      const remove = sentences('takt_remove_goal_task');
+      expect(remove.join(' ')).not.toContain('clean up stopped or merged work');
+    } finally { await client.close(); await server.close(); }
+  });
+
+  it('publishes the record-only remove and bulk cleanup contracts', async () => {
+    const server = createTaktMcpServer({}, { toolSet: 'all' });
+    const client = new Client({ name: 'record-cleanup', version: '1' });
+    const [local, remote] = InMemoryTransport.createLinkedPair();
+    try {
+      await server.connect(remote);
+      await client.connect(local);
+      const { tools } = await client.listTools();
+      const remove = tools.find(tool => tool.name === 'takt_remove_goal_task')!;
+      const cleanup = tools.find(tool => tool.name === 'takt_cleanup_tasks')!;
+      expect(remove.description).toBe("Cancel pending goal work or remove the record of stopped or merged work with a required reason. The local work clone directory is not deleted; when it still exists, worktreeKept returns its location, with a path only when it is verified inside the worktree directory, and keptCloneNotes lists what to check before the user deletes it. If the remote worker retains the task workspace, the result reports worktreeKept: { remoteWorker: true }. Running tasks are rejected. Set discardUnmerged true to explicitly discard an unintegrated completed result. Pending tasks may be cancelled while the goal is paused. Responses fit 64 KiB, with explicit truncation. Read removal records with takt_list_goal_work_log offset/limit, and full reasons with takt_get_goal path workLog.summary, recordId and textOffset/maxBytes. Confirm task absence with takt_list_tasks offset/limit.");
+      expect(cleanup.description).toBe("Select stopped tasks by statuses, goalId or branch; at least one filter and a reason are required. Running tasks are excluded. Branch alone selects completed tasks. Without confirm true, return the selected tasks without deleting anything. With confirm true, remove the selected task records with the same cleanup as the task list; local work clone directories are kept, each successful result returns worktreeKept when a clone remains, and keptCloneNotes lists what to check before the user deletes them. When remainingCount is returned, call again with the same filters to remove the rest. Responses fit 64 KiB with explicit truncation.");
+      expect(Object.keys(remove.inputSchema.properties!).sort()).toEqual(['cwd', 'discardUnmerged', 'goalId', 'reason', 'taskName']);
+      expect(Object.keys(cleanup.inputSchema.properties!).sort()).toEqual(['branch', 'confirm', 'cwd', 'goalId', 'reason', 'statuses']);
+      expect(remove.inputSchema.properties!.discardUnmerged).toMatchObject({
+        description: 'Explicitly discard a completed result that has not been integrated into its goal. Omission does not discard it. The local work clone is kept.',
+      });
+      expect(cleanup.inputSchema.properties!.confirm).toMatchObject({
+        description: 'Omit or pass false to preview. Only true removes the selected stopped task records; local work clone directories are kept.',
+      });
+    } finally { await client.close(); await server.close(); }
+  });
+
   it('advertises the runtime assignment list tool and the enqueue runtimeAssignment contract through listTools', async () => {
     const server = createTaktMcpServer();
     const client = new Client({ name: 'runtime-assignment-tools', version: '1' });

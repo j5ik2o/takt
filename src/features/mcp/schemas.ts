@@ -255,7 +255,7 @@ export const cleanupTasksInputSchema = z.object({
   goalId: GoalIdSchema.optional(),
   branch: branchSchema.optional(),
   reason: taskContentSchema.describe('Required reason for cleaning up the selected stopped tasks.'),
-  confirm: z.boolean().optional().describe('Omit or pass false to preview. Only true deletes the selected stopped tasks and their existing cleanup resources.'),
+  confirm: z.boolean().optional().describe('Omit or pass false to preview. Only true removes the selected stopped task records; local work clone directories are kept.'),
 }).strict();
 
 export type CleanupTasksInput = z.infer<typeof cleanupTasksInputSchema>;

@@ -8,6 +8,8 @@
 
 在 `~/.takt/config.yaml` 中配置 TAKT 默认值。首次运行时会自动创建该文件，所有字段均可省略。
 
+daemon 支持全局 `config.yaml` 和项目 `.takt/config.yaml` 指向普通文件的符号链接，包括由 home-manager 或 GNU Stow 管理的配置。目标必须是大小不超过 256 KiB 的普通文件。断开的链接和无效目标会导致错误；配置文件本身不存在时使用默认值。此支持仅限配置文件，不适用于 daemon 的其他私有文件。
+
 ```yaml
 # ~/.takt/config.yaml
 language: en                  # UI 语言：'en' 或 'ja'
@@ -206,7 +208,7 @@ assistant:
 | `ignore_exceed` | boolean | `false` | 配置 `takt run` 和 `takt watch` 的迭代上限绕过 |
 | `sync_project_local_takt_on_retry` | boolean | `true` | 在选择重试位置或检查 SDK 之前，将根项目的 `.takt` 同步到现有 worktree。即使拒绝安装 SDK 或取消选择，已同步的文件也会保留。设为 `false` 时保留 worktree 中的副本。 |
 | `worktree_dir` | string | - | shared clone 目录，默认 `../{clone-name}` |
-| `manager.preserve_goal_worktree` | boolean | `false` | manager 取入 goal 任务成果后保留 worktree 及 run 记录，参阅[Goal 任务 worktree 保留](#goal-任务-worktree-保留)。 |
+| `manager.preserve_goal_worktree` | boolean | `false` | 为兼容旧配置而保留。显式设为 `false` 会触发警告。TAKT 仍会保留克隆。 [Goal 任务 worktree 保留](#goal-任务-worktree-保留) |
 | `manager.verify_on_register` | boolean | `false` | 在 goal 注册完成前自动验证 Quint/Alloy 规格，参阅[Goal 注册时验证](#goal-注册时验证)。 |
 | `allow_git_hooks` | boolean | `false` | 允许 TAKT 管理的自动 commit 运行 git hooks |
 | `allow_git_filters` | boolean | `false` | 允许 TAKT 管理的自动 commit 运行 git filters |
@@ -560,14 +562,21 @@ provider 优先使用 `vcs_provider`（项目覆盖全局），否则根据 `ori
 
 ## Goal 任务 worktree 保留
 
-在项目 `.takt/config.yaml` 或全局 `~/.takt/config.yaml` 中设置 `manager.preserve_goal_worktree: true`，即可在 manager 通过 `takt_merge_goal_task` 成功取入 goal 任务成果后保留 worktree。项目值优先于全局值。无论审查过的成果此前已经取入，还是本次操作执行新的 merge，都适用此设置。
+`takt_merge_goal_task` 合并 goal 任务的成果后，会保留本地工作克隆，包括 Git 忽略的产物、未提交的更改以及 `.takt/runs` 中的报告和日志。成果已合并时也是如此。PR 合并任务成功后也会保留克隆，供结束钩子读取。
 
-```yaml
-manager:
-  preserve_goal_worktree: true
+`takt_remove_goal_task`、`takt_cleanup_tasks` 以及 `takt list` 的删除和合并操作只移除任务记录，保留本地工作克隆。
+
+配置文件中显式设置 `manager.preserve_goal_worktree: false` 时，TAKT 在读取配置时会发出英文警告 `TAKT_INEFFECTIVE_CONFIG`。每个进程对每个文件只警告一次。
+
+```text
+TAKT ignores manager.preserve_goal_worktree: false in <source> and keeps goal task work clones after integration. Check the contents before deleting a clone manually. A safe deletion command is planned in #279.
 ```
 
-worktree、clone metadata，以及 worktree 内 `.takt/runs` 下的 reports 和 logs 都会保留。completed 任务记录也照常保留，不会自动删除任务历史。默认 `false` 维持原有 worktree 和 clone metadata cleanup 以及 `cleanupWarning` 行为。此设置不改变普通 `completeTask`、List Tasks 中的手动 merge 或 delete、PR merge 任务及未取入任务的行为。
+`<source>` 显示为 `the project .takt/config.yaml`（项目的 .takt/config.yaml）或 `the global config file`（全局配置文件）。如果 daemon 提示项目配置有误，请检查各项目的 `.takt/config.yaml`。
+
+```text
+TAKT 会忽略<配置来源>中的 manager.preserve_goal_worktree: false。合并后仍会保留 goal 任务的工作克隆。手动删除前请先检查克隆的内容。安全删除命令正在 #279 中规划。
+```
 
 ## Goal 注册时验证
 
@@ -648,7 +657,7 @@ manager 通过 `takt_list_runtime_assignments` 读取候选项及用途说明，
 
 采用上述第3种方法时，如果目标已暂停（`executionStatus` 为 `paused`），请先恢复目标，再重新加入队列。`takt_enqueue_goal_task`、retry 和 requeue 都会拒绝已暂停的目标。可以使用 `takt_resume_goal`，或在 TUI 中按 Ctrl+G，选择目标并恢复。
 
-除 merge 任务和未整合的已完成成果的处理路径外，`takt_remove_goal_task` 会直接删除 worktree，不检查未提交的修改。移除前请检查 worktree，并保存需要的修改。重新加入队列不会恢复已删除的修改。
+`takt_remove_goal_task` 会移除任务记录，保留本地工作克隆及其元数据。手动删除克隆前，请先检查其中的内容。移除远程任务时，worker 会保留工作目录及其中的克隆。如果工作目录仍然存在，响应中会包含 `worktreeKept: { remoteWorker: true }`。手动删除前，请在 worker 上检查目录内容。
 
 只有目标状态为 `created` 时，才能移除 pending 任务。PR 的 merge 任务在目标为 `awaiting_merge` 时也可以移除。不能移除 running 任务。
 

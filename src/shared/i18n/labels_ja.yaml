@@ -25,7 +25,18 @@ taskDeletion:
   empty: "削除条件に一致するタスクはありません。"
   deleted: "タスクを削除しました: {name}"
   failed: "タスクの削除に失敗しました: {name}"
-  failedWithError: "タスク {name} の削除に失敗しました: {error}"
+  worktreeKept: "作業用クローンは消さずに残しました: {path}"
+  worktreeKeptUnverified: "作業用クローンは消さずに残しました。置き場の中だと確かめられなかったので、場所は出していません。"
+  worktreeKeptOwnershipUnverified: "作業用クローンは消さずに残しました。このタスクの物だと確かめられなかったので、場所は出していません。"
+  keptCloneCheckStatus: "消す前に、コミットしていない変更と未追跡のファイルを確かめる: git -C <clone> status --short"
+  keptCloneCheckStash: "消す前に、stash に退避した変更を確かめる: git -C <clone> stash list"
+  keptCloneCheckIgnored: "消す前に、ignore されたファイル（動画などの成果物）を確かめる: git -C <clone> status --short --ignored"
+  keptCloneCheckBranches: "消す前に、HEAD に入っていないコミットを持つブランチを確かめる: git -C <clone> branch --no-merged HEAD"
+  branchCleanupFailed: "ブランチの片付けに失敗しました: {branch}"
+  mergeFailed: "merge に失敗しました: {branch}。プロジェクトのディレクトリで git status を見て、競合を手で解いてください。"
+
+merge:
+  prClonePreserved: "PR の作業用クローンは消さずに残しました: {path}"
 
 interactive:
   operation:
@@ -445,6 +456,9 @@ tui:
     exceededStart: "保存済みの停止位置: {start}（iteration {iteration}）"
 
 director:
+  dismissProposal: "登録案を取り下げる"
+  proposalInputHint: "↑↓ 選択 / Enter 決定 / Esc 登録案を取り下げる / Ctrl+C 終了"
+  proposalHint: "別件を送っても登録案は残ります。案を変える場合は修正内容を送ってください。"
   slackGoalRegistered: "ゴール登録完了: {id}"
   slackNotifications: "director からのお知らせ（完了・人の判断が必要な事項）"
   patrolFailed: "director の見回りに失敗しました"
@@ -663,6 +677,9 @@ manager:
     warning: "警告"
     error: "エラー"
   notificationIntegratedBody: "「{purpose}」の作業を取り込みました。"
+  notificationIntegratedCloneKept: "作業用クローンは、置き場の {name} に残しています。中身を確かめてから消してかまいません。"
+  notificationIntegratedCloneKeptUnverified: "作業用クローンの場所を確かめられなかったので、場所は書かずに、消さずに残したまま記録しました。"
+  notificationIntegratedCloneKeptOwnershipUnverified: "作業用クローンがこのタスクの物だと確かめられなかったので、場所は書かずに、消さずに残したまま記録しました。"
   notificationOptions: "選択肢: {options}"
   notificationMoreOptions: "ほかに{count}件の選択肢があります。すべての選択肢はTUIで確認できます。"
   notificationRecommendation: "推奨: {recommendation}"

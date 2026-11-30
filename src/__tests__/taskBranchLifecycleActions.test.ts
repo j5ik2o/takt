@@ -13,7 +13,6 @@ const {
   mockLstatSync,
   mockRmSync,
   mockUnlinkSync,
-  mockCleanupOrphanedClone,
   mockWorktreePath,
 } = vi.hoisted(() => ({
   mockExecFileSync: vi.fn(),
@@ -28,7 +27,6 @@ const {
   mockLstatSync: vi.fn(),
   mockRmSync: vi.fn(),
   mockUnlinkSync: vi.fn(),
-  mockCleanupOrphanedClone: vi.fn(),
   mockWorktreePath: vi.fn(),
 }));
 
@@ -69,10 +67,10 @@ vi.mock('../features/tasks/list/taskActionTarget.js', async (importOriginal) => 
 }));
 
 vi.mock('../infra/task/index.js', () => ({
-  cleanupOrphanedClone: mockCleanupOrphanedClone,
+  cleanupOrphanedClone: vi.fn(),
 }));
 
-import { deleteBranch, tryMergeBranch } from '../features/tasks/list/taskBranchLifecycleActions.js';
+import { deleteBranch, mergeBranch, tryMergeBranch } from '../features/tasks/list/taskBranchLifecycleActions.js';
 
 const target = { kind: 'failed' as const, name: 'task', content: 'task',
   createdAt: '2026-01-01T00:00:00Z', filePath: '/project/.takt/tasks.yaml', branch: 'takt/test-branch' };
@@ -113,11 +111,11 @@ describe('taskBranchLifecycleActions', () => {
 
     expect(mockRmSync).not.toHaveBeenCalled();
     expect(mockUnlinkSync).toHaveBeenCalled();
-    expect(mockCleanupOrphanedClone).toHaveBeenCalledWith('/project', 'takt/test-branch');
+    expect(mockUnlinkSync).not.toHaveBeenCalledWith(expect.stringContaining('clone-meta'));
     expect(mockExecFileSync.mock.calls.filter(([, args]) => args[0] === 'branch')).toEqual([
       ['git', ['branch', '-d', 'takt/test-branch'], { cwd: '/project', encoding: 'utf-8', stdio: 'pipe' }],
     ]);
-    expect(mockCleanupOrphanedClone.mock.invocationCallOrder[0]).toBeLessThan(mockExecFileSync.mock.invocationCallOrder[0]!);
+    expect(mockUnlinkSync.mock.calls.every(([file]) => String(file).includes('worktree-sessions'))).toBe(true);
     expect(mockWarn).not.toHaveBeenCalled();
   });
 
@@ -147,18 +145,18 @@ describe('taskBranchLifecycleActions', () => {
 
     expect(deleteBranch('/project', target, { resume })).toBe(true);
 
-    expect(mockRmSync).toHaveBeenCalledWith('/tmp/worktree', { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+    expect(mockRmSync).not.toHaveBeenCalled();
     expect(mockUnlinkSync).toHaveBeenCalledWith(expect.stringContaining('worktree-sessions'));
-    expect(mockCleanupOrphanedClone).toHaveBeenCalledWith('/project', 'takt/test-branch');
+    expect(mockUnlinkSync).not.toHaveBeenCalledWith(expect.stringContaining('clone-meta'));
     expect(mockExecFileSync.mock.calls).toEqual([
       ['git', ['for-each-ref', '--format=%(refname)', 'refs/heads/takt/test-branch'],
         { cwd: '/project', encoding: 'utf-8', stdio: 'pipe' }],
       ['git', ['branch', '-d', 'takt/test-branch'],
         { cwd: '/project', encoding: 'utf-8', stdio: 'pipe' }],
     ]);
-    expect(mockRmSync.mock.invocationCallOrder[0]).toBeLessThan(mockUnlinkSync.mock.invocationCallOrder[0]!);
-    expect(mockUnlinkSync.mock.invocationCallOrder[0]).toBeLessThan(mockCleanupOrphanedClone.mock.invocationCallOrder[0]!);
-    expect(mockCleanupOrphanedClone.mock.invocationCallOrder[0]).toBeLessThan(mockExecFileSync.mock.invocationCallOrder[0]!);
+    expect(mockRmSync.mock.calls).toEqual([]);
+    expect(mockUnlinkSync.mock.invocationCallOrder[0]).toBeLessThan(mockExecFileSync.mock.invocationCallOrder[0]!);
+    expect(mockUnlinkSync.mock.calls.every(([file]) => String(file).includes('worktree-sessions'))).toBe(true);
     expect(mockSuccess).toHaveBeenCalled();
     expect(mockWarn).not.toHaveBeenCalled();
     expect(mockError).not.toHaveBeenCalled();
@@ -203,9 +201,9 @@ describe('taskBranchLifecycleActions', () => {
 
     expect(deleteBranch('/project', target, { quiet })).toBe(true);
 
-    expect(mockRmSync).toHaveBeenCalledWith('/tmp/worktree', { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+    expect(mockRmSync).not.toHaveBeenCalled();
     expect(mockUnlinkSync).toHaveBeenCalledWith(expect.stringContaining('worktree-sessions'));
-    expect(mockCleanupOrphanedClone).toHaveBeenCalledWith('/project', 'takt/test-branch');
+    expect(mockUnlinkSync).not.toHaveBeenCalledWith(expect.stringContaining('clone-meta'));
     expect(mockExecFileSync.mock.calls.filter(([, args]) => args[0] === 'branch')).toEqual([
       ['git', ['branch', '-d', 'takt/test-branch'], { cwd: '/project', encoding: 'utf-8', stdio: 'pipe' }],
     ]);
@@ -236,21 +234,21 @@ describe('taskBranchLifecycleActions', () => {
     expect(deleteBranch('/project', target)).toBe(false);
 
     expect(mockExecFileSync.mock.calls.filter(([, args]) => args[0] === 'branch')).toEqual([]);
-    expect(mockRmSync).toHaveBeenCalled();
+    expect(mockRmSync).not.toHaveBeenCalled();
     expect(mockUnlinkSync).toHaveBeenCalled();
-    expect(mockCleanupOrphanedClone).toHaveBeenCalled();
-    expect(mockError).toHaveBeenCalledWith(expect.stringContaining('git read failed'));
+    expect(mockUnlinkSync).not.toHaveBeenCalledWith(expect.stringContaining('clone-meta'));
+    expect(mockError.mock.calls).toEqual([['Branch cleanup failed: takt/test-branch']]);
     expect(mockSuccess).not.toHaveBeenCalled();
   });
 
-  it('keeps clone cleanup incomplete when required orphan cleanup fails', () => {
+  it('keeps clone cleanup incomplete when required session cleanup fails', () => {
     mockRootRefs('refs/heads/takt/test-branch\n');
-    mockCleanupOrphanedClone.mockImplementation(() => { throw new Error('clone cleanup failed'); });
+    mockUnlinkSync.mockImplementation(() => { throw new Error('session cleanup failed'); });
 
     expect(deleteBranch('/project', target, { requireCleanupSuccess: true })).toBe(false);
 
-    expect(mockCleanupOrphanedClone).toHaveBeenCalledWith('/project', 'takt/test-branch', { throwOnError: true });
-    expect(mockRmSync).toHaveBeenCalled();
+    expect(mockUnlinkSync).not.toHaveBeenCalledWith(expect.stringContaining('clone-meta'));
+    expect(mockRmSync).not.toHaveBeenCalled();
     expect(mockUnlinkSync).toHaveBeenCalled();
     expect(mockExecFileSync.mock.calls.filter(([, args]) => args[0] === 'branch' || args[0] === 'for-each-ref')).toEqual([]);
     expect(mockSuccess).not.toHaveBeenCalled();
@@ -268,7 +266,14 @@ describe('taskBranchLifecycleActions', () => {
     expect(deleteBranch('/project', pendingTask)).toBe(true);
 
     expect(mockExecFileSync.mock.calls.filter(([, args]) => args[0] === 'branch')).toEqual([]);
-    expect(mockCleanupOrphanedClone).toHaveBeenCalledWith('/project', 'takt/test-branch');
+    expect(mockUnlinkSync).not.toHaveBeenCalledWith(expect.stringContaining('clone-meta'));
+  });
+
+  it('prints the fixed merge failure without disclosing the Git diagnostic', () => {
+    mockSpawnSync.mockReturnValue({ status: 1 });
+    mockExecFileSync.mockImplementation(() => { throw new Error('fake'.repeat(4)); });
+    expect(mergeBranch('/project', target)).toBe(false);
+    expect(mockError.mock.calls).toEqual([['Merge failed: takt/test-branch. Run git status in the project directory and resolve any conflicts by hand.']]);
   });
 
   it.each([false, true])('resumes only remaining branch and orphan clone cleanup (branch exists: %s)', (branchExists) => {
@@ -286,27 +291,27 @@ describe('taskBranchLifecycleActions', () => {
       expect(mockExecFileSync).toHaveBeenCalledWith('git', ['branch', '-D', 'takt/test-branch'],
         { cwd: '/project', encoding: 'utf-8', stdio: 'pipe' });
     }
-    expect(mockCleanupOrphanedClone).toHaveBeenCalledOnce();
-    expect(mockCleanupOrphanedClone).toHaveBeenCalledWith('/project', 'takt/test-branch');
+    expect(mockUnlinkSync).not.toHaveBeenCalledWith(expect.stringContaining('clone-meta'));
+    expect(mockRmSync).not.toHaveBeenCalled();
   });
 
   it('does not mistake a branch inspection failure for completed cleanup', () => {
     mockWorktreePath.mockReturnValue(undefined);
     mockExecFileSync.mockImplementation(() => { throw new Error('git read failed'); });
     expect(deleteBranch('/project', target, resume)).toBe(false);
-    expect(mockCleanupOrphanedClone).not.toHaveBeenCalled();
+    expect(mockUnlinkSync).not.toHaveBeenCalledWith(expect.stringContaining('clone-meta'));
   });
 
-  it('retains a cleanup failure after the branch has disappeared until orphan cleanup succeeds', () => {
+  it('retains a cleanup failure after the branch has disappeared until ref inspection succeeds', () => {
     mockWorktreePath.mockReturnValue(undefined);
     mockExecFileSync.mockReturnValue('');
     mockLstatSync.mockReturnValue({});
-    mockCleanupOrphanedClone.mockImplementationOnce(() => { throw new Error('clone cleanup failed'); });
+    mockExecFileSync.mockImplementationOnce(() => { throw new Error('cannot inspect remaining branch'); });
 
     expect(deleteBranch('/project', target, resume)).toBe(false);
     expect(deleteBranch('/project', target, resume)).toBe(true);
     expect(mockExecFileSync.mock.calls.filter(([, args]) => args[0] === 'branch')).toHaveLength(0);
-    expect(mockCleanupOrphanedClone).toHaveBeenCalledTimes(2);
+    expect(mockUnlinkSync).not.toHaveBeenCalledWith(expect.stringContaining('clone-meta'));
   });
 
   it('skips completed branch and orphan cleanup when neither resource remains', () => {
@@ -315,15 +320,15 @@ describe('taskBranchLifecycleActions', () => {
     mockLstatSync.mockImplementation(() => { throw Object.assign(new Error('absent'), { code: 'ENOENT' }); });
     expect(deleteBranch('/project', target, resume)).toBe(true);
     expect(mockExecFileSync.mock.calls.filter(([, args]) => args[0] === 'branch')).toHaveLength(0);
-    expect(mockCleanupOrphanedClone).not.toHaveBeenCalled();
+    expect(mockUnlinkSync).not.toHaveBeenCalledWith(expect.stringContaining('clone-meta'));
   });
 
-  it('does not treat failed orphan resource inspection as completed cleanup', () => {
+  it('skips orphan metadata inspection after the branch and task path are gone', () => {
     mockWorktreePath.mockReturnValue(undefined);
     mockExecFileSync.mockReturnValue('');
     mockLstatSync.mockImplementation(() => { throw Object.assign(new Error('read denied'), { code: 'EACCES' }); });
-    expect(deleteBranch('/project', target, resume)).toBe(false);
-    expect(mockCleanupOrphanedClone).not.toHaveBeenCalled();
+    expect(deleteBranch('/project', target, resume)).toBe(true);
+    expect(mockUnlinkSync).not.toHaveBeenCalledWith(expect.stringContaining('clone-meta'));
   });
 
   it.each([
@@ -338,10 +343,10 @@ describe('taskBranchLifecycleActions', () => {
 
     expect(deleteBranch('/project', target, resume)).toBe(true);
 
-    expect(mockRmSync).toHaveBeenCalledTimes(directory ? 1 : 0);
+    expect(mockRmSync).not.toHaveBeenCalled();
     expect(mockUnlinkSync).toHaveBeenCalledTimes(session ? 1 : 0);
-    expect(mockCleanupOrphanedClone).toHaveBeenCalledTimes(metadata ? 1 : 0);
-    if (metadata) expect(mockCleanupOrphanedClone).toHaveBeenCalledWith('/project', 'takt/test-branch');
+    expect(mockUnlinkSync).not.toHaveBeenCalledWith(expect.stringContaining('clone-meta'));
+    if (metadata) expect(mockLstatSync).not.toHaveBeenCalledWith(expect.stringContaining('clone-meta'));
     expect(mockExecFileSync.mock.calls).toEqual([
       ['git', ['for-each-ref', '--format=%(refname)', 'refs/heads/takt/test-branch'],
         { cwd: '/project', encoding: 'utf-8', stdio: 'pipe' }],
@@ -377,5 +382,28 @@ describe('taskBranchLifecycleActions', () => {
     expect(mockError).toHaveBeenCalledWith(
       expect.stringContaining('error: Merging is not possible because you have unmerged files.'),
     );
+  });
+});
+
+describe('branch lifecycle with a real Git clone and metadata', () => {
+  it.each(['delete', 'merge'])('keeps clone and metadata bytes during %s', async action => {
+    vi.resetModules();
+    vi.doUnmock('node:fs');
+    vi.doUnmock('node:child_process');
+    vi.doUnmock('../infra/task/index.js');
+    vi.doUnmock('../features/tasks/list/taskActionTarget.js');
+    const fs = await import('node:fs');
+    const { createRetirementFixture } = await import('./helpers/retirement-fixture.js');
+    const f = createRetirementFixture('completed');
+    try {
+      const lifecycle = await import('../features/tasks/list/taskBranchLifecycleActions.js');
+      const bytes = fs.readFileSync(f.marker);
+      const metadata = fs.readFileSync(f.meta);
+      const fn = action === 'delete' ? lifecycle.deleteBranch : lifecycle.mergeBranch;
+      expect(fn(f.project, f.task)).toBe(true);
+      expect(fs.readFileSync(f.marker)).toEqual(bytes);
+      expect(fs.readFileSync(f.meta)).toEqual(metadata);
+      expect(mockSuccess).toHaveBeenCalledWith(`${action === 'delete' ? 'Cleaned up' : 'Merged'} ${f.branch}`);
+    } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
   });
 });

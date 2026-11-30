@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { runRemoteWorker } from '../features/workerPool/remoteWorker.js';
-import { RemoteAssignmentSchema, executionIdentity, type RemoteAssignment, type WorkerRequest, type WorkerResponse } from '../core/worker-pool/remoteProtocol.js';
+import { WORKER_PROTOCOL_VERSION, RemoteAssignmentSchema, executionIdentity, type RemoteAssignment, type WorkerRequest, type WorkerResponse } from '../core/worker-pool/remoteProtocol.js';
 
 const doubles = vi.hoisted(() => ({ open: vi.fn() }));
 vi.mock('../infra/worker-pool/remoteTransport.js', () => ({ connectWorkerTransport: doubles.open }));
@@ -31,7 +31,7 @@ function fixture(withExecutor = true) {
   }) };
   const controller = new AbortController();
   const result = runRemoteWorker({ url: 'http://localhost:1234', token, version: '1.0', executor: withExecutor ? executor : undefined, signal: controller.signal });
-  const envelope = () => ({ ...identity, requestId: randomUUID(), protocolVersion: 1 as const });
+  const envelope = () => ({ ...identity, requestId: randomUUID(), protocolVersion: WORKER_PROTOCOL_VERSION as typeof WORKER_PROTOCOL_VERSION });
   const connected = (index: number, running: ReturnType<typeof RemoteAssignmentSchema.parse>[]) => {
     connections[index]!.receive({ ...envelope(), kind: 'connected', concurrency: 2, running, stop: [] });
   };

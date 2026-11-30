@@ -73,7 +73,7 @@ export class RemoteTaskLifecycle {
         if (assignment === undefined || !sameExecution(assignment, request.assignment)) return task;
         if (request.kind === 'cleanup') {
           if (task.status === 'running' || task.deletion?.id !== request.cleanupId) return task;
-          const next = { ...task, deletion: { ...task.deletion, remote_ack: true },
+          const next = { ...task, deletion: { ...task.deletion, remote_ack: true, remote_retained: request.retained },
             remote_assignment: { ...assignment, retryReservation: false } };
           updated = remoteRecord(next)!;
           return next;

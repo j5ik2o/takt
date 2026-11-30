@@ -54,7 +54,9 @@ import { goalRecord } from './helpers/goal-fixtures.js';
 import { readManagerEvents } from '../infra/goals/events.js';
 import { managerInboxTurnEvent } from '../features/daemon/inboxEvent.js';
 import { runWithWorkerPool } from '../features/tasks/execute/parallelExecution.js';
-import { completeGoal, getGoalTaskSource, integrateGoalTask } from '../infra/goals/integration.js';
+import { completeGoal, getGoalTaskSource, integrateGoalTask as integrateReviewedTask } from '../infra/goals/integration.js';
+import type { GoalIntegrationWithLegacyFlag } from './helpers/goal-fixtures.js';
+const integrateGoalTask: GoalIntegrationWithLegacyFlag = integrateReviewedTask;
 import { synchronizeGoalBranch } from '../infra/goals/branch-sync.js';
 import { normalizeWorkflowConfig } from '../infra/config/loaders/workflowParser.js';
 import { removeTaktGoalTask } from '../features/mcp/goalTaskRemovalOperations.js';
@@ -69,6 +71,11 @@ describe('Merge PR persistent clone ownership', () => {
   let reportPath: string;
   function git(cwd: string, ...args: string[]) {
     return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  }
+  function expectPrFileRetained(clone: string) {
+    expect(existsSync(clone)).toBe(true);
+    const before = execFileSync('git', ['show', `${prHead}:code.txt`], { cwd: fork });
+    expect(readFileSync(join(clone, 'code.txt'))).toEqual(before);
   }
   beforeEach(() => {
     vi.resetAllMocks();
@@ -182,6 +189,56 @@ describe('Merge PR persistent clone ownership', () => {
       expect(mocks.merge).toHaveBeenCalledTimes(direct || scenario.endsWith('child_merge') ? 1 : 0);
     },
   );
+
+  it.each(['prepare', 'merge'] as const)('preserves ignored video and stash for the finish hook after %s', async until => {
+    vi.stubEnv('GIT_ALLOW_PROTOCOL', 'file');
+    const marker = 'fake'.repeat(8);
+    const hook = join(root, 'inspect-clone.cjs');
+    const evidence = join(root, 'hook-result.json');
+    writeFileSync(hook, [
+      "const fs = require('node:fs');",
+      "const path = require('node:path');",
+      "const clone = process.env.TAKT_FINISH_WORKTREE_PATH;",
+      "fs.writeFileSync(process.argv[2], JSON.stringify({clone, video: fs.readFileSync(path.join(clone, 'render.mp4'), 'utf8')}));",
+    ].join('\n'));
+    mkdirSync(join(project, '.takt'), { recursive: true });
+    writeFileSync(join(project, '.takt/config.yaml'), JSON.stringify({ language: 'en', provider: 'mock',
+      task_finish_hook: { command: [process.execPath, hook, evidence] } }));
+    mocks.workflow.mockImplementation(async ({ cwd }: WorkflowExecutionRequest) => {
+      executedCwd = cwd;
+      mkdirSync(join(cwd, '.git/info'), { recursive: true });
+      const exclude = join(cwd, '.git/info/exclude');
+      writeFileSync(exclude, (existsSync(exclude) ? readFileSync(exclude, 'utf8') : '') + '\n*.mp4\n.takt/\n');
+      writeFileSync(join(cwd, 'render.mp4'), marker);
+      writeFileSync(join(cwd, 'code.txt'), marker);
+      git(cwd, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'stash', 'push', '-m', 'retained');
+      expect(git(cwd, 'check-ignore', 'render.mp4')).toBe('render.mp4');
+      return { success: true };
+    });
+    mocks.status.mockResolvedValue({ number: 123, headSha: prHead, merged: until === 'merge',
+      ci: { finished: true, passed: true }, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', reviewDecision: 'APPROVED' });
+    if (until === 'prepare') {
+      const result = await executePrWorkflow({ projectCwd: project, prNumber: 123, until,
+        workflow: 'merge-review-fix-simple', settings: resolveMergeSettings(undefined) });
+      expect(result.outcome).toBe('prepared');
+    } else {
+      await import('../app/cli/commands.js');
+      const { program } = await import('../app/cli/program.js');
+      const init = await import('../app/cli/initialization.js');
+      vi.spyOn(init, 'getCliExecutionContext').mockReturnValue({ cwd: project, pipelineMode: false });
+      const stdout = vi.spyOn(await import('../shared/ui/index.js'), 'info');
+      const prior = process.exitCode;
+      try {
+        await program.commands.find(command => command.name() === 'merge')!.parseAsync(['123'], { from: 'user' });
+        expect(process.exitCode).toBe(0);
+        expect(stdout).toHaveBeenCalledWith(`Kept the PR work clone without deleting it: ${executedCwd}`);
+      } finally { process.exitCode = prior; }
+    }
+    expect(new TaskStore(project).read().tasks[0]).toMatchObject({ status: 'completed', worktree_path: executedCwd });
+    expect(readFileSync(join(executedCwd!, 'render.mp4'), 'utf8')).toBe(marker);
+    expect(git(executedCwd!, 'show', 'stash@{0}:code.txt')).toBe(marker);
+    expect(JSON.parse(readFileSync(evidence, 'utf8'))).toEqual({ clone: executedCwd, video: marker });
+  });
 
   it('retries from the post-merge comment and reports merged without executing merge again', async () => {
     const workflow = join(project, 'post-merge.yaml');
@@ -593,6 +650,22 @@ describe('Merge PR persistent clone ownership', () => {
     expect(limits).toEqual([4, 4]);
     expect(mocks.workflow.mock.calls[1]![0].cwd).toBe(failed.worktreePath);
   });
+  it.each(['verified', 'unknown ownership'] as const)('runs retirement without printing the %s notice in silent mode', async shape => {
+    const taskModule = await import('../infra/task/index.js');
+    const retire = vi.spyOn(taskModule, 'retireClone');
+    if (shape === 'unknown ownership') retire.mockReturnValue({ outcome: 'kept-ownership-unknown' });
+    const info = vi.spyOn(await import('../shared/ui/index.js'), 'info');
+    mocks.workflow.mockResolvedValueOnce({ success: true });
+    mocks.status.mockResolvedValue({ merged: true });
+    const result = await executePrWorkflow({ projectCwd: project, prNumber: 123,
+      workflow: 'merge-review-fix-simple', settings: resolveMergeSettings(undefined), display: { outputMode: 'silent' } });
+    expect(result.success).toBe(true);
+    expect(retire).toHaveBeenCalledOnce();
+    expect(retire.mock.results[0]?.value).toMatchObject(shape === 'verified'
+      ? { outcome: 'kept', location: { verified: true } } : { outcome: 'kept-ownership-unknown' });
+    expect(info).not.toHaveBeenCalledWith(expect.stringMatching(/kept|残し|保持/i));
+  });
+
   it('relays only child warning progress during a silent linked merge and preserves the merge result', async () => {
     mkdirSync(join(project, '.takt'), { recursive: true });
     writeFileSync(join(project, '.takt', 'config.yaml'), 'merge:\n  auto_start: true\n  workflow: merge-review-fix-simple\n');
@@ -773,7 +846,7 @@ describe('Merge PR persistent clone ownership', () => {
     mocks.status.mockResolvedValue({ number: 123, headSha: prHead, ci: { finished: true, passed: true },
       mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', reviewDecision: 'APPROVED', merged: true });
     expect(await run()).toMatchObject({ processedCount: 1, mergedCount: 1, exitCode: 0 });
-    expect(existsSync(executedCwd!)).toBe(false);
+    expectPrFileRetained(executedCwd!);
   });
 
   it('失敗後の新規mergeは別タスクとcloneを作り、listのRequeueは元のcloneを再開する', async () => {
@@ -807,11 +880,11 @@ describe('Merge PR persistent clone ownership', () => {
     const execute = mocks.workflow.getMockImplementation()!;
     mocks.workflow.mockImplementation(async (request: WorkflowExecutionRequest) => ({ ...await execute(request), success: true }));
     expect(await executePersistedPrMergeTask(claimed, runner, project)).toMatchObject({ success: true, merged: true, outcome: 'merged' });
-    expect(existsSync(failed.worktreePath!)).toBe(false);
+    expectPrFileRetained(failed.worktreePath!);
     expect(existsSync(fresh.worktreePath!)).toBe(true);
     const completed = runner.listAllTaskItems().find((task) => task.name === failed.name);
     expect(completed).toMatchObject({ kind: 'completed' });
-    expect(completed?.worktreePath).toBeUndefined();
+    expect(completed?.worktreePath).toBe(failed.worktreePath);
   });
 
   it('clone準備中断後は変更のない未完成cloneだけを作り直して再開する', async () => {
@@ -833,7 +906,7 @@ describe('Merge PR persistent clone ownership', () => {
     const execute = mocks.workflow.getMockImplementation()!;
     mocks.workflow.mockImplementation(async (request: WorkflowExecutionRequest) => ({ ...await execute(request), success: true }));
     expect(await executePersistedPrMergeTask(claimed, runner, project)).toMatchObject({ success: true, merged: true, outcome: 'merged' });
-    expect(existsSync(failed.worktreePath!)).toBe(false);
+    expectPrFileRetained(failed.worktreePath!);
   });
 
   it('clone作成前の失敗でもlist用の再試行準備とRequeueから再開できる', async () => {
@@ -940,7 +1013,7 @@ describe('Merge PR persistent clone ownership', () => {
       workflowIdentifier: join(project, 'custom-merge.yaml'), projectCwd: project,
     }));
     const request = mocks.workflow.mock.calls[0]?.[0] as WorkflowExecutionRequest;
-    expect(existsSync(request.cwd)).toBe(false);
+    expectPrFileRetained(request.cwd);
   });
 
   it('最終状態取得の期限切れでは失敗を集計してcloneとreportを保持する', async () => {
@@ -1001,7 +1074,7 @@ describe('Merge PR persistent clone ownership', () => {
     await run();
     expect(mocks.workflow).toHaveBeenCalledOnce();
     expect(existsSync(probe.markerPath)).toBe(false);
-    expect(existsSync(executedCwd!)).toBe(false);
+    expectPrFileRetained(executedCwd!);
   });
 
   it('自動起動設定を省略した場合はPRがあってもworkflowを起動しない', async () => {
@@ -1230,7 +1303,7 @@ describe('Merge PR persistent clone ownership', () => {
     expect(result).toMatchObject({ processedCount: 2, mergedCount: 1, exitCode: 1 });
     expect(mocks.agent).toHaveBeenCalledOnce(); expect(mocks.workflow).toHaveBeenCalledOnce();
     expect(mocks.logError).toHaveBeenCalledWith('PR merge workflow failed', expect.objectContaining({ prNumber: 123, error: 'comment denied' }));
-    expect(paths).toHaveLength(2); expect(existsSync(paths[0]!)).toBe(true); expect(existsSync(paths[1]!)).toBe(false);
+    expect(paths).toHaveLength(2); expect(existsSync(paths[0]!)).toBe(true); expectPrFileRetained(paths[1]!);
   });
 
   describe('goal PR merge tasks through the daemon worker pool', () => {
@@ -1370,7 +1443,8 @@ describe('Merge PR persistent clone ownership', () => {
       expect(runner.listAllTaskItems()[0]?.worktreePath).toBe(clone);
       expect(await new GoalStore(project).get(goal.id)).toEqual(before);
       expect((await removeTaktGoalTask({ ...input, discardUnmerged: true }, {}, signal)).isError).toBeUndefined();
-      expect(existsSync(clone)).toBe(false);
+      expectPrFileRetained(clone);
+      expect(readFileSync(join(clone, 'unpublished.txt'), 'utf8')).toBe('retain this result\n');
       expect(runner.listAllTaskItems()).toHaveLength(0);
       expect((await new GoalStore(project).get(goal.id)).workLog.at(-1)?.summary).toContain('discardUnmerged: true');
     });
@@ -1391,7 +1465,8 @@ describe('Merge PR persistent clone ownership', () => {
       git(clone, 'push', 'origin', 'HEAD:refs/heads/feature/pr');
       expect((await removeTaktGoalTask({ cwd: project, goalId: goal.id, taskName: queued.taskName, reason: '片付け' },
         {}, new AbortController().signal)).isError).toBeUndefined();
-      expect(existsSync(clone)).toBe(false);
+      expectPrFileRetained(clone);
+      expect(readFileSync(join(clone, 'published.txt'), 'utf8')).toBe('publish this result\n');
       expect(runner.listAllTaskItems()).toHaveLength(0);
     });
 

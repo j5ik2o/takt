@@ -203,6 +203,17 @@ describe('taskDeleteActions', () => {
     expect(fs.readFileSync(tasksFile, 'utf8')).toBe(original);
   });
 
+  it('reports a failed deletion by task name and keeps the record for retry', async () => {
+    setupTasksFile(tmpDir);
+    const runner = new TaskRunner(tmpDir);
+    const task = runner.listAllTaskItems().find(item => item.kind === 'completed')!;
+    mockConfirm.mockResolvedValueOnce(true);
+    mockDeleteBranch.mockImplementationOnce(() => { throw new Error('fake'.repeat(4)); });
+    expect(await deleteTaskByKind(task)).toBe(false);
+    expect(mockLogError.mock.calls).toEqual([[`Failed to delete task: ${task.name}`]]);
+    expect(runner.listAllTaskItems().map(item => item.name)).toContain(task.name);
+  });
+
   it('should delete pending task when confirmed', async () => {
     const tasksFile = setupTasksFile(tmpDir);
     const task: TaskListItem = {
@@ -275,7 +286,7 @@ describe('taskDeleteActions', () => {
 
     expect(await deleteTaskByKind(task)).toBe(true);
     expect(mockDeleteBranch).not.toHaveBeenCalled();
-    expect(fs.existsSync(clonePath)).toBe(false);
+    expect(fs.readFileSync(path.join(clonePath, 'note.txt'), 'utf8')).toBe('temporary clone\n');
     expect(fs.readFileSync(tasksFile, 'utf8')).not.toContain('failed-task');
   });
 
@@ -429,6 +440,9 @@ describe('taskDeleteActions', () => {
       branch: 'takt/completed-task',
       worktreePath: path.join(tmpDir, '.takt', 'worktrees', 'completed-task'),
     };
+    fs.mkdirSync(task.worktreePath!, { recursive: true });
+    const marker = path.join(task.worktreePath!, 'artifact');
+    fs.writeFileSync(marker, 'fake'.repeat(4));
     mockConfirm.mockResolvedValue(true);
 
     const result = await deleteTaskByKind(task);
@@ -437,6 +451,7 @@ describe('taskDeleteActions', () => {
     expect(mockDeleteBranch).toHaveBeenCalledWith(tmpDir, task);
     const raw = fs.readFileSync(tasksFile, 'utf-8');
     expect(raw).not.toContain('completed-task');
+    expect(fs.readFileSync(marker, 'utf8')).toBe('fake'.repeat(4));
   });
 });
 
@@ -570,11 +585,15 @@ describe('deleteAllTasks', () => {
       worktreePath: path.join(tmpDir, '.takt', 'worktrees', 'completed-task'),
     };
     const tasks: TaskListItem[] = [completedTask];
+    fs.mkdirSync(completedTask.worktreePath!, { recursive: true });
+    const marker = path.join(completedTask.worktreePath!, 'artifact');
+    fs.writeFileSync(marker, 'fake'.repeat(4));
     mockConfirm.mockResolvedValue(true);
 
     await deleteAllTasks(tasks);
 
     expect(mockDeleteBranch).toHaveBeenCalledWith(tmpDir, completedTask);
+    expect(fs.readFileSync(marker, 'utf8')).toBe('fake'.repeat(4));
   });
 });
 
@@ -586,6 +605,7 @@ describe('deletion while a task is claimed', () => {
     fs.mkdirSync(worktreePath, { recursive: true });
     const marker = path.join(worktreePath, 'work.txt');
     fs.writeFileSync(marker, 'keep work');
+    const originalBytes = fs.readFileSync(marker);
     const sessionFile = path.join(tmpDir, '.takt', 'worktree-sessions', `${encodeWorktreePath(worktreePath)}.json`);
     fs.mkdirSync(path.dirname(sessionFile), { recursive: true });
     fs.writeFileSync(sessionFile, '{}');
@@ -611,7 +631,7 @@ describe('deletion while a task is claimed', () => {
     }
     expect(await operation).toBe(true);
 
-    expect(fs.existsSync(marker)).toBe(claim);
+    expect(fs.readFileSync(marker)).toEqual(originalBytes);
     expect(fs.existsSync(sessionFile)).toBe(claim);
     expect(runner.listAllTaskItems().map(({ name, kind }) => ({ name, kind }))).toEqual(
       claim ? [{ name: 'first', kind: 'running' }] : [],
@@ -627,6 +647,7 @@ describe('deletion while a task is claimed', () => {
     fs.mkdirSync(worktreePath, { recursive: true });
     const marker = path.join(worktreePath, 'work.txt');
     fs.writeFileSync(marker, 'keep clone');
+    const originalBytes = fs.readFileSync(marker);
     const merge = runner.startPrMergeTask({
       prNumber: 123, headBranch: 'main', baseBranch: 'release', headSha: 'a'.repeat(40),
       headRepositoryUrl: 'https://github.com/example/repo.git',
@@ -652,7 +673,7 @@ describe('deletion while a task is claimed', () => {
     }
     expect(await operation).toBe(!claim);
 
-    expect(fs.existsSync(marker)).toBe(claim);
+    expect(fs.readFileSync(marker)).toEqual(originalBytes);
     expect(runner.listAllTaskItems().map(({ name, kind }) => ({ name, kind }))).toEqual(
       claim ? [{ name: 'merge-pr-123', kind: 'running' }] : [],
     );

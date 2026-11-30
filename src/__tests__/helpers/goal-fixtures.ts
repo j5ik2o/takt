@@ -25,3 +25,12 @@ export function goalRecord() {
     integrationBranch: 'main',
   };
 }
+
+type IntegrateGoalTask = typeof import('../../infra/goals/integration.js').integrateGoalTask;
+
+// Exercise historical callers with both flag values even after the option leaves the production API.
+export type GoalIntegrationWithLegacyFlag = (
+  cwd: string, goalId: string, taskName: string, expectedSha: string, signal: AbortSignal | undefined,
+  notifications: Parameters<IntegrateGoalTask>[5], language: Parameters<IntegrateGoalTask>[6],
+  preserveWorktree: boolean,
+) => ReturnType<IntegrateGoalTask>;

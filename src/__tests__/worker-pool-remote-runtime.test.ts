@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { deferred } from './helpers/controlledDaemon.js';
 import { RemoteWorkerRuntime } from '../features/workerPool/remoteWorkerRuntime.js';
 import type { RemoteCredentialsConfig } from '../core/models/daemon-config-schema.js';
-import { RemoteAssignmentSchema, WorkerRejectedError, WorkerRequestSchema, executionIdentity, sameExecution, type RemoteTaskRecord, type WorkerRegistration,
+import { WORKER_PROTOCOL_VERSION, RemoteAssignmentSchema, WorkerRejectedError, WorkerRequestSchema, executionIdentity, sameExecution, type RemoteTaskRecord, type WorkerRegistration,
   type RemoteProjectRequest, type RemoteProjectReply, type WorkerRequest, type WorkerResponse } from '../core/worker-pool/remoteProtocol.js';
 
 const doubles = vi.hoisted(() => ({
@@ -100,7 +100,7 @@ function fixture() {
         sink.close();
       }),
     };
-    const message = <T extends object>(body: T) => ({ protocolVersion: 1 as const, requestId: randomUUID() as string,
+    const message = <T extends object>(body: T) => ({ protocolVersion: WORKER_PROTOCOL_VERSION as typeof WORKER_PROTOCOL_VERSION, requestId: randomUUID() as string,
       workerId: name, registrationGeneration: registration.registrationGeneration, ...body });
     const send = (runtime: RemoteWorkerRuntime, request: WorkerRequest) => runtime.receive(token, request, sink);
     const connect = async (runtime: RemoteWorkerRuntime, canExecute = true) => send(runtime, message({ kind: 'connect' as const, version: '1.0', canExecute, active: [] }));

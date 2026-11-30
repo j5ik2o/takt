@@ -2,7 +2,7 @@ import { runRemoteWorker } from '../../features/workerPool/remoteWorker.js';
 import { packageVersion } from '../../shared/package-info.js';
 import { connectWorkerTransport } from '../../infra/worker-pool/remoteTransport.js';
 import { workerTokenIdentity } from '../../infra/worker-pool/workerRegistry.js';
-import { executionIdentity, type RemoteAssignment } from '../../core/worker-pool/remoteProtocol.js';
+import { WORKER_PROTOCOL_VERSION, executionIdentity, type RemoteAssignment } from '../../core/worker-pool/remoteProtocol.js';
 import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import type { RemoteArtifacts } from '../../core/worker-pool/remoteExecutionProtocol.js';
@@ -29,7 +29,7 @@ process.on('message', (message: { kind: string; executionId?: string }) => {
     const artifacts = { branch: assignment.branch, sha: assignment.originalSha, runSlug: `remote-${assignment.executionId}`, finalLogSequence: 0 };
     if (mode === 'late-expired') completions.get(message.executionId)?.({ success: true, artifacts });
     else {
-      const envelope = { protocolVersion: 1 as const, ...workerTokenIdentity(process.argv[3]!), requestId: randomUUID() };
+      const envelope = { protocolVersion: WORKER_PROTOCOL_VERSION as typeof WORKER_PROTOCOL_VERSION, ...workerTokenIdentity(process.argv[3]!), requestId: randomUUID() };
       const transport = connectWorkerTransport({ url: new URL(process.argv[2]!), token: process.argv[3]!, onResponse(response) {
         process.send?.({ kind: 'late-result', response, executionId: assignment.executionId, pid: process.pid });
         transport.close();

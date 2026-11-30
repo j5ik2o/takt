@@ -1,8 +1,9 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { parse as parseYaml } from 'yaml';
 import { createTimestampedTaktBranchName } from '../../shared/utils/takt-branch-name.js';
-import { createLogger, isRealPathInside } from '../../shared/utils/index.js';
+import { createLogger } from '../../shared/utils/index.js';
 import { resolveConfigValue } from '../config/index.js';
 import type { WorktreeOptions, WorktreeResult } from './types.js';
 import {
@@ -40,29 +41,130 @@ import { resolveGeneratedBranch, resolveGeneratedBranchAbortable } from './clone
 
 export type { WorktreeOptions, WorktreeResult };
 
-/** clone清掃時の配置と削除失敗の扱い。 */
-export interface CloneCleanupOptions {
-  readonly worktreeBaseDirectory?: string;
-  readonly metadataDirectory?: string;
-  readonly throwOnError?: boolean;
+declare const freshCloneBrand: unique symbol;
+
+/** 作ったばかりのクローンであることを示す目印つきの作成結果。 */
+export type FreshClone = WorktreeResult & { readonly [freshCloneBrand]: true };
+
+export interface CloneRetirementRequest {
+  readonly projectDir: string;
+  /** 手放すタスクの記録。呼び出し側が、外す・取り込む記録そのものを渡す */
+  readonly task: { readonly name: string; readonly branch?: string; readonly worktreePath?: string };
+  /** Web UI の中央の実行だけが渡す。省くと CloneManager.resolveCloneBaseDir と既定の meta の置き場 */
+  readonly placement?: { readonly cloneBaseDir: string; readonly metadataDirectory: string };
 }
 
-export type CloneCleanupArgument = string | CloneCleanupOptions;
+export type CloneRetirement =
+  | { readonly outcome: 'none' }
+  | { readonly outcome: 'kept';
+      readonly location: { readonly verified: true; readonly path: string; readonly name: string } | { readonly verified: false } }
+  | { readonly outcome: 'kept-ownership-unknown' };
 
-function normalizeCloneCleanupOptions(
-  worktreeBaseDirectoryOrOptions?: CloneCleanupArgument,
-  metadataDirectory?: string,
-): CloneCleanupOptions {
-  if (typeof worktreeBaseDirectoryOrOptions === 'string') {
-    return {
-      worktreeBaseDirectory: worktreeBaseDirectoryOrOptions,
-      ...(metadataDirectory === undefined ? {} : { metadataDirectory }),
-    };
+const CLONE_NAME_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
+
+function realPathOrUndefined(candidate: string): string | undefined {
+  try {
+    return fs.realpathSync(candidate);
+  } catch {
+    return undefined;
   }
-  return {
-    ...(worktreeBaseDirectoryOrOptions ?? {}),
-    ...(metadataDirectory === undefined ? {} : { metadataDirectory }),
-  };
+}
+
+function removeFreshCloneTree(clonePath: string): void {
+  log.info('Removing clone', { path: clonePath });
+  try {
+    fs.rmSync(clonePath, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+    log.info('Clone removed', { path: clonePath });
+  } catch (err) {
+    log.error('Failed to remove clone', { path: clonePath, error: String(err) });
+  }
+}
+
+export function retireClone(request: CloneRetirementRequest): CloneRetirement {
+  const { projectDir, task, placement } = request;
+  const meta = task.branch === undefined
+    ? null
+    : loadCloneMeta(projectDir, task.branch, placement?.metadataDirectory);
+  const recorded = typeof task.worktreePath === 'string' && task.worktreePath !== '' ? task.worktreePath : undefined;
+  if (recorded === undefined) {
+    if (meta !== null) {
+      try {
+        fs.lstatSync(meta.clonePath);
+        return { outcome: 'kept-ownership-unknown' };
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { outcome: 'none' };
+        return { outcome: 'kept-ownership-unknown' };
+      }
+    }
+    return { outcome: 'none' };
+  }
+  try {
+    fs.lstatSync(recorded);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { outcome: 'none' };
+    return { outcome: 'kept', location: { verified: false } };
+  }
+  const recordedReal = realPathOrUndefined(recorded);
+  if (meta !== null) {
+    const metaReal = realPathOrUndefined(meta.clonePath);
+    if (metaReal !== undefined && recordedReal !== undefined && metaReal !== recordedReal) {
+      return { outcome: 'kept-ownership-unknown' };
+    }
+  }
+  if (placement === undefined && recordedReal !== undefined) {
+    const tasksFile = path.join(projectDir, '.takt', 'tasks.yaml');
+    if (fs.existsSync(tasksFile)) {
+      let parsed: unknown;
+      try {
+        parsed = parseYaml(fs.readFileSync(tasksFile, 'utf-8'));
+      } catch {
+        return { outcome: 'kept-ownership-unknown' };
+      }
+      if (parsed === null || typeof parsed !== 'object' || !Array.isArray((parsed as { tasks?: unknown }).tasks)) {
+        return { outcome: 'kept-ownership-unknown' };
+      }
+      for (const other of (parsed as { tasks: unknown[] }).tasks) {
+        if (other === null || typeof other !== 'object') continue;
+        const entry = other as { name?: unknown; worktree_path?: unknown };
+        if (entry.name === task.name || typeof entry.worktree_path !== 'string' || entry.worktree_path === '') continue;
+        if (realPathOrUndefined(entry.worktree_path) === recordedReal) {
+          return { outcome: 'kept-ownership-unknown' };
+        }
+      }
+    }
+  }
+  const baseDir = placement?.cloneBaseDir ?? CloneManager.resolveCloneBaseDir(projectDir);
+  const baseReal = realPathOrUndefined(baseDir);
+  if (baseReal === undefined || recordedReal === undefined) {
+    return { outcome: 'kept', location: { verified: false } };
+  }
+  let isDirectory = false;
+  try {
+    isDirectory = fs.statSync(recordedReal).isDirectory();
+  } catch {
+    return { outcome: 'kept', location: { verified: false } };
+  }
+  const relative = path.relative(baseReal, recordedReal);
+  if (!isDirectory || relative === '' || relative === '.' || relative === '..'
+    || relative.includes(path.sep) || !CLONE_NAME_PATTERN.test(relative)) {
+    return { outcome: 'kept', location: { verified: false } };
+  }
+  return { outcome: 'kept', location: { verified: true, path: recordedReal, name: relative } };
+}
+
+export function discardFreshClone(defaultCwd: string, result: FreshClone): void {
+  removeFreshCloneTree(result.path);
+  removeCloneMetaFile(defaultCwd, result.branch);
+}
+
+export function retireWorkerWorkspace(workspaceRoot: string): 'kept' | 'none' {
+  try {
+    fs.lstatSync(workspaceRoot);
+    return 'kept';
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return 'none';
+    throw err;
+  }
 }
 
 export {
@@ -148,7 +250,7 @@ export class CloneManager {
     return resolveBaseBranchNameInternal(projectDir, explicitBaseBranch);
   }
 
-  createSharedClone(projectDir: string, options: WorktreeOptions): WorktreeResult {
+  createSharedClone(projectDir: string, options: WorktreeOptions): FreshClone {
     const clonePath = CloneManager.resolveClonePath(projectDir, options);
     const requestedBranch = options.branch || CloneManager.resolveBranchName(options);
     let branch = options.branch
@@ -249,7 +351,7 @@ export class CloneManager {
           branch = nextBranch;
         }
       } catch (err) {
-        this.removeClone(clonePath);
+        removeFreshCloneTree(clonePath);
         throw err;
       }
     }
@@ -264,14 +366,14 @@ export class CloneManager {
           pullRequestBaseRef: toPullRequestBaseRef(options.pullRequestBaseBranch),
           pullRequestHeadRef: toLocalBranchRef(branch),
         }),
-    };
+    } as FreshClone;
   }
 
   async createSharedCloneAbortable(
     projectDir: string,
     options: WorktreeOptions,
     abortSignal?: AbortSignal,
-  ): Promise<WorktreeResult> {
+  ): Promise<FreshClone> {
     const clonePath = CloneManager.resolveClonePath(projectDir, options);
     const requestedBranch = options.branch || CloneManager.resolveBranchName(options);
     let branch = options.branch
@@ -391,7 +493,7 @@ export class CloneManager {
           branch = nextBranch;
         }
       } catch (err) {
-        this.removeClone(clonePath);
+        removeFreshCloneTree(clonePath);
         throw err;
       }
     }
@@ -406,7 +508,7 @@ export class CloneManager {
           pullRequestBaseRef: toPullRequestBaseRef(options.pullRequestBaseBranch),
           pullRequestHeadRef: toLocalBranchRef(branch),
         }),
-    };
+    } as FreshClone;
   }
 
   createTempCloneForBranch(projectDir: string, branch: string): WorktreeResult {
@@ -429,17 +531,6 @@ export class CloneManager {
     return { path: clonePath, branch };
   }
 
-  removeClone(clonePath: string, options?: CloneCleanupOptions): void {
-    log.info('Removing clone', { path: clonePath });
-    try {
-      fs.rmSync(clonePath, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
-      log.info('Clone removed', { path: clonePath });
-    } catch (err) {
-      log.error('Failed to remove clone', { path: clonePath, error: String(err) });
-      if (options?.throwOnError === true) throw err;
-    }
-  }
-
   saveCloneMeta(projectDir: string, branch: string, clonePath: string, metadataDirectory?: string): void {
     saveCloneMetaFile(projectDir, branch, clonePath, metadataDirectory);
   }
@@ -448,42 +539,11 @@ export class CloneManager {
     removeCloneMetaFile(projectDir, branch, metadataDirectory);
   }
 
-  cleanupOrphanedClone(
-    projectDir: string,
-    branch: string,
-    worktreeBaseDirectoryOrOptions?: CloneCleanupArgument,
-    metadataDirectory?: string,
-  ): void {
-    const options = normalizeCloneCleanupOptions(worktreeBaseDirectoryOrOptions, metadataDirectory);
-    const meta = loadCloneMeta(projectDir, branch, options.metadataDirectory);
-    if (!meta) {
-      this.removeCloneMeta(projectDir, branch, options.metadataDirectory);
-      return;
-    }
-    const cloneBaseDir = path.resolve(
-      options.worktreeBaseDirectory ?? CloneManager.resolveCloneBaseDir(projectDir),
-    );
-    const resolvedClonePath = path.resolve(meta.clonePath);
-    if (resolvedClonePath === cloneBaseDir || !isRealPathInside(cloneBaseDir, resolvedClonePath)) {
-      log.error('Refusing to remove clone outside of clone base directory', {
-        branch,
-        clonePath: meta.clonePath,
-        cloneBaseDir,
-      });
-      if (options.throwOnError === true) throw new Error('Refusing to remove clone outside of clone base directory');
-      return;
-    }
-    if (fs.existsSync(resolvedClonePath)) {
-      this.removeClone(resolvedClonePath, options);
-      log.info('Orphaned clone cleaned up', { branch, clonePath: resolvedClonePath });
-    }
-    this.removeCloneMeta(projectDir, branch, options.metadataDirectory);
-  }
 }
 
 const defaultManager = new CloneManager();
 
-export function createSharedClone(projectDir: string, options: WorktreeOptions): WorktreeResult {
+export function createSharedClone(projectDir: string, options: WorktreeOptions): FreshClone {
   return defaultManager.createSharedClone(projectDir, options);
 }
 
@@ -491,7 +551,7 @@ export function createSharedCloneAbortable(
   projectDir: string,
   options: WorktreeOptions,
   abortSignal?: AbortSignal,
-): Promise<WorktreeResult> {
+): Promise<FreshClone> {
   return defaultManager.createSharedCloneAbortable(projectDir, options, abortSignal);
 }
 
@@ -499,26 +559,10 @@ export function createTempCloneForBranch(projectDir: string, branch: string): Wo
   return defaultManager.createTempCloneForBranch(projectDir, branch);
 }
 
-export function removeClone(clonePath: string): void {
-  defaultManager.removeClone(clonePath);
-}
-
 export function saveCloneMeta(projectDir: string, branch: string, clonePath: string, metadataDirectory?: string): void {
   defaultManager.saveCloneMeta(projectDir, branch, clonePath, metadataDirectory);
 }
 
-export function removeCloneMeta(projectDir: string, branch: string, metadataDirectory?: string): void {
-  defaultManager.removeCloneMeta(projectDir, branch, metadataDirectory);
-}
-
-export function cleanupOrphanedClone(
-  projectDir: string,
-  branch: string,
-  worktreeBaseDirectoryOrOptions?: CloneCleanupArgument,
-  metadataDirectory?: string,
-): void {
-  defaultManager.cleanupOrphanedClone(projectDir, branch, worktreeBaseDirectoryOrOptions, metadataDirectory);
-}
 
 export function resolveBaseBranch(
   projectDir: string,

@@ -9,6 +9,8 @@ For phase-level usage events and analysis, see the [Observability Guide](./obser
 
 Configure TAKT defaults in `~/.takt/config.yaml`. This file is created automatically on first run. All fields are optional.
 
+The daemon accepts symbolic links to regular files for both the global `config.yaml` and the project's `.takt/config.yaml`, including files managed by home-manager or GNU Stow. The target must be a regular file no larger than 256 KiB. Broken links and invalid targets cause an error; an absent configuration file uses the defaults. This support is limited to configuration files and does not apply to other private daemon files.
+
 If the global configuration directory and the current project's `.takt/` point to the same place, TAKT exits with an error at startup. If they overlap in your home directory or through a symbolic link, set `TAKT_CONFIG_DIR` to a different directory.
 
 ```yaml
@@ -213,7 +215,7 @@ Dynamic parallel and `dynamic_facets` selectors use read-only mode with only `Re
 | `ignore_exceed` | boolean | `false` | Configures iteration-limit bypass for `takt run` and `takt watch`; a CLI `--ignore-exceed` flag takes precedence when specified |
 | `sync_project_local_takt_on_retry` | boolean | `true` | Sync the root project-local `.takt` into a reused worktree before selecting a retry position or checking SDKs. Synced files remain if SDK installation is declined or the selection is cancelled. Set `false` to keep the worktree copy. |
 | `worktree_dir` | string | - | Directory for shared clones (defaults to `../{clone-name}`) |
-| `manager.preserve_goal_worktree` | boolean | `false` | Preserve goal task worktrees and their run artifacts after manager integrates them; see [Goal task worktree retention](#goal-task-worktree-retention). |
+| `manager.preserve_goal_worktree` | boolean | `false` | Accepted for compatibility. An explicit `false` triggers a warning. TAKT keeps the clone. [Goal task worktree retention](#goal-task-worktree-retention) |
 | `manager.verify_on_register` | boolean | `false` | Automatically verify Quint/Alloy specifications before goal registration completes; see [Verification on goal registration](#verification-on-goal-registration). |
 | `allow_git_hooks` | boolean | `false` | Allow git hooks during TAKT-managed auto-commit |
 | `allow_git_filters` | boolean | `false` | Allow git filters during TAKT-managed auto-commit |
@@ -614,7 +616,7 @@ Limits to plan for:
 - **Long work started from the command must not keep the command's output open.** TAKT waits until the command's standard output and standard error are closed. A background process that inherits them keeps the command "running" after it exits: with `[sh, -c, 'sleep 5 & exit 0']` and a 1.5-second timeout, TAKT reported a timeout after 2.6 seconds and ended the background `sleep` with the process group. Redirect the output of the background process, for example `[sh, -c, 'long-job >/dev/null 2>&1 &']`; the same test then returned in 31 ms and the process kept running.
 - **An interruption does not stop the command.** The command runs in its own process group, so Ctrl+C does not reach it, and TAKT waits for it (up to the timeout) even while it shuts down. If TAKT itself is killed, a running command is left behind.
 - **On Windows, `.cmd` and `.bat` files cannot be started directly.** Name the interpreter: `[cmd, /c, notify.cmd]`.
-- **`TAKT_FINISH_RUN_DIR` is not kept for the command.** For a task that ran in a clone, the directory is inside the clone and disappears with it when the task is deleted or the goal's clones are cleaned up. A successful PR merge task removes its clone before the command starts, so the variable can then be unset. Copy what you need while the command runs.
+- For a PR merge task, successful preparation or merging keeps the work clone. The finish hook can read its run directory through `TAKT_FINISH_RUN_DIR` if that directory exists when the hook starts.
 
 ## Environment Variable Overrides
 
@@ -630,14 +632,17 @@ Set project `.takt/config.yaml` `manager.main_merge` to `approve` (default) or `
 
 ## Goal task worktree retention
 
-Set `manager.preserve_goal_worktree: true` in project `.takt/config.yaml` or global `~/.takt/config.yaml` to retain a goal task worktree after manager successfully integrates its result with `takt_merge_goal_task`. The project value overrides the global value. This applies both when the reviewed result was already included and when the operation performs a new merge.
+After `takt_merge_goal_task` integrates a goal task, its local work clone remains, including ignored outputs, uncommitted changes, and reports and logs under `.takt/runs`. This also applies when the result was already integrated. A successful PR merge task keeps its clone for the finish hook.
 
-```yaml
-manager:
-  preserve_goal_worktree: true
+`takt_remove_goal_task`, `takt_cleanup_tasks`, and the delete and merge actions in `takt list` remove the task record and keep the local work clone.
+
+When a config file explicitly sets `manager.preserve_goal_worktree: false`, TAKT emits the English warning `TAKT_INEFFECTIVE_CONFIG` once per process for that file.
+
+```text
+TAKT ignores manager.preserve_goal_worktree: false in <source> and keeps goal task work clones after integration. Check the contents before deleting a clone manually. A safe deletion command is planned in #279.
 ```
 
-The worktree, its clone metadata, and its `.takt/runs` reports and logs remain in place. Completed task records also remain; no task-history cleanup is added. The default `false` keeps the existing worktree and clone-metadata cleanup, including `cleanupWarning` behavior. This setting does not change ordinary `completeTask` cleanup, manual merge or deletion from List Tasks, PR merge tasks, or unintegrated tasks.
+`<source>` is either `the project .takt/config.yaml` or `the global config file`. If the daemon warns about a project setting, check each project’s `.takt/config.yaml`.
 
 ## Verification on goal registration
 
@@ -718,7 +723,7 @@ Disabling `manager.auto_run` does not stop an active run, which continues claimi
 
 For recovery option 3, resume a paused goal (`executionStatus: paused`) before enqueueing again. `takt_enqueue_goal_task`, retry, and requeue reject paused goals. Use `takt_resume_goal`, or press Ctrl+G in the TUI and select the goal to resume.
 
-Except on the merge-task and unintegrated-completed-result paths, `takt_remove_goal_task` deletes the worktree without checking for uncommitted changes. Inspect the worktree and save any needed changes before removal. Re-enqueueing does not restore deleted changes.
+`takt_remove_goal_task` removes the task record and keeps the local work clone and its metadata. Check the contents before deleting the clone by hand. When a remote task is removed, the worker keeps its workspace, including the work clone. If the workspace still exists, the response includes `worktreeKept: { remoteWorker: true }`. Check its contents on the worker before deleting it by hand.
 
 A `pending` task can be removed only while the goal status is `created`. A PR merge task can also be removed while the goal is `awaiting_merge`. A `running` task cannot be removed.
 

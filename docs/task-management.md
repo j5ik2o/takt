@@ -235,7 +235,7 @@ The list view shows all tasks organized by status (pending, running, completed, 
 | **Pull from remote** | Pull the latest changes from remote origin (fast-forward only) |
 | **Try merge** | Squash merge (stages changes without committing, for manual review) |
 | **Merge & cleanup** | Squash merge and delete the branch |
-| **Delete** | Remove the task and its worktree and delete the branch; uncommitted changes in a removed worktree or clone are discarded. Tasks with `worktree: false`, and tasks with `worktree` set to `true` or a path string but no recorded `worktree_path`, keep their branch |
+| **Delete** | Deleting a task removes its record and keeps the local work clone and its metadata. |
 
 ### Actions for Failed Tasks
 
@@ -359,7 +359,9 @@ Available actions: `diff`, `sync`, `try`, `merge`, `delete`.
 
 At least one of `--status`, `--goal`, or `--branch` is required. Without a filter, the command exits with an error without deleting anything. Without `--yes`, it lists the matching task names, statuses, branches, and goals, then exits successfully without deleting anything. Only `--yes` performs deletion. Use `--format json` to return the preview as JSON; JSON output includes `goal_id`.
 
-Deletion removes the task's working clone, worktree session files, clone metadata, branch, and record in `.takt/tasks.yaml`, matching deletion from the interactive list. Clone tasks also delete the branch with the same name in the original repository with `git branch -d` after cleanup. A task configured with `worktree: false` is deleted without touching its recorded branch or uncommitted changes. A task with `worktree` set to `true` or a path string and no recorded `worktree_path` keeps its recorded branch regardless of task status or whether the branch is merged. If clone metadata exists for that recorded branch, its clone and metadata are still cleaned up. If Git refuses deletion because the branch is not fully merged or for another reason, the branch is retained with a warning while clone and task-record deletion succeed.
+Deleting a task removes its record and keeps the local work clone and its metadata. Check the contents before deleting the clone by hand. When a deletion is confirmed with `--yes`, `takt list --non-interactive --action delete` rejects tasks assigned to a remote worker and exits with code 1. To remove a remote task, use the MCP tool `takt_remove_goal_task`. When a remote task is removed, the worker keeps its workspace, including the work clone. If the workspace still exists, the response includes `worktreeKept: { remoteWorker: true }`. Check its contents on the worker before deleting it by hand.
+
+For an ordinary task with a branch and a recorded clone path, TAKT also removes the worktree session file and tries to delete the matching branch in the original repository with `git branch -d`. If Git refuses, the branch stays. Tasks with `worktree: false` or with `worktree` set to `true` or a path but no recorded `worktree_path` keep their recorded branch. Deleting a PR merge task keeps its session file and branch even when `worktree_path` is recorded.
 
 ```bash
 # Preview matching tasks, then delete them after checking the list

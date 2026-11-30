@@ -7,8 +7,7 @@ import {
   type TaskInfo,
   type WorktreeResult,
   createSharedCloneAbortable,
-  removeClone,
-  removeCloneMeta,
+  discardFreshClone,
   resolveBaseBranch,
   branchExists,
   summarizeTaskName,
@@ -381,8 +380,7 @@ export async function resolveTaskExecution(
       try {
         options?.onCloneCreated?.(result);
       } catch (error) {
-        removeClone(result.path);
-        removeCloneMeta(defaultCwd, result.branch);
+        discardFreshClone(defaultCwd, result);
         throw error;
       }
       throwIfAborted(abortSignal);

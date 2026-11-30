@@ -1,3 +1,4 @@
+// recursiveRemovalLint.test.ts exercises the ESLint rule in the default unit runner.
 export const parallelIntegrationTestGlobs = Object.freeze([
   'src/__tests__/it-*.test.ts',
   'src/__tests__/**/*.integration.test.ts',
@@ -248,6 +249,8 @@ export const fileSystemIntegrationTestFiles = Object.freeze([
   'src/__tests__/cli-update-check.test.ts',
   'src/__tests__/clipboardImage.test.ts',
   'src/__tests__/clone-metadata-central.test.ts',
+  'src/__tests__/clone-retirement.test.ts',
+  'src/__tests__/clone.test.ts',
   'src/__tests__/codex-client-retry.test.ts',
   'src/__tests__/codex-compaction.test.ts',
   'src/__tests__/codex-interactive-session-recovery.integration.test.ts',
@@ -281,6 +284,7 @@ export const fileSystemIntegrationTestFiles = Object.freeze([
   'src/__tests__/formalSpecVerifier.test.ts',
   'src/__tests__/global-workflowCategories.test.ts',
   'src/__tests__/goal-completion-inbox-event-id.test.ts',
+  'src/__tests__/goal-driver-lease.test.ts',
   'src/__tests__/goalSpecificationVerification.test.ts',
   'src/__tests__/has-work-pending-publication.test.ts',
   'src/__tests__/image-attachment-store-seal.test.ts',
@@ -305,6 +309,7 @@ export const fileSystemIntegrationTestFiles = Object.freeze([
   'src/__tests__/lstatIfExists.test.ts',
   'src/__tests__/managed-provider-retry-preflight.test.ts',
   'src/__tests__/managed-sdk-version-alignment.test.ts',
+  'src/__tests__/manager-config.test.ts',
   'src/__tests__/manager-refresh-interval.test.ts',
   'src/__tests__/manager-workspace-access-realpath.test.ts',
   'src/__tests__/mcp-entrypoint.test.ts',
@@ -325,6 +330,7 @@ export const fileSystemIntegrationTestFiles = Object.freeze([
   'src/__tests__/pending-goal-completion-resend.test.ts',
   'src/__tests__/pi-client.test.ts',
   'src/__tests__/policy-persona.test.ts',
+  'src/__tests__/preserve-goal-worktree-warning.test.ts',
   'src/__tests__/private-file-lock-orphan.pbt.test.ts',
   'src/__tests__/probe-codex-reasoning-stream.test.ts',
   'src/__tests__/projectBoundaryError.test.ts',
@@ -424,6 +430,7 @@ export const lightContractIntegrationTestFiles = Object.freeze([
 // precedence over the broad filename globs so these stay in the normal light
 // IT gate instead of being promoted solely because of their names.
 export const lightNamedIntegrationTestFiles = Object.freeze([
+  'src/__tests__/daemon-configuration.integration.test.ts',
   'src/__tests__/daemon-conversation-events.integration.test.ts',
   'src/__tests__/daemon-conversation-ipc.integration.test.ts',
   'src/__tests__/daemon-retired-watch-events.integration.test.ts',
@@ -458,7 +465,6 @@ export const lightNamedIntegrationTestFiles = Object.freeze([
   'src/__tests__/it-manager-conversation-plan.test.ts',
   'src/__tests__/it-manager-goal-specifications.test.ts',
   'src/__tests__/it-manager-verification-interruption.test.ts',
-  'src/__tests__/it-mcp-task-cleanup.test.ts',
   'src/__tests__/it-normal-completion-publication.test.ts',
   'src/__tests__/it-opencode-task-state-mcp.test.ts',
   'src/__tests__/it-opencode-v2-assistant-mcp.test.ts',
@@ -510,6 +516,11 @@ export const lightIntegrationTestFiles = Object.freeze([
 ]);
 
 export const heavyParallelIntegrationTestFiles = Object.freeze([
+  // Checks retained, unpublished commits in real Git clones during batch cleanup.
+  'src/__tests__/it-mcp-task-cleanup.test.ts',
+  'src/__tests__/listNonInteractive-completedActions.test.ts',
+  'src/__tests__/listTasksInteractiveStatusActions.test.ts',
+  'src/__tests__/taskBranchLifecycleActions.test.ts',
   'src/__tests__/it-goal-run-specifications.test.ts',
   'src/__tests__/it-pr-merge-goal-specifications.test.ts',
   'src/__tests__/tool-activity-runner-exit.integration.test.ts',

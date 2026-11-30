@@ -171,13 +171,14 @@ async function createGitProjectFixture() {
 
 async function createCompletedGitTask(
   options: {
+    readonly projectFixture?: Awaited<ReturnType<typeof createGitProjectFixture>>;
     readonly branch?: string;
     readonly worktree?: string;
     readonly status?: 'completed' | 'failed';
     readonly workflow?: string;
   } = {},
 ) {
-  const fixture = await createGitProjectFixture();
+  const fixture = options.projectFixture ?? await createGitProjectFixture();
   const branch = options.branch ?? 'feature/action';
   const worktreePath = options.worktree ?? join(
     await createTemporaryDirectory('takt-web-ui-worktrees-'),
@@ -2740,11 +2741,51 @@ describe('Web UI HTTP boundary', () => {
     await expect(baseFixture.repository.readTask(baseFixture.task.taskId)).resolves.toBeDefined();
   });
 
-  it('deletes only owned central resources and preserves the project for worktree=false tasks', async () => {
+  it.each(['delete', 'merge'] as const)('G9 %s preserves both runs and the central clone and metadata', async action => {
+    const projectFixture = await createGitProjectFixture();
+    const base = join(projectFixture.globalConfigDirectory, 'worktrees', projectFixture.project.stateId);
+    await mkdir(base, { recursive: true });
+    const subject = await createCompletedGitTask({ projectFixture, branch: 'feature/subject', worktree: join(base, 'subject') });
+    const neighbor = await createCompletedGitTask({ projectFixture, branch: 'feature/neighbor', worktree: join(base, 'neighbor') });
+    expect(subject.task.runId).toBeTruthy();
+    expect(neighbor.task.runId).toBeTruthy();
+    expect(subject.task.runId).not.toBe(neighbor.task.runId);
+    const reports = await Promise.all([subject, neighbor].map(async task => {
+      const dir = join(task.repository.paths.runsDirectory, task.task.runId!, 'reports');
+      await mkdir(dir, { recursive: true });
+      const path = join(dir, 'review.md');
+      const bytes = Buffer.from(task.branch + '\n');
+      await writeFile(path, bytes);
+      return { path, bytes };
+    }));
+    const content = join(subject.clonePath, 'change.txt');
+    const bytes = await readFile(content);
+    const commit = runFixtureGit(subject.clonePath, ['rev-parse', 'HEAD']).trim();
+    const meta = join(subject.repository.paths.worktreeMetadataDirectory, 'feature--subject.json');
+    const metaBytes = await readFile(meta);
+    await expect(executeCentralTaskAction({ ...projectFixture, task: subject.task, action,
+      spawnDecision: async () => ({ pid: 0, disposition: 'reused', mode: 'run' }),
+    })).resolves.toMatchObject({ action, status: 'completed' });
+    if (action === 'merge') expect(runFixtureGit(subject.projectDirectory, ['show', 'HEAD:change.txt'])).toBe(bytes.toString());
+    await expect(subject.repository.readTask(subject.task.taskId)).resolves.toBeUndefined();
+    await expect(neighbor.repository.readTask(neighbor.task.taskId)).resolves.toBeDefined();
+    for (const item of reports) await expect.soft(readFile(item.path)).resolves.toEqual(item.bytes);
+    await expect.soft(readFile(content)).resolves.toEqual(bytes);
+    await expect.soft(readFile(meta)).resolves.toEqual(metaBytes);
+    expect(runFixtureGit(subject.clonePath, ['show', commit + ':change.txt'])).toBe(bytes.toString());
+  });
+
+  it('G9 keeps owned central resources and preserves the project for worktree=false tasks', async () => {
     const fixture = await createCompletedGitTask();
     runFixtureGit(fixture.projectDirectory, ['branch', fixture.branch]);
     await mkdir(join(fixture.repository.paths.runsDirectory, fixture.task.runId!), { recursive: true });
     const metadataPath = join(fixture.repository.paths.worktreeMetadataDirectory, 'feature--action.json');
+    const reportPath = join(fixture.repository.paths.runsDirectory, fixture.task.runId!, 'reports', 'review.md');
+    await mkdir(join(reportPath, '..'), { recursive: true });
+    const report = Buffer.from('review of deleted record');
+    await writeFile(reportPath, report);
+    const content = await readFile(join(fixture.clonePath, 'change.txt'));
+    const metadata = await readFile(metadataPath);
     const executeDelete = () => executeCentralTaskAction({
       globalConfigDirectory: fixture.globalConfigDirectory,
       projectDirectory: fixture.projectDirectory,
@@ -2755,10 +2796,10 @@ describe('Web UI HTTP boundary', () => {
     });
 
     await expect(executeDelete()).resolves.toMatchObject({ status: 'completed', action: 'delete' });
-    await expect(lstat(fixture.clonePath)).rejects.toMatchObject({ code: 'ENOENT' });
-    await expect(lstat(metadataPath)).rejects.toMatchObject({ code: 'ENOENT' });
-    await expect(lstat(join(fixture.repository.paths.runsDirectory, fixture.task.runId!)))
-      .rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(fixture.repository.readTask(fixture.task.taskId)).resolves.toBeUndefined();
+    await expect.soft(readFile(join(fixture.clonePath, 'change.txt'))).resolves.toEqual(content);
+    await expect.soft(readFile(metadataPath)).resolves.toEqual(metadata);
+    await expect.soft(readFile(reportPath)).resolves.toEqual(report);
     await expect(lstat(fixture.projectDirectory)).resolves.toBeDefined();
     expect(() => runFixtureGit(fixture.projectDirectory, [
       'show-ref', '--verify', '--quiet', `refs/heads/${fixture.branch}`,
@@ -2802,7 +2843,9 @@ describe('Web UI HTTP boundary', () => {
     });
     const noWorktreeTask = await noWorktree.repository.readTask(reserved.task.taskId);
     if (noWorktreeTask === undefined || noWorktreeTask.runId === undefined) throw new Error('missing no-worktree fixture task');
-    await mkdir(join(noWorktree.repository.paths.runsDirectory, noWorktreeTask.runId), { recursive: true });
+    const noWorktreeReports = join(noWorktree.repository.paths.runsDirectory, noWorktreeTask.runId, 'reports');
+    await mkdir(noWorktreeReports, { recursive: true });
+    await writeFile(join(noWorktreeReports, 'review.md'), report);
     await expect(executeCentralTaskAction({
       globalConfigDirectory: noWorktree.globalConfigDirectory,
       projectDirectory: noWorktree.projectDirectory,
@@ -2812,8 +2855,7 @@ describe('Web UI HTTP boundary', () => {
       spawnDecision: async () => ({ pid: 0, disposition: 'reused' as const, mode: 'run' as const }),
     })).resolves.toMatchObject({ status: 'completed', action: 'delete' });
     await expect(lstat(noWorktree.projectDirectory)).resolves.toBeDefined();
-    await expect(lstat(join(noWorktree.repository.paths.runsDirectory, noWorktreeTask.runId)))
-      .rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(readFile(join(noWorktreeReports, 'review.md'))).resolves.toEqual(report);
     await expect(noWorktree.repository.readTask(noWorktreeTask.taskId)).resolves.toBeUndefined();
   });
 

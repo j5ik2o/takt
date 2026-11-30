@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mockFreshClone } from './helpers/fresh-clone.js';
 import { parse as parseYaml } from 'yaml';
 import { createTaktMcpServer } from '../app/mcp/server.js';
 import type { McpOperationDependencies } from '../features/mcp/operations.js';
@@ -213,7 +214,7 @@ describe('MCP draft selection persistence and execution', () => {
       mkdirSync(cloneCwd, { recursive: true });
       vi.spyOn(taskInfra, 'resolveBaseBranch').mockReturnValue({ branch: 'main' });
       vi.spyOn(taskInfra, 'branchExists').mockReturnValue(false);
-      vi.spyOn(taskInfra, 'createSharedCloneAbortable').mockResolvedValue({ path: cloneCwd, branch: 'takt/draft' });
+      vi.spyOn(taskInfra, 'createSharedCloneAbortable').mockResolvedValue(mockFreshClone({ path: cloneCwd, branch: 'takt/draft' }));
       vi.spyOn(taskInfra, 'autoCommitAndPush').mockResolvedValue({ success: true, commitHash: 'abc123', publishedHead: 'abc123'.padEnd(40, '0'), message: 'Committed' });
       vi.spyOn(taskGit, 'pushBranch').mockReturnValue(undefined);
       const gitProvider = new GitHubProvider();

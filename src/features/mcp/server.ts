@@ -444,7 +444,7 @@ export function createTaktMcpServer(
       inputSchema: publishPrFailedGoalTaskInputSchema,
     }, (input, extra) => operation(input.cwd, 'Goal task publication failed', (deps) => publishTaktPrFailedGoalTask(projectInput(input, deps), deps, turnSignal(extra.signal)), false));
     server.registerTool('takt_merge_goal_task', {
-      title: 'Merge reviewed goal work', description: 'Merge a task result into its saved goal branch after checking ownership and the reviewed SHA. Returns conflicts or checked-out worktree locations without moving the target. Responses fit 64 KiB, with explicit truncation. Read saved completion fields with takt_get_goal path and textOffset/maxBytes.',
+      title: 'Merge reviewed goal work', description: 'Merge a task result into its saved goal branch after checking ownership and the reviewed SHA. Returns conflicts or checked-out worktree locations without moving the target. It keeps the task work clone and returns worktreeKept for a kept clone. Responses fit 64 KiB, with explicit truncation. Read saved completion fields with takt_get_goal path and textOffset/maxBytes.',
       inputSchema: mergeGoalTaskInputSchema,
     }, (input, extra) => operation(input.cwd, 'Goal merge failed', (deps) => mergeTaktGoalTask(projectInput(input, deps), deps, turnSignal(extra.signal)), true));
     server.registerTool('takt_stop_goal_task', {
@@ -454,7 +454,7 @@ export function createTaktMcpServer(
     }, (input, extra) => operation(input.cwd, 'Goal task stop failed', (deps) => stopTaktGoalTask(projectInput(input, deps), deps, turnSignal(extra.signal)), false));
     server.registerTool('takt_remove_goal_task', {
       title: 'Remove goal work',
-      description: 'Cancel pending goal work or clean up stopped or merged work with a required reason. Running tasks are rejected. Set discardUnmerged true to explicitly discard an unintegrated completed result. Pending tasks may be cancelled while the goal is paused. Responses fit 64 KiB, with explicit truncation. Read removal records with takt_list_goal_work_log offset/limit, and full reasons with takt_get_goal path workLog.summary, recordId and textOffset/maxBytes. Confirm task absence with takt_list_tasks offset/limit.',
+      description: 'Cancel pending goal work or remove the record of stopped or merged work with a required reason. The local work clone directory is not deleted; when it still exists, worktreeKept returns its location, with a path only when it is verified inside the worktree directory, and keptCloneNotes lists what to check before the user deletes it. If the remote worker retains the task workspace, the result reports worktreeKept: { remoteWorker: true }. Running tasks are rejected. Set discardUnmerged true to explicitly discard an unintegrated completed result. Pending tasks may be cancelled while the goal is paused. Responses fit 64 KiB, with explicit truncation. Read removal records with takt_list_goal_work_log offset/limit, and full reasons with takt_get_goal path workLog.summary, recordId and textOffset/maxBytes. Confirm task absence with takt_list_tasks offset/limit.',
       inputSchema: removeGoalTaskInputSchema,
     }, (input, extra) => operation(input.cwd, 'Goal task removal failed', (deps) => removeTaktGoalTask(projectInput(input, deps), deps, turnSignal(extra.signal)), false));
     server.registerTool('takt_complete_goal', {
@@ -495,7 +495,7 @@ export function createTaktMcpServer(
   if (options.toolSet === 'all') {
     server.registerTool('takt_cleanup_tasks', {
       title: 'Clean up stopped tasks',
-      description: 'Select stopped tasks by statuses, goalId or branch; at least one filter and a reason are required. Running tasks are excluded. Branch alone selects completed tasks. Without confirm true, return the selected tasks without deleting anything. With confirm true, use the same cleanup as the task list. Responses fit 64 KiB with explicit truncation.',
+      description: 'Select stopped tasks by statuses, goalId or branch; at least one filter and a reason are required. Running tasks are excluded. Branch alone selects completed tasks. Without confirm true, return the selected tasks without deleting anything. With confirm true, remove the selected task records with the same cleanup as the task list; local work clone directories are kept, each successful result returns worktreeKept when a clone remains, and keptCloneNotes lists what to check before the user deletes them. When remainingCount is returned, call again with the same filters to remove the rest. Responses fit 64 KiB with explicit truncation.',
       inputSchema: cleanupTasksInputSchema,
     }, (input) => operation(input.cwd, 'Task cleanup failed', (deps) => cleanupTaktTasks(input, deps), false));
   }

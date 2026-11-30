@@ -3,6 +3,11 @@ import tseslint from 'typescript-eslint';
 import { daemonEntries, daemonReachability } from './scripts/daemon-reachability.mjs';
 import { daemonRules } from './scripts/daemon-lint-rules.mjs';
 import { catchLintPlugin, catchRules } from './scripts/catch-lint-rules.mjs';
+import { recursiveRemovalLintPlugin, recursiveRemovalRules } from './scripts/recursive-removal-lint-rules.mjs';
+
+const taktPlugin = {
+  rules: { ...catchLintPlugin.rules, ...recursiveRemovalLintPlugin.rules },
+};
 
 const root = import.meta.dirname;
 const graph = await daemonReachability({ root, entries: await daemonEntries(root) });
@@ -93,8 +98,13 @@ export default tseslint.config(
   ...daemonOverrides,
   {
     files: ['src/**/*.{ts,tsx}'],
-    plugins: { takt: catchLintPlugin },
+    plugins: { takt: taktPlugin },
     rules: catchRules,
+  },
+  {
+    files: ['src/**/*.{ts,tsx,mts,mjs,js}'],
+    plugins: { takt: taktPlugin },
+    rules: recursiveRemovalRules,
   },
   {
     ignores: ['dist/', 'node_modules/', '*.config.js', 'src/__tests__/'],

@@ -28,6 +28,7 @@ import { normalizeObservabilityConfig } from '../observabilityConfig.js';
 import { getGlobalConfigPath } from '../paths.js';
 import { invalidateAllResolvedConfigCache } from '../resolutionCache.js';
 import { getConfigSnapshot } from '../configSnapshot.js';
+import { warnIneffectivePreserveGoalWorktree } from '../ineffectivePreserveGoalWorktree.js';
 import { validateProviderModelRequirements } from '../providerModelRequirements.js';
 import { expandOptionalHomePath } from '../pathExpansion.js';
 import { sanitizeConfigValue } from './globalConfigLegacyMigration.js';
@@ -102,6 +103,7 @@ export class GlobalConfigManager {
     assertValidConfig(GlobalConfigSchema, parsedConfig, configPath, true);
     assertValidConfig(GlobalConfigSchema, rawConfig, configPath, true);
     const parsed = GlobalConfigSchema.parse(rawConfig);
+    warnIneffectivePreserveGoalWorktree(configPath, 'global', parsed.manager?.preserve_goal_worktree);
     const normalizedProvider = normalizeConfigProviderReference(
       parsed.provider as RawProviderReference,
       parsed.model,
