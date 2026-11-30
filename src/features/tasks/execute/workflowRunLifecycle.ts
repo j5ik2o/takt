@@ -30,6 +30,11 @@ import {
 import type {
   WorkflowTerminalPayloadFactory,
 } from './workflowTerminalPayload.js';
+import type { WorkflowResumePoint } from '../../../core/models/types.js';
+import {
+  decideCiRecoveryRequeue,
+  markCiRecoveryTargetCreated,
+} from '../../../infra/workflow/system/ci-recovery-lineage.js';
 export interface WorkflowRunExecutionContext {
   readonly workflowConfig: WorkflowConfig;
   readonly runPaths: RunPaths;
@@ -80,6 +85,10 @@ export interface WorkflowRunLifecyclePort {
     readonly task: string;
     readonly requestedRunSlug?: string;
     readonly resumeSource?: RunResumeSource;
+    /** #292 requeue lineage: the saved checkpoint the request key is derived from. */
+    readonly resumePoint?: WorkflowResumePoint;
+    /** #292 requeue lineage: repository identity and PR the canonical ledger is opened for. */
+    readonly recoveryTarget?: { readonly repository: string; readonly prNumber: number };
   }): Promise<WorkflowRunHandle>;
 }
 
@@ -117,6 +126,8 @@ class WorkflowRunLifecycleAdapter {
     readonly task: string;
     readonly requestedRunSlug?: string;
     readonly resumeSource?: RunResumeSource;
+    readonly resumePoint?: WorkflowResumePoint;
+    readonly recoveryTarget?: { readonly repository: string; readonly prNumber: number };
     readonly startedAt: string;
     readonly sessionId: string;
   }): Promise<WorkflowRunHandle> {
@@ -129,11 +140,40 @@ class WorkflowRunLifecycleAdapter {
         ? {}
         : { resumeSource: input.resumeSource }),
     });
+    // #292 requeue lineage: consume the request key and resolve the single target before the directory is created.
+    let lineage: { readonly requestKey: string; readonly ownerToken: string; readonly sourceSlug: string } | undefined;
+    if (input.resumeSource?.sourceRunSlug !== undefined && input.recoveryTarget !== undefined) {
+      const runsDirectory = this.#runPathsDirectory ?? join(this.#cwd, '.takt', 'runs');
+      const sourcePaths = buildRunPathsFromRunsDirectory(runsDirectory, input.resumeSource.sourceRunSlug);
+      const decision = await decideCiRecoveryRequeue({
+        runPaths: sourcePaths, source: input.resumeSource, resumePoint: input.resumePoint,
+        repository: input.recoveryTarget.repository, prNumber: input.recoveryTarget.prNumber,
+      }, initialRunSlug);
+      if (decision.kind === 'refuse') throw new Error(`CI recovery requeue refused: ${decision.reason}`);
+      if (decision.kind === 'select') {
+        lineage = { requestKey: decision.requestKey, ownerToken: decision.ownerToken,
+          sourceSlug: input.resumeSource.sourceRunSlug };
+      } else if (decision.kind === 'reuse' && !decision.entry.closed) {
+        // The same request already chose a target: only that target may continue, and it must be reused by name.
+        if (decision.targetSlug !== initialRunSlug) {
+          throw new Error(`CI recovery requeue must resume the recorded target "${decision.targetSlug}"`);
+        }
+        lineage = { requestKey: decision.requestKey, ownerToken: decision.ownerToken,
+          sourceSlug: input.resumeSource.sourceRunSlug };
+      }
+    }
     const runPaths = this.reserveRunDirectory({
       initialRunSlug,
       task: input.task,
       requestedRunSlug: input.requestedRunSlug,
     });
+    if (lineage !== undefined) {
+      await markCiRecoveryTargetCreated({
+        runPaths: buildRunPathsFromRunsDirectory(this.#runPathsDirectory ?? join(this.#cwd, '.takt', 'runs'),
+          lineage.sourceSlug),
+        recoveryRunId: lineage.sourceSlug, requestKey: lineage.requestKey, ownerToken: lineage.ownerToken,
+      });
+    }
     const abortController = new AbortController();
     const terminalPublisher = createFileWorkflowRunTerminalPublisher({
       runPaths,

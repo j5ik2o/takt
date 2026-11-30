@@ -262,6 +262,10 @@ async function executeWorkflowInternal(
     ...(options.resumeSource === undefined
       ? {}
       : { resumeSource: options.resumeSource }),
+    ...(options.resumePoint === undefined ? {} : { resumePoint: options.resumePoint }),
+    ...(prContext === undefined
+      ? {}
+      : { recoveryTarget: { repository: `pr:${prContext.prNumber}`, prNumber: prContext.prNumber } }),
   });
   const resumeLineage: WorkflowExecutionResumeLineage =
     availableSourceLineage ?? resolveWorkflowExecutionResumeLineage(

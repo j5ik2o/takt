@@ -66,8 +66,30 @@ export const CiRecoveryLedgerRecordSchema = z.object({
     status: z.enum(['confirmed', 'failed', 'unknown']),
     error: z.string().optional(),
   })).optional(),
+  // #292 requeue lineage (design `b58876c0`, "後続の検索と公開"): a requeue request is identified by the recovery
+  // id, the source slug, the saved checkpoint hash and the resume kind. The first compare-and-swap consumes that
+  // key and records the single chosen target, its owner token/generation and the publication markers; every later
+  // attempt resolves the same target before looking at the directory.
+  lineage: z.array(z.object({
+    requestKey: z.string().min(1),
+    sourceSlug: z.string().min(1),
+    checkpointHash: z.string().min(1),
+    resumeMode: z.string().min(1),
+    targetSlug: z.string().min(1),
+    ownerToken: z.string().min(1),
+    ownerGeneration: z.number().int().positive(),
+    /** The target run directory was created. */
+    targetCreated: z.boolean(),
+    /** The checkpoint/meta were published from the identified staging. */
+    published: z.boolean(),
+    /** tip advanced past this request; a later request re-derives its own key from the new tip. */
+    tip: z.string().min(1),
+    closed: z.boolean(),
+  })).optional(),
+  migration: z.object({ legacyHash: z.string().regex(/^[0-9a-f]{64}$/i), migratedAt: z.string() }).optional(),
 });
 export type CiRecoveryLedgerRecord = z.infer<typeof CiRecoveryLedgerRecordSchema>;
+export type CiRecoveryLineageEntry = NonNullable<CiRecoveryLedgerRecord['lineage']>[number];
 
 export const CI_RECOVERY_MAX_FIXES = 2;
 export const CI_RECOVERY_MAX_RERUNS = 1;
@@ -314,7 +336,156 @@ export async function recordCiRecoveryPushReceipt(input: {
 }
 
 /**
- * The receipt that proves the design's `push_ci_fix` restart may continue: a push bound to the latest fix round of
+ * Consumes a requeue request key once and records the single chosen target (design "後続の検索と公開"). A repeat of
+ * the same key resolves the recorded target instead of choosing another; a different key for an already-consumed
+ * source is refused so two targets of the same source never both act.
+ */
+export async function selectCiRecoveryTarget(input: {
+  readonly runPaths: RunPaths;
+  readonly recoveryRunId: string;
+  readonly requestKey: string;
+  readonly sourceSlug: string;
+  readonly checkpointHash: string;
+  readonly resumeMode: string;
+  readonly targetSlug: string;
+  readonly ownerToken: string;
+}): Promise<{ readonly ok: true; readonly entry: CiRecoveryLineageEntry; readonly reused: boolean }
+  | { readonly ok: false; readonly reason: string }> {
+  let refusal: string | undefined;
+  let selected: CiRecoveryLineageEntry | undefined;
+  let reused = false;
+  const { record, committed } = await updateRecord(input.runPaths, (current) => {
+    if (current === undefined) { refusal = 'CI recovery ledger is missing'; return undefined; }
+    if (current.recoveryRunId !== input.recoveryRunId) { refusal = 'CI recovery ledger belongs to another run'; return undefined; }
+    const lineage = current.lineage ?? [];
+    const sameKey = lineage.find((entry) => entry.requestKey === input.requestKey);
+    if (sameKey !== undefined) {
+      if (sameKey.sourceSlug !== input.sourceSlug || sameKey.checkpointHash !== input.checkpointHash) {
+        refusal = 'CI recovery request key is bound to a different source or checkpoint';
+        return undefined;
+      }
+      selected = sameKey;
+      reused = true;
+      return undefined;
+    }
+    const otherForSource = lineage.find((entry) => entry.sourceSlug === input.sourceSlug && !entry.closed);
+    if (otherForSource !== undefined) {
+      refusal = `CI recovery source ${input.sourceSlug} already selected target ${otherForSource.targetSlug}`;
+      return undefined;
+    }
+    const entry: CiRecoveryLineageEntry = {
+      requestKey: input.requestKey, sourceSlug: input.sourceSlug, checkpointHash: input.checkpointHash,
+      resumeMode: input.resumeMode, targetSlug: input.targetSlug, ownerToken: input.ownerToken,
+      ownerGeneration: 1, targetCreated: false, published: false, tip: input.targetSlug, closed: false,
+    };
+    selected = entry;
+    return { ...current, version: current.version + 1, lineage: [...lineage, entry] };
+  });
+  if (!committed) return { ok: false, reason: refusal ?? 'CI recovery ledger could not record the request key' };
+  if (record === undefined || selected === undefined) {
+    return { ok: false, reason: 'CI recovery ledger could not record the request key' };
+  }
+  return { ok: true, entry: selected, reused };
+}
+
+/** Advances a lineage entry's publication markers under the same lock, bound to the owner token it was selected with. */
+export async function markCiRecoveryTarget(input: {
+  readonly runPaths: RunPaths;
+  readonly recoveryRunId: string;
+  readonly requestKey: string;
+  readonly ownerToken: string;
+  readonly targetCreated?: boolean;
+  readonly published?: boolean;
+  readonly closed?: boolean;
+  readonly tip?: string;
+}): Promise<{ readonly ok: true; readonly entry: CiRecoveryLineageEntry } | { readonly ok: false; readonly reason: string }> {
+  let refusal: string | undefined;
+  let selected: CiRecoveryLineageEntry | undefined;
+  const { committed } = await updateRecord(input.runPaths, (current) => {
+    if (current === undefined) { refusal = 'CI recovery ledger is missing'; return undefined; }
+    if (current.recoveryRunId !== input.recoveryRunId) { refusal = 'CI recovery ledger belongs to another run'; return undefined; }
+    const entry = (current.lineage ?? []).find((candidate) => candidate.requestKey === input.requestKey);
+    if (entry === undefined) { refusal = 'CI recovery lineage entry is missing'; return undefined; }
+    if (entry.ownerToken !== input.ownerToken) { refusal = 'CI recovery lineage owner changed'; return undefined; }
+    const next: CiRecoveryLineageEntry = {
+      ...entry,
+      targetCreated: input.targetCreated ?? entry.targetCreated,
+      published: input.published ?? entry.published,
+      closed: input.closed ?? entry.closed,
+      tip: input.tip ?? entry.tip,
+    };
+    selected = next;
+    return { ...current, version: current.version + 1,
+      lineage: (current.lineage ?? []).map((candidate) => candidate.requestKey === input.requestKey ? next : candidate) };
+  });
+  if (!committed) return { ok: false, reason: refusal ?? 'CI recovery ledger could not update the target' };
+  if (selected === undefined) return { ok: false, reason: 'CI recovery ledger could not update the target' };
+  return { ok: true, entry: selected };
+}
+
+/** The lineage entry for a request key, or `undefined` when this key was never consumed. */
+export function findCiRecoveryLineage(record: CiRecoveryLedgerRecord, requestKey: string): CiRecoveryLineageEntry | undefined {
+  return (record.lineage ?? []).find((entry) => entry.requestKey === requestKey);
+}
+
+/**
+ * #292 old-record migration (design "旧形式の移行"). A v1 record is imported once, addressed by its content hash, and
+ * its consumed fix/rerun counts are kept as-is. A `confirmed` fix is never turned into a new-format push receipt:
+ * the imported record simply carries the counts, so a managed action that needs an unsent/applied proof still stops
+ * at the stage-1 gates. The migration is fenced: it only runs when the caller can prove the old writer is stopped;
+ * otherwise nothing is written and the caller must stop before any action.
+ */
+export async function migrateCiRecoveryLedgerV1(input: {
+  readonly runPaths: RunPaths;
+  readonly recoveryRunId: string;
+  readonly repository: string;
+  readonly prNumber: number;
+  readonly legacyHash: string;
+  readonly legacyConsumedFixes: number;
+  readonly legacyConsumedReruns: number;
+  /** True only when the runtime has established that no old writer can act on this storage area. */
+  readonly oldWriterStopped: boolean;
+}): Promise<{ readonly ok: true; readonly migrated: boolean } | { readonly ok: false; readonly reason: string }> {
+  if (!input.oldWriterStopped) {
+    return { ok: false, reason: 'CI recovery migration requires the old writer to be stopped' };
+  }
+  if (!/^[0-9a-f]{64}$/i.test(input.legacyHash)) {
+    return { ok: false, reason: 'CI recovery migration requires the old record hash' };
+  }
+  let refusal: string | undefined;
+  let migrated = false;
+  const { committed, record } = await updateRecord(input.runPaths, (current) => {
+    if (current !== undefined) {
+      if (current.recoveryRunId !== input.recoveryRunId) {
+        refusal = 'CI recovery ledger belongs to another run';
+        return undefined;
+      }
+      const migration = current.migration;
+      if (migration !== undefined && migration.legacyHash === input.legacyHash) {
+        // Same hash: the earlier migration's result is returned without adding counts a second time.
+        return undefined;
+      }
+      if (migration !== undefined) {
+        refusal = 'CI recovery ledger was migrated from a different old record';
+        return undefined;
+      }
+      refusal = 'CI recovery ledger already has a current-format record; nothing to migrate';
+      return undefined;
+    }
+    migrated = true;
+    return {
+      format: 'takt.ci-recovery-ledger/1', recoveryRunId: input.recoveryRunId, repository: input.repository,
+      prNumber: input.prNumber, generation: 0, version: 1,
+      consumedFixes: input.legacyConsumedFixes, consumedReruns: input.legacyConsumedReruns, operations: [],
+      migration: { legacyHash: input.legacyHash.toLowerCase(), migratedAt: new Date().toISOString() },
+    };
+  });
+  if (record === undefined) return { ok: false, reason: refusal ?? 'CI recovery migration could not persist' };
+  if (!committed && refusal !== undefined) return { ok: false, reason: refusal };
+  return { ok: true, migrated };
+}
+
+/** The receipt that proves the design's `push_ci_fix` restart may continue: a push bound to the latest fix round of
  * this recovery run for the target HEAD. A `confirmed` fix alone never qualifies; the caller must stop otherwise.
  */
 export function provenPushReceipt(record: CiRecoveryLedgerRecord, headSha: string):
