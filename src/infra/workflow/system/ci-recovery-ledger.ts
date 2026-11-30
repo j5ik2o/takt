@@ -1162,6 +1162,12 @@ export async function releaseCiRecoveryContinuation(input: {
 export interface CiRecoveryConfirmedResult {
   readonly targetSlug: string;
   readonly result: CiRecoveryTerminalResult['result'];
+  /** Evidence of the exact saved result that was reused: request, recovery id, target and content hash. */
+  readonly evidence: {
+    readonly recoveryRunId: string;
+    readonly requestKey: string;
+    readonly resultContentHash: string;
+  };
 }
 
 /**
@@ -1198,7 +1204,115 @@ export async function readCiRecoveryConfirmedResult(input: {
   // The returned paths come from the verified run paths, not from the file.
   const restored = restoreResultPaths(targetPaths, stored.result);
   if (restored === undefined || restored.success !== true) return undefined;
-  return { targetSlug: entry.targetSlug, result: restored };
+  return { targetSlug: entry.targetSlug, result: restored,
+    evidence: { recoveryRunId: record.recoveryRunId, requestKey: entry.requestKey,
+      resultContentHash: stored.contentHash } };
+}
+
+/**
+ * The outer task completion record for one continuation: proof that the task-level post-processing (result save,
+ * finish hook) completed for the exact workflow terminal identified by `resultContentHash`. It is written only after
+ * that post-processing succeeded, so a repeated request can answer from it instead of re-running the outer steps.
+ */
+export interface CiRecoveryTaskCompletion {
+  readonly format: 'takt.ci-recovery-task-completion/1';
+  readonly recoveryRunId: string;
+  readonly requestKey: string;
+  readonly targetSlug: string;
+  readonly resultContentHash: string;
+  /** The run whose outer task processing this record attests. */
+  readonly runSlug: string;
+  readonly completedAt: string;
+}
+
+function taskCompletionPath(runPaths: RunPaths): string {
+  return join(runPaths.runRootAbs, 'ci-recovery-task-completion.json');
+}
+
+/** The outer completion record, only if it names exactly the given terminal result. */
+export function readCiRecoveryTaskCompletion(input: {
+  readonly runsDirectory: string;
+  readonly targetSlug: string;
+  readonly evidence: { readonly recoveryRunId: string; readonly requestKey: string; readonly resultContentHash: string };
+  readonly runSlug: string;
+}): CiRecoveryTaskCompletion | undefined {
+  const runPaths = buildRunPathsFromRunsDirectory(input.runsDirectory, input.targetSlug);
+  const snapshot = readPrivateFileState(taskCompletionPath(runPaths));
+  if (!('content' in snapshot)) return undefined;
+  const saved = JSON.parse(snapshot.content.toString('utf8')) as CiRecoveryTaskCompletion;
+  if (saved.format !== 'takt.ci-recovery-task-completion/1'
+    || saved.recoveryRunId !== input.evidence.recoveryRunId
+    || saved.requestKey !== input.evidence.requestKey
+    || saved.targetSlug !== input.targetSlug
+    || saved.resultContentHash !== input.evidence.resultContentHash
+    || saved.runSlug !== input.runSlug) {
+    return undefined;
+  }
+  return saved;
+}
+
+/**
+ * Records the original attempt's outer completion, deriving every piece from this target's own stored files: the
+ * reference names the request and recovery id, the terminal result carries the content hash. It is written only when
+ * all three exist and agree, so no caller can attest a completion that was never produced.
+ */
+export function recordCiRecoveryTaskCompletionFromRun(input: {
+  readonly runsDirectory: string;
+  readonly targetSlug: string;
+}): void {
+  const runPaths = buildRunPathsFromRunsDirectory(input.runsDirectory, input.targetSlug);
+  const reference = readReference(runPaths);
+  const saved = readStoredTerminalResult(runPaths);
+  if (reference === undefined || saved === undefined || reference.requestKey === undefined
+    || saved.contentHash === undefined) {
+    throw new CiRecoveryLedgerError('CI recovery task completion has no workflow terminal result to reference');
+  }
+  if (saved.requestKey !== reference.requestKey || saved.recoveryRunId !== reference.recoveryRunId
+    || saved.targetSlug !== input.targetSlug || saved.ownerGeneration !== reference.ownerGeneration) {
+    throw new CiRecoveryLedgerError('CI recovery task completion does not match the stored workflow terminal');
+  }
+  recordCiRecoveryTaskCompletion({
+    runsDirectory: input.runsDirectory,
+    targetSlug: input.targetSlug,
+    evidence: { recoveryRunId: reference.recoveryRunId, requestKey: reference.requestKey,
+      resultContentHash: saved.contentHash },
+    runSlug: input.targetSlug,
+  });
+}
+
+/**
+ * Records the outer completion once, after the result save and the finish hook succeeded. It is written under the
+ * target run's own lock together with the named evidence, so a concurrent duplicate writes the same record rather than
+ * two; a different existing record is refused, never overwritten.
+ */
+export function recordCiRecoveryTaskCompletion(input: {
+  readonly runsDirectory: string;
+  readonly targetSlug: string;
+  readonly evidence: { readonly recoveryRunId: string; readonly requestKey: string; readonly resultContentHash: string };
+  readonly runSlug: string;
+}): void {
+  const runPaths = buildRunPathsFromRunsDirectory(input.runsDirectory, input.targetSlug);
+  const path = taskCompletionPath(runPaths);
+  const record: CiRecoveryTaskCompletion = {
+    format: 'takt.ci-recovery-task-completion/1',
+    recoveryRunId: input.evidence.recoveryRunId, requestKey: input.evidence.requestKey,
+    targetSlug: input.targetSlug, resultContentHash: input.evidence.resultContentHash,
+    runSlug: input.runSlug, completedAt: new Date().toISOString(),
+  };
+  runPrivateFileExclusive(`${path}.lock`, () => {
+    const existing = readPrivateFileState(path);
+    if ('content' in existing) {
+      const saved = JSON.parse(existing.content.toString('utf8')) as CiRecoveryTaskCompletion;
+      if (saved.resultContentHash !== record.resultContentHash || saved.requestKey !== record.requestKey
+        || saved.recoveryRunId !== record.recoveryRunId || saved.targetSlug !== record.targetSlug) {
+        throw new CiRecoveryLedgerError('CI recovery task completion already holds a different result');
+      }
+      return;
+    }
+    ensurePrivateDirectory(dirname(path));
+    writePrivateFile(path, `${JSON.stringify(record, null, 2)}\n`);
+    fsyncParentDirectory(dirname(path));
+  });
 }
 
 /** The lineage entry for a request key, or `undefined` when this key was never consumed. */

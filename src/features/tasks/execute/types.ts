@@ -218,6 +218,17 @@ export interface WorkflowExecutionResult {
   exceeded?: boolean;
   exceededInfo?: ExceededInfo;
   finalizationIssues?: readonly RunFinalizationIssue[];
+  /**
+   * #292: this result is the saved terminal result of an already released continuation of the same request. It was
+   * read, not produced: no engine ran, no bundle or record was written. Outer task processing must not treat it as a
+   * fresh completion and must not re-fire its post-processing or finish hook.
+   */
+  reusedConfirmedResult?: {
+    readonly recoveryRunId: string;
+    readonly requestKey: string;
+    readonly targetSlug: string;
+    readonly resultContentHash: string;
+  };
 }
 
 /** Metadata from interactive mode, passed through to NDJSON logging */

@@ -287,6 +287,9 @@ async function executeWorkflowInternal(
       ...(saved.runDirectory === undefined ? {} : { runDirectory: saved.runDirectory }),
       ...(saved.reportDirectory === undefined ? {} : { reportDirectory: saved.reportDirectory }),
       ...(saved.ndjsonLogPath === undefined ? {} : { ndjsonLogPath: saved.ndjsonLogPath }),
+      // Marked as reused so the outer task processing never re-fires its post-processing or finish hook for it.
+      ...(activeRun.confirmedEvidence === undefined ? {} : { reusedConfirmedResult: {
+        ...activeRun.confirmedEvidence, targetSlug: activeRun.runSlug } }),
     };
   }
   const artifactResumeSource = resumeLineage.artifactResumeSource;

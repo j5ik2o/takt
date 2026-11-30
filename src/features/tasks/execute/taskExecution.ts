@@ -4,6 +4,9 @@
 
 import type { TaskRunner, TaskInfo, TaskResult, WorktreeResult } from '../../../infra/task/index.js';
 import { execFileSync } from 'node:child_process';
+import { basename, join } from 'node:path';
+import { readCiRecoveryTaskCompletion,
+  recordCiRecoveryTaskCompletionFromRun } from '../../../infra/workflow/system/ci-recovery-ledger.js';
 import { randomUUID } from 'node:crypto';
 import type { GoalTaskResult } from '../../../infra/goals/schema.js';
 import type { GitProvider } from '../../../infra/git/index.js';
@@ -356,8 +359,36 @@ async function executeTaskAndCompleteWithDetailsInScope(
       };
     }
 
-    const taskSuccess = taskRunResult.success;
     const completedAt = new Date().toISOString();
+    // #292: a reused confirmed workflow result never re-enters the outer task processing. Its post-processing (result
+    // save, commit/push) and finish hook already ran for the original attempt, so they must not run twice. Only
+    // durable evidence of that completed outer processing for this exact request and terminal result lets us return
+    // the task as done; without it the run stops instead of inventing success and instead of re-firing anything.
+    if (taskRunResult.reusedConfirmedResult !== undefined) {
+      const evidence = taskRunResult.reusedConfirmedResult;
+      // The runs directory is the project's own; the target named by the evidence is rebuilt under it.
+      const runsDirectory = join(projectRootCwd, '.takt', 'runs');
+      const completed = readCiRecoveryTaskCompletion({
+        runsDirectory, targetSlug: evidence.targetSlug, evidence, runSlug: evidence.targetSlug,
+      });
+      if (completed === undefined) {
+        // The workflow finished, but nothing proves its outer processing completed for this request: report an
+        // interruption that is not safe to retry automatically, without re-running the post-processing or hook.
+        throw new TaskStoppedError(task.name, task.executionId ?? `reuse-${evidence.requestKey}`);
+      }
+      const completion = snapshot(true);
+      return {
+        success: true,
+        taskResult: {
+          ...buildTaskResult({ task: executionTask, runResult: taskRunResult, startedAt, completedAt,
+            branch, worktreePath }),
+          ...(completion === undefined ? {} : { completion }),
+        },
+        ...(completion === undefined ? {} : { completion }),
+        runSlug: evidence.targetSlug,
+      };
+    }
+    const taskSuccess = taskRunResult.success;
 
     let prUrl: string | undefined;
     let prFailedError: string | undefined;
@@ -451,6 +482,12 @@ async function executeTaskAndCompleteWithDetailsInScope(
     const completion = snapshot(taskRunResult.success, taskRunResult.success ? undefined : taskResult.response);
     if (completion !== undefined) taskResult.completion = completion;
     persistTaskResult(taskRunner, taskResult, { emitStatusLog });
+    // #292: only after the original attempt really saved its result does it record the outer completion proof, bound
+    // to the workflow terminal's saved content. The finish hook runs after this scope returns, for this one attempt
+    // only; a repeat finds this record and never reaches the hook. A missing record on a repeat stays a stop.
+    if (taskRunResult.success && taskResult.success) {
+      recordOriginalTaskCompletion({ projectRootCwd, runDirectory: taskRunResult.runDirectory! });
+    }
     return {
       success: taskRunResult.success,
       ...(taskRunResult.success ? {} : { failureReason: taskResult.response }),
@@ -494,6 +531,24 @@ async function executeTaskAndCompleteWithDetailsInScope(
     if (externalAbortSignal) {
       externalAbortSignal.removeEventListener('abort', onExternalAbort);
     }
+  }
+}
+
+/**
+ * Records the outer completion of the original, engine-backed attempt. The workflow result carries the evidence of
+ * the exact saved terminal, so the record can only be written for the run that actually produced it.
+ */
+function recordOriginalTaskCompletion(input: {
+  readonly projectRootCwd: string;
+  readonly runDirectory: string;
+}): void {
+  try {
+    recordCiRecoveryTaskCompletionFromRun({
+      runsDirectory: join(input.projectRootCwd, '.takt', 'runs'),
+      targetSlug: basename(input.runDirectory),
+    });
+  } catch {
+    // A failed evidence write must not turn a completed task into a failure; the next repeat stops instead.
   }
 }
 

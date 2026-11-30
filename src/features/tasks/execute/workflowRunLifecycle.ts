@@ -107,6 +107,12 @@ export interface WorkflowRunHandle {
    * return this result without starting the engine; the handle's bootstrap/finish cannot be used.
    */
   readonly confirmedResult?: CiRecoveryTerminalResult['result'];
+  /** Evidence of the saved result, used to recognise an outer completion of the same request. */
+  readonly confirmedEvidence?: {
+    readonly recoveryRunId: string;
+    readonly requestKey: string;
+    readonly resultContentHash: string;
+  };
   bindExecution(
     context: Omit<WorkflowRunExecutionContext, 'runPaths'>,
   ): Promise<WorkflowRunExecutionBinding>;
@@ -244,6 +250,7 @@ class WorkflowRunLifecycleAdapter {
             }
             return Object.freeze({
               runSlug: confirmed.targetSlug,
+              confirmedEvidence: confirmed.evidence,
               runPaths: buildRunPathsFromRunsDirectory(runsDirectoryForTarget, confirmed.targetSlug),
               bootstrap: Object.freeze({ runSlug: confirmed.targetSlug,
                 runPaths: buildRunPathsFromRunsDirectory(runsDirectoryForTarget, confirmed.targetSlug),
