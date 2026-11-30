@@ -65,6 +65,12 @@ export const CiRecoveryLedgerRecordSchema = z.object({
     headSha: z.string().regex(/^[0-9a-f]{40}$/i),
     status: z.enum(['confirmed', 'failed', 'unknown']),
     error: z.string().optional(),
+    /** #292 per-action detail: the local commit and each push destination's own outcome. */
+    commitStatus: z.enum(['pending', 'delivered', 'unknown']).optional(),
+    destinations: z.array(z.object({
+      destination: z.string(),
+      status: z.enum(['notSent', 'delivered', 'unknown']),
+    })).optional(),
   })).optional(),
   // #292 requeue lineage (design `b58876c0`, "後続の検索と公開"): a requeue request is identified by the recovery
   // id, the source slug, the saved checkpoint hash and the resume kind. The first compare-and-swap consumes that
@@ -317,6 +323,9 @@ export async function recordCiRecoveryPushReceipt(input: {
   readonly headSha: string;
   readonly status: 'confirmed' | 'failed' | 'unknown';
   readonly error?: string;
+  /** The local commit's own outcome and each push destination's outcome from the effect boundary. */
+  readonly commitStatus?: 'pending' | 'delivered' | 'unknown';
+  readonly destinations?: ReadonlyArray<{ readonly destination: string; readonly status: 'notSent' | 'delivered' | 'unknown' }>;
 }): Promise<CiRecoveryLedgerOutcome> {
   let refusal: string | undefined;
   const { record, committed } = await updateRecord(input.runPaths, (current) => {
@@ -339,6 +348,8 @@ export async function recordCiRecoveryPushReceipt(input: {
       pushReceipts: [...(current.pushReceipts ?? []), {
         operationId: input.operationId, headSha: input.headSha, status: input.status,
         ...(input.error === undefined ? {} : { error: input.error }),
+        ...(input.commitStatus === undefined ? {} : { commitStatus: input.commitStatus }),
+        ...(input.destinations === undefined ? {} : { destinations: [...input.destinations] }),
       }],
     };
   });

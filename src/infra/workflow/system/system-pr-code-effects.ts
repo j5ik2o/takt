@@ -36,12 +36,20 @@ export async function commitAndPushEffect(
   options: SystemStepServicesOptions,
   payload: { pr: number },
 ): Promise<Record<string, unknown>> {
+  // #292 per-action outcomes (design "作用結果と試行枠"): the local commit and each push destination is reported
+  // separately. A destination whose push was attempted but whose result is unknown stops the later destinations;
+  // the ones after it stay `notSent`, so a caller can record the delivered prefix and never resend it.
+  const commitOutcome: { status: 'pending' | 'delivered' | 'unknown' } = { status: 'pending' };
+  const pushOutcomes: Array<{ destination: string; status: 'notSent' | 'delivered' | 'unknown' }> = [];
   try {
     const context = requirePrClone(options, payload.pr);
     await stageAndCommit(options.cwd, 'fix: apply TAKT PR review changes', options);
+    commitOutcome.status = 'delivered';
     const refspec = `HEAD:${toLocalBranchRef(context.headBranch)}`;
     if (options.prGitOperations) {
+      pushOutcomes.push({ destination: 'pr-git-operations', status: 'unknown' });
       await options.prGitOperations.push(refspec);
+      pushOutcomes[0]!.status = 'delivered';
     } else {
       const urls = context.headRepositoryPushUrls;
       if (urls.length === 0 || urls.some((url) => !isAbsolute(url)
@@ -49,17 +57,20 @@ export async function commitAndPushEffect(
         throw new Error('Explicit PR head push URLs are required');
       }
       const env = await buildSafeGitEnvironment(options.cwd, options);
-      for (const url of urls) {
-        await runGitCommandAbortable(options.cwd, ['push', url, refspec], options.abortSignal, env);
+      for (const url of urls) pushOutcomes.push({ destination: url, status: 'notSent' });
+      for (const outcome of pushOutcomes) {
+        outcome.status = 'unknown';
+        await runGitCommandAbortable(options.cwd, ['push', outcome.destination, refspec], options.abortSignal, env);
+        outcome.status = 'delivered';
       }
     }
     const env = await buildSafeGitEnvironment(options.cwd, options);
     const headSha = execFileSync('git', ['rev-parse', 'HEAD'], {
       cwd: options.cwd, encoding: 'utf8', stdio: 'pipe', env,
     }).trim();
-    return { success: true, failed: false, headSha };
+    return { success: true, failed: false, headSha, commitOutcome, pushOutcomes };
   } catch (error) {
-    return { success: false, failed: true, error: getCommandErrorDetail(error) };
+    return { success: false, failed: true, error: getCommandErrorDetail(error), commitOutcome, pushOutcomes };
   }
 }
 

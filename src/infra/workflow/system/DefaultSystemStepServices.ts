@@ -325,9 +325,13 @@ async function commitAndPushWithFixReservation(
   // push was applied, and a `confirmed` fix alone can never authorize a resend. A receipt that cannot be persisted
   // leaves the run's outcome unknown: report the effect as failed so the caller stops instead of continuing blind.
   try {
+    const commitOutcome = result.commitOutcome as { status?: 'pending' | 'delivered' | 'unknown' } | undefined;
+    const pushOutcomes = result.pushOutcomes as Array<{ destination: string; status: 'notSent' | 'delivered' | 'unknown' }> | undefined;
     await recordCiRecoveryPushReceipt({ runPaths: options.runPaths, recoveryRunId: record.recoveryRunId,
       operationId: fixOperation.id, headSha, status: succeeded ? 'confirmed' : 'unknown',
-      ...(succeeded || typeof result.error !== 'string' ? {} : { error: result.error }) });
+      ...(succeeded || typeof result.error !== 'string' ? {} : { error: result.error }),
+      ...(commitOutcome?.status === undefined ? {} : { commitStatus: commitOutcome.status }),
+      ...(pushOutcomes === undefined ? {} : { destinations: pushOutcomes }) });
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
     return { success: false, failed: true,

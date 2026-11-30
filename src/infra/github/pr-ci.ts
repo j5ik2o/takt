@@ -215,6 +215,9 @@ export async function rerunPrCi(failure: PrCiFailure, cwd: string, options?: PrS
   }])).values()];
   const result: PrCiRerunResult = { number: evidence.number, headSha: evidence.headSha, runs,
     success: false, failed: true };
+  // Track each target's outcome so a partial send can be recorded and the untouched remainder distinguished.
+  const runOutcomes: NonNullable<PrCiRerunResult['runOutcomes']> =
+    runs.map(({ id, attempt }) => ({ id, attempt, status: 'notSent' as const }));
   try {
     if (!evidence.complete || evidence.unavailable.length > 0 || runs.length === 0) {
       throw new Error('Complete failure evidence is required to rerun CI');
@@ -236,16 +239,27 @@ export async function rerunPrCi(failure: PrCiFailure, cwd: string, options?: PrS
       const current = PrHeadSchema.parse(JSON.parse(output));
       if (current.number !== evidence.number) throw new Error('PR status response does not match the requested PR');
       if (current.headRefOid !== evidence.headSha) {
-        return { ...result, headChanged: true,
+        // No send was attempted for this target or any later one.
+        return { ...result, runOutcomes, headChanged: true,
           error: `PR HEAD changed from ${evidence.headSha} to ${current.headRefOid} before CI rerun` };
       }
-      await runPrCommand(['run', 'rerun', String(target.id), '--failed',
-        ...(pullRequest === undefined ? [] : ['--repo', `${pullRequest.hostname}/${pullRequest.owner}/${pullRequest.repo}`])], cwd, options);
+      const outcome = runOutcomes.find((entry) => entry.id === target.id && entry.attempt === target.attempt)!;
+      // The send may have reached GitHub even when the command fails; mark it unknown until it returns.
+      outcome.status = 'unknown';
+      try {
+        await runPrCommand(['run', 'rerun', String(target.id), '--failed',
+          ...(pullRequest === undefined ? [] : ['--repo', `${pullRequest.hostname}/${pullRequest.owner}/${pullRequest.repo}`])], cwd, options);
+      } catch (error) {
+        options?.signal?.throwIfAborted();
+        // The rest stay `notSent`; this target stays `unknown` because the request may have been accepted.
+        return { ...result, runOutcomes, error: errorText(error) };
+      }
+      outcome.status = 'delivered';
     }
-    return { ...result, success: true, failed: false };
+    return { ...result, runOutcomes, success: true, failed: false };
   } catch (error) {
     options?.signal?.throwIfAborted();
-    return { ...result, error: errorText(error) };
+    return { ...result, runOutcomes, error: errorText(error) };
   }
 }
 

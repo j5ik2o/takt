@@ -53,6 +53,13 @@ export interface PrCiRerunResult extends PrCiRerun {
   failed: boolean;
   headChanged?: boolean;
   error?: string;
+  /**
+   * #292 per-target outcome (design "作用結果と試行枠"): each run's request is `delivered` when GitHub
+   * accepted its rerun, `notSent` when the send never happened, and `unknown` when a send was attempted but its
+   * result is not known. A partial send keeps the delivered prefix and stops the rest, so the caller can record
+   * which runs were already applied and which were never sent.
+   */
+  runOutcomes?: Array<{ id: number; attempt: number; status: 'delivered' | 'notSent' | 'unknown' }>;
 }
 
 export function invalidateRestoredCiFailure(value: unknown): unknown {
