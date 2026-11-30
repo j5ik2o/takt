@@ -18,8 +18,7 @@ import { CI_RECOVERY_STOPPED_MISSING_EVIDENCE } from '../../../core/workflow/eng
 import { hasCurrentEvidenceContract, hasInvestigationSummary } from './ci-recovery-resume.js';
 import {
   beginCiRecoveryRun,
-  ciRecoveryOperationId,
-  reserveCiRecoveryOperation,
+  readCiRecoveryLedgerForResume,
   settleCiRecoveryOperation,
 } from './ci-recovery-ledger.js';
 import {
@@ -231,11 +230,11 @@ function assertStopCommentReferences(
  * left no unconfirmed action. A saved run that recorded no fix push cannot be distinguished from one whose
  * reservation is unknown, so a direct restart stops before `commit_and_push`. A confirmed round is re-pushed.
  */
-function assertCiPushRestartAllowed(
+async function assertCiPushRestartAllowed(
   effect: WorkflowEffect,
   state: WorkflowState,
   options: SystemStepServicesOptions,
-): void {
+): Promise<void> {
   const resume = options.ciRecoveryResume;
   if (effect.type !== 'commit_and_push' || resume?.startStep !== 'push_ci_fix') return;
   const modifier = resume.sourceWorkflow?.steps.find((candidate) => candidate.name === 'collect_ci_failure');
@@ -246,13 +245,26 @@ function assertCiPushRestartAllowed(
   if ((state.stepIterations.get('push_ci_fix') ?? 0) === 0) {
     throw new Error('CI fix push cannot restart: the recovery has no confirmed action to continue from');
   }
+  // #292: a fix pushed under this same recovery run reconciles from its terminal record; an unconfirmed or
+  // foreign record still stops before `commit_and_push`. A run outside this recovery is never affected.
+  if (options.runPaths === undefined) {
+    throw new Error('CI fix push cannot restart: the recovery trial record is unavailable');
+  }
+  const ledger = await readCiRecoveryLedgerForResume({ runPaths: options.runPaths, recoveryRunId: options.runPaths.slug });
+  if (ledger === undefined || ledger.record.recoveryRunId !== options.runPaths.slug) {
+    throw new Error('CI fix push cannot restart: no recovery trial record for this run');
+  }
+  const fixRecord = [...ledger.record.operations].reverse().find((operation) => operation.kind === 'fix');
+  if (fixRecord?.status !== 'confirmed') {
+    throw new Error('CI fix push cannot restart: the recovery action result is not confirmed');
+  }
 }
 
 /**
- * #292: `push_ci_fix` consumes one fix slot at the effect boundary *before* the irreversible push, binding the
- * target HEAD. A reservation that cannot be written stops the push; a reservation whose result is unknown stays
- * unknown and blocks a retry. A workflow without a CI investigation recorded, or the ordinary `push` step,
- * keeps the plain `commit_and_push`.
+ * #292: the fix slot is consumed before the editable `fix_ci` agent starts (see the engine's
+ * `ciRecoveryReserveFix`); completion, review and push add nothing. At the `push_ci_fix` boundary this only
+ * requires the run's fix reservation to exist and marks it confirmed once the push succeeds, so a run that never
+ * went through the guarded agent start (an old copy or a direct effect call) still cannot push unrecorded.
  */
 async function commitAndPushWithFixReservation(
   options: SystemStepServicesOptions,
@@ -274,18 +286,18 @@ async function commitAndPushWithFixReservation(
     runPaths: options.runPaths, recoveryRunId: options.runPaths.slug,
     repository: context.headRepositoryUrl, prNumber: context.prNumber,
   });
-  const operationId = ciRecoveryOperationId({ recoveryRunId: record.recoveryRunId, kind: 'fix',
-    generation: record.generation, headSha });
-  const reservation = await reserveCiRecoveryOperation({
-    runPaths: options.runPaths, recoveryRunId: record.recoveryRunId, kind: 'fix',
-    generation: record.generation, headSha, runs: [], operationId,
-  });
-  if (!reservation.ok) throw new Error(`CI fix push blocked: ${reservation.reason}`);
+  const fixOperation = [...record.operations].reverse()
+    .find((operation) => operation.kind === 'fix' && operation.headSha === headSha);
+  if (fixOperation === undefined) {
+    throw new Error('CI fix push requires a fix slot recorded before the fix started');
+  }
   const result = await commitAndPushEffect(options, payload as Parameters<typeof commitAndPushEffect>[1]);
   const succeeded = result.success === true;
-  await settleCiRecoveryOperation({ runPaths: options.runPaths, recoveryRunId: record.recoveryRunId, operationId,
-    status: succeeded ? 'confirmed' : 'unknown',
-    ...(succeeded || typeof result.error !== 'string' ? {} : { error: result.error }) });
+  if (fixOperation.status === 'pending') {
+    await settleCiRecoveryOperation({ runPaths: options.runPaths, recoveryRunId: record.recoveryRunId,
+      operationId: fixOperation.id, status: succeeded ? 'confirmed' : 'unknown',
+      ...(succeeded || typeof result.error !== 'string' ? {} : { error: result.error }) });
+  }
   return result;
 }
 
@@ -296,7 +308,7 @@ async function runEffect(
   state: WorkflowState,
 ): Promise<Record<string, unknown>> {
   assertStopCommentReferences(effect, state, options);
-  assertCiPushRestartAllowed(effect, state, options);
+  await assertCiPushRestartAllowed(effect, state, options);
   switch (effect.type) {
     case 'rerun_ci':
       return rerunCiEffect(options, payload, state);

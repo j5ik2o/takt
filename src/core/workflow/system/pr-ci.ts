@@ -18,6 +18,10 @@ export const PrCiFailureSchema = z.object({
   // They stay failed; they are listed apart from evidence that should exist but could not be read.
   external: z.array(z.object({ name: z.string(), url: z.string().nullable().optional() })).optional(),
   unavailable: z.array(z.object({ name: z.string(), url: z.string().nullable().optional(), reason: z.string() })),
+  // #292 common verdict, recorded from the same saved input so `refresh_ci` routes on it instead of the raw
+  // complete/logCount fields. `logged`: at least one usable log; `rerun-only`: resolved with no insufficiency and
+  // no log; `insufficient`: any missing, unknown or conflicting evidence. An old workflow copy ignores it.
+  evidenceVerdict: z.enum(['logged', 'rerun-only', 'insufficient']).optional(),
 });
 
 export const PrCiRerunSchema = z.object({

@@ -11,6 +11,7 @@ import { CI_RECOVERY_STOPPED_MISSING_EVIDENCE } from '../../../core/workflow/eng
 import {
   beginCiRecoveryRun,
   ciRecoveryOperationId,
+  recordCiRecoveryEvidenceGeneration,
   reserveCiRecoveryOperation,
   settleCiRecoveryOperation,
 } from './ci-recovery-ledger.js';
@@ -29,21 +30,13 @@ function rerunTargets(failure: PrCiFailure): Array<{ id: number; attempt: number
   return [...unique.values()];
 }
 
-async function openRecoveryLedger(options: SystemStepServicesOptions, failure: PrCiFailure) {
+async function openRecoveryLedger(options: SystemStepServicesOptions, _failure: PrCiFailure) {
   const context = options.prExecutionContext;
   if (!context || options.runPaths === undefined) return undefined;
-  const reference = failure.checks.flatMap(({ run }) => {
-    try {
-      const url = new URL(run.url);
-      const parts = url.pathname.split('/').filter(Boolean);
-      return url.protocol === 'https:' && parts.length >= 3 ? [`${url.hostname}/${parts[0]}/${parts[1]}`] : [];
-    } catch {
-      return [];
-    }
-  })[0] ?? context.headRepositoryUrl;
+  // The same repository identity the collection used, so the record is shared across the run's actions.
   const record = await beginCiRecoveryRun({
     runPaths: options.runPaths, recoveryRunId: options.runPaths.slug,
-    repository: reference, prNumber: context.prNumber,
+    repository: context.headRepositoryUrl, prNumber: context.prNumber,
   });
   return { recoveryRunId: record.recoveryRunId, generation: record.generation, version: record.version };
 }
@@ -136,6 +129,20 @@ export async function resolvePrCiFailure(
     failure = saved.failure;
     promptEvidence = saved.promptEvidence;
     logCount = saved.logCount;
+    const ledgerContext = options.prExecutionContext;
+    if (ledgerContext !== undefined) {
+      const head = saved.failure.headSha;
+      const evidenceKey = JSON.stringify([head, saved.failure.checks
+        .map(({ run }) => [run.id, run.attempt]).sort((a, b) => a[0]! - b[0]!)]);
+      const opened = await beginCiRecoveryRun({
+        runPaths: options.runPaths, recoveryRunId: options.runPaths.slug,
+        repository: ledgerContext.headRepositoryUrl, prNumber: ledgerContext.prNumber,
+      });
+      // Persist the collected evidence generation; totals and operation results carry across HEAD changes.
+      await recordCiRecoveryEvidenceGeneration({
+        runPaths: options.runPaths, recoveryRunId: opened.recoveryRunId, evidenceKey,
+      }).catch(() => undefined);
+    }
   } catch (error) {
     fetchOptions.signal?.throwIfAborted();
     const reason = error instanceof Error && 'code' in error && typeof error.code === 'string'
@@ -146,6 +153,7 @@ export async function resolvePrCiFailure(
     promptEvidence = `CI evidence could not be saved for PR #${failure.number}, HEAD ${failure.headSha}. Return insufficient_evidence; do not rerun CI. Storage error: ${reason.slice(0, 300)}`;
   }
   return { ...failure, logCount, fixRounds, rerunCount, recoveryError, promptEvidence,
+    evidenceVerdict: !failure.complete ? 'insufficient' as const : logCount > 0 ? 'logged' as const : 'rerun-only' as const,
     details: JSON.stringify({
       checks: failure.checks.map(({ name, run, jobs }) => ({
         name, run, jobs: jobs.map(({ id, name: jobName, url }) => ({

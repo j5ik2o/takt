@@ -41,6 +41,11 @@ interface WorkflowEngineStepCoordinatorDeps {
    */
   ciRecoveryPreflight?: (step: WorkflowStep) => string | undefined;
   /**
+   * #292 trial ledger: reserves the fix slot for this run *before* the editable `fix_ci` agent starts. Returns a
+   * reason when the slot cannot be persisted, so the agent never starts without a durable reservation.
+   */
+  ciRecoveryReserveFix?: (step: WorkflowStep) => Promise<string | undefined>;
+  /**
    * #292 trial ledger: re-reads the persisted record on a resume and returns a reason when the step may not
    * act because a budget is unconfirmed, exhausted, missing or belongs to another run.
    */
@@ -360,7 +365,8 @@ export class WorkflowEngineStepCoordinator {
   ): Promise<StepRunResult> {
     const updateSession = this.deps.updatePersonaSession;
     const ciRecoveryStop = this.deps.ciRecoveryPreflight?.(step)
-      ?? await this.deps.ciRecoveryLedgerGate?.(step);
+      ?? await this.deps.ciRecoveryLedgerGate?.(step)
+      ?? await this.deps.ciRecoveryReserveFix?.(step);
     if (ciRecoveryStop !== undefined) {
       // An agent step stopped here never receives a prompt; a system step never runs its effect.
       const response: AgentResponse = {

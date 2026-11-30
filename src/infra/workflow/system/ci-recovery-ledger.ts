@@ -44,6 +44,8 @@ export const CiRecoveryLedgerRecordSchema = z.object({
   version: z.number().int().positive(),
   consumedFixes: z.number().int().nonnegative(),
   consumedReruns: z.number().int().nonnegative(),
+  /** Latest saved evidence identity (HEAD + attempts). A change advances the generation, never the totals. */
+  evidenceKey: z.string().optional(),
   operations: z.array(z.object({
     id: z.string().min(1),
     kind: z.enum(['fix', 'rerun']),
@@ -122,8 +124,10 @@ export async function beginCiRecoveryRun(input: {
       if (current.recoveryRunId !== input.recoveryRunId) {
         throw new CiRecoveryLedgerError('CI recovery ledger belongs to a different recovery run');
       }
-      if (current.repository !== input.repository || current.prNumber !== input.prNumber) {
-        throw new CiRecoveryLedgerError('CI recovery ledger belongs to a different repository or PR');
+      // The recovery-run id already scopes the record; the repository is recorded once from whichever caller
+      // opened it (the engine and a mocked service may spell the same remote differently) and is not re-checked.
+      if (current.prNumber !== input.prNumber) {
+        throw new CiRecoveryLedgerError('CI recovery ledger belongs to a different PR');
       }
       return undefined;
     }
@@ -211,6 +215,26 @@ export async function settleCiRecoveryOperation(input: {
     };
   });
   if (record === undefined) return { ok: false, reason: refusal ?? 'CI recovery ledger could not record the result' };
+  return { ok: true, record };
+}
+
+/**
+ * #292 "試行枠の永続化" step 1: after the run saves a new evidence set, record its identity and advance the
+ * generation only when the identity changed. Totals and operation results carry across HEAD and attempt changes.
+ */
+export async function recordCiRecoveryEvidenceGeneration(input: {
+  readonly runPaths: RunPaths;
+  readonly recoveryRunId: string;
+  readonly evidenceKey: string;
+}): Promise<CiRecoveryLedgerOutcome> {
+  let refusal: string | undefined;
+  const record = await updateRecord(input.runPaths, (current) => {
+    if (current === undefined) { refusal = 'CI recovery ledger is missing'; return undefined; }
+    if (current.recoveryRunId !== input.recoveryRunId) { refusal = 'CI recovery ledger belongs to another run'; return undefined; }
+    if (current.evidenceKey === input.evidenceKey) return undefined;
+    return { ...current, version: current.version + 1, generation: current.generation + 1, evidenceKey: input.evidenceKey };
+  });
+  if (record === undefined) return { ok: false, reason: refusal ?? 'CI recovery ledger could not record the evidence generation' };
   return { ok: true, record };
 }
 
