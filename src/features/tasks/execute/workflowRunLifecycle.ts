@@ -162,7 +162,14 @@ class WorkflowRunLifecycleAdapter {
     let targetSlug = initialRunSlug;
     let reopenExistingTarget = false;
     let reopenedTarget: WorkflowRunReopenedTarget | undefined;
-    if (input.resumeSource?.sourceRunSlug !== undefined && input.recoveryTarget !== undefined) {
+    // #292: a managed CI-recovery continuation is keyed on the saved checkpoint the requeue request derives its key
+    // from (design `b58876c0`, "後続の検索と公開"). A normal PR requeue (merge clone / Caccia / daemon run log) has a
+    // source slug and PR context but no saved checkpoint, so it is not a recovery continuation and must run as
+    // usual. The managed engine/system boundaries still stop when a CI-recovery action lacks its trial record.
+    const isManagedCiRecoveryContinuation = input.resumeSource?.sourceRunSlug !== undefined
+      && input.recoveryTarget !== undefined
+      && input.resumePoint !== undefined;
+    if (isManagedCiRecoveryContinuation) {
       const runsDirectory = this.#runPathsDirectory ?? join(this.#cwd, '.takt', 'runs');
       const sourcePaths = buildRunPathsFromRunsDirectory(runsDirectory, input.resumeSource.sourceRunSlug);
       const decision = await decideCiRecoveryRequeue({
