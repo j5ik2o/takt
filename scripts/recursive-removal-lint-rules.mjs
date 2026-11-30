@@ -14,8 +14,6 @@ const FRESH_CLONE_CALLERS = new Set(['createSharedClone', 'createSharedCloneAbor
 // 件数が一覧とちょうど同じときだけ通し、残った行（stale）も報告する。
 export const recursiveRemovalAllowlist = [
   { file: 'src/infra/task/clone.ts', function: 'removeFreshCloneTree', count: 1, reason: '同じ呼び出しで作ったばかりのクローンを捨てる' },
-  { file: 'src/features/web-ui/task-actions.ts', function: 'cleanupCentralResources', count: 1, reason: '#282・#284。Web UI のクローンの削除' },
-  { file: 'src/infra/task/centralStateRepository.ts', function: 'deleteTask', count: 1, reason: '#282。中央の run の削除' },
   { file: 'src/features/merge/index.ts', function: 'runPrMergeWorkflow', count: 1, reason: '重6。準備が済む前に止まった PR のクローンの作り直し。別の issue で直す' },
   { file: 'src/infra/task/projectLocalTaktSync.ts', function: 'removePath', count: 1, reason: '重7。再実行の準備の `.takt` の同期。別の issue で直す' },
   { file: 'src/infra/task/clone-exec.ts', function: 'cleanupPartialClone', count: 1, reason: '同じ処理で作った一時のクローンと置き場' },

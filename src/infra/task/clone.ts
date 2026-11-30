@@ -563,10 +563,6 @@ export function saveCloneMeta(projectDir: string, branch: string, clonePath: str
   defaultManager.saveCloneMeta(projectDir, branch, clonePath, metadataDirectory);
 }
 
-export function removeCloneMeta(projectDir: string, branch: string, metadataDirectory?: string): void {
-  defaultManager.removeCloneMeta(projectDir, branch, metadataDirectory);
-}
-
 
 export function resolveBaseBranch(
   projectDir: string,
