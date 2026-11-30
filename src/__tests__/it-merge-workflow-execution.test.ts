@@ -2115,6 +2115,17 @@ describe('Builtin PR merge workflow execution', () => {
       expect(ledger?.operations?.filter(({ kind }) => kind === 'fix')).toHaveLength(1);
     });
 
+    it('レビュー却下の既知終端はfix操作を終端結果として記録し、push受領を作らない', async () => {
+      const h = harness('merge-prepare', { ciFailures: [defect], recoveryReviewRejects: true });
+
+      const state = await h.engine.run();
+
+      expect(state.status, h.failures.join('; ')).toBe('aborted');
+      const ledger = readLedger();
+      expect(ledger?.operations).toMatchObject([{ kind: 'fix', status: 'failed' }]);
+      expect(ledger).not.toHaveProperty('pushReceipts');
+    });
+
     it('修正2周後のpush済み予約を確認済みにし、外部要因の再実行を止めない', async () => {
       const h = harness('merge-prepare', { ciFailures: [defect, defect, external] });
       const rerunCiWait = nextStepStart(h.engine, 'wait_ci', 4);
