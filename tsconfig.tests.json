@@ -82,6 +82,7 @@
     "src/__tests__/child-process-env.test.ts",
     "src/__tests__/childProcessEnv.test.ts",
     "src/__tests__/ci-recovery-292.test.ts",
+    "src/__tests__/ci-recovery-checkpoint-action-292.test.ts",
     "src/__tests__/ci-recovery-direct-cli-292.test.ts",
     "src/__tests__/ci-recovery-interruption-292.integration.test.ts",
     "src/__tests__/ci-recovery-ledger-292.test.ts",
