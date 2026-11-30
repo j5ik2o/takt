@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { devNull, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -2083,6 +2083,35 @@ describe('Builtin PR merge workflow execution', () => {
       expect(h.comments[0]).toContain('修正回数: 0');
       expect(h.comments[0]).toContain('再実行回数: 0');
       expect(h.calls).toEqual(['comment_pr']);
+    });
+  });
+
+  describe('#292 試行台帳のfix枠', () => {
+    const defect = { verdict: 'defect' as const, summary: 'Clock-dependent assertion fails' };
+
+    function ledgerPath(): string {
+      return join(project, '.takt', 'runs', 'merge-workflow-report', 'ci-recovery-ledger', 'ledger.json');
+    }
+
+    function readLedger(): { consumedFixes?: number; operations?: Array<{ kind?: string; status?: string }> } | undefined {
+      return existsSync(ledgerPath())
+        ? JSON.parse(readFileSync(ledgerPath(), 'utf8')) as { consumedFixes?: number; operations?: Array<{ kind?: string }> }
+        : undefined;
+    }
+
+    it('編集可能なfix_ciの起動前にfix枠を消費し、レビュー却下でpushしなくても1を残す', async () => {
+      const h = harness('merge-prepare', { ciFailures: [defect], recoveryReviewRejects: true });
+
+      const state = await h.engine.run();
+
+      expect(state.status, h.failures.join('; ')).toBe('aborted');
+      expect(h.calls).toContain('agent:fix_ci');
+      expect(h.calls).toContain('agent:review_ci_fix');
+      // The preparation push happened before CI; the rejected fix must not add a second push.
+      expect(h.calls.filter((call) => call === 'commit_and_push')).toHaveLength(1);
+      const ledger = readLedger();
+      expect(ledger?.consumedFixes, JSON.stringify(ledger)).toBe(1);
+      expect(ledger?.operations?.filter(({ kind }) => kind === 'fix')).toHaveLength(1);
     });
   });
 });
