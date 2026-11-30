@@ -888,6 +888,27 @@ export class WorkflowEngine extends EventEmitter {
     }
   }
 
+  /**
+   * #292 "既知終端": fixes still reserved when the run reaches its normal terminal never ran their push (for
+   * example a review REJECT routes to `ci_stopped`). Settle each still-`pending` reservation as `failed`; an
+   * already confirmed or unknown operation is left untouched, and no push receipt is written.
+   */
+  private async settleUnpushedFixReservationsAtTerminal(): Promise<void> {
+    if (this.reservedFixOperations.size === 0) return;
+    const record = await readCiRecoveryLedgerForResume({ runPaths: this.runPaths, recoveryRunId: this.runPaths.slug })
+      .catch(() => undefined);
+    if (record === undefined) return;
+    const pending = new Set(record.record.operations
+      .filter((operation) => operation.status === 'pending')
+      .map((operation) => operation.id));
+    for (const operationId of this.reservedFixOperations.values()) {
+      if (!pending.has(operationId)) continue;
+      await settleCiRecoveryOperation({ runPaths: this.runPaths, recoveryRunId: this.runPaths.slug,
+        operationId, status: 'failed',
+        error: 'CI fix reached a known terminal without a push' }).catch(() => undefined);
+    }
+  }
+
   private isResumeTarget(step: WorkflowStep): boolean {
     if (this.options.startStep === step.name) {
       return true;
@@ -1221,6 +1242,10 @@ export class WorkflowEngine extends EventEmitter {
       await this.recordLiveInterventionTerminal('failed');
       throw error;
     }
+    // #292 "作用結果と試行枠": a run that reached its terminal here (completed or aborted, not a crash) knows each
+    // remaining fix reservation was never pushed. Record those as failed terminal results so they do not stay
+    // pending; no push receipt is created because no push ran.
+    await this.settleUnpushedFixReservationsAtTerminal();
     await this.recordLiveInterventionTerminal(
       result.state.status === 'completed' ? 'completed' : 'failed',
     );
