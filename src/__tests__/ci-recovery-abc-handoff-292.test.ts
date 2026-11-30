@@ -46,10 +46,10 @@ describe('#292 A -> B -> C continuation handoff', () => {
     { name: 'wait_ci', mode: 'system', rules: [{ condition: 'when(true)', next: 'COMPLETE' }] },
   ] }, project);
 
-  const begin = (requestedRunSlug: string, iteration: number) =>
+  const begin = (requestedRunSlug: string, iteration: number, sourceRunSlug = 'source') =>
     createWorkflowRunLifecycle({ cwd: project, runPathsDirectory: join(project, '.takt', 'runs') })
       .lifecycle.beginRun({ workflowConfig: workflowConfig(), task: 'Requeue a merge', requestedRunSlug,
-        resumeSource: { sourceRunSlug: 'source', resumeMode: 'requeue' },
+        resumeSource: { sourceRunSlug, resumeMode: 'requeue' },
         recoveryTarget: { repository: 'pr:123', prNumber: 123 }, resumePoint: point(iteration) });
 
   const seedSource = () => beginCiRecoveryRun({ runPaths: buildRunPaths(project, 'source'),
@@ -109,7 +109,7 @@ describe('#292 A -> B -> C continuation handoff', () => {
       status: 'confirmed' })).ok).toBe(true);
     await closeB(b);
 
-    const c = await begin('target-c', 2);
+    const c = await begin('target-c', 2, b.runSlug);
 
     expect(c.runSlug).toBe('target-c');
     const after = await sourceRecord();
