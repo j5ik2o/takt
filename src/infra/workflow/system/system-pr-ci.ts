@@ -6,9 +6,12 @@ import { resolveWorkflowStateReference } from '../../../core/workflow/state/work
 import { parseWorkflowStateReference } from '../../../core/models/workflow-state-reference.js';
 import { getGitProvider } from '../../git/index.js';
 import { saveCiFailureEvidence } from './ci-failure-evidence.js';
+import { hasCurrentEvidenceContract, hasInvestigationSummary } from './ci-recovery-resume.js';
+import { CI_RECOVERY_STOPPED_MISSING_EVIDENCE } from '../../../core/workflow/engine/system-step-reference-guard.js';
 
 const FIX_PUSH_STEP = 'push_ci_fix';
 const INVESTIGATION_STEP = 'investigate_ci';
+const COLLECT_STEP = 'collect_ci_failure';
 
 function referenceValue(reference: string, state: WorkflowState): unknown {
   return resolveWorkflowStateReference(reference.slice(1, -1).replace(':', '.'), state);
@@ -47,6 +50,12 @@ export async function resolvePrCiFailure(
 ) {
   const context = options.prExecutionContext;
   if (!context || !state) throw new Error('CI failure input requires PR context and workflow state');
+  const resume = options.ciRecoveryResume;
+  if (resume?.startStep !== undefined && resume.startStep !== COLLECT_STEP
+    && !hasInvestigationSummary(state)) {
+    // #292: a restored investigation without the summary the stop comment needs cannot lead anywhere.
+    throw new Error(CI_RECOVERY_STOPPED_MISSING_EVIDENCE);
+  }
   const headSha = referenceValue(input.head_sha, state);
   if (typeof headSha !== 'string' || !/^[0-9a-f]{40}$/i.test(headSha)) throw new Error('CI failure target requires a HEAD SHA');
   const fixRounds = state.stepIterations.get(FIX_PUSH_STEP) ?? 0;
@@ -145,6 +154,15 @@ export async function rerunCiEffect(
     }
     const provider = options.gitProvider ?? getGitProvider();
     if (!provider.rerunPrCi) throw new Error('CI rerun is not supported by this Git provider');
+    // #292: a run that restarts at rerun_ci never collected the evidence itself, so its restored input is
+    // not reused to rerun CI. A run that reached rerun_ci through collect_ci_failure holds fresh evidence.
+    if (options.ciRecoveryResume?.startStep === 'rerun_ci') {
+      const modifier = options.ciRecoveryResume.sourceWorkflow?.steps
+        .find((candidate) => candidate.name === COLLECT_STEP);
+      if (modifier === undefined || !hasCurrentEvidenceContract(modifier, state)) {
+        throw new Error('CI rerun requires evidence re-collected and saved by this run');
+      }
+    }
     if (!provider.fetchPrStatus) throw new Error('PR status is not supported by this Git provider');
     const current = await provider.fetchPrStatus(context.prNumber, options.projectCwd, { signal: options.abortSignal });
     if (current.number !== context.prNumber) throw new Error('PR status response does not match the requested PR');

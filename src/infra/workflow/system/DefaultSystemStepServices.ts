@@ -13,6 +13,9 @@ import type {
   SystemStepServicesOptions,
 } from '../../../core/workflow/system/system-step-services.js';
 import { validateSystemEffectPayload } from '../../../core/workflow/system/system-step-effect-runner.js';
+import { resolveWorkflowStateReference } from '../../../core/workflow/state/workflow-state-access.js';
+import { CI_RECOVERY_STOPPED_MISSING_EVIDENCE } from '../../../core/workflow/engine/system-step-reference-guard.js';
+import { hasCurrentEvidenceContract, hasInvestigationSummary } from './ci-recovery-resume.js';
 import {
   fetchExistingPr,
   fetchIssueContext,
@@ -189,12 +192,61 @@ function resolveInput(
   }
 }
 
+/**
+ * #292: in a run resumed from saved results, a stop comment must not be posted with a reference that only the
+ * missing steps would have provided. The engine's missing-reference check already ends such a run before this
+ * point; this keeps a direct effect call from interpolating an absent restored value into the comment.
+ */
+function assertStopCommentReferences(
+  effect: WorkflowEffect,
+  state: WorkflowState,
+  options: SystemStepServicesOptions,
+): void {
+  if (effect.type !== 'comment_pr' || options.ciRecoveryResume?.startStep === undefined) return;
+  if (typeof effect.body !== 'string') return;
+  const references = [...effect.body.matchAll(/\{(context|structured):([^}]+)\}/g)].map(([, root, path]) =>
+    `${root}.${path!.replace(/:/g, '.')}`);
+  const missing = references.some((reference) => {
+    try {
+      resolveWorkflowStateReference(reference, state);
+      return false;
+    } catch {
+      return true;
+    }
+  });
+  if (missing) throw new Error(CI_RECOVERY_STOPPED_MISSING_EVIDENCE);
+}
+
+/**
+ * #292: `push_ci_fix` re-applies the clone's fix, so it may only restart when this run can prove the recovery
+ * left no unconfirmed action. A saved run that recorded no fix push cannot be distinguished from one whose
+ * reservation is unknown, so a direct restart stops before `commit_and_push`. A confirmed round is re-pushed.
+ */
+function assertCiPushRestartAllowed(
+  effect: WorkflowEffect,
+  state: WorkflowState,
+  options: SystemStepServicesOptions,
+): void {
+  const resume = options.ciRecoveryResume;
+  if (effect.type !== 'commit_and_push' || resume?.startStep !== 'push_ci_fix') return;
+  const modifier = resume.sourceWorkflow?.steps.find((candidate) => candidate.name === 'collect_ci_failure');
+  if (!modifier?.systemInputs?.some((input) => input.type === 'pr_ci_failure')) return;
+  if (!hasCurrentEvidenceContract(modifier, state) || !hasInvestigationSummary(state)) {
+    throw new Error(CI_RECOVERY_STOPPED_MISSING_EVIDENCE);
+  }
+  if ((state.stepIterations.get('push_ci_fix') ?? 0) === 0) {
+    throw new Error('CI fix push cannot restart: the recovery has no confirmed action to continue from');
+  }
+}
+
 async function runEffect(
   options: SystemStepServicesOptions,
   effect: WorkflowEffect,
   payload: Record<string, unknown>,
   state: WorkflowState,
 ): Promise<Record<string, unknown>> {
+  assertStopCommentReferences(effect, state, options);
+  assertCiPushRestartAllowed(effect, state, options);
   switch (effect.type) {
     case 'rerun_ci':
       return rerunCiEffect(options, payload, state);

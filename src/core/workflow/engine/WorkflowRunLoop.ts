@@ -1090,6 +1090,11 @@ async function runWorkflowToCompletionCore(deps: WorkflowRunLoopDeps): Promise<W
         );
       }
 
+      if (result.terminalAbort !== undefined) {
+        abort = abortWorkflow(deps, result.terminalAbort.kind, result.terminalAbort.reason);
+        break;
+      }
+
       if (response.status === 'rate_limited') {
         const terminalOperation = result.terminalOperation ?? {
           origin: reviewerOperationOrigin(step.name),

@@ -56,6 +56,13 @@ import { resolveEffectiveAutoRouting } from '../auto-routing/effective-auto-rout
 import { buildWorkflowResumePointEntry } from '../workflow-reference.js';
 import { runWithWorkflowSpan, type WorkflowSpanOutcome, type WorkflowSpanParams } from '../observability/workflowSpans.js';
 import { WorkflowEngineStepCoordinator } from './WorkflowEngineStepCoordinator.js';
+import { CI_RECOVERY_STOPPED_MISSING_EVIDENCE } from './system-step-reference-guard.js';
+import {
+  CI_RECOVERY_FIX_STEP,
+  CI_RECOVERY_PUSH_STEP,
+  CI_RECOVERY_REVIEW_STEP,
+  hasInvestigationSummary,
+} from '../../../infra/workflow/system/ci-recovery-resume.js';
 import type { WorkflowCallExecutionToken } from './WorkflowCallRunner.js';
 import {
   applyRuntimeEnvironment,
@@ -408,6 +415,7 @@ export class WorkflowEngine extends EventEmitter {
       getRunPaths: () => this.runPaths,
       getMaxSteps: () => this.maxSteps,
       options: this.options,
+      getParameterizedWorkflowSteps: () => this.config.steps,
       structuredCaller: this.structuredCaller,
       sharedRuntime: this.sharedRuntime,
       resumeStackPrefix: this.resumeStackPrefix,
@@ -454,6 +462,7 @@ export class WorkflowEngine extends EventEmitter {
     this.stepAbortSignalContext = services.stepAbortSignalContext;
     this.stepCoordinator = new WorkflowEngineStepCoordinator({
       persistResults: () => this.workflowResults.save(),
+      ciRecoveryPreflight: (step) => this.ciRecoveryPreflight(step),
       beginReportExecution: (step) => {
         const resume = this.reportExecutionResumePending && this.options.resumePoint !== undefined;
         this.reportExecutionResumePending = false;
@@ -736,6 +745,44 @@ export class WorkflowEngine extends EventEmitter {
       }
       log.warn('Review report inheritance completed with fallback', result);
     }
+  }
+
+  /**
+   * #292 CI recovery. A run restarted at a step that edits, reviews or pushes CI fixes holds restored
+   * evidence whose collection and attempt records this run cannot re-verify, so it stops before any prompt,
+   * effect or rules would consume them. `push_ci_fix` is guarded by its effect; `refresh_ci` re-checks the
+   * evidence it was handed (stop comment path in `SystemStepExecutor`).
+   */
+  private ciRecoveryPreflight(step: WorkflowStep): string | undefined {
+    const resumed = this.options.startStep !== undefined || this.options.resumePoint !== undefined;
+    if (!resumed || (this.options.startStep !== undefined && this.options.startStep !== step.name)) return undefined;
+    const modifier = this.config.steps.find((candidate) => candidate.name === 'collect_ci_failure');
+    if (modifier === undefined) return undefined;
+    const recheck = (reason: string): string | undefined => {
+      // A workflow without a CI failure input has no CI recovery steps to guard.
+      if (!modifier.systemInputs?.some((input) => input.type === 'pr_ci_failure')) return undefined;
+      // Restored evidence carries no eligibility for this run, whatever its shape: stop before the agent.
+      return hasInvestigationSummary(this.state) ? reason : CI_RECOVERY_STOPPED_MISSING_EVIDENCE;
+    };
+
+    if (step.name === CI_RECOVERY_REVIEW_STEP) {
+      return recheck('CI fix review cannot restart from saved evidence');
+    }
+    if (step.name === CI_RECOVERY_PUSH_STEP) {
+      // No step of this run recorded the fix push, so the recovery's action result is unknown.
+      return hasInvestigationSummary(this.state)
+        ? 'CI fix push cannot restart: the recovery has no confirmed action to continue from'
+        : CI_RECOVERY_STOPPED_MISSING_EVIDENCE;
+    }
+    if (step.name === CI_RECOVERY_FIX_STEP) {
+      // A fix round already counted by a step this run did not replay cannot be ruled out.
+      if ((this.state.restoredStepIterationNames ?? new Set<string>()).has(CI_RECOVERY_PUSH_STEP)
+        || (this.state.stepIterations.get(CI_RECOVERY_PUSH_STEP) ?? 0) > 0) {
+        return 'CI fix rounds cannot be restored';
+      }
+      return recheck('CI fix cannot restart from saved evidence');
+    }
+    return undefined;
   }
 
   private isResumeTarget(step: WorkflowStep): boolean {

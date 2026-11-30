@@ -23,6 +23,20 @@ const RunSchema = z.object({
 type CiRun = z.infer<typeof RunSchema>;
 type CiRunJob = CiRun['jobs'][number];
 
+// #292: a completed failure attempt is only usable evidence when every listed job finished with a known
+// conclusion. A job whose conclusion this adapter does not recognise, or that has not finished, is a hole in
+// the attempt list even when another job of the same run carries a log.
+const KNOWN_JOB_CONCLUSIONS = new Set(['success', 'failure', 'cancelled', 'timed_out', 'action_required',
+  'neutral', 'skipped', 'stale']);
+
+function incompleteJobs(run: CiRun): CiRunJob[] {
+  return run.jobs.filter((job) => job.status !== 'completed' || !KNOWN_JOB_CONCLUSIONS.has(job.conclusion ?? ''));
+}
+
+function isFailedJob(job: CiRunJob): boolean {
+  return !['success', 'neutral', 'skipped'].includes(job.conclusion ?? '');
+}
+
 const PrHeadSchema = z.object({
   number: z.number().int().positive(),
   headRefOid: z.string().regex(/^[0-9a-f]{40}$/i),
@@ -143,10 +157,17 @@ export async function collectPrCiFailure(
       if (run.headSha !== headSha) throw new Error('Actions run HEAD does not match the failed PR HEAD');
       if (run.status !== 'completed') throw new Error('Actions run has not completed');
       if (!runsByKey.has(key)) runsByKey.set(key, { run, reference });
-      const runFailedJobs = run.jobs.filter((job) => job.status === 'completed'
-        && !['success', 'neutral', 'skipped'].includes(job.conclusion ?? ''));
-      const ownFailedJobs = runFailedJobs.filter((job) => job.databaseId === reference.jobId);
-      const failedJobs = ownFailedJobs.length > 0 ? ownFailedJobs : runFailedJobs;
+      // Without the attempt's job list there is nothing to match the failed check against.
+      if (run.jobs.length === 0) throw new Error('Actions run attempt has no job list to verify the failed check');
+      const unfinished = incompleteJobs(run);
+      if (unfinished.length > 0) {
+        throw new Error(`Actions run attempt list has unfinished or unknown jobs: ${
+          unfinished.map((job) => `${job.databaseId} ${job.name} (${job.conclusion ?? job.status})`).join(', ')}`);
+      }
+      // A check that names a job must be matched to that job, never to another job of the same run.
+      const failedJobs = reference.jobId === undefined
+        ? run.jobs.filter(isFailedJob)
+        : run.jobs.filter((job) => job.databaseId === reference.jobId && isFailedJob(job));
       if (failedJobs.length === 0) throw new Error('No failed job evidence is available');
       let seen = seenJobsByRun.get(key);
       if (!seen) { seen = new Set<number>(); seenJobsByRun.set(key, seen); }
@@ -164,8 +185,8 @@ export async function collectPrCiFailure(
   }
   for (const [key, { run, reference }] of runsByKey) {
     const seen = seenJobsByRun.get(key) ?? new Set<number>();
-    const runFailedJobs = run.jobs.filter((job) => job.status === 'completed'
-      && !['success', 'neutral', 'skipped'].includes(job.conclusion ?? ''));
+    const runFailedJobs = run.jobs.filter(isFailedJob);
+    if (incompleteJobs(run).length > 0) continue;
     const unseen = runFailedJobs.filter((job) => !seen.has(job.databaseId));
     for (const job of unseen) {
       seen.add(job.databaseId);
