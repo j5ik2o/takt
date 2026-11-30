@@ -638,6 +638,23 @@ describe('Web UI Retry 本番 DOM 経路', () => {
     expect(requests.some(request => request.path.endsWith('/actions/' + action))).toBe(false);
   });
 
+  it.each([
+    ['ja', 'タスクの記録を削除'],
+    ['en', 'Delete the task record'],
+  ] as const)('renders the delete button title in %s', async (locale, expected) => {
+    const { setLocale } = await import('../../web-ui/public/i18n.js');
+    const { renderTaskNavigator } = await import('../../web-ui/public/task-navigator.js');
+    setLocale(locale);
+    const container = document.createElement('div');
+    renderTaskNavigator({
+      container,
+      empty: document.createElement('p'),
+      tasks: [{ ...task, status: 'completed', actionList: ['delete'] }],
+    });
+
+    expect(container.querySelector('button.task-action-delete')?.title).toBe(expected);
+  });
+
   async function submitChat(text: string) {
     const message = document.nodes.get('#chat-message');
     const form = document.nodes.get('#chat-form');

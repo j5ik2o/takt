@@ -1744,7 +1744,7 @@ export class CentralTaskRepository {
     });
   }
 
-  /** Delete a terminal/pending task and its central run artifacts atomically. */
+  /** Remove a terminal or pending task record from the ledger, keeping its central run artifacts. */
   async deleteTask(
     taskId: string,
     expectedGeneration?: number,
