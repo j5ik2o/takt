@@ -65,10 +65,27 @@ export interface WorkflowRunExecutionBinding {
   readonly execution: Pick<WorkflowRunExecutionHandle, 'run'>;
 }
 
+/**
+ * #292 requeue lineage: proof that this run reopens the single target first selected for the same recovery
+ * request. It is present only when the ledger reused the request key with a matching source, checkpoint and owner
+ * token and the target directory already existed, so the execution boundary may load the already published bundle
+ * instead of reserving a new one. Absent for a first selection or any refused/ambiguous request.
+ */
+export interface WorkflowRunReopenedTarget {
+  readonly recoveryRunId: string;
+  readonly requestKey: string;
+  readonly ownerToken: string;
+  readonly ownerGeneration: number;
+  readonly checkpointHash: string;
+  readonly targetSlug: string;
+}
+
 export interface WorkflowRunHandle {
   readonly runSlug: string;
   readonly runPaths: RunPaths;
   readonly bootstrap: WorkflowRunBootstrap;
+  /** Set only when a requeue reopened the target already selected for this request (see {@link WorkflowRunReopenedTarget}). */
+  readonly reopenedTarget?: WorkflowRunReopenedTarget;
   bindExecution(
     context: Omit<WorkflowRunExecutionContext, 'runPaths'>,
   ): Promise<WorkflowRunExecutionBinding>;
@@ -144,6 +161,7 @@ class WorkflowRunLifecycleAdapter {
     let lineage: { readonly requestKey: string; readonly ownerToken: string; readonly sourceSlug: string } | undefined;
     let targetSlug = initialRunSlug;
     let reopenExistingTarget = false;
+    let reopenedTarget: WorkflowRunReopenedTarget | undefined;
     if (input.resumeSource?.sourceRunSlug !== undefined && input.recoveryTarget !== undefined) {
       const runsDirectory = this.#runPathsDirectory ?? join(this.#cwd, '.takt', 'runs');
       const sourcePaths = buildRunPathsFromRunsDirectory(runsDirectory, input.resumeSource.sourceRunSlug);
@@ -162,6 +180,15 @@ class WorkflowRunLifecycleAdapter {
         reopenExistingTarget = decision.entry.targetCreated;
         lineage = { requestKey: decision.requestKey, ownerToken: decision.ownerToken,
           sourceSlug: input.resumeSource.sourceRunSlug };
+        // Only a reused request whose target was already created carries the identity the execution boundary
+        // needs to reopen the published bundle: same recovery id, request key, owner generation and checkpoint.
+        if (reopenExistingTarget) {
+          reopenedTarget = {
+            recoveryRunId: decision.entry.sourceSlug, requestKey: decision.entry.requestKey,
+            ownerToken: decision.entry.ownerToken, ownerGeneration: decision.entry.ownerGeneration,
+            checkpointHash: decision.entry.checkpointHash, targetSlug: decision.entry.targetSlug,
+          };
+        }
       }
     }
     const runsDirectoryForTarget = this.#runPathsDirectory ?? join(this.#cwd, '.takt', 'runs');
@@ -273,6 +300,7 @@ class WorkflowRunLifecycleAdapter {
         };
       },
       finish,
+      ...(reopenedTarget === undefined ? {} : { reopenedTarget }),
     });
   }
 

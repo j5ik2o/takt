@@ -290,7 +290,7 @@ async function executeWorkflowInternal(
       lookupCwd: cwd,
       centralExecution: options.runPathsDirectory !== undefined,
     });
-    publishWorkflowExecutionBundle(activeRun.runPaths, preparedBundle);
+    publishWorkflowExecutionBundle(activeRun.runPaths, preparedBundle, activeRun.reopenedTarget);
     executionBundle = loadWorkflowExecutionBundle(activeRun.runPaths);
     const bundledWorkflowConfig = executionBundle.rootWorkflow;
     const workflowCallResolver = executionBundle.workflowCallResolver;
@@ -322,6 +322,7 @@ async function executeWorkflowInternal(
       },
       activeRun.bootstrap,
       resumeLineage,
+      activeRun.reopenedTarget,
     );
   } catch (bootstrapError) {
     const liveIntervention = cwd === options.projectCwd
