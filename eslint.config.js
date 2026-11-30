@@ -3,10 +3,11 @@ import tseslint from 'typescript-eslint';
 import { daemonEntries, daemonReachability } from './scripts/daemon-reachability.mjs';
 import { daemonRules } from './scripts/daemon-lint-rules.mjs';
 import { catchLintPlugin, catchRules } from './scripts/catch-lint-rules.mjs';
+import { mcpScopeLintPlugin } from './scripts/mcp-approved-readers-lint-rules.mjs';
 import { recursiveRemovalLintPlugin, recursiveRemovalRules } from './scripts/recursive-removal-lint-rules.mjs';
 
 const taktPlugin = {
-  rules: { ...catchLintPlugin.rules, ...recursiveRemovalLintPlugin.rules },
+  rules: { ...catchLintPlugin.rules, ...mcpScopeLintPlugin.rules, ...recursiveRemovalLintPlugin.rules },
 };
 
 const root = import.meta.dirname;
@@ -99,7 +100,7 @@ export default tseslint.config(
   {
     files: ['src/**/*.{ts,tsx}'],
     plugins: { takt: taktPlugin },
-    rules: catchRules,
+    rules: { ...catchRules, 'takt/mcp-approved-readers-only': 'error' },
   },
   {
     files: ['src/**/*.{ts,tsx,mts,mjs,js}'],
