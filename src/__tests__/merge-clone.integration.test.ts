@@ -1044,6 +1044,187 @@ describe('Merge PR persistent clone ownership', () => {
     }
   });
 
+  // #294 / PR #309: the approved swap keeps the old clone until the replacement is verified.
+  // These tests pin the product-visible behavior only; journal, gate, and fault-injection hooks
+  // from the approved design are not implemented here.
+  function createFetchedTag(tag: string, annotated = false): { target: string; tagOid: string } {
+    const branch = `tag-source-${tag}`;
+    git(project, 'checkout', '-b', branch);
+    writeFileSync(join(project, `${tag}.txt`), `${tag}\n`);
+    git(project, 'add', '--', `${tag}.txt`);
+    git(project, 'commit', '-m', `tag source ${tag}`);
+    const target = git(project, 'rev-parse', 'HEAD');
+    if (annotated) git(project, 'tag', '-a', '-m', `annotate ${tag}`, tag, target);
+    else git(project, 'tag', tag, target);
+    git(project, 'checkout', 'main');
+    git(project, 'branch', '-D', branch);
+    return { target, tagOid: git(project, 'rev-parse', `refs/tags/${tag}`) };
+  }
+
+  function interruptClonePreparation() {
+    const clone = cloneExec.cloneAndIsolateAbortable;
+    return vi.spyOn(cloneExec, 'cloneAndIsolateAbortable').mockImplementationOnce(async (...args) => {
+      await clone(...args);
+      throw new Error('clone preparation interrupted');
+    });
+  }
+
+  // RED until the approved swap lands: all fetched non-ancestor tags match by full OID.
+  it('未完成cloneの取得済み非祖先タグが同名完全OIDなら再準備して続行する', async () => {
+    vi.stubEnv('GIT_ALLOW_PROTOCOL', 'file');
+    const light = createFetchedTag('v-fetched-light-294');
+    const annotated = createFetchedTag('v-fetched-annotated-294', true);
+    const interrupted = interruptClonePreparation();
+    expect(await run()).toMatchObject({ exitCode: 1 });
+    interrupted.mockRestore();
+    const runner = new TaskRunner(project);
+    const failed = runner.listFailedTasks()[0]!;
+    const localClone = failed.worktreePath!;
+    expect(git(localClone, 'rev-parse', 'refs/tags/v-fetched-light-294')).toBe(light.tagOid);
+    expect(git(localClone, 'rev-parse', 'refs/tags/v-fetched-annotated-294')).toBe(annotated.tagOid);
+    expect(git(localClone, 'status', '--porcelain=v1', '--untracked-files=all')).toBe('');
+    runner.requeueTask(failed.name, ['failed']);
+    const claimed = runner.claimNextTasks(1)[0]!;
+    mocks.status.mockResolvedValue({ number: 123, headSha: prHead, ci: { finished: true, passed: true },
+      mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', reviewDecision: 'APPROVED', merged: true });
+    const execute = mocks.workflow.getMockImplementation()!;
+    mocks.workflow.mockImplementation(async (request: WorkflowExecutionRequest) => ({ ...await execute(request), success: true }));
+    expect(await executePersistedPrMergeTask(claimed, runner, project)).toMatchObject({ success: true, merged: true, outcome: 'merged' });
+    expect(git(localClone, 'rev-parse', 'refs/tags/v-fetched-light-294')).toBe(light.tagOid);
+    expect(git(localClone, 'rev-parse', 'refs/tags/v-fetched-annotated-294')).toBe(annotated.tagOid);
+  });
+
+  it('未完成cloneの固有タグは保持して再作成しない', async () => {
+    vi.stubEnv('GIT_ALLOW_PROTOCOL', 'file');
+    const interrupted = interruptClonePreparation();
+    expect(await run()).toMatchObject({ exitCode: 1 });
+    interrupted.mockRestore();
+    const runner = new TaskRunner(project);
+    const failed = runner.listFailedTasks()[0]!;
+    const localClone = failed.worktreePath!;
+    const identity = ['-c', 'user.name=test', '-c', 'user.email=test@example.invalid'];
+    git(localClone, ...identity, 'checkout', '-b', 'tag-local-294');
+    writeFileSync(join(localClone, 'tag-local.txt'), 'unique tag\n');
+    git(localClone, ...identity, 'add', '--', 'tag-local.txt');
+    git(localClone, ...identity, 'commit', '-m', 'unique tag');
+    const tagOid = git(localClone, 'rev-parse', 'HEAD');
+    git(localClone, 'tag', 'v-unique-294', tagOid);
+    git(localClone, 'checkout', 'main');
+    git(localClone, 'branch', '-D', 'tag-local-294');
+    expect(git(localClone, 'status', '--porcelain=v1', '--untracked-files=all')).toBe('');
+    runner.requeueTask(failed.name, ['failed']);
+    const claimed = runner.claimNextTasks(1)[0]!;
+    await expect(executePersistedPrMergeTask(claimed, runner, project)).rejects.toThrow();
+    expect(existsSync(localClone)).toBe(true);
+    expect(git(localClone, 'rev-parse', 'refs/tags/v-unique-294')).toBe(tagOid);
+    expect(git(localClone, 'show', 'refs/tags/v-unique-294:tag-local.txt').trim()).toBe('unique tag');
+  });
+
+  it('未完成cloneの同名タグが同じcommitでもタグOIDが変われば保持する', async () => {
+    vi.stubEnv('GIT_ALLOW_PROTOCOL', 'file');
+    const tag = 'v-recreated-294';
+    const source = createFetchedTag(tag, true);
+    const interrupted = interruptClonePreparation();
+    expect(await run()).toMatchObject({ exitCode: 1 });
+    interrupted.mockRestore();
+    const runner = new TaskRunner(project);
+    const failed = runner.listFailedTasks()[0]!;
+    const localClone = failed.worktreePath!;
+    expect(git(localClone, 'rev-parse', `refs/tags/${tag}`)).toBe(source.tagOid);
+    git(project, 'tag', '-f', '-a', '-m', 'recreated annotation', tag, source.target);
+    expect(git(project, 'rev-parse', `refs/tags/${tag}`)).not.toBe(source.tagOid);
+    runner.requeueTask(failed.name, ['failed']);
+    const claimed = runner.claimNextTasks(1)[0]!;
+    await expect(executePersistedPrMergeTask(claimed, runner, project)).rejects.toThrow();
+    expect(existsSync(localClone)).toBe(true);
+    expect(git(localClone, 'rev-parse', `refs/tags/${tag}`)).toBe(source.tagOid);
+  });
+
+  it('未完成cloneのタグが一部だけ取得元と一致する場合は保持する', async () => {
+    vi.stubEnv('GIT_ALLOW_PROTOCOL', 'file');
+    const keep = createFetchedTag('v-keep-294');
+    const drop = createFetchedTag('v-drop-294');
+    const interrupted = interruptClonePreparation();
+    expect(await run()).toMatchObject({ exitCode: 1 });
+    interrupted.mockRestore();
+    const runner = new TaskRunner(project);
+    const failed = runner.listFailedTasks()[0]!;
+    const localClone = failed.worktreePath!;
+    expect(git(localClone, 'rev-parse', 'refs/tags/v-keep-294')).toBe(keep.tagOid);
+    expect(git(localClone, 'rev-parse', 'refs/tags/v-drop-294')).toBe(drop.tagOid);
+    git(project, 'tag', '-d', 'v-drop-294');
+    runner.requeueTask(failed.name, ['failed']);
+    const claimed = runner.claimNextTasks(1)[0]!;
+    await expect(executePersistedPrMergeTask(claimed, runner, project)).rejects.toThrow();
+    expect(existsSync(localClone)).toBe(true);
+    expect(git(localClone, 'rev-parse', 'refs/tags/v-keep-294')).toBe(keep.tagOid);
+    expect(git(localClone, 'rev-parse', 'refs/tags/v-drop-294')).toBe(drop.tagOid);
+  });
+
+  it('取得済みタグが一致してもstashがあれば旧クローンを保持する', async () => {
+    vi.stubEnv('GIT_ALLOW_PROTOCOL', 'file');
+    const fetched = createFetchedTag('v-with-stash-294');
+    const interrupted = interruptClonePreparation();
+    expect(await run()).toMatchObject({ exitCode: 1 });
+    interrupted.mockRestore();
+    const runner = new TaskRunner(project);
+    const failed = runner.listFailedTasks()[0]!;
+    const localClone = failed.worktreePath!;
+    writeFileSync(join(localClone, 'stash-note.txt'), 'stash with tag\n');
+    git(localClone, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'add', '--', 'stash-note.txt');
+    git(localClone, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'stash', 'push', '-m', 'stash with tag');
+    const stashOid = git(localClone, 'rev-parse', 'refs/stash');
+    expect(git(localClone, 'status', '--porcelain=v1', '--untracked-files=all')).toBe('');
+    runner.requeueTask(failed.name, ['failed']);
+    const claimed = runner.claimNextTasks(1)[0]!;
+    await expect(executePersistedPrMergeTask(claimed, runner, project)).rejects.toThrow();
+    expect(existsSync(localClone)).toBe(true);
+    expect(git(localClone, 'rev-parse', 'refs/stash')).toBe(stashOid);
+    expect(git(localClone, 'rev-parse', 'refs/tags/v-with-stash-294')).toBe(fetched.tagOid);
+  });
+
+  it('準備済みの再試行はクローンを作り直さない', async () => {
+    vi.stubEnv('GIT_ALLOW_PROTOCOL', 'file');
+    expect(await run()).toMatchObject({ exitCode: 1 });
+    const runner = new TaskRunner(project);
+    const failed = runner.listFailedTasks()[0]!;
+    expect(failed.data?.merge_clone_prepared).toBe(true);
+    const localClone = failed.worktreePath!;
+    const cloneSpy = vi.spyOn(cloneExec, 'cloneAndIsolateAbortable');
+    runner.requeueTask(failed.name, ['failed']);
+    const claimed = runner.claimNextTasks(1)[0]!;
+    mocks.status.mockResolvedValue({ number: 123, headSha: prHead, ci: { finished: true, passed: true },
+      mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', reviewDecision: 'APPROVED', merged: true });
+    const execute = mocks.workflow.getMockImplementation()!;
+    mocks.workflow.mockImplementation(async (request: WorkflowExecutionRequest) => ({ ...await execute(request), success: true }));
+    expect(await executePersistedPrMergeTask(claimed, runner, project)).toMatchObject({ success: true, merged: true, outcome: 'merged' });
+    expect(cloneSpy).not.toHaveBeenCalled();
+    expect(existsSync(localClone)).toBe(true);
+  });
+
+  // RED until the approved swap lands: today the old clone is removed before the replacement.
+  it('再作成に失敗したときは未準備の旧クローンを保持する', async () => {
+    vi.stubEnv('GIT_ALLOW_PROTOCOL', 'file');
+    const interrupted = interruptClonePreparation();
+    expect(await run()).toMatchObject({ exitCode: 1 });
+    interrupted.mockRestore();
+    const runner = new TaskRunner(project);
+    const failed = runner.listFailedTasks()[0]!;
+    const localClone = failed.worktreePath!;
+    const marker = join(localClone, '.git', 'zz-294-marker');
+    writeFileSync(marker, 'marker\n');
+    runner.requeueTask(failed.name, ['failed']);
+    const claimed = runner.claimNextTasks(1)[0]!;
+    const failedClone = vi.spyOn(cloneExec, 'cloneAndIsolateAbortable')
+      .mockRejectedValueOnce(new Error('clone unavailable'));
+    const outcome = await executePersistedPrMergeTask(claimed, runner, project).then(() => 'resolved', () => 'rejected');
+    failedClone.mockRestore();
+    expect(outcome).toBe('rejected');
+    expect(existsSync(localClone)).toBe(true);
+    expect(existsSync(marker)).toBe(true);
+    expect(git(localClone, 'rev-parse', 'HEAD')).toBe(baseHead);
+  });
+
   it('同じbranchの実行中タスクからの自動起動だけを許可する', async () => {
     const runner = new TaskRunner(project);
     const parent = runner.addTask('Build feature', { branch: 'feature/pr', worktree: true });
