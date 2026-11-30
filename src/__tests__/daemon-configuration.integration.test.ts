@@ -1,4 +1,5 @@
-import { chmod, lstat, mkdir, readFile, readlink, rename, symlink, unlink, writeFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { chmod, lstat, mkdir, readFile, readlink, realpath, rename, symlink, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join, relative } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { globalDaemonConfiguration, readDaemonConfiguration } from '../features/daemon/configuration.js';
@@ -15,10 +16,16 @@ const resolution = vi.hoisted(() => ({
   afterStat: undefined as (() => Promise<void>) | undefined,
   events: [] as string[],
   errors: [] as unknown[],
+  openPath: undefined as string | undefined,
+  openFlags: [] as number[],
 }));
 vi.mock('node:fs/promises', async (original) => {
   const fs = await original<typeof import('node:fs/promises')>();
   return { ...fs,
+    open: (...args: Parameters<typeof fs.open>) => {
+      if (args[0] === resolution.openPath && typeof args[1] === 'number') resolution.openFlags.push(args[1]);
+      return fs.open(...args);
+    },
     lstat: async (...args: Parameters<typeof fs.lstat>) => {
       if (args[0] === resolution.path) await resolution.beforeLstat?.();
       return fs.lstat(...args);
@@ -56,6 +63,8 @@ afterEach(() => {
   resolution.afterStat = undefined;
   resolution.events.length = 0;
   resolution.errors.length = 0;
+  resolution.openPath = undefined;
+  resolution.openFlags.length = 0;
 });
 
 const capacity = 256 * 1024;
@@ -90,6 +99,16 @@ describe.each(['global', 'project'] as const)('%s daemon configuration', (scope)
     await writeFile(configPath, yaml);
 
     expect(await read()).toEqual(configuration);
+  });
+
+  it('opens a regular configuration file without blocking and leaves the shared reader default intact', async () => {
+    await writeFile(configPath, yaml);
+    resolution.openPath = await realpath(configPath);
+
+    expect(await read()).toEqual(configuration);
+    expect(await readPrivateFile(resolution.openPath, capacity)).toEqual(Buffer.from(yaml));
+    const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
+    expect(resolution.openFlags).toEqual([flags | (constants.O_NONBLOCK ?? 0), flags]);
   });
 
   it.each([1, 2, 3])('uses defaults when an ordinary file disappears before realpath (attempt %i)', async () => {

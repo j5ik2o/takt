@@ -48,7 +48,7 @@ export async function readDaemonConfiguration(path: string) {
     if (entry.isSymbolicLink() && !(await stat(resolvedPath)).isFile()) {
       throw new Error(`Not a regular file: ${resolvedPath}`);
     }
-    bytes = await readPrivateFile(resolvedPath, maxConfigBytes);
+    bytes = await readPrivateFile(resolvedPath, maxConfigBytes, { nonBlocking: true });
   } catch (error) {
     if (hasCode(error, 'ENOENT')) {
       await throwIfBrokenDaemonConfigurationSymlink(path, entry.isSymbolicLink(), error);
