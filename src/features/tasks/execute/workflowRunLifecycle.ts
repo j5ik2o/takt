@@ -404,7 +404,7 @@ class WorkflowRunLifecycleAdapter {
             result: {
               format: 'takt.ci-recovery-terminal-result/1', requestKey: reference.requestKey,
               recoveryRunId: reference.recoveryRunId, targetSlug: runPaths.slug,
-              ownerToken: reference.ownerToken, ownerGeneration: reference.ownerGeneration,
+              ownerGeneration: reference.ownerGeneration,
               runStatus: 'completed',
               result: {
                 success: true,

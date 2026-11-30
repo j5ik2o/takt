@@ -105,6 +105,8 @@ export const CiRecoveryLedgerRecordSchema = z.object({
     tip: z.string().min(1),
     /** This released target is the record's current tip: the continuation the next selection starts from. */
     currentTip: z.boolean().optional(),
+    /** The exact terminal result this entry was released with; a repeat is answered only from this content. */
+    resultContentHash: z.string().min(1).optional(),
     closed: z.boolean(),
   })).optional(),
   migration: z.object({ legacyHash: z.string().regex(/^[0-9a-f]{64}$/i), migratedAt: z.string() }).optional(),
@@ -1007,10 +1009,15 @@ export interface CiRecoveryTerminalResult {
   readonly requestKey: string;
   readonly recoveryRunId: string;
   readonly targetSlug: string;
-  readonly ownerToken: string;
+  /**
+   * The owner generation this result was written under. The owner token is deliberately not copied here: the
+   * canonical record holds it once and the release proves it there.
+   */
   readonly ownerGeneration: number;
   /** The confirmed terminal status and the result the run returned (runDirectory/reportDirectory/ndjsonLogPath). */
   readonly runStatus: 'completed' | 'aborted' | 'failed';
+  /** sha256 of the result without this field; the canonical lineage records the same value at release. */
+  readonly contentHash?: string;
   readonly result: {
     readonly success: boolean;
     readonly interrupted?: boolean;
@@ -1021,6 +1028,27 @@ export interface CiRecoveryTerminalResult {
     readonly reportDirectory?: string;
     readonly ndjsonLogPath?: string;
     readonly iterations?: number;
+  };
+}
+
+/** Content hash of a terminal result, recorded in the canonical lineage so the record binds the exact saved result. */
+function hashTerminalResult(result: CiRecoveryTerminalResult): string {
+  const { contentHash: _ignored, ...canonical } = result;
+  void _ignored;
+  return createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
+}
+
+/** The paths are rebuilt from the verified run paths, never trusted from the file. */
+function restoreResultPaths(runPaths: RunPaths, saved: CiRecoveryTerminalResult['result']) {
+  if (saved.runDirectory !== undefined && saved.runDirectory !== runPaths.runRootAbs) return undefined;
+  if (saved.reportDirectory !== undefined && saved.reportDirectory !== runPaths.reportsAbs) return undefined;
+  if (saved.ndjsonLogPath !== undefined && dirname(saved.ndjsonLogPath) !== runPaths.logsAbs) return undefined;
+  return {
+    ...(saved.success ? { success: true as const } : { success: false as const }),
+    ...(saved.reason === undefined ? {} : { reason: saved.reason }),
+    runDirectory: runPaths.runRootAbs,
+    reportDirectory: runPaths.reportsAbs,
+    ...(saved.ndjsonLogPath === undefined ? {} : { ndjsonLogPath: saved.ndjsonLogPath }),
   };
 }
 
@@ -1049,13 +1077,19 @@ export async function recordCiRecoveryTerminalResult(input: {
     throw new CiRecoveryLedgerError('CI recovery terminal result must be a completed success');
   }
   const path = join(input.runPaths.runRootAbs, 'ci-recovery-terminal-result.json');
+  const stored: CiRecoveryTerminalResult = { ...input.result, contentHash: hashTerminalResult(input.result) };
   await withPathMutex(path, () => runPrivateFileExclusive(`${path}.lock`, () => {
+    // A different existing result is never overwritten; an identical one is the same write.
+    const existing = readStoredTerminalResult(input.runPaths);
+    if (existing !== undefined && existing.contentHash !== stored.contentHash) {
+      throw new CiRecoveryLedgerError('CI recovery terminal result already holds a different result');
+    }
     ensurePrivateDirectory(dirname(path));
-    writePrivateFile(path, `${JSON.stringify(input.result, null, 2)}\n`);
+    writePrivateFile(path, `${JSON.stringify(stored, null, 2)}\n`);
     fsyncParentDirectory(dirname(path));
   }));
   const written = readStoredTerminalResult(input.runPaths);
-  if (written === undefined || written.requestKey !== input.result.requestKey) {
+  if (written === undefined || written.contentHash !== stored.contentHash) {
     throw new CiRecoveryLedgerError('CI recovery terminal result could not be read back');
   }
 }
@@ -1078,8 +1112,8 @@ export async function releaseCiRecoveryContinuation(input: {
   const saved = readStoredTerminalResult(input.runPaths);
   if (saved === undefined) return { ok: false, reason: 'CI recovery release has no saved terminal result' };
   if (saved.requestKey !== requestKey || saved.targetSlug !== input.runPaths.slug
-    || saved.ownerToken !== reference.ownerToken || saved.ownerGeneration !== reference.ownerGeneration
-    || saved.runStatus !== 'completed' || saved.result.success !== true) {
+    || saved.ownerGeneration !== reference.ownerGeneration
+    || saved.runStatus !== 'completed' || saved.result.success !== true || saved.contentHash === undefined) {
     return { ok: false, reason: 'CI recovery saved terminal result does not match the stored continuation' };
   }
   let refusal: string | undefined;
@@ -1097,7 +1131,12 @@ export async function releaseCiRecoveryContinuation(input: {
     if (entry.ownerToken !== reference.ownerToken) { refusal = 'CI recovery release owner changed'; return undefined; }
     if (entry.ownerGeneration !== reference.ownerGeneration) { refusal = 'CI recovery release owner generation changed'; return undefined; }
     if (entry.closed) {
-      // The same confirmed terminal released it already: the same result, not a second write. Never reopened.
+      // The same confirmed terminal released it already: the same result, not a second write. A different saved
+      // result under the same closed entry means the record and the file disagree, which stops.
+      if (entry.resultContentHash !== saved.contentHash) {
+        refusal = 'CI recovery saved terminal result does not match the released record';
+        return undefined;
+      }
       released = entry;
       return undefined;
     }
@@ -1106,7 +1145,8 @@ export async function releaseCiRecoveryContinuation(input: {
       refusal = `CI recovery has an unconfirmed ${unconfirmed.kind} action (${unconfirmed.id}); it may have taken effect`;
       return undefined;
     }
-    const closedEntry: CiRecoveryLineageEntry = { ...entry, closed: true, currentTip: true, tip: entry.targetSlug };
+    const closedEntry: CiRecoveryLineageEntry = { ...entry, closed: true, currentTip: true, tip: entry.targetSlug,
+      resultContentHash: saved.contentHash };
     released = closedEntry;
     return { ...current, version: current.version + 1,
       lineage: (current.lineage ?? []).map((candidate) => candidate === entry
@@ -1145,15 +1185,20 @@ export async function readCiRecoveryConfirmedResult(input: {
   if (record.operations.some((operation) => operation.status === 'pending' || operation.status === 'unknown')) {
     return undefined;
   }
-  const stored = readStoredTerminalResult(buildRunPathsFromRunsDirectory(input.runsDirectory, entry.targetSlug));
+  if (entry.resultContentHash === undefined) return undefined;
+  const targetPaths = buildRunPathsFromRunsDirectory(input.runsDirectory, entry.targetSlug);
+  const stored = readStoredTerminalResult(targetPaths);
   if (stored === undefined) return undefined;
   if (stored.requestKey !== entry.requestKey || stored.recoveryRunId !== record.recoveryRunId
-    || stored.targetSlug !== entry.targetSlug || stored.ownerToken !== entry.ownerToken
-    || stored.ownerGeneration !== entry.ownerGeneration || stored.runStatus !== 'completed'
-    || stored.result.success !== true) {
+    || stored.targetSlug !== entry.targetSlug || stored.ownerGeneration !== entry.ownerGeneration
+    || stored.runStatus !== 'completed' || stored.result.success !== true
+    || stored.contentHash !== entry.resultContentHash || stored.contentHash !== hashTerminalResult(stored)) {
     return undefined;
   }
-  return { targetSlug: entry.targetSlug, result: stored.result };
+  // The returned paths come from the verified run paths, not from the file.
+  const restored = restoreResultPaths(targetPaths, stored.result);
+  if (restored === undefined || restored.success !== true) return undefined;
+  return { targetSlug: entry.targetSlug, result: restored };
 }
 
 /** The lineage entry for a request key, or `undefined` when this key was never consumed. */
