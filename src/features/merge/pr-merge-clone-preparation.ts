@@ -66,6 +66,19 @@ export function buildCloneSwapGit(
   };
 }
 
+/**
+ * #294: the branch a clone has checked out, asked of Git in that clone (`symbolic-ref --short
+ * HEAD`). A detached HEAD has no branch; `undefined` leaves every ref in the comparison.
+ */
+async function readCheckedOutBranch(git: Git, directory: string): Promise<string | undefined> {
+  try {
+    const branch = (await git(directory, ['symbolic-ref', '--short', 'HEAD'])).trim();
+    return branch === '' ? undefined : branch;
+  } catch {
+    return undefined;
+  }
+}
+
 async function readEvidence(git: Git, directory: string, headBranch: string, prHead: string): Promise<CloneSwapEvidence> {
   return {
     head: (await git(directory, ['rev-parse', 'HEAD'])).trim(),
@@ -198,6 +211,9 @@ async function prepareReplacementUnderGate(
       input.recordPreparedForOperation(operationId);
     },
     ...(input.syncPreparedRecord === undefined ? {} : { syncPreparedRecord: input.syncPreparedRecord }),
+    // #294: the checked-out branch and the evidence come from the same Git environment and
+    // directory; a detached HEAD reports no branch, which excludes nothing.
+    checkedOutBranch: (directory) => readCheckedOutBranch(git, directory),
     evidence: (directory, checkedOutBranch) => readEvidence(git, directory, checkedOutBranch, input.headSha),
     async prepareCandidate(candidatePath) {
       await cloneAndIsolateAbortable(input.projectCwd, candidatePath, undefined, input.abortSignal);

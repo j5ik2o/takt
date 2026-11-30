@@ -22,12 +22,23 @@ function inside(directory: string, root: string): boolean {
   return directory === root || directory.startsWith(`${root}/`) || directory.startsWith(`${root}\\`);
 }
 
-function realOrUndefined(candidate: string): string | undefined {
+/**
+ * #294: the real path of a clone, its parent or the clone base, judged for the clone's
+ * preservation and the gate key. This is the one approved `realpathSync` edge for clone reads;
+ * the swap compares the same resolution through it. A path that cannot be resolved is unknown,
+ * and the caller keeps the clone instead of guessing with the unresolved text.
+ */
+export function resolveCloneRealPath(candidate: string): string | undefined {
   try {
     return realpathSync(candidate);
   } catch {
     return undefined;
   }
+}
+
+/** The gate key's own resolution: an unresolvable parent keeps its unresolved text as the key. */
+function realOrUndefined(candidate: string): string | undefined {
+  return resolveCloneRealPath(candidate);
 }
 
 export interface QuietCloneGateKey {

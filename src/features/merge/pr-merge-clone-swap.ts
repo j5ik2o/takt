@@ -1,10 +1,11 @@
 import {
-  closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync,
+  closeSync, existsSync, lstatSync, mkdirSync, openSync, readSync, readdirSync,
   renameSync, statSync, writeSync,
 } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { basename, dirname, join } from 'node:path';
 import { createLogger, getErrorMessage } from '../../shared/utils/index.js';
+import { resolveCloneRealPath } from '../tasks/execute/prMergeCloneQuietCheck.js';
 
 const log = createLogger('merge-clone-swap');
 
@@ -137,6 +138,8 @@ export interface CloneSwapHooks {
   syncPreparedRecord?: () => void;
   /** Persist a swapped clone's `prepared` and operation ID in one update and read it back. */
   writePreparedRecord?: (operationId: string) => { readonly prepared: boolean; readonly operationId: string | undefined };
+  /** The branch the clone has checked out, read with Git; empty or undefined for a detached HEAD. */
+  checkedOutBranch(cwd: string): Promise<string | undefined>;
   /** Evidence of a clone; `checkedOutBranch` is the branch its HEAD refers to. */
   evidence(cwd: string, checkedOutBranch: string): Promise<CloneSwapEvidence>;
   /** Prepare the candidate exactly as the old clone is prepared, then return its evidence. */
@@ -213,11 +216,7 @@ export function evidenceArguments(): string[] {
 }
 
 export function realIdentity(candidate: string): string | undefined {
-  try {
-    return realpathSync(candidate);
-  } catch {
-    return undefined;
-  }
+  return resolveCloneRealPath(candidate);
 }
 
 export function isDirectory(candidate: string): boolean {
@@ -408,20 +407,20 @@ export type CloneSwapOutcome =
     readonly stage?: CloneSwapStage; /** #294: the held clone has an unfinished swap journal. */
     readonly unfinished?: true };
 
-/** The branch the clone currently has checked out, so its base branch is not mistaken for a stray ref. */
-function branchAt(cwd: string): string {
-  const head = readFile(join(cwd, '.git', 'HEAD'));
-  if (head === undefined) return '';
-  const match = /^ref: refs\/heads\/(.+)$/u.exec(head.trim());
-  // A detached HEAD excludes nothing: every ref is compared.
-  return match?.[1] ?? '';
-}
-
-function readFile(target: string): string | undefined {
+/**
+ * The branch the clone currently has checked out, so its base branch is not mistaken for a stray
+ * ref. It is asked of Git in the same directory the evidence is collected from (`symbolic-ref
+ * --short HEAD`), never read from `.git/HEAD` directly. A detached HEAD or an unreadable branch
+ * name excludes nothing, so the comparison is never weakened by a branch Git cannot report.
+ */
+async function branchAt(hooks: CloneSwapHooks, cwd: string): Promise<string> {
   try {
-    return readFileSync(target, 'utf-8');
-  } catch {
-    return undefined;
+    return (await hooks.checkedOutBranch(cwd))?.trim() ?? '';
+  } catch (error) {
+    log.warn('Checked-out branch of an unfinished clone could not be read; every ref is compared', {
+      cwd, error: getErrorMessage(error),
+    });
+    return '';
   }
 }
 
@@ -515,9 +514,10 @@ export async function swapUnpreparedPrMergeClone(
     return held('Replacement paths are already in use');
   }
   // The old clone can still be on the base branch; only the candidate is checked out to the PR head.
-  const oldEvidence = await hooks.evidence(request.cwd, branchAt(request.cwd));
+  const oldBranch = await branchAt(hooks, request.cwd);
+  const oldEvidence = await hooks.evidence(request.cwd, oldBranch);
   if (oldEvidence.prHead !== request.headSha) return held('PR head changed before the clone was compared');
-  const protectedRefs = protectedRefNames(parseRefListing(oldEvidence.refs), branchAt(request.cwd));
+  const protectedRefs = protectedRefNames(parseRefListing(oldEvidence.refs), oldBranch);
   if (protectedRefs.includes('refs/stash') || protectedRefs.some((name) => !name.startsWith('refs/tags/'))) {
     return held('Old clone has stashed or non-tag history outside the prepared branch');
   }
@@ -560,7 +560,9 @@ export async function swapUnpreparedPrMergeClone(
     if (mismatched.length > 0) {
       return held(`Candidate clone does not carry ${mismatched.join(', ')} with the same OID`, operation, 'held');
     }
-    if (!sameEvidence(await hooks.evidence(request.cwd, branchAt(request.cwd)), oldEvidence)) {
+    // The same branch is handed in again, so the comparison cannot fail only because the branch
+    // was read a second time; it fails when the clone itself changed.
+    if (!sameEvidence(await hooks.evidence(request.cwd, oldBranch), oldEvidence)) {
       return held('Old clone changed while the replacement was prepared', operation, 'held');
     }
     if ((await hooks.evidence(candidatePath, request.headBranch)).refs !== candidateEvidence.refs) {
