@@ -1,5 +1,5 @@
 import { resolveMergeSettings } from './settings.js';
-import { existsSync, lstatSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import type { MergeSettings } from '../../core/models/config-types.js';
@@ -42,6 +42,8 @@ import { GoalBranchSyncError, synchronizeGoalBranch } from '../../infra/goals/br
 import { GoalStore } from '../../infra/goals/store.js';
 import { sanitizeSensitiveText } from '../../shared/utils/sensitiveText.js';
 import { synchronizeRetryPrHead } from './retry-sync.js';
+import { preparePrMergeCloneReplacement } from './pr-merge-clone-preparation.js';
+import { prMergeClonePreparationInput } from './prepare-clone-swap.js';
 
 const log = createLogger('merge');
 
@@ -304,48 +306,29 @@ async function runPrMergeWorkflow(
   });
   const cwd = task.worktreePath!;
   const isRetry = data.merge_clone_prepared === true;
+  const baseUrl = await resolvePrMergeBaseRepositoryUrl(request.projectCwd, request.abortSignal, request.pullRequest);
+  let swap: { readonly git: Awaited<ReturnType<typeof createPrCloneGitOperations>> } | undefined;
   if (isRetry) {
     assertReusableWorktreePath(request.projectCwd, cwd);
   } else if (existsSync(cwd)) {
     assertReusableWorktreePath(request.projectCwd, cwd);
-    const gitDirectory = join(cwd, '.git');
-    if (existsSync(gitDirectory)) {
-      if (!lstatSync(gitDirectory).isDirectory()) {
-        throw new Error('Incomplete PR merge clone has an invalid Git directory');
-      }
-      const preparationEnv = await buildSafeGitEnvironment(cwd, {
-        allowGitHooks: resolveConfigValue(request.projectCwd, 'allowGitHooks'), allowGitFilters: false,
-      });
-      const preparationGit = (args: string[]) => runGitCommandAbortable(cwd, args, request.abortSignal, preparationEnv);
-      const status = await preparationGit(['status', '--porcelain=v1', '--untracked-files=all']);
-      const ignoredFiles = await preparationGit(['ls-files', '--others', '--ignored', '--exclude-standard', '-z']);
-      const mergeHeadPath = (await preparationGit(['rev-parse', '--git-path', 'MERGE_HEAD'])).stdout.trim();
-      if (status.stdout !== '' || ignoredFiles.stdout !== '' || existsSync(resolve(cwd, mergeHeadPath))) {
-        throw new Error('Incomplete PR merge clone has local changes or an unfinished merge');
-      }
-      const cloneHead = (await preparationGit(['rev-parse', 'HEAD'])).stdout.trim();
-      const projectHead = (await runGitCommandAbortable(request.projectCwd,
-        ['rev-parse', 'HEAD'], request.abortSignal)).stdout.trim();
-      if (cloneHead !== projectHead && cloneHead !== data.merge_initial_head_sha) {
-        throw new Error('Incomplete PR merge clone has local commits');
-      }
-      // #294: a clean worktree says nothing about stashed work or commits reachable only from another ref.
-      // Re-preparing the clone drops both, so a clone holding history on any ref keeps it instead.
-      const strayHeads = (await preparationGit([
-        'for-each-ref', '--format=%(refname)', '--count=1', '--no-merged', cloneHead,
-        'refs/heads', 'refs/tags', 'refs/stash',
-      ])).stdout.trim();
-      if (strayHeads !== '' || (await preparationGit([
-        'rev-list', '--count', '--all', '--not', cloneHead,
-      ])).stdout.trim() !== '0') {
-        throw new Error('Incomplete PR merge clone has history outside the PR head');
-      }
-    } else if (readdirSync(cwd).length > 0) {
-      throw new Error('Incomplete PR merge clone contains files outside Git');
+    const prepared = await preparePrMergeCloneReplacement(prMergeClonePreparationInput(task, {
+      projectCwd: request.projectCwd, abortSignal: request.abortSignal, prNumber: request.prNumber,
+      cwd, headBranch: details.headBranch, baseBranch: details.baseBranch, headSha: details.headSha,
+      headRepositoryUrl: details.headRepositoryUrl, headRepositoryPushUrls: details.headRepositoryPushUrls,
+      baseRepositoryUrl: baseUrl, baseDiffRef: prContext.baseDiffRef!,
+      recordPrepared: () => runner.recordPrMergeClonePrepared(task.name),
+    }));
+    if (prepared.outcome === 'unfinished') {
+      return { success: false, merged: false, outcome: 'unresolved', failureReason: sanitizeSensitiveText(prepared.report) };
     }
-    rmSync(cwd, { recursive: true, force: true });
+    if (prepared.outcome === 'held') {
+      log.info('PR merge clone kept without replacement', { prNumber: request.prNumber, reason: prepared.reason });
+      throw new Error(prepared.reason);
+    }
+    swap = { git: prepared.git };
   }
-  if (!isRetry) {
+  if (swap === undefined && !isRetry) {
     mkdirSync(dirname(cwd), { recursive: true });
     await cloneAndIsolateAbortable(request.projectCwd, cwd, undefined, request.abortSignal);
   }
@@ -355,8 +338,7 @@ async function runPrMergeWorkflow(
     allowGitHooks: gitSafety, allowGitFilters: false,
   });
   const git = (args: string[]) => runGitCommandAbortable(cwd, args, request.abortSignal, env);
-  const baseUrl = await resolvePrMergeBaseRepositoryUrl(request.projectCwd, request.abortSignal, request.pullRequest);
-  const cloneGit = await createPrCloneGitOperations({
+  const cloneGit = swap?.git ?? await createPrCloneGitOperations({
     cwd,
     headRepositoryUrl: details.headRepositoryUrl, headRepositoryPushUrls: details.headRepositoryPushUrls,
     baseRepositoryUrl: baseUrl, allowGitHooks: gitSafety,
@@ -364,14 +346,17 @@ async function runPrMergeWorkflow(
   });
   const headRef = toLocalBranchRef(details.headBranch);
   if (!isRetry) {
-    await git(['remote', 'add', 'origin', cloneGit.headRepositoryUrl]);
-    for (const url of cloneGit.headRepositoryPushUrls) {
-      await git(['remote', 'set-url', '--add', '--push', 'origin', url]);
+    // A replaced clone already carries the remotes, fetch and checkout of its verified candidate.
+    if (swap === undefined) {
+      await git(['remote', 'add', 'origin', cloneGit.headRepositoryUrl]);
+      for (const url of cloneGit.headRepositoryPushUrls) {
+        await git(['remote', 'set-url', '--add', '--push', 'origin', url]);
+      }
+      await cloneGit.operations.fetch('origin', headRef);
+      await git(['checkout', '-B', details.headBranch, 'FETCH_HEAD']);
+      await git(['remote', 'add', 'base', cloneGit.baseRepositoryUrl]);
+      await cloneGit.operations.fetch('base', `${toLocalBranchRef(details.baseBranch)}:${prContext.baseDiffRef}`);
     }
-    await cloneGit.operations.fetch('origin', headRef);
-    await git(['checkout', '-B', details.headBranch, 'FETCH_HEAD']);
-    await git(['remote', 'add', 'base', cloneGit.baseRepositoryUrl]);
-    await cloneGit.operations.fetch('base', `${toLocalBranchRef(details.baseBranch)}:${prContext.baseDiffRef}`);
   } else {
     const branch = (await git(['symbolic-ref', '--short', 'HEAD'])).stdout.trim();
     // Compare the configured identities before Git applies transport URL rewrites.
@@ -391,8 +376,8 @@ async function runPrMergeWorkflow(
     })
     : (await git(['rev-parse', 'HEAD'])).stdout.trim();
   if (!isRetry && headSha !== details.headSha) throw new Error('PR head changed since clone preparation');
-  if (!isRetry) runner.recordPrMergeClonePrepared(task.name);
-  else runner.recordPrMergeKnownRemoteHead(task.name, details.headSha);
+  if (!isRetry && swap === undefined) runner.recordPrMergeClonePrepared(task.name);
+  else if (isRetry) runner.recordPrMergeKnownRemoteHead(task.name, details.headSha);
   if (!details.sameRepository) {
     const check = await checkForkThreats({
       cwd, projectCwd: request.projectCwd, baseRef: prContext.baseDiffRef!,

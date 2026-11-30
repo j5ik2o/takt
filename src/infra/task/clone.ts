@@ -38,6 +38,9 @@ import {
 import { isTaskAbortError, TASK_EXECUTION_ABORTED_MESSAGE } from './clone-errors.js';
 import { createTaskClonePath, createTempClonePath } from './clone-path.js';
 import { resolveGeneratedBranch, resolveGeneratedBranchAbortable } from './clone-generated-branch.js';
+import {
+  PR_MERGE_CLONE_BACKUP_REMOVAL_ENABLED, registerJournalClose, type CloneSwapOwnedJournalOperation,
+} from '../../features/merge/pr-merge-clone-swap.js';
 
 export type { WorktreeOptions, WorktreeResult };
 
@@ -79,6 +82,78 @@ function removeFreshCloneTree(clonePath: string): void {
     log.error('Failed to remove clone', { path: clonePath, error: String(err) });
   }
 }
+
+function removeDirectoryIfEmpty(directory: string): void {
+  try {
+    fs.rmdirSync(directory);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+      log.error('Failed to remove an empty clone swap journal', { path: directory, error: String(err) });
+    }
+  }
+}
+
+/**
+ * #294: close a finished clone swap journal. Owned candidate and backup names next to the recorded
+ * clone are removed one file at a time only when their journal recorded that they are walkable
+ * directories. The old clone backup is never removed while backup removal stays disabled.
+ */
+function closeCloneSwapJournal(operation: CloneSwapOwnedJournalOperation): void {
+  const recorded = operation.cwd;
+  const base = path.dirname(recorded);
+  const own = (candidate: string): boolean => removeOwnedCloneSwapEntry(base, candidate, recorded,
+    (candidateReal) => fs.lstatSync(candidateReal).isDirectory()
+      && fs.realpathSync(path.dirname(candidateReal)) === fs.realpathSync(base));
+  own(operation.journalDirectory);
+  if (!PR_MERGE_CLONE_BACKUP_REMOVAL_ENABLED) return;
+  for (const candidate of [operation.candidatePath, `${operation.candidatePath}--unchecked`]) {
+    if (own(candidate)) collectFreshCloneTree(candidate);
+  }
+  if (own(operation.backupPath)) collectFreshCloneTree(operation.backupPath);
+}
+
+/** Walk a clone directory that removal collected at the call site above. */
+function collectFreshCloneTree(clonePath: string): void {
+  walkOwnedCloneSwapEntry(clonePath);
+}
+
+/** Walk an owned journal or clone directory and remove files and empty directories only. */
+function removeOwnedCloneSwapEntry(
+  base: string, candidate: string, recorded: string, owned: (candidateReal: string) => boolean,
+): boolean {
+  if (candidate === '' || path.dirname(candidate) !== base || !fs.existsSync(candidate)) return true;
+  const candidateReal = realPathOrUndefined(candidate);
+  if (candidateReal === undefined || fs.lstatSync(candidate).isSymbolicLink() || !owned(candidateReal)) {
+    log.error('Refusing to remove an entry that is not an owned clone swap directory', { path: candidate });
+    return false;
+  }
+  return walkOwnedCloneSwapEntry(candidateReal) && realPathOrUndefined(recorded) !== undefined;
+}
+
+function walkOwnedCloneSwapEntry(directory: string): boolean {
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(directory);
+  } catch (err) {
+    log.error('Failed to read an owned clone swap directory', { path: directory, error: String(err) });
+    return false;
+  }
+  for (const entry of entries) {
+    const target = path.join(directory, entry);
+    const stats = fs.lstatSync(target);
+    if (stats.isDirectory()) {
+      if (!walkOwnedCloneSwapEntry(target)) return false;
+    } else if (stats.isSymbolicLink() || stats.isFile()) {
+      fs.unlinkSync(target);
+    } else {
+      return false;
+    }
+  }
+  removeDirectoryIfEmpty(directory);
+  return true;
+}
+
+registerJournalClose(closeCloneSwapJournal);
 
 export function retireClone(request: CloneRetirementRequest): CloneRetirement {
   const { projectDir, task, placement } = request;
