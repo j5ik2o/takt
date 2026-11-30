@@ -458,6 +458,7 @@ async function resolveLedgerTarget(runPaths: RunPaths, recoveryRunId: string): P
   }
   const entry = lineageEntryOf(source, reference);
   if (entry === undefined) throw new CiRecoveryLedgerError('CI recovery reference owner is not the recorded owner');
+  if (entry.closed) throw new CiRecoveryLedgerError('CI recovery continuation was closed by its owner');
   if (reference.checkpointHash !== undefined && entry.checkpointHash !== reference.checkpointHash) {
     throw new CiRecoveryLedgerError('CI recovery reference checkpoint does not match the recorded request');
   }
@@ -620,6 +621,10 @@ function ownerRefusal(target: ResolvedLedgerTarget, record: CiRecoveryLedgerReco
     || entry.ownerGeneration !== reference.ownerGeneration) {
     return 'CI recovery reference owner is not the recorded owner';
   }
+  // An owner that explicitly terminated its continuation can no longer write the shared record: the next
+  // continuation owns it. This is checked inside the canonical update lock, so a late result from the closed
+  // owner never lands after the handoff.
+  if (entry.closed) return 'CI recovery continuation was closed by its owner';
   if (mode === 'reserve' && reference.checkpointHash !== undefined && entry.checkpointHash !== reference.checkpointHash) {
     return 'CI recovery reference checkpoint does not match the recorded request';
   }
