@@ -309,7 +309,8 @@ class WorkflowRunLifecycleAdapter {
       });
       recordCiRecoveryRunLink({
         runPaths, runSlug: runPaths.slug, sourceSlug: managedContinuation.sourceRunSlug,
-        resumeMode: input.resumeSource!.resumeMode,
+        resumeMode: input.resumeSource!.resumeMode, task: input.task,
+        workflow: input.workflowConfig.name, startedAt: input.startedAt,
       });
       await publishCiRecoveryReference({ runPaths, reference });
     }

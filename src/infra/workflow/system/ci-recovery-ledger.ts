@@ -338,31 +338,53 @@ function readSelection(runPaths: RunPaths): CiRecoverySelection | undefined {
 }
 
 /**
- * Records on the run's own execution record that it restarts a saved run, before any ledger action. The lifecycle
- * calls it when it returns the run handle, so the run link exists before the run can execute even if its meta is
- * not published yet. This is the durable run link that identifies a continuation independent of its reference.
+ * Records on the run's own execution record that it restarts a saved run, before any ledger action and before the
+ * execution bootstrap writes its own meta. The content is read and normalised by the shared run-meta reader, and
+ * only the persisted `source_run_slug`/`resume_mode` fields are set, so later writers of the same record keep the
+ * same source. A missing or different existing source is refused: the run link must name one saved run.
  */
 export function recordCiRecoveryRunLink(input: {
   readonly runPaths: RunPaths;
   readonly runSlug: string;
   readonly sourceSlug: string;
   readonly resumeMode: string;
+  /** The run's task and workflow name, used only when this run's execution record does not exist yet. */
+  readonly task: string;
+  readonly workflow: string;
+  readonly startedAt: string;
 }): void {
-  const meta = readRunMeta(input.runPaths.metaAbs);
+  const path = input.runPaths.metaAbs;
+  const existing = readRunMeta(path);
+  if (existing !== null && existing.sourceRunSlug !== undefined && existing.sourceRunSlug !== input.sourceSlug) {
+    throw new CiRecoveryLedgerError('CI recovery run link conflicts with the saved run of this run');
+  }
+  const snapshot = readPrivateFileState(path);
+  const base = 'content' in snapshot
+    ? JSON.parse(snapshot.content.toString('utf8')) as Record<string, unknown>
+    : {
+      workflow: input.workflow,
+      runSlug: input.runSlug,
+      runRoot: input.runPaths.runRootRel,
+      reportDirectory: input.runPaths.reportsRel,
+      contextDirectory: input.runPaths.contextRel,
+      logsDirectory: input.runPaths.logsRel,
+      status: 'running',
+      task: input.task,
+      startTime: input.startedAt,
+    };
+  // Keep every other persisted field as the shared reader normalised it; only the continuation link is written.
+  // Both the persisted and the camelCase field name the same saved run, so a later writer of either form, a reader
+  // of either form and the shared serialiser all read the same source from this record.
   const linked = {
-    task: meta?.task ?? input.runSlug,
-    workflow: meta?.workflow ?? '',
-    runSlug: input.runSlug,
-    runRoot: input.runPaths.runRootRel,
-    reportDirectory: input.runPaths.reportsRel,
-    contextDirectory: input.runPaths.contextRel,
-    logsDirectory: input.runPaths.logsRel,
-    status: meta?.status ?? ('running' as const),
-    startTime: meta?.startTime ?? new Date().toISOString(),
-    sourceRunSlug: input.sourceSlug,
-    resumeMode: input.resumeMode,
+    ...base, source_run_slug: input.sourceSlug, resume_mode: input.resumeMode,
+    sourceRunSlug: input.sourceSlug, resumeMode: input.resumeMode,
   };
-  writePrivateFile(input.runPaths.metaAbs, `${JSON.stringify(linked, null, 2)}\n`);
+  ensurePrivateDirectory(dirname(path));
+  writePrivateFile(path, `${JSON.stringify(linked, null, 2)}\n`);
+  const written = readRunMeta(path);
+  if (written?.sourceRunSlug !== input.sourceSlug) {
+    throw new CiRecoveryLedgerError('CI recovery run link could not be read back from the execution record');
+  }
 }
 
 /**
