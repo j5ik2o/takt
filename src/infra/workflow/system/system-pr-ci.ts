@@ -209,15 +209,15 @@ export async function rerunCiEffect(
       return { success: false, failed: true, headChanged: true,
         error: `PR HEAD changed from ${failure.headSha} to ${current.headSha} before CI rerun` };
     }
-    const ledger = options.runPaths === undefined ? undefined : await openRecoveryLedger(options, failure);
-    if (ledger === undefined) {
-      // #292: a managed run owns `runPaths`; a managed rerun with no openable ledger must stop before any provider
-      // call. An unmanaged entrance (no run directory) keeps the existing single-attempt provider boundary.
-      if (options.runPaths !== undefined) {
-        throw new Error('CI rerun requires the recovery trial record of this run');
-      }
+    // #292: an unmanaged rerun (no run directory) keeps the existing single-attempt provider boundary. A managed
+    // rerun must hold its trial record; without an openable one it stops before any provider call.
+    if (options.runPaths === undefined) {
       const rerun = await provider.rerunPrCi(failure, options.projectCwd, { signal: options.abortSignal });
       return { ...rerun, rerun: { number: rerun.number, headSha: rerun.headSha, runs: rerun.runs } };
+    }
+    const ledger = await openRecoveryLedger(options, failure);
+    if (ledger === undefined) {
+      throw new Error('CI rerun requires the recovery trial record of this run');
     }
     const operationId = ciRecoveryOperationId({
       recoveryRunId: ledger.recoveryRunId, kind: 'rerun', generation: ledger.generation, headSha: failure.headSha,
