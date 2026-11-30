@@ -125,7 +125,7 @@ describe('finish hook gate controls', () => {
       .toEqual({ status: 'running', hooks: [], marker: true });
   });
 
-  it('ends a legacy record without an execution ID once', async () => {
+  it('does not end a legacy record without an execution ID when the gate is busy', async () => {
     const project = createProject();
     const clone = managedClone(project);
     const created = start(project.runner, clone);
@@ -137,6 +137,17 @@ describe('finish hook gate controls', () => {
     } finally {
       await gate.release();
     }
+    const status = project.runner.listTaskStateItems().find((item) => item.name === created.name)!.status;
+    expect({ status, hooks: hooks(project), marker: existsSync(join(clone, 'marker.txt')) })
+      .toEqual({ status: 'running', hooks: [], marker: true });
+  });
+
+  it('ends a legacy record without an execution ID on unmanaged refusal once', async () => {
+    const project = createProject();
+    const clone = unmanagedClone(project);
+    const created = start(project.runner, clone);
+    materialize(clone);
+    await execute(project, created);
     const status = project.runner.listTaskStateItems().find((item) => item.name === created.name)!.status;
     expect({ status, hooks: hooks(project), marker: existsSync(join(clone, 'marker.txt')) })
       .toEqual({ status: 'failed', hooks: ['failed'], marker: true });
