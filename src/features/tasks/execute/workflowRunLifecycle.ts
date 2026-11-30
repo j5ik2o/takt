@@ -40,11 +40,16 @@ import {
   beginCiRecoveryRun,
   publishCiRecoveryReference,
   publishCiRecoverySelection,
+  readCiRecoveryConfirmedResult,
   readCiRecoveryLedgerForResume,
+  readCiRecoveryStoredReference,
+  releaseCiRecoveryContinuation,
   recordCiRecoveryRunLink,
+  recordCiRecoveryTerminalResult,
   resolveCiRecoveryTipSource,
   selectCiRecoveryTarget,
   type CiRecoveryReference,
+  type CiRecoveryTerminalResult,
 } from '../../../infra/workflow/system/ci-recovery-ledger.js';
 export interface WorkflowRunExecutionContext {
   readonly workflowConfig: WorkflowConfig;
@@ -97,6 +102,11 @@ export interface WorkflowRunHandle {
   readonly bootstrap: WorkflowRunBootstrap;
   /** Set only when a requeue reopened the target already selected for this request (see {@link WorkflowRunReopenedTarget}). */
   readonly reopenedTarget?: WorkflowRunReopenedTarget;
+  /**
+   * Set only when a repeated request resolved to the current tip's already saved terminal result. The caller must
+   * return this result without starting the engine; the handle's bootstrap/finish cannot be used.
+   */
+  readonly confirmedResult?: CiRecoveryTerminalResult['result'];
   bindExecution(
     context: Omit<WorkflowRunExecutionContext, 'runPaths'>,
   ): Promise<WorkflowRunExecutionBinding>;
@@ -220,10 +230,29 @@ class WorkflowRunLifecycleAdapter {
           if (decision.kind === 'select') {
             lineage = { requestKey: decision.requestKey, ownerToken: decision.ownerToken, sourceSlug: sourceRunSlug };
           } else if (decision.kind === 'reuse' && decision.entry.closed) {
-            // The same request under the current tip already reached its released result: this run converges on it
-            // and starts nothing. It is not a new target and its closed ownership is not reopened.
-            targetSlug = decision.targetSlug;
-            lineage = { requestKey: decision.requestKey, ownerToken: decision.ownerToken, sourceSlug: sourceRunSlug };
+            // The same request under the current tip already released its target. Return its confirmed result only
+            // when the canonical record and the run's own stored result agree; otherwise stop. Nothing is started,
+            // reserved, overwritten or reopened, and no run directory is created for this attempt.
+            const confirmed = await readCiRecoveryConfirmedResult({
+              requestKey: decision.requestKey,
+              canonicalRunPaths: managedContinuation.canonicalRunPaths,
+              recoveryRunId: managedContinuation.canonicalRecoveryRunId,
+              runsDirectory: runsDirectoryForTarget,
+            });
+            if (confirmed === undefined) {
+              throw new Error('CI recovery request was already released but its confirmed result is unavailable');
+            }
+            return Object.freeze({
+              runSlug: confirmed.targetSlug,
+              runPaths: buildRunPathsFromRunsDirectory(runsDirectoryForTarget, confirmed.targetSlug),
+              bootstrap: Object.freeze({ runSlug: confirmed.targetSlug,
+                runPaths: buildRunPathsFromRunsDirectory(runsDirectoryForTarget, confirmed.targetSlug),
+                startedAt: input.startedAt, sessionId: input.sessionId,
+                publishRunMeta: () => { throw new Error('A confirmed CI recovery result cannot be republished'); } }),
+              bindExecution: async () => { throw new Error('A confirmed CI recovery result cannot be executed'); },
+              finish: async () => { throw new Error('A confirmed CI recovery result cannot be finished again'); },
+              confirmedResult: confirmed.result,
+            });
           } else if (decision.kind === 'reuse') {
             targetSlug = decision.targetSlug;
             reopenExistingTarget = decision.entry.targetCreated;
@@ -293,10 +322,11 @@ class WorkflowRunLifecycleAdapter {
       let reference: CiRecoveryReference;
       if (lineage !== undefined && entry !== undefined) {
         reference = { ...referenceBase, ownerToken: lineage.ownerToken, ownerGeneration: entry.ownerGeneration,
-          checkpointHash: entry.checkpointHash, checkpoint: true };
+          requestKey: lineage.requestKey, checkpointHash: entry.checkpointHash, checkpoint: true };
       } else if (lineage !== undefined) {
         // A reopened checkpoint-less continuation: its request was recorded by an earlier attempt of this same run.
-        reference = { ...referenceBase, ownerToken: lineage.ownerToken, ownerGeneration: 1, checkpoint: false };
+        reference = { ...referenceBase, ownerToken: lineage.ownerToken, ownerGeneration: 1,
+          requestKey: lineage.requestKey, checkpoint: false };
       } else {
         // No saved checkpoint has no request key to select a target under the lineage lock. The continuation still
         // must not own a second record: it publishes a checkpoint-less reference that resolves to the canonical
@@ -316,7 +346,7 @@ class WorkflowRunLifecycleAdapter {
         });
         lineage = { requestKey, ownerToken: selected.entry.ownerToken, sourceSlug: managedContinuation.sourceRunSlug };
         reference = { ...referenceBase, ownerToken: selected.entry.ownerToken,
-          ownerGeneration: selected.entry.ownerGeneration, checkpointHash, checkpoint: false };
+          ownerGeneration: selected.entry.ownerGeneration, requestKey, checkpointHash, checkpoint: false };
       }
       // "継続の確定": the confirmed selection is published durably, before the handle exists, so any later action of
       // this run identifies the continuation even if its reference is never written or is removed. The record is
@@ -361,6 +391,33 @@ class WorkflowRunLifecycleAdapter {
       let committed: Awaited<ReturnType<typeof terminalPublisher.finish>>
         | undefined;
       let publicationError: unknown;
+      // #292 "確定直後の中断": the run's own terminal result is saved first, then the terminal record is published, then
+      // the ownership is released. A repeat of the same request is answered only from the saved result.
+      if (managedContinuation !== undefined) {
+        const reference = readCiRecoveryStoredReference(runPaths);
+        if (reference?.requestKey === undefined) {
+          throw new Error('CI recovery continuation has no stored request key to record its terminal result');
+        }
+        if (outcome.status === 'completed') {
+          await recordCiRecoveryTerminalResult({
+            runPaths,
+            result: {
+              format: 'takt.ci-recovery-terminal-result/1', requestKey: reference.requestKey,
+              recoveryRunId: reference.recoveryRunId, targetSlug: runPaths.slug,
+              ownerToken: reference.ownerToken, ownerGeneration: reference.ownerGeneration,
+              runStatus: 'completed',
+              result: {
+                success: true,
+                ...(payload.reason === undefined ? {} : { reason: payload.reason }),
+                runDirectory: runPaths.runRootAbs,
+                reportDirectory: runPaths.reportsAbs,
+                ndjsonLogPath: join(runPaths.logsAbs, payload.ndjsonLogFile),
+                iterations: payload.iterations,
+              },
+            },
+          });
+        }
+      }
       try {
         committed = await terminalPublisher.finish(outcome, payload);
       } catch (error) {
@@ -372,6 +429,15 @@ class WorkflowRunLifecycleAdapter {
       }
       if (committed === undefined) {
         throw new Error('File terminal commit receipt is missing');
+      }
+      // Release only after the save and the terminal record, in that order; the ledger re-checks the saved result.
+      if (outcome.status === 'completed' && managedContinuation !== undefined) {
+        const stored = readCiRecoveryStoredReference(runPaths);
+        const canonicalRunPaths = stored === undefined
+          ? managedContinuation.sourceRunPaths
+          : buildRunPathsFromRunsDirectory(runsDirectoryForTarget, stored.ledgerSlug ?? stored.sourceSlug);
+        const released = await releaseCiRecoveryContinuation({ runPaths, canonicalRunPaths });
+        if (!released.ok) throw new Error(`CI recovery continuation could not be released: ${released.reason}`);
       }
       return Object.freeze({
         receipt: committed.receipt,

@@ -283,6 +283,11 @@ export const CiRecoveryReferenceSchema = z.object({
   ownerGeneration: z.number().int().positive(),
   checkpointHash: z.string().min(1).optional(),
   checkpoint: z.boolean(),
+  /**
+   * The request key this owner was selected under and the owner evidence, recorded so the run's own terminal can
+   * name them. A first-level reference omits them where an older writer produced it.
+   */
+  requestKey: z.string().min(1).optional(),
 });
 export type CiRecoveryReference = z.infer<typeof CiRecoveryReferenceSchema>;
 
@@ -990,6 +995,165 @@ export async function markCiRecoveryTarget(input: {
   if (!committed) return { ok: false, reason: refusal ?? 'CI recovery ledger could not update the target' };
   if (selected === undefined) return { ok: false, reason: 'CI recovery ledger could not update the target' };
   return { ok: true, entry: selected };
+}
+
+/**
+ * A run's own terminal result, written at its confirmed terminal before the ownership is released. It holds what the
+ * run's result would contain — nothing derived: the result fields themselves plus the evidence that binds it to one
+ * request and owner. A repeated request may return it only when every field matches the canonical record.
+ */
+export interface CiRecoveryTerminalResult {
+  readonly format: 'takt.ci-recovery-terminal-result/1';
+  readonly requestKey: string;
+  readonly recoveryRunId: string;
+  readonly targetSlug: string;
+  readonly ownerToken: string;
+  readonly ownerGeneration: number;
+  /** The confirmed terminal status and the result the run returned (runDirectory/reportDirectory/ndjsonLogPath). */
+  readonly runStatus: 'completed' | 'aborted' | 'failed';
+  readonly result: {
+    readonly success: boolean;
+    readonly interrupted?: boolean;
+    readonly reason?: string;
+    readonly lastStep?: string;
+    readonly lastMessage?: string;
+    readonly runDirectory?: string;
+    readonly reportDirectory?: string;
+    readonly ndjsonLogPath?: string;
+    readonly iterations?: number;
+  };
+}
+
+/** The continuation reference this run stored for itself (its own written record), or `undefined`. */
+export function readCiRecoveryStoredReference(runPaths: RunPaths): CiRecoveryReference | undefined {
+  return readReference(runPaths);
+}
+
+/** The terminal result this run stored for itself; only this run's own directory is read. */
+function readStoredTerminalResult(runPaths: RunPaths): CiRecoveryTerminalResult | undefined {
+  const path = join(runPaths.runRootAbs, 'ci-recovery-terminal-result.json');
+  const snapshot = readPrivateFileState(path);
+  if (!('content' in snapshot)) return undefined;
+  return JSON.parse(snapshot.content.toString('utf8')) as CiRecoveryTerminalResult;
+}
+
+/**
+ * Persists this run's terminal result durably, once, before its ownership is released. Only the run that owns the
+ * continuation may write it; an incomplete result is refused rather than completed with made-up fields.
+ */
+export async function recordCiRecoveryTerminalResult(input: {
+  readonly runPaths: RunPaths;
+  readonly result: CiRecoveryTerminalResult;
+}): Promise<void> {
+  if (input.result.runStatus !== 'completed' || input.result.result.success !== true) {
+    throw new CiRecoveryLedgerError('CI recovery terminal result must be a completed success');
+  }
+  const path = join(input.runPaths.runRootAbs, 'ci-recovery-terminal-result.json');
+  await withPathMutex(path, () => runPrivateFileExclusive(`${path}.lock`, () => {
+    ensurePrivateDirectory(dirname(path));
+    writePrivateFile(path, `${JSON.stringify(input.result, null, 2)}\n`);
+    fsyncParentDirectory(dirname(path));
+  }));
+  const written = readStoredTerminalResult(input.runPaths);
+  if (written === undefined || written.requestKey !== input.result.requestKey) {
+    throw new CiRecoveryLedgerError('CI recovery terminal result could not be read back');
+  }
+}
+
+/**
+ * Design "確定直後の中断": a continuation that completed releases its ownership. All evidence is re-checked against
+ * the canonical record inside its update lock: the run's own stored reference and terminal result, the same recovery
+ * id, the same owner token and generation, and no action left pending or unknown. A missing or mismatched piece, a
+ * stale owner or an unconfirmed action refuses and writes nothing; an already-closed entry is the same result.
+ */
+export async function releaseCiRecoveryContinuation(input: {
+  /** This run's own directory: its stored reference and terminal result are read from here. */
+  readonly runPaths: RunPaths;
+  readonly canonicalRunPaths: RunPaths;
+}): Promise<{ readonly ok: true; readonly entry: CiRecoveryLineageEntry } | { readonly ok: false; readonly reason: string }> {
+  const reference = readReference(input.runPaths);
+  if (reference === undefined) return { ok: false, reason: 'CI recovery release has no stored continuation reference' };
+  const requestKey = reference.requestKey;
+  if (requestKey === undefined) return { ok: false, reason: 'CI recovery release has no stored request key' };
+  const saved = readStoredTerminalResult(input.runPaths);
+  if (saved === undefined) return { ok: false, reason: 'CI recovery release has no saved terminal result' };
+  if (saved.requestKey !== requestKey || saved.targetSlug !== input.runPaths.slug
+    || saved.ownerToken !== reference.ownerToken || saved.ownerGeneration !== reference.ownerGeneration
+    || saved.runStatus !== 'completed' || saved.result.success !== true) {
+    return { ok: false, reason: 'CI recovery saved terminal result does not match the stored continuation' };
+  }
+  let refusal: string | undefined;
+  let released: CiRecoveryLineageEntry | undefined;
+  await updateRecord(input.canonicalRunPaths, (current) => {
+    if (current === undefined) { refusal = 'CI recovery ledger is missing'; return undefined; }
+    if (current.recoveryRunId !== reference.recoveryRunId) { refusal = 'CI recovery ledger belongs to another run'; return undefined; }
+    if (current.repository !== reference.repository || current.prNumber !== reference.prNumber) {
+      refusal = 'CI recovery reference does not match its source record';
+      return undefined;
+    }
+    const entry = (current.lineage ?? []).find((candidate) => candidate.requestKey === requestKey
+      && candidate.targetSlug === reference.targetSlug);
+    if (entry === undefined) { refusal = 'CI recovery release has no recorded owner for this request'; return undefined; }
+    if (entry.ownerToken !== reference.ownerToken) { refusal = 'CI recovery release owner changed'; return undefined; }
+    if (entry.ownerGeneration !== reference.ownerGeneration) { refusal = 'CI recovery release owner generation changed'; return undefined; }
+    if (entry.closed) {
+      // The same confirmed terminal released it already: the same result, not a second write. Never reopened.
+      released = entry;
+      return undefined;
+    }
+    const unconfirmed = current.operations.find((operation) => operation.status === 'pending' || operation.status === 'unknown');
+    if (unconfirmed !== undefined) {
+      refusal = `CI recovery has an unconfirmed ${unconfirmed.kind} action (${unconfirmed.id}); it may have taken effect`;
+      return undefined;
+    }
+    const closedEntry: CiRecoveryLineageEntry = { ...entry, closed: true, currentTip: true, tip: entry.targetSlug };
+    released = closedEntry;
+    return { ...current, version: current.version + 1,
+      lineage: (current.lineage ?? []).map((candidate) => candidate === entry
+        ? closedEntry
+        : candidate.currentTip === true ? { ...candidate, currentTip: false } : candidate) };
+  });
+  if (refusal !== undefined) return { ok: false, reason: refusal };
+  if (released === undefined) return { ok: false, reason: 'CI recovery continuation could not be released' };
+  return { ok: true, entry: released };
+}
+
+/** A saved terminal result, returned only when every piece of its evidence matches the canonical record. */
+export interface CiRecoveryConfirmedResult {
+  readonly targetSlug: string;
+  readonly result: CiRecoveryTerminalResult['result'];
+}
+
+/**
+ * Reads the confirmed result of the current tip for a repeated request. It is returned only when the request key is
+ * that entry's, the entry is the released current tip, `closed` is set, the owner token and generation are the entry's,
+ * and the run's stored terminal result names the same request, recovery id, target and owner. Anything else —
+ * unknown, mismatched, past tip, missing stored data — yields `undefined` so the caller stops instead of inventing a
+ * result. Nothing is written: no unclose, no re-reservation, no record rewrite.
+ */
+export async function readCiRecoveryConfirmedResult(input: {
+  readonly requestKey: string;
+  readonly canonicalRunPaths: RunPaths;
+  readonly recoveryRunId: string;
+  readonly runsDirectory: string;
+}): Promise<CiRecoveryConfirmedResult | undefined> {
+  const path = ledgerPath(input.canonicalRunPaths);
+  const record = await withPathMutex(path, () => readRecord(path));
+  if (record === undefined || record.recoveryRunId !== input.recoveryRunId) return undefined;
+  const entry = (record.lineage ?? []).find((candidate) => candidate.requestKey === input.requestKey);
+  if (entry === undefined || entry.closed !== true || entry.currentTip !== true) return undefined;
+  if (record.operations.some((operation) => operation.status === 'pending' || operation.status === 'unknown')) {
+    return undefined;
+  }
+  const stored = readStoredTerminalResult(buildRunPathsFromRunsDirectory(input.runsDirectory, entry.targetSlug));
+  if (stored === undefined) return undefined;
+  if (stored.requestKey !== entry.requestKey || stored.recoveryRunId !== record.recoveryRunId
+    || stored.targetSlug !== entry.targetSlug || stored.ownerToken !== entry.ownerToken
+    || stored.ownerGeneration !== entry.ownerGeneration || stored.runStatus !== 'completed'
+    || stored.result.success !== true) {
+    return undefined;
+  }
+  return { targetSlug: entry.targetSlug, result: stored.result };
 }
 
 /** The lineage entry for a request key, or `undefined` when this key was never consumed. */

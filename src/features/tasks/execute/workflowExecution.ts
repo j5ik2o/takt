@@ -274,6 +274,21 @@ async function executeWorkflowInternal(
       options.resumeSource,
       options.runPathsDirectory,
     );
+  // #292: a repeated request that resolved to the current tip's saved terminal result never starts an engine and
+  // never rewrites a bundle or record; the saved result is returned as it was written.
+  if (activeRun.confirmedResult !== undefined) {
+    const saved = activeRun.confirmedResult;
+    return {
+      success: saved.success,
+      ...(saved.interrupted === undefined ? {} : { interrupted: saved.interrupted }),
+      ...(saved.reason === undefined ? {} : { reason: saved.reason }),
+      ...(saved.lastStep === undefined ? {} : { lastStep: saved.lastStep }),
+      ...(saved.lastMessage === undefined ? {} : { lastMessage: saved.lastMessage }),
+      ...(saved.runDirectory === undefined ? {} : { runDirectory: saved.runDirectory }),
+      ...(saved.reportDirectory === undefined ? {} : { reportDirectory: saved.reportDirectory }),
+      ...(saved.ndjsonLogPath === undefined ? {} : { ndjsonLogPath: saved.ndjsonLogPath }),
+    };
+  }
   const artifactResumeSource = resumeLineage.artifactResumeSource;
   const publishedResumeSource = resumeLineage.publishedResumeSource;
   let bootstrap: WorkflowExecutionBootstrap;
