@@ -68,6 +68,7 @@ import {
   ciRecoveryOperationId,
   readCiRecoveryLedgerForResume,
   reserveCiRecoveryOperation,
+  settleCiRecoveryOperation,
 } from '../../../infra/workflow/system/ci-recovery-ledger.js';
 import type { WorkflowCallExecutionToken } from './WorkflowCallRunner.js';
 import {
@@ -829,6 +830,11 @@ export class WorkflowEngine extends EventEmitter {
    * target HEAD. Completion, review and push add nothing later. A refusal or a record failure stops the agent.
    */
   private async ciRecoveryReserveFix(step: WorkflowStep): Promise<string | undefined> {
+    // Before a rerun reservess its shared slot, confirm the fix rounds of this run whose push already ran.
+    if (step.name === 'rerun_ci') {
+      await this.settlePushedFixRounds(this.state.iteration + 1);
+      return undefined;
+    }
     if (step.name !== CI_RECOVERY_FIX_STEP) return undefined;
     const modifier = this.config.steps.find((candidate) => candidate.name === 'collect_ci_failure');
     if (modifier?.systemInputs?.some((input) => input.type === 'pr_ci_failure') !== true) return undefined;
@@ -842,6 +848,7 @@ export class WorkflowEngine extends EventEmitter {
     const existing = this.reservedFixOperations.get(key);
     if (existing !== undefined) return undefined;
     const context = this.options.prExecutionContext;
+    await this.settlePushedFixRounds(key);
     const record = await beginCiRecoveryRun({
       runPaths: this.runPaths, recoveryRunId: this.runPaths.slug,
       repository: context.headRepositoryUrl, prNumber: context.prNumber,
@@ -857,6 +864,19 @@ export class WorkflowEngine extends EventEmitter {
     }
     this.reservedFixOperations.set(key, operationId);
     return undefined;
+  }
+
+  /**
+   * A fix round whose `push_ci_fix` step already ran in this run reached its terminal action; confirm the
+   * reservation it left pending so later fix rounds and reruns of the same run are not blocked by it.
+   */
+  private async settlePushedFixRounds(beforeIteration: number): Promise<void> {
+    if ((this.state.stepIterations.get('push_ci_fix') ?? 0) === 0) return;
+    for (const [iteration, operationId] of this.reservedFixOperations) {
+      if (iteration >= beforeIteration) continue;
+      await settleCiRecoveryOperation({ runPaths: this.runPaths, recoveryRunId: this.runPaths.slug,
+        operationId, status: 'confirmed' }).catch(() => undefined);
+    }
   }
 
   private isResumeTarget(step: WorkflowStep): boolean {
