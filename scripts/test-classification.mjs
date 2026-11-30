@@ -247,6 +247,7 @@ export const fileSystemIntegrationTestFiles = Object.freeze([
   'src/__tests__/central-task-repository.test.ts',
   'src/__tests__/central-worker.test.ts',
   'src/__tests__/ci-recovery-292.test.ts',
+  'src/__tests__/ci-recovery-abc-handoff-292.test.ts',
   'src/__tests__/ci-recovery-checkpoint-action-292.test.ts',
   'src/__tests__/ci-recovery-continuation-identity-292.test.ts',
   'src/__tests__/ci-recovery-direct-cli-292.test.ts',
