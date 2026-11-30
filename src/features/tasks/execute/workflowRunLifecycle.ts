@@ -35,6 +35,10 @@ import {
   decideCiRecoveryRequeue,
   markCiRecoveryTargetCreated,
 } from '../../../infra/workflow/system/ci-recovery-lineage.js';
+import {
+  inheritCiRecoveryState,
+  readCiRecoveryLedgerForResume,
+} from '../../../infra/workflow/system/ci-recovery-ledger.js';
 export interface WorkflowRunExecutionContext {
   readonly workflowConfig: WorkflowConfig;
   readonly runPaths: RunPaths;
@@ -162,43 +166,50 @@ class WorkflowRunLifecycleAdapter {
     let targetSlug = initialRunSlug;
     let reopenExistingTarget = false;
     let reopenedTarget: WorkflowRunReopenedTarget | undefined;
-    // #292: a managed CI-recovery continuation is keyed on the saved checkpoint the requeue request derives its key
-    // from (design `b58876c0`, "後続の検索と公開"). A normal PR requeue (merge clone / Caccia / daemon run log) has a
-    // source slug and PR context but no saved checkpoint, so it is not a recovery continuation and must run as
-    // usual. The managed engine/system boundaries still stop when a CI-recovery action lacks its trial record.
-    const isManagedCiRecoveryContinuation = input.resumeSource?.sourceRunSlug !== undefined
-      && input.recoveryTarget !== undefined
-      && input.resumePoint !== undefined;
-    if (isManagedCiRecoveryContinuation) {
-      const runsDirectory = this.#runPathsDirectory ?? join(this.#cwd, '.takt', 'runs');
-      const sourcePaths = buildRunPathsFromRunsDirectory(runsDirectory, input.resumeSource.sourceRunSlug);
-      const decision = await decideCiRecoveryRequeue({
-        runPaths: sourcePaths, source: input.resumeSource, resumePoint: input.resumePoint,
-        repository: input.recoveryTarget.repository, prNumber: input.recoveryTarget.prNumber,
-      }, initialRunSlug);
-      if (decision.kind === 'refuse') throw new Error(`CI recovery requeue refused: ${decision.reason}`);
-      if (decision.kind === 'select') {
-        lineage = { requestKey: decision.requestKey, ownerToken: decision.ownerToken,
-          sourceSlug: input.resumeSource.sourceRunSlug };
-      } else if (decision.kind === 'reuse' && !decision.entry.closed) {
-        // The same request (queue or direct CLI) resolves to the target it first chose, whatever slug each
-        // entrance proposes; an already published target is reopened instead of reserving a new directory.
-        targetSlug = decision.targetSlug;
-        reopenExistingTarget = decision.entry.targetCreated;
-        lineage = { requestKey: decision.requestKey, ownerToken: decision.ownerToken,
-          sourceSlug: input.resumeSource.sourceRunSlug };
-        // Only a reused request whose target was already created carries the identity the execution boundary
-        // needs to reopen the published bundle: same recovery id, request key, owner generation and checkpoint.
-        if (reopenExistingTarget) {
-          reopenedTarget = {
-            recoveryRunId: decision.entry.sourceSlug, requestKey: decision.entry.requestKey,
-            ownerToken: decision.entry.ownerToken, ownerGeneration: decision.entry.ownerGeneration,
-            checkpointHash: decision.entry.checkpointHash, targetSlug: decision.entry.targetSlug,
-          };
+    // #292 requeue lineage (design `b58876c0`, "後続の検索と公開" / "修正最大2回、再実行最大1回を系譜全体で数え"):
+    // a requeue that carries a source run and a PR recovery target continues that recovery only when the source's
+    // recovery record exists. Its presence — not the checkpoint alone — is what marks a managed continuation: the
+    // target inherits the source's consumed fix/rerun state so an already-consumed action is never re-run. A requeue
+    // with no source record is a normal run (merge clone / Caccia / daemon run log) and is never pulled into the
+    // managed path by the presence of a PR context or a checkpoint. An unreadable source record stops before any
+    // target is created, and the managed engine/system boundaries still stop when an action lacks its record.
+    const hasRecoverySource = input.resumeSource?.sourceRunSlug !== undefined && input.recoveryTarget !== undefined;
+    const runsDirectoryForTarget = this.#runPathsDirectory ?? join(this.#cwd, '.takt', 'runs');
+    let managedContinuation: { readonly sourceRunPaths: RunPaths; readonly sourceRunSlug: string } | undefined;
+    if (hasRecoverySource) {
+      const sourceRunSlug = input.resumeSource!.sourceRunSlug!;
+      const sourcePaths = buildRunPathsFromRunsDirectory(runsDirectoryForTarget, sourceRunSlug);
+      // Reading first makes an unreadable source throw here, before `reserveRunDirectory` creates a target.
+      const sourceLedger = await readCiRecoveryLedgerForResume({ runPaths: sourcePaths, recoveryRunId: sourceRunSlug });
+      if (sourceLedger !== undefined) {
+        managedContinuation = { sourceRunPaths: sourcePaths, sourceRunSlug };
+        if (input.resumePoint !== undefined) {
+          // A saved checkpoint forms the request key, so the same request resolves the target it first chose and
+          // an already published target is reopened instead of reserving a new directory.
+          const decision = await decideCiRecoveryRequeue({
+            runPaths: sourcePaths, source: input.resumeSource!, resumePoint: input.resumePoint,
+            repository: input.recoveryTarget!.repository, prNumber: input.recoveryTarget!.prNumber,
+          }, initialRunSlug);
+          if (decision.kind === 'refuse') throw new Error(`CI recovery requeue refused: ${decision.reason}`);
+          if (decision.kind === 'select') {
+            lineage = { requestKey: decision.requestKey, ownerToken: decision.ownerToken, sourceSlug: sourceRunSlug };
+          } else if (decision.kind === 'reuse' && !decision.entry.closed) {
+            targetSlug = decision.targetSlug;
+            reopenExistingTarget = decision.entry.targetCreated;
+            lineage = { requestKey: decision.requestKey, ownerToken: decision.ownerToken, sourceSlug: sourceRunSlug };
+            if (reopenExistingTarget) {
+              reopenedTarget = {
+                recoveryRunId: decision.entry.sourceSlug, requestKey: decision.entry.requestKey,
+                ownerToken: decision.entry.ownerToken, ownerGeneration: decision.entry.ownerGeneration,
+                checkpointHash: decision.entry.checkpointHash, targetSlug: decision.entry.targetSlug,
+              };
+            }
+          }
         }
+        // Without a saved checkpoint there is no request key, so a fresh target is reserved below; the inherited
+        // `continuation` marker still stops managed actions that cannot prove the checkpoint.
       }
     }
-    const runsDirectoryForTarget = this.#runPathsDirectory ?? join(this.#cwd, '.takt', 'runs');
     const runPaths = reopenExistingTarget
       ? buildRunPathsFromRunsDirectory(runsDirectoryForTarget, targetSlug)
       : this.reserveRunDirectory({
@@ -208,10 +219,21 @@ class WorkflowRunLifecycleAdapter {
       });
     if (lineage !== undefined) {
       await markCiRecoveryTargetCreated({
-        runPaths: buildRunPathsFromRunsDirectory(this.#runPathsDirectory ?? join(this.#cwd, '.takt', 'runs'),
-          lineage.sourceSlug),
+        runPaths: buildRunPathsFromRunsDirectory(runsDirectoryForTarget, lineage.sourceSlug),
         recoveryRunId: lineage.sourceSlug, requestKey: lineage.requestKey, ownerToken: lineage.ownerToken,
       });
+    }
+    if (managedContinuation !== undefined) {
+      // Inherit the source's recovery identity and consumed state into the target's record so the target's actions
+      // see the lineage-wide counts. A failure here stops before any action starts.
+      const inherited = await inheritCiRecoveryState({
+        sourceRunPaths: managedContinuation.sourceRunPaths,
+        sourceRecoveryRunId: managedContinuation.sourceRunSlug,
+        targetRunPaths: runPaths, targetRecoveryRunId: runPaths.slug,
+        repository: input.recoveryTarget!.repository, prNumber: input.recoveryTarget!.prNumber,
+        checkpoint: input.resumePoint !== undefined,
+      });
+      if (!inherited.ok) throw new Error(`CI recovery continuation refused: ${inherited.reason}`);
     }
     const abortController = new AbortController();
     const terminalPublisher = createFileWorkflowRunTerminalPublisher({

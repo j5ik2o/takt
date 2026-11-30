@@ -1,6 +1,6 @@
-import { closeSync, fsyncSync, openSync } from 'node:fs';
+import { closeSync, fsyncSync, lstatSync, openSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { z } from 'zod/v4';
 import type { RunPaths } from '../../../core/workflow/run/run-paths.js';
 import { ensurePrivateDirectory, readPrivateFileState, writePrivateFile } from '../../../shared/utils/private-file.js';
@@ -48,6 +48,13 @@ export const CiRecoveryLedgerRecordSchema = z.object({
   consumedReruns: z.number().int().nonnegative(),
   /** Latest saved evidence identity (HEAD + attempts). A change advances the generation, never the totals. */
   evidenceKey: z.string().optional(),
+  // #292 lineage-wide counting (design `b58876c0`, "修正最大2回、再実行最大1回を系譜全体で数え"): a target that
+  // continues a source recovery records which source it inherited and whether a saved checkpoint proved the
+  // continuation. A continuation without a checkpoint stops managed actions instead of counting only its own run.
+  continuation: z.object({
+    sourceRecoveryRunId: z.string().min(1),
+    checkpoint: z.boolean(),
+  }).optional(),
   operations: z.array(z.object({
     id: z.string().min(1),
     kind: z.enum(['fix', 'rerun']),
@@ -122,6 +129,21 @@ function ledgerPath(runPaths: RunPaths): string {
 }
 
 function readRecord(path: string): CiRecoveryLedgerRecord | undefined {
+  // Distinguish "no record yet" (the ledger directory does not exist) from "the record location is unreadable"
+  // (the ledger directory path exists but is not a directory). `lstatOrUndefined` inside the private-file reader
+  // swallows ENOTDIR, which would otherwise turn an unreadable location into a silently absent record.
+  const directory = dirname(path);
+  let directoryStat: ReturnType<typeof lstatSync> | undefined;
+  try {
+    directoryStat = lstatSync(directory);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error;
+    directoryStat = undefined;
+  }
+  if (directoryStat !== undefined && !directoryStat.isDirectory()) {
+    throw new CiRecoveryLedgerError(`CI recovery ledger is unreadable: ${directory} is not a directory`);
+  }
   const snapshot = readPrivateFileState(path);
   if (!('content' in snapshot)) return undefined;
   return CiRecoveryLedgerRecordSchema.parse(JSON.parse(snapshot.content.toString('utf8')));
@@ -218,7 +240,77 @@ export async function beginCiRecoveryRun(input: {
   return record;
 }
 
+/**
+ * #292 lineage-wide counting (design `b58876c0`, "修正最大2回、再実行最大1回を系譜全体で数え"): a target that
+ * continues a source recovery inherits the source's consumed fix/rerun counts and operations into its own record,
+ * so the target's actions see the lineage-wide state and never re-run an action the source already consumed. The
+ * target keeps its own recovery id (its run slug); the inherited source id and whether a saved checkpoint proved
+ * the continuation are recorded so a checkpoint-less continuation stops managed actions. The source record is read
+ * first, so an unreadable source throws before the target record is touched. Re-opening an already-inherited target
+ * is a no-op that keeps its current counts.
+ */
+export async function inheritCiRecoveryState(input: {
+  readonly sourceRunPaths: RunPaths;
+  readonly sourceRecoveryRunId: string;
+  readonly targetRunPaths: RunPaths;
+  readonly targetRecoveryRunId: string;
+  readonly repository: string;
+  readonly prNumber: number;
+  readonly checkpoint: boolean;
+}): Promise<CiRecoveryLedgerOutcome> {
+  const sourcePath = ledgerPath(input.sourceRunPaths);
+  // Read (not mutate) the source under its mutex; an unreadable source propagates and the target is never created.
+  const source = await withPathMutex(sourcePath, () => readRecord(sourcePath));
+  if (source === undefined) {
+    return { ok: false, reason: 'CI recovery source ledger is unavailable for this continuation' };
+  }
+  if (source.recoveryRunId !== input.sourceRecoveryRunId) {
+    return { ok: false, reason: 'CI recovery source ledger belongs to another run' };
+  }
+  let refusal: string | undefined;
+  const { record, committed } = await updateRecord(input.targetRunPaths, (current) => {
+    // Already inherited: keep the target's current counts rather than re-copying the source (which would reset
+    // actions the target consumed after the inheritance).
+    if (current?.continuation?.sourceRecoveryRunId === input.sourceRecoveryRunId) return undefined;
+    const base: CiRecoveryLedgerRecord = current ?? {
+      format: 'takt.ci-recovery-ledger/1',
+      recoveryRunId: input.targetRecoveryRunId, repository: input.repository, prNumber: input.prNumber,
+      generation: 0, version: 1, consumedFixes: 0, consumedReruns: 0, operations: [],
+    };
+    if (current !== undefined && current.recoveryRunId !== input.targetRecoveryRunId) {
+      refusal = 'CI recovery target ledger belongs to another run';
+      return undefined;
+    }
+    return {
+      ...base,
+      // A fresh target record must start at version 1 (updateRecord enforces it); an existing one advances by one.
+      version: current === undefined ? 1 : base.version + 1,
+      consumedFixes: Math.max(base.consumedFixes, source.consumedFixes),
+      consumedReruns: Math.max(base.consumedReruns, source.consumedReruns),
+      operations: base.operations.length === 0 ? [...source.operations] : base.operations,
+      ...(base.evidenceKey === undefined && source.evidenceKey !== undefined
+        ? { evidenceKey: source.evidenceKey } : {}),
+      continuation: { sourceRecoveryRunId: input.sourceRecoveryRunId, checkpoint: input.checkpoint },
+    };
+  });
+  if (!committed) {
+    if (refusal !== undefined) return { ok: false, reason: refusal };
+    // Already inherited by a previous call: report the current target record as the success.
+    const existing = await withPathMutex(ledgerPath(input.targetRunPaths), () => readRecord(ledgerPath(input.targetRunPaths)));
+    return existing === undefined
+      ? { ok: false, reason: 'CI recovery target ledger could not be read after inheritance' }
+      : { ok: true, record: existing };
+  }
+  if (record === undefined) return { ok: false, reason: refusal ?? 'CI recovery target ledger could not be inherited' };
+  return { ok: true, record };
+}
+
 function eligibilityOf(record: CiRecoveryLedgerRecord, kind: 'fix' | 'rerun'): string | undefined {
+  // A managed continuation that lacks a saved checkpoint cannot prove it resumes the same frame; managed actions
+  // stop instead of falling back to a fresh run that would re-consume a slot.
+  if (record.continuation !== undefined && !record.continuation.checkpoint) {
+    return `CI recovery continuation from ${record.continuation.sourceRecoveryRunId} has no saved checkpoint`;
+  }
   const unknown = record.operations.find((operation) => operation.status === 'unknown' || operation.status === 'pending');
   if (unknown !== undefined) {
     return `CI recovery has an unconfirmed ${unknown.kind} action (${unknown.id}); it may have taken effect`;
