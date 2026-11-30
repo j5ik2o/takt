@@ -2,6 +2,7 @@ import type { WorkflowConfig } from '../../../core/models/index.js';
 import { mkdirSync } from 'node:fs';
 import { generateSessionId } from '../../../infra/fs/index.js';
 import { join } from 'node:path';
+import { createHash } from 'node:crypto';
 import type { RunPaths } from '../../../core/workflow/run/run-paths.js';
 import {
   buildRunPaths,
@@ -38,6 +39,8 @@ import {
 import {
   publishCiRecoveryReference,
   readCiRecoveryLedgerForResume,
+  selectCiRecoveryTarget,
+  type CiRecoveryReference,
 } from '../../../infra/workflow/system/ci-recovery-ledger.js';
 export interface WorkflowRunExecutionContext {
   readonly workflowConfig: WorkflowConfig;
@@ -152,6 +155,11 @@ class WorkflowRunLifecycleAdapter {
     readonly startedAt: string;
     readonly sessionId: string;
   }): Promise<WorkflowRunHandle> {
+    // #292 "回復ごとの単一記録": a run that restarts a saved run from a saved checkpoint is a managed continuation.
+    // Its CI actions may run only against the one canonical record. The reference is published before the run
+    // becomes executable; if that publication fails before anything is written, no action may start.
+    const isContinuation = input.resumePoint !== undefined && input.recoveryTarget !== undefined
+      && input.resumeSource?.sourceRunSlug !== undefined;
     const initialRunSlug = this.resolveRunSlug({
       task: input.task,
       ...(input.requestedRunSlug === undefined
@@ -162,7 +170,7 @@ class WorkflowRunLifecycleAdapter {
         : { resumeSource: input.resumeSource }),
     });
     // #292 requeue lineage: consume the request key and resolve the single target before the directory is created.
-    let lineage: { readonly requestKey: string; readonly ownerToken: string; readonly sourceSlug: string } | undefined;
+    let lineage: { requestKey: string; ownerToken: string; readonly sourceSlug: string } | undefined;
     let targetSlug = initialRunSlug;
     let reopenExistingTarget = false;
     let reopenedTarget: WorkflowRunReopenedTarget | undefined;
@@ -217,6 +225,10 @@ class WorkflowRunLifecycleAdapter {
         task: input.task,
         requestedRunSlug: input.requestedRunSlug === undefined ? undefined : targetSlug,
       });
+    // A managed continuation that could not resolve its canonical record stops before it can execute anything.
+    if (isContinuation && managedContinuation === undefined) {
+      throw new Error('CI recovery continuation refused: the saved source run has no recovery record');
+    }
     if (lineage !== undefined) {
       await markCiRecoveryTargetCreated({
         runPaths: buildRunPathsFromRunsDirectory(runsDirectoryForTarget, lineage.sourceSlug),
@@ -232,28 +244,51 @@ class WorkflowRunLifecycleAdapter {
         runPaths: managedContinuation.sourceRunPaths, recoveryRunId: managedContinuation.sourceRunSlug,
       });
       if (ledger === undefined) throw new Error('CI recovery continuation refused: source record is unavailable');
-      const entry = lineage === undefined
+      const owned = lineage;
+      const entry = owned === undefined
         ? undefined
-        : (ledger.record.lineage ?? []).find((candidate) => candidate.requestKey === lineage.requestKey
-          && candidate.targetSlug === runPaths.slug && candidate.ownerToken === lineage.ownerToken);
-      if (lineage !== undefined && entry === undefined) {
+        : (ledger.record.lineage ?? []).find((candidate) => candidate.requestKey === owned.requestKey
+          && candidate.targetSlug === runPaths.slug && candidate.ownerToken === owned.ownerToken);
+      if (owned !== undefined && entry === undefined) {
         throw new Error('CI recovery continuation refused: selected target is not recorded for this request');
       }
-      await publishCiRecoveryReference({
-        runPaths,
-        reference: {
-          format: 'takt.ci-recovery-reference/1',
-          sourceSlug: managedContinuation.sourceRunSlug,
-          recoveryRunId: ledger.record.recoveryRunId,
-          repository: ledger.record.repository,
-          prNumber: ledger.record.prNumber,
-          targetSlug: runPaths.slug,
-          ownerToken: lineage?.ownerToken ?? 'unbound',
-          ownerGeneration: entry?.ownerGeneration ?? 1,
-          ...(lineage === undefined ? {} : { checkpointHash: entry!.checkpointHash }),
-          checkpoint: input.resumePoint !== undefined,
-        },
-      });
+      const referenceBase = {
+        format: 'takt.ci-recovery-reference/1' as const,
+        sourceSlug: managedContinuation.sourceRunSlug,
+        recoveryRunId: ledger.record.recoveryRunId,
+        repository: ledger.record.repository,
+        prNumber: ledger.record.prNumber,
+        targetSlug: runPaths.slug,
+      };
+      let reference: CiRecoveryReference;
+      if (lineage !== undefined && entry !== undefined) {
+        reference = { ...referenceBase, ownerToken: lineage.ownerToken, ownerGeneration: entry.ownerGeneration,
+          checkpointHash: entry.checkpointHash, checkpoint: true };
+      } else if (lineage !== undefined) {
+        // A reopened checkpoint-less continuation: its request was recorded by an earlier attempt of this same run.
+        reference = { ...referenceBase, ownerToken: lineage.ownerToken, ownerGeneration: 1, checkpoint: false };
+      } else {
+        // No saved checkpoint has no request key to select a target under the lineage lock. The continuation still
+        // must not own a second record: it publishes a checkpoint-less reference that resolves to the canonical
+        // record, and every action stops until a saved checkpoint proves the continuation.
+        const requestKey = `continuation:${managedContinuation.sourceRunSlug}:${runPaths.slug}`;
+        const ownerToken = createHash('sha256').update(requestKey).digest('hex').slice(0, 32);
+        const checkpointHash = createHash('sha256').update(`continuation-checkpoint:${requestKey}`).digest('hex');
+        const selected = await selectCiRecoveryTarget({
+          runPaths: managedContinuation.sourceRunPaths, recoveryRunId: ledger.record.recoveryRunId,
+          requestKey, sourceSlug: managedContinuation.sourceRunSlug, checkpointHash,
+          resumeMode: input.resumeSource!.resumeMode, targetSlug: runPaths.slug, ownerToken,
+        });
+        if (!selected.ok) throw new Error(`CI recovery continuation refused: ${selected.reason}`);
+        await markCiRecoveryTargetCreated({
+          runPaths: managedContinuation.sourceRunPaths, recoveryRunId: ledger.record.recoveryRunId,
+          requestKey, ownerToken: selected.entry.ownerToken,
+        });
+        lineage = { requestKey, ownerToken: selected.entry.ownerToken, sourceSlug: managedContinuation.sourceRunSlug };
+        reference = { ...referenceBase, ownerToken: selected.entry.ownerToken,
+          ownerGeneration: selected.entry.ownerGeneration, checkpointHash, checkpoint: false };
+      }
+      await publishCiRecoveryReference({ runPaths, reference });
     }
     const abortController = new AbortController();
     const terminalPublisher = createFileWorkflowRunTerminalPublisher({

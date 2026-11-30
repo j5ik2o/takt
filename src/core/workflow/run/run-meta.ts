@@ -156,7 +156,8 @@ function emitRunMetaWarning(
   return null;
 }
 
-export function readRunMeta(metaPath: string, onWarning?: RunMetaWarningHandler): RunMeta | null {
+export function readRunMeta(metaPath: string | undefined, onWarning?: RunMetaWarningHandler): RunMeta | null {
+  if (metaPath === undefined) return null;
   const raw = readVerifiedRunMetaContent(metaPath);
   if (raw === null) {
     return null;

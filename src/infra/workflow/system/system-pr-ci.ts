@@ -9,6 +9,7 @@ import { saveCiFailureEvidence } from './ci-failure-evidence.js';
 import { hasCurrentEvidenceContract, hasInvestigationSummary } from './ci-recovery-resume.js';
 import { CI_RECOVERY_STOPPED_MISSING_EVIDENCE } from '../../../core/workflow/engine/system-step-reference-guard.js';
 import {
+  withholdCiRecoveryAction,
   beginCiRecoveryRun,
   ciRecoveryOperationId,
   recordCiRecoveryEvidenceGeneration,
@@ -33,6 +34,10 @@ function rerunTargets(failure: PrCiFailure): Array<{ id: number; attempt: number
 async function openRecoveryLedger(options: SystemStepServicesOptions, _failure: PrCiFailure) {
   const context = options.prExecutionContext;
   if (!context || options.runPaths === undefined) return undefined;
+  // A target selected by the canonical lineage must not open a fresh ledger when its reference is gone: stop
+  // before any action instead.
+  const gate = await withholdCiRecoveryAction({ runPaths: options.runPaths, recoveryRunId: options.runPaths.slug });
+  if (gate !== undefined && 'stop' in gate) throw new Error(gate.stop);
   // The same repository identity the collection used, so the record is shared across the run's actions.
   const record = await beginCiRecoveryRun({
     runPaths: options.runPaths, recoveryRunId: options.runPaths.slug,

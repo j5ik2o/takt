@@ -6,6 +6,7 @@ import { buildRunPathsFromRunsDirectory } from '../../../core/workflow/run/run-p
 import type { RunPaths } from '../../../core/workflow/run/run-paths.js';
 import { ensurePrivateDirectory, readPrivateFileState, writePrivateFile } from '../../../shared/utils/private-file.js';
 import { runPrivateFileExclusive } from '../../../shared/utils/private-file-lock.js';
+import { readRunMeta } from '../../../core/workflow/run/run-meta.js';
 
 /**
  * #292 trial budget ledger. The reviewed design (docs/design/issue-292-ci-recovery-decision.md, "試行枠の永続化")
@@ -49,6 +50,14 @@ export const CiRecoveryLedgerRecordSchema = z.object({
   consumedReruns: z.number().int().nonnegative(),
   /** Latest saved evidence identity (HEAD + attempts). A change advances the generation, never the totals. */
   evidenceKey: z.string().optional(),
+  /**
+   * #292 "回復ごとの単一記録": the run whose execution record this ledger was opened under. It makes a managed target
+   * identifiable from the record alone when its reference is gone; a later run that names the same parent is the
+   * target of one continuation document, never a fresh record.
+   */
+  runSlug: z.string().min(1).optional(),
+  /** The saved run this record continues, recorded once from the run that opened it. */
+  sourceRunSlug: z.string().min(1).optional(),
   operations: z.array(z.object({
     id: z.string().min(1),
     kind: z.enum(['fix', 'rerun']),
@@ -228,10 +237,15 @@ export async function beginCiRecoveryRun(input: {
       }
       return undefined;
     }
+    // The record is opened by this run: its slug (or the canonical id it resolves to) and the saved run its own
+    // execution record names are the continuation's durable identity, independent of the reference file.
+    const sourceRunSlug = readRunMeta(input.runPaths.metaAbs)?.sourceRunSlug;
     return {
       format: 'takt.ci-recovery-ledger/1', recoveryRunId: target.recoveryRunId, repository: input.repository,
       prNumber: input.prNumber, generation: 0, version: 1,
       consumedFixes: 0, consumedReruns: 0, operations: [],
+      runSlug: input.runPaths.slug,
+      ...(sourceRunSlug === undefined ? {} : { sourceRunSlug }),
     };
   });
   if (record === undefined) throw new CiRecoveryLedgerError('CI recovery ledger could not be opened');
@@ -345,6 +359,79 @@ async function resolveLedgerTarget(runPaths: RunPaths, recoveryRunId: string): P
   }
   return { runPaths: sourcePaths, recoveryRunId: reference.recoveryRunId,
     checkpoint: reference.checkpoint && entry.checkpointHash.length > 0, reference };
+}
+
+/**
+ * Refuses to return a fresh target record for a continuation that lost its reference (see
+ * `withholdCiRecoveryAction`, which the ledger entrances call before any write).
+ */
+const CONTINUATION_UNRESOLVED = 'CI recovery reference is unreadable: the managed continuation has no reference';
+
+/**
+ * Gate for a ledger action that may write. Resolves the target through its reference, exactly like a read. When the
+ * reference is absent, the run must not open a fresh record if it is a continuation. A continuation is identified
+ * from the durable records alone: the canonical record selected this run as its target, or an earlier record was
+ * opened by this same run naming the saved run it restarts. The reference file and the checkpoint are never used to
+ * identify it. Returns the record, the stop reason, or `undefined` when there is no record yet.
+ */
+export async function withholdCiRecoveryAction(input: {
+  readonly runPaths: RunPaths;
+  readonly recoveryRunId: string;
+}): Promise<{ readonly record: CiRecoveryLedgerRecord } | { readonly stop: string } | undefined> {
+  let target: ResolvedLedgerTarget;
+  try {
+    target = await resolveLedgerTarget(input.runPaths, input.recoveryRunId);
+  } catch (error) {
+    if (error instanceof CiRecoveryLedgerError) return { stop: error.message };
+    throw error;
+  }
+  if (target.reference === undefined) {
+    const own = await ownRecordLink(input.runPaths, input.recoveryRunId);
+    if (own !== undefined) return { stop: CONTINUATION_UNRESOLVED };
+    if (await canonicalLineageNames(input.runPaths)) return { stop: CONTINUATION_UNRESOLVED };
+  }
+  const path = ledgerPath(target.runPaths);
+  const record = await withPathMutex(path, () => readRecord(path));
+  if (record === undefined) return undefined;
+  return { record };
+}
+
+/**
+ * A record the same run opened before it lost its reference names this run and the saved run it restarts. That is
+ * the run link of the continuation: finding it means the reference is missing for an already-opened continuation.
+ */
+async function ownRecordLink(runPaths: RunPaths, recoveryRunId: string): Promise<CiRecoveryLedgerRecord | undefined> {
+  const path = ledgerPath(runPaths);
+  const record = await withPathMutex(path, () => readRecord(path));
+  if (record === undefined || record.sourceRunSlug === undefined) return undefined;
+  return record.recoveryRunId === recoveryRunId || record.runSlug === runPaths.slug ? record : undefined;
+}
+
+/**
+ * Whether a recovery record selected this run as its target. The request (request key, owner, checkpoint) is
+ * written to the canonical record before the target directory exists, so a recorded request identifies a managed
+ * continuation even when the target's reference is gone; the checkpoint is recorded but not required to identify
+ * it. The parent run is named by this run's own execution record (`meta.json`): the lifecycle writes its
+ * `sourceRunSlug` when a target acquires its parent, and that field does not depend on the reference. A normal run
+ * has no such parent and is never named by any request, so it never matches.
+ */
+async function canonicalLineageNames(runPaths: RunPaths): Promise<boolean> {
+  const runsDirectory = dirname(runPaths.runRootAbs);
+  const parents = new Set<string>();
+  const source = readRunMeta(runPaths.metaAbs)?.sourceRunSlug;
+  if (source !== undefined) parents.add(source);
+  for (const slug of parents) {
+    if (!isValidRunSlugSegment(slug)) continue;
+    const sourcePath = ledgerPath(buildRunPathsFromRunsDirectory(runsDirectory, slug));
+    const record = await withPathMutex(sourcePath, () => readRecord(sourcePath));
+    if ((record?.lineage ?? []).some((entry) => entry.targetSlug === runPaths.slug)) return true;
+  }
+  return false;
+}
+
+/** A parent name is still checked as one path segment before it is read. */
+function isValidRunSlugSegment(slug: string): boolean {
+  return slug !== '' && slug !== '.' && slug !== '..' && !slug.includes('/') && !slug.includes('\\');
 }
 
 function lineageEntryOf(record: CiRecoveryLedgerRecord, reference: CiRecoveryReference): CiRecoveryLineageEntry | undefined {
@@ -772,8 +859,9 @@ export interface CiRecoveryLedgerReconciliation {
  * a different run id, an unconfirmed action, or a consumption that hides a partial send all refuse.
  *
  * A reference-only target resolves to the canonical source record and the same recovery id, so a target never
- * re-initialises the lineage. A reference that is missing, unreadable, old-owner or mismatched throws: the caller
- * stops instead of falling back to a target record that would split slots and effects.
+ * re-initialises the lineage. A reference that is present but unreadable, old-owner or mismatched throws. A
+ * missing reference is reported as "no record" here; the entrances that may write call
+ * `withholdCiRecoveryAction` first, which stops a canonical-lineage target instead of opening a new ledger.
  */
 export async function readCiRecoveryLedgerForResume(input: {
   readonly runPaths: RunPaths;

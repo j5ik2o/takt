@@ -17,6 +17,7 @@ import { resolveWorkflowStateReference } from '../../../core/workflow/state/work
 import { CI_RECOVERY_STOPPED_MISSING_EVIDENCE } from '../../../core/workflow/engine/system-step-reference-guard.js';
 import { hasCurrentEvidenceContract, hasInvestigationSummary } from './ci-recovery-resume.js';
 import {
+  withholdCiRecoveryAction,
   beginCiRecoveryRun,
   ciRecoveryOperationId,
   provenPushReceipt,
@@ -297,6 +298,9 @@ async function commitAndPushWithFixReservation(
   if (options.runPaths === undefined) {
     throw new Error('CI fix push requires the recovery trial record of this run');
   }
+  // A target the canonical lineage selected must not open a fresh ledger before pushing when its reference is gone.
+  const gate = await withholdCiRecoveryAction({ runPaths: options.runPaths, recoveryRunId: options.runPaths.slug });
+  if (gate !== undefined && 'stop' in gate) throw new Error(gate.stop);
   const context = options.prExecutionContext;
   const headSha = typeof payload.headSha === 'string' ? payload.headSha : context?.headSha;
   if (context === undefined || headSha === undefined) {
