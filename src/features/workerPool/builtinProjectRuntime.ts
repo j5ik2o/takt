@@ -29,7 +29,7 @@ import { warn } from '../../shared/ui/index.js';
 import { sanitizeTerminalText } from '../../shared/utils/text.js';
 import { BUILTIN_RESUME_WAITING_REASON } from '../../core/worker-pool/scheduler.js';
 import type { RemoteProjectRequest, RemoteProjectReply } from '../../core/worker-pool/remoteProtocol.js';
-import { prepareRemoteExecutionInput } from './remoteExecutionInput.js';
+import { prepareRemoteExecutionInput, recheckRemoteSetupFailure } from './remoteExecutionInput.js';
 import { runtimeAssignmentUnavailableReason } from '../tasks/execute/runtimeAssignmentGuard.js';
 import { isRuntimeAssignmentSelectionErrorFor } from '../../infra/config/runtime-provider/loader.js';
 
@@ -47,6 +47,7 @@ export class BuiltinProjectRuntime implements WorkerProject {
   private preparationFailure: unknown;
   private preparationStopRequested = false;
   private claimRetryAt: number | undefined;
+  private remoteClaimRetryAt: number | undefined;
   private readonly remoteTasks: RemoteTaskLifecycle;
   private readonly pendingHooks = new Map<Promise<void>, string>();
   private readonly builtinResumeWarned = new Set<string>();
@@ -156,6 +157,7 @@ export class BuiltinProjectRuntime implements WorkerProject {
     if (!this.remoteEnabled || this.controller.signal.aborted) throw new Error('Remote worker project is unavailable');
     if (request.kind === 'claim') {
       if (!resolveManagerConfig(this.cwd).autoRun) return { kind: 'claim', assignment: null };
+      if (this.remoteClaimRetryAt !== undefined && Date.now() < this.remoteClaimRetryAt) return { kind: 'claim', assignment: null };
     }
     if (request.kind !== 'fail') {
       if (this.lock === undefined) {
@@ -175,7 +177,12 @@ export class BuiltinProjectRuntime implements WorkerProject {
         return { kind: 'claim', assignment: null };
       }
       if (result.kind === 'setup_failed') {
-        this.saveCompletion(this.runner.failGoalTaskSetup(result.taskName, (task) => runtimeAssignmentUnavailableReason(this.cwd, task)));
+        this.saveCompletion(this.runner.failGoalTaskSetup(result.taskName, (task) => recheckRemoteSetupFailure(this.cwd, task)));
+        return { kind: 'claim', assignment: null };
+      }
+      if (result.kind === 'transient_retry') {
+        this.remoteClaimRetryAt = Date.now() + CLAIM_RETRY_INTERVAL_MS;
+        log.warn('Remote task preparation hit a transient host error; keeping task pending', { taskName: result.taskName, error: result.reason });
         return { kind: 'claim', assignment: null };
       }
       return result;

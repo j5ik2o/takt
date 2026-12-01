@@ -219,6 +219,11 @@ describe('#287 (T12b): RemoteTaskLifecycle uses shared outbox and typed delivery
 
     // Requeue and re-claim on the remote worker -> attempt 1 outbox must survive both transitions.
     new TaskRetryService(project, store.getTasksFilePath(), store).requeueTask(taskName, ['failed']);
+    await lifecycle.request({
+      kind: 'retry-state',
+      assignment: executionIdentity(claimed1.assignment),
+      ready: true,
+    }, 1);
     const claimed2 = await lifecycle.request({ ...claimRequest, requestId: 'req-2' }, 1);
     if (claimed2.kind !== 'claim' || claimed2.assignment === null) throw new Error('expected second remote claim');
     expect(claimed2.assignment.executionId).not.toBe(exec1);
