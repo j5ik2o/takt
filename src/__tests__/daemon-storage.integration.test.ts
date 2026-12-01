@@ -306,13 +306,23 @@ describe('durable daemon event storage', () => {
     const own = event('own message', 1);
     const other = { ...event('other message', 2), conversationId: 'another' };
     await store.accept(own); await store.accept(other);
-    // Damage the other conversation's stored event after both events have
-    // been indexed. Reading one conversation's turns must not depend on the
-    // files of other conversations.
-    const otherFile = join(directory, 'daemon-events', `${createHash('sha256').update(other.eventId).digest('hex')}.json`);
-    await writeFile(otherFile, 'not json');
+    // After both events have been indexed, reading one conversation's turns
+    // must open only that conversation's event files and leave unchanged files
+    // of other conversations unopened.
+    const ownFile = eventFile(directory, own);
+    const otherFile = eventFile(directory, other);
+    injection.opened = [];
     const turns = await store.readTurns(own.conversationId);
+    const opened = injection.opened.filter((path) => path.endsWith('.json'));
+    expect(opened).toEqual([ownFile]);
+    expect(opened).not.toContain(otherFile);
     expect(turns.filter((turn) => turn.message !== undefined).map((turn) => turn.message)).toEqual(['own message']);
+    // External corruption of another conversation's file changes its stamp and
+    // is surfaced consistently with a fresh store rather than hidden.
+    injection.opened = undefined;
+    await writeFile(otherFile, 'not json');
+    await expect(new FileEventStore(directory).readTurns(own.conversationId)).rejects.toThrow();
+    await expect(store.readTurns(own.conversationId)).rejects.toThrow();
   });
 
   it('readTurns survives an indexed event file disappearing after a rollback in another instance', async () => {
