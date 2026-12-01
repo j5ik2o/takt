@@ -268,7 +268,8 @@ describe('takt-mcp allowed project root freeze (#263)', () => {
 
   it.each([
     { target: 'C:\\Repo\\sub', root: 'C:\\Repo', inside: true, shape: 'exact case descendant' },
-    { target: 'c:\\repo\\sub', root: 'C:\\Repo', inside: true, shape: 'case-insensitive descendant' },
+    { target: 'c:\\Repo\\sub', root: 'C:\\Repo', inside: true, shape: 'drive-letter case-insensitive descendant' },
+    { target: 'C:\\repo\\sub', root: 'C:\\Repo', inside: false, shape: 'NTFS case-sensitive distinct directory' },
     { target: 'C:/Repo/sub', root: 'C:\\Repo', inside: true, shape: 'mixed slash separator' },
     { target: 'D:\\Repo', root: 'C:\\Repo', inside: false, shape: 'different drive root' },
     { target: 'C:\\', root: 'C:\\Repo', inside: false, shape: 'parent drive root' },

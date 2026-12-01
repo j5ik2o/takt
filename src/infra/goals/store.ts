@@ -16,7 +16,8 @@ import { withGoalExecutionLock } from './execution-lock.js';
 
 const GOAL_FILE_NAME = 'goal.json';
 
-class InvalidGoalFileError extends Error {}
+/** A `goal.json` that exists but cannot be parsed; callers classify it as a retryable failure. */
+export class InvalidGoalFileError extends Error {}
 
 export interface GoalProjectionCacheEntry<T> { stat: Stats; value: T }
 

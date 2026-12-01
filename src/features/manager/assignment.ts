@@ -5,6 +5,7 @@ import type { ManagerAssignment } from './startupResolution.js';
 import { z } from 'zod/v4';
 import type { McpServerConfig } from '../../core/models/index.js';
 import { isStdioServer } from '../../infra/providers/mcp/types.js';
+import { isSameCanonicalPath } from '../../shared/utils/pathBoundary.js';
 
 export type ManagerAssignmentIdentity =
   | { readonly kind: 'repository'; readonly repositoryDirectory: string }
@@ -37,7 +38,7 @@ export async function resolveCurrentManagerAssignment(identity: ManagerAssignmen
 
 export async function resolveAssignedProjectRoot(cwd: string, assignment: ManagerAssignment): Promise<string> {
   const root = await resolveGitRepositoryDirectory(cwd);
-  if (assignment.repositoryDirectories.includes(root)) return root;
+  if (assignment.repositoryDirectories.some((directory) => isSameCanonicalPath(directory, root))) return root;
   throw new Error(`Git repository is not assigned to this manager: ${root} (cwd: ${cwd})`);
 }
 

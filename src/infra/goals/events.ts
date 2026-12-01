@@ -23,13 +23,36 @@ export type ManagerEventInput = Exclude<ManagerEvent, { kind: 'patrol' }> extend
   ? Event extends ManagerEvent ? Omit<Event, 'createdAt'> : never : never;
 export interface SavedManagerEvent { filePath: string; event: ManagerEvent }
 
+/**
+ * Why an event was not written to the manager inbox (#223). A finished or deleted goal has no
+ * manager left to wake, so the event is not delivered, but the caller must not mistake that for
+ * a successful notification.
+ */
+export type ManagerEventNotApplicableReason = 'goal_aborted' | 'goal_completed' | 'goal_deleted';
+
+/** The typed delivery result of one manager event save (#223). */
+export type ManagerEventSaveResult =
+  | { readonly kind: 'published'; readonly filePath: string }
+  | { readonly kind: 'not_applicable'; readonly reason: ManagerEventNotApplicableReason };
+
 function inboxDirectory(cwd: string): string {
   const project = createHash('sha256').update(realpathSync(cwd)).digest('hex');
   return join(getGlobalConfigDir(), 'manager-inbox', project);
 }
 
-export function saveManagerEvent(cwd: string, input: ManagerEventInput): void {
-  if (input.goalId !== null && new GoalStore(cwd).getSync(input.goalId).executionStatus === 'aborted') return;
+// `void` keeps legacy callers and test doubles that ignore the result assignable.
+export function saveManagerEvent(cwd: string, input: ManagerEventInput): ManagerEventSaveResult | void {
+  if (input.goalId !== null) {
+    const goal = new GoalStore(cwd).find(input.goalId);
+    if (goal === undefined) {
+      // A deleted goal has nobody to notify. Other event kinds keep rejecting a missing goal,
+      // because their caller relies on that error to notice an inconsistent reference.
+      if (input.kind === 'completion') return { kind: 'not_applicable', reason: 'goal_deleted' };
+      throw new Error(`Goal does not exist: ${input.goalId}`);
+    }
+    if (goal.executionStatus === 'aborted') return { kind: 'not_applicable', reason: 'goal_aborted' };
+    if (input.kind === 'completion' && goal.status === 'completed') return { kind: 'not_applicable', reason: 'goal_completed' };
+  }
   const event = ManagerEventSchema.parse({ ...input, createdAt: new Date().toISOString() });
   const directory = inboxDirectory(cwd);
   mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -37,6 +60,7 @@ export function saveManagerEvent(cwd: string, input: ManagerEventInput): void {
   const temporary = `${filePath}.tmp`;
   writeFileSync(temporary, JSON.stringify(event), { flag: 'wx', mode: 0o600 });
   renameSync(temporary, filePath);
+  return { kind: 'published', filePath };
 }
 
 export function readManagerEvents(cwd: string): SavedManagerEvent[] {

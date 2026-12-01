@@ -74,7 +74,7 @@ import { tellTaktGoalRun } from './goalTellOperations.js';
 import { answerTaktGoalQuestion, askTaktGoalQuestion, listTaktGoalQuestions, getTaktGoalQuestion, withdrawTaktGoalQuestion } from './goalQuestionOperations.js';
 import { approveTaktGoalProposal, createTaktGoalProposal, getTaktGoalProposal, listTaktGoalProposals, rejectTaktGoalProposal } from './goalProposalOperations.js';
 import { askTaktStandaloneQuestion, listTaktStandaloneInquiries, withdrawTaktStandaloneInquiry } from './standaloneInquiryOperations.js';
-import { assertProjectConfigInside, resolveStandaloneInquiryScope } from './standaloneInquiryScope.js';
+import { authorizeStandaloneInquiry, type StandaloneInquiryAuthorizationRequest } from './standaloneInquiryScope.js';
 import type { ManagerAssignment } from '../manager/startupResolution.js';
 import { notifyTaktGoal } from './goalNotificationOperations.js';
 import { recordTaktGoalWorkLog, listTaktGoalRecords } from './goalWorkLogOperations.js';
@@ -220,7 +220,7 @@ export function createTaktMcpServer(
   const turnSignal = (signal: AbortSignal): AbortSignal => options.turnScope === undefined ? signal : options.turnScope.signal(signal);
   // 登録アダプター（registerTool）が要求ごとに受け取る発行関数を、operation へ渡すための文脈。
   const approvalIssuerStorage = new AsyncLocalStorage<ApprovalIssuer>();
-  const operation = async (cwd: string, errorContext: string, action: (deps: McpOperationDependencies, assignment: ManagerAssignment | undefined, approval: Approved<Kind> | undefined) => CallToolResult | Promise<CallToolResult>, launchAfterOperation = true, configScopes: readonly ('workflow' | 'runtimeAssignments')[] = []): Promise<CallToolResult> => {
+  const operation = async (cwd: string, errorContext: string, action: (deps: McpOperationDependencies, assignment: ManagerAssignment | undefined, approval: Approved<Kind> | undefined) => CallToolResult | Promise<CallToolResult>, launchAfterOperation = true, configScopes: readonly ('workflow' | 'runtimeAssignments')[] = [], approvalMode: 'eager' | 'deferred' = 'eager'): Promise<CallToolResult> => {
     try { return await withTurn(async () => {
       const assignment = options.toolSet === 'manager' ? await currentAssignment() : undefined;
       const scopedDeps = { ...operationDeps, turnOperationId: options.turnScope?.operationId };
@@ -229,7 +229,8 @@ export function createTaktMcpServer(
         : scopedDeps;
       assertCwdAllowedByFrozenMcpRoot(cwd, currentDeps.allowedProjectRoot);
       // 承認は、起動根の照合と担当の解決が通った後にだけ発行し、実体を handler へ渡す。
-      const approval = approvalIssuerStorage.getStore()?.issueForTool();
+      // 単独質問は関所が対象を束縛した後に自ら発行するので、ここでは発行しない。
+      const approval = approvalMode === 'eager' ? approvalIssuerStorage.getStore()?.issueForTool() : undefined;
       const projectCwd = projectInput({ cwd }, currentDeps).cwd;
       const useWorkflowConfig = configScopes.includes('workflow') && options.toolSet === 'manager';
       const useRuntimeAssignmentConfig = configScopes.includes('runtimeAssignments');
@@ -263,6 +264,25 @@ export function createTaktMcpServer(
       };
       return useConfigSnapshot ? withWorkflowConfig(projectCwd, execute) : execute();
     }); } catch (error) { return errorResult(errorContext, error); }
+  };
+  const authorizeStandalone = async (
+    action: 'list' | 'ask' | 'withdraw',
+    cwd: string,
+    assignment: ManagerAssignment | undefined,
+    questionId?: string,
+  ) => {
+    const issuer = approvalIssuerStorage.getStore();
+    if (issuer === undefined) throw new Error('Approval issuer is not available');
+    const request: StandaloneInquiryAuthorizationRequest = {
+      subject: assignment !== undefined ? 'manager' : 'local',
+      action,
+      launchRoot: standaloneAllowedRoot,
+      cwd,
+      globalConfigDirectory,
+      ...(assignment !== undefined ? { managerOwner: assignment } : {}),
+      ...(questionId !== undefined ? { questionId } : {}),
+    };
+    return await authorizeStandaloneInquiry(request, issuer);
   };
   const server = new McpServer({
     name: 'takt',
@@ -397,49 +417,45 @@ export function createTaktMcpServer(
   }, (input) => operation(input.cwd, 'Workflow read failed', (deps) => getTaktWorkflow(projectInput(input, deps), deps), false));
   if (options.toolSet !== 'read-only') {
     const isManagerServer = options.toolSet === 'manager';
+    const localScopeDescription = 'The Git repository that contains cwd selects the standalone inquiry owner, and that repository root must be inside the allowed project root. A server that is not a manager handles only inquiries registered from repositories inside the allowed project root; a workspace assigned to a manager explicitly handles all of its inquiries. The allowed project root is the directory where takt-mcp was started.';
     const askDescription = isManagerServer
       ? 'Save a pending inquiry without a goal in the manager assignment. cwd is the absolute path to a repository in the manager assignment, and the assignment is selected by the manager conversation. Supports kind question (default) or operation_request, with the same options and recommendation as goal questions. People answer through TUI or Slack. Returns questionId within 64 KiB.'
-      : 'Save a pending inquiry without a goal. The Git repository that contains cwd selects the standalone inquiry owner, and that repository root must be inside the allowed project root. When that repository root is the allowed project root itself, its path has no line break, and Git run in the allowed project root finds the same work tree and Git directory, all inquiries of its workspace are handled. Otherwise, when the repository belongs to a workspace, every workspace member must be inside the allowed project root and only inquiries registered from inside the allowed project root are listed or withdrawn. Asking is refused when the repository .takt/config.yaml is a link outside the allowed project root. The allowed project root is the directory where takt-mcp was started, so start takt-mcp at the root of the repository that contains cwd; a cwd in another member nested below that root does not handle the whole workspace. Supports kind question (default) or operation_request, with the same options and recommendation as goal questions. People answer through TUI or Slack. Returns questionId within 64 KiB.';
+      : `Save a pending inquiry without a goal. ${localScopeDescription} Asking is refused when the repository .takt/config.yaml is a link outside the allowed project root. Supports kind question (default) or operation_request, with the same options and recommendation as goal questions. People answer through TUI or Slack. Returns questionId within 64 KiB.`;
     const listDescription = isManagerServer
       ? 'Read only pending standalone inquiries owned by the manager assignment. cwd is the absolute path to a repository in the manager assignment, and the assignment is selected by the manager conversation. Includes id, kind, body and creation time without changing saved state. Unreadable saved files are skipped and returned in skippedInquiryFiles with path and reason alongside the readable inquiries; totalCount counts readable pending inquiries only. Use offset/limit (1-50) and nextOffset for continuation. Responses fit 64 KiB, with explicit truncation.'
-      : 'Read only pending standalone inquiries. The Git repository that contains cwd selects the standalone inquiry owner, and that repository root must be inside the allowed project root. When that repository root is the allowed project root itself, its path has no line break, and Git run in the allowed project root finds the same work tree and Git directory, all inquiries of its workspace are handled. Otherwise, when the repository belongs to a workspace, every workspace member must be inside the allowed project root and only inquiries registered from inside the allowed project root are handled. The allowed project root is the directory where takt-mcp was started, so start takt-mcp at the root of the repository that contains cwd; a cwd in another member nested below that root does not handle the whole workspace. Includes id, kind, body and creation time without changing saved state. Use offset/limit (1-50) and nextOffset for continuation. Responses fit 64 KiB, with explicit truncation.';
+      : `Read only pending standalone inquiries. ${localScopeDescription} Includes id, kind, body and creation time without changing saved state. Use offset/limit (1-50) and nextOffset for continuation. Responses fit 64 KiB, with explicit truncation.`;
     const withdrawDescription = isManagerServer
       ? 'Withdraw an obsolete pending standalone inquiry in the manager assignment by id and required reason. cwd is the absolute path to a repository in the manager assignment, and the assignment is selected by the manager conversation. Saves the reason and withdrawal time. Other states and saved answers remain unchanged and the current state is returned. Unknown IDs are errors. Responses fit 64 KiB.'
-      : 'Withdraw an obsolete pending standalone inquiry by id and required reason. The Git repository that contains cwd selects the standalone inquiry owner, and that repository root must be inside the allowed project root. When that repository root is the allowed project root itself, its path has no line break, and Git run in the allowed project root finds the same work tree and Git directory, all inquiries of its workspace are handled. Otherwise, when the repository belongs to a workspace, every workspace member must be inside the allowed project root and only inquiries registered from inside the allowed project root are handled. The allowed project root is the directory where takt-mcp was started, so start takt-mcp at the root of the repository that contains cwd; a cwd in another member nested below that root does not handle the whole workspace. Saves the reason and withdrawal time. Other states and saved answers remain unchanged and the current state is returned. Unknown IDs are errors. Responses fit 64 KiB.';
+      : `Withdraw an obsolete pending standalone inquiry by id and required reason. ${localScopeDescription} Saves the reason and withdrawal time. Other states and saved answers remain unchanged and the current state is returned. Unknown IDs are errors. Responses fit 64 KiB.`;
     registerTool('takt_ask_standalone_question', {
       title: 'Ask a standalone question',
       description: askDescription,
       inputSchema: askStandaloneQuestionInputSchema,
     }, (input, extra) => operation(input.cwd, 'Standalone question failed', async (deps, assignment) => {
-      if (assignment !== undefined) {
-        return askTaktStandaloneQuestion({ ...input, cwd: mcpRootPath(deps.allowedProjectRoot!) }, globalConfigDirectory, assignment, turnSignal(extra.signal));
-      }
-      const scope = await resolveStandaloneInquiryScope(input.cwd, standaloneAllowedRoot, globalConfigDirectory);
-      await assertProjectConfigInside(scope.repositoryDirectory, standaloneAllowedRoot);
-      return askTaktStandaloneQuestion({ ...input, cwd: scope.repositoryDirectory }, globalConfigDirectory, scope.assignment, turnSignal(extra.signal));
-    }, false));
+      const authorization = await authorizeStandalone(
+        'ask', assignment !== undefined ? mcpRootPath(deps.allowedProjectRoot!) : input.cwd, assignment);
+      if (authorization.kind !== 'question') throw new Error('Standalone question authorization is not for asking');
+      return askTaktStandaloneQuestion(
+        { ...input, cwd: authorization.repositoryDirectory }, authorization.target, turnSignal(extra.signal));
+    }, false, [], 'deferred'));
     registerTool('takt_list_standalone_inquiries', {
       title: 'List standalone inquiries',
       description: listDescription,
       inputSchema: listStandaloneInquiriesInputSchema,
     }, (input) => operation(input.cwd, 'Standalone inquiry list failed', async (_deps, assignment) => {
-      if (assignment !== undefined) return listTaktStandaloneInquiries(input, globalConfigDirectory, assignment);
-      const scope = await resolveStandaloneInquiryScope(input.cwd, standaloneAllowedRoot, globalConfigDirectory);
-      return scope.acceptsInquiry === undefined
-        ? listTaktStandaloneInquiries(input, globalConfigDirectory, scope.assignment)
-        : listTaktStandaloneInquiries(input, globalConfigDirectory, scope.assignment, scope.acceptsInquiry);
-    }, false));
+      const authorization = await authorizeStandalone('list', input.cwd, assignment);
+      if (authorization.kind !== 'questionStore') throw new Error('Standalone inquiry authorization is not for listing');
+      return listTaktStandaloneInquiries(input, authorization.target);
+    }, false, [], 'deferred'));
     registerTool('takt_withdraw_standalone_inquiry', {
       title: 'Withdraw a standalone inquiry',
       description: withdrawDescription,
       inputSchema: withdrawStandaloneInquiryInputSchema,
     }, (input) => operation(input.cwd, 'Standalone inquiry withdrawal failed', async (_deps, assignment) => {
-      if (assignment !== undefined) return withdrawTaktStandaloneInquiry(input, globalConfigDirectory, assignment);
-      const scope = await resolveStandaloneInquiryScope(input.cwd, standaloneAllowedRoot, globalConfigDirectory);
-      return scope.acceptsInquiry === undefined
-        ? withdrawTaktStandaloneInquiry(input, globalConfigDirectory, scope.assignment)
-        : withdrawTaktStandaloneInquiry(input, globalConfigDirectory, scope.assignment, scope.acceptsInquiry);
-    }, false));
+      const authorization = await authorizeStandalone('withdraw', input.cwd, assignment, input.id);
+      if (authorization.kind !== 'question') throw new Error('Standalone inquiry authorization is not for withdrawal');
+      return withdrawTaktStandaloneInquiry(input, authorization.target);
+    }, false, [], 'deferred'));
     registerTool('takt_record_goal_work_log', {
       title: 'Record manager work', description: 'Append a short account of submitted, integrated or abandoned work and its reasons. Available in conversation and event turns. Returns the saved entry and count within 64 KiB, with explicit truncation. Read the entry with takt_get_goal path workLog.summary, recordId and textOffset/maxBytes.', inputSchema: recordGoalWorkLogInputSchema,
     }, (input, extra) => operation(input.cwd, 'Goal work log failed', (deps) => recordTaktGoalWorkLog(

@@ -1,5 +1,10 @@
-import * as fs from 'node:fs';
 import * as path from 'node:path';
+import {
+  isCanonicalPathInside,
+  realpathNative,
+  type PathPlatform,
+} from '../../shared/utils/pathBoundary.js';
+import { createFrozenMcpPathScope, createMcpPathScope } from './scope/pathScope.js';
 
 export interface FrozenMcpRoot {
   readonly kind: 'frozen-mcp-root';
@@ -9,6 +14,10 @@ export interface FrozenMcpRoot {
 export type AllowedMcpRoot = string | FrozenMcpRoot;
 
 export type McpRootPathApi = Pick<typeof path, 'relative' | 'isAbsolute' | 'sep'>;
+
+function platformOf(paths: McpRootPathApi): PathPlatform {
+  return paths.sep === '\\' ? 'win32' : 'posix';
+}
 
 export function isFrozenMcpRoot(value: unknown): value is FrozenMcpRoot {
   return typeof value === 'object'
@@ -23,7 +32,7 @@ export function freezeMcpRoot(root: AllowedMcpRoot): FrozenMcpRoot {
   }
   return Object.freeze({
     kind: 'frozen-mcp-root',
-    path: fs.realpathSync.native(root),
+    path: realpathNative(root),
   });
 }
 
@@ -36,25 +45,25 @@ export function isInsideDirectory(
   root: string,
   paths: McpRootPathApi = path,
 ): boolean {
-  const relative = paths.relative(root, target);
-  return relative === ''
-    || (relative !== '..' && !relative.startsWith(`..${paths.sep}`) && !paths.isAbsolute(relative));
+  return isCanonicalPathInside(target, root, platformOf(paths));
 }
 
 export function isPathAllowedByFrozenMcpRoot(
   target: string,
   allowedProjectRoot: FrozenMcpRoot,
 ): boolean {
-  return isInsideDirectory(fs.realpathSync.native(target), allowedProjectRoot.path);
+  try {
+    return isCanonicalPathInside(realpathNative(target), allowedProjectRoot.path);
+  } catch {
+    return false;
+  }
 }
 
 export function assertCwdAllowedByFrozenMcpRoot(
   cwd: string,
   allowedProjectRoot: FrozenMcpRoot,
 ): void {
-  if (!isPathAllowedByFrozenMcpRoot(cwd, allowedProjectRoot)) {
-    throw new Error(`MCP cwd is outside the allowed project root: ${cwd}`);
-  }
+  createFrozenMcpPathScope(allowedProjectRoot.path).assertCwdAllowed(cwd);
 }
 
 export function isPathAllowedByMcpRoot(
@@ -67,14 +76,23 @@ export function isPathAllowedByMcpRoot(
   if (isFrozenMcpRoot(allowedProjectRoot)) {
     return isPathAllowedByFrozenMcpRoot(target, allowedProjectRoot);
   }
-  return isInsideDirectory(fs.realpathSync.native(target), fs.realpathSync.native(allowedProjectRoot));
+  try {
+    return createMcpPathScope(allowedProjectRoot).isPathInside(target);
+  } catch {
+    return false;
+  }
 }
 
 export function assertCwdAllowedByMcpRoot(
   cwd: string,
   allowedProjectRoot: AllowedMcpRoot | undefined,
 ): void {
-  if (!isPathAllowedByMcpRoot(cwd, allowedProjectRoot)) {
-    throw new Error(`MCP cwd is outside the allowed project root: ${cwd}`);
+  if (allowedProjectRoot === undefined) {
+    return;
   }
+  if (isFrozenMcpRoot(allowedProjectRoot)) {
+    assertCwdAllowedByFrozenMcpRoot(cwd, allowedProjectRoot);
+    return;
+  }
+  createMcpPathScope(allowedProjectRoot).assertCwdAllowed(cwd);
 }
