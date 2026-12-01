@@ -56,6 +56,21 @@ import { resolveEffectiveAutoRouting } from '../auto-routing/effective-auto-rout
 import { buildWorkflowResumePointEntry } from '../workflow-reference.js';
 import { runWithWorkflowSpan, type WorkflowSpanOutcome, type WorkflowSpanParams } from '../observability/workflowSpans.js';
 import { WorkflowEngineStepCoordinator } from './WorkflowEngineStepCoordinator.js';
+import { CI_RECOVERY_STOPPED_MISSING_EVIDENCE } from './system-step-reference-guard.js';
+import {
+  CI_RECOVERY_FIX_STEP,
+  CI_RECOVERY_PUSH_STEP,
+  CI_RECOVERY_REVIEW_STEP,
+  hasInvestigationSummary,
+} from '../../../infra/workflow/system/ci-recovery-resume.js';
+import {
+  beginCiRecoveryRun,
+  ciRecoveryOperationId,
+  provenPushReceipt,
+  readCiRecoveryLedgerForResume,
+  reserveCiRecoveryOperation,
+  settleCiRecoveryOperation,
+} from '../../../infra/workflow/system/ci-recovery-ledger.js';
 import type { WorkflowCallExecutionToken } from './WorkflowCallRunner.js';
 import {
   applyRuntimeEnvironment,
@@ -157,6 +172,8 @@ export class WorkflowEngine extends EventEmitter {
   private readonly stepAbortSignalContext: WorkflowEngineServices['stepAbortSignalContext'];
   private readonly stepCoordinator: WorkflowEngineStepCoordinator;
   private readonly structuredCaller: StructuredCaller;
+  /** #292: fix rounds reserved by this engine so re-entering the same `fix_ci` iteration does not consume twice. */
+  private readonly reservedFixOperations = new Map<number, string>();
 
   constructor(config: WorkflowConfig, cwd: string, task: string, options: WorkflowEngineOptions) {
     super();
@@ -408,6 +425,7 @@ export class WorkflowEngine extends EventEmitter {
       getRunPaths: () => this.runPaths,
       getMaxSteps: () => this.maxSteps,
       options: this.options,
+      getParameterizedWorkflowSteps: () => this.config.steps,
       structuredCaller: this.structuredCaller,
       sharedRuntime: this.sharedRuntime,
       resumeStackPrefix: this.resumeStackPrefix,
@@ -438,7 +456,11 @@ export class WorkflowEngine extends EventEmitter {
         const nestedEngine = new WorkflowEngine(nestedConfig, nestedCwd, nestedTask, nestedOptions);
         return {
           on: nestedEngine.on.bind(nestedEngine),
-          runWithResult: () => getWorkflowRunExecutor(nestedEngine)(),
+          runWithResult: async () => {
+            const result = await getWorkflowRunExecutor(nestedEngine)();
+            await nestedEngine.settleUnpushedFixReservationsAtTerminal();
+            return result;
+          },
         };
       },
     });
@@ -454,6 +476,9 @@ export class WorkflowEngine extends EventEmitter {
     this.stepAbortSignalContext = services.stepAbortSignalContext;
     this.stepCoordinator = new WorkflowEngineStepCoordinator({
       persistResults: () => this.workflowResults.save(),
+      ciRecoveryPreflight: (step) => this.ciRecoveryPreflight(step),
+      ciRecoveryLedgerGate: (step) => this.ciRecoveryLedgerGate(step),
+      ciRecoveryReserveFix: (step) => this.ciRecoveryReserveFix(step),
       beginReportExecution: (step) => {
         const resume = this.reportExecutionResumePending && this.options.resumePoint !== undefined;
         this.reportExecutionResumePending = false;
@@ -735,6 +760,155 @@ export class WorkflowEngine extends EventEmitter {
         });
       }
       log.warn('Review report inheritance completed with fallback', result);
+    }
+  }
+
+  /**
+   * #292 CI recovery. A run restarted at a step that edits, reviews or pushes CI fixes holds restored
+   * evidence whose collection and attempt records this run cannot re-verify, so it stops before any prompt,
+   * effect or rules would consume them. `push_ci_fix` is guarded by its effect; `refresh_ci` re-checks the
+   * evidence it was handed (stop comment path in `SystemStepExecutor`).
+   */
+  private ciRecoveryPreflight(step: WorkflowStep): string | undefined {
+    const resumed = this.options.startStep !== undefined || this.options.resumePoint !== undefined;
+    const effectiveStartStep = this.options.startStep ?? this.options.resumePoint?.stack.at(-1)?.step;
+    if (!resumed || (effectiveStartStep !== undefined && effectiveStartStep !== step.name)) return undefined;
+    const modifier = this.config.steps.find((candidate) => candidate.name === 'collect_ci_failure');
+    if (modifier === undefined) return undefined;
+    const recheck = (reason: string): string | undefined => {
+      // A workflow without a CI failure input has no CI recovery steps to guard.
+      if (!modifier.systemInputs?.some((input) => input.type === 'pr_ci_failure')) return undefined;
+      // Restored evidence carries no eligibility for this run, whatever its shape: stop before the agent.
+      return hasInvestigationSummary(this.state) ? reason : CI_RECOVERY_STOPPED_MISSING_EVIDENCE;
+    };
+
+    if (step.name === CI_RECOVERY_REVIEW_STEP) {
+      return recheck('CI fix review cannot restart from saved evidence');
+    }
+    if (step.name === CI_RECOVERY_PUSH_STEP) {
+      // Left to the ledger gate and the effect boundary: a confirmed fix record for this same run may continue.
+      return undefined;
+    }
+    if (step.name === CI_RECOVERY_FIX_STEP) {
+      // A fix round already counted by a step this run did not replay cannot be ruled out.
+      if ((this.state.restoredStepIterationNames ?? new Set<string>()).has(CI_RECOVERY_PUSH_STEP)
+        || (this.state.stepIterations.get(CI_RECOVERY_PUSH_STEP) ?? 0) > 0) {
+        return 'CI fix rounds cannot be restored';
+      }
+      return recheck('CI fix cannot restart from saved evidence');
+    }
+    return undefined;
+  }
+
+  private async ciRecoveryLedgerGate(step: WorkflowStep): Promise<string | undefined> {
+    const resumed = this.options.startStep !== undefined || this.options.resumePoint !== undefined;
+    if (!resumed) return undefined;
+    if (![CI_RECOVERY_FIX_STEP, CI_RECOVERY_REVIEW_STEP, CI_RECOVERY_PUSH_STEP].includes(step.name)) {
+      return undefined;
+    }
+    const modifier = this.config.steps.find((candidate) => candidate.name === 'collect_ci_failure');
+    if (modifier?.systemInputs?.some((input) => input.type === 'pr_ci_failure') !== true) return undefined;
+    const reconciliation = await readCiRecoveryLedgerForResume({ runPaths: this.runPaths, recoveryRunId: this.runPaths.slug });
+    if (reconciliation === undefined) {
+      // No record: this run cannot prove a saved action did not take effect.
+      if (step.name === CI_RECOVERY_PUSH_STEP) {
+        return 'CI fix push cannot restart: the recovery trial record is unavailable';
+      }
+      return undefined;
+    }
+    // A reference-only target resolves to the canonical record, which keeps the recovery id unchanged.
+    if (step.name === CI_RECOVERY_PUSH_STEP) {
+      const fixRecord = [...reconciliation.record.operations].reverse().find((operation) => operation.kind === 'fix');
+      if (fixRecord === undefined) {
+        return 'CI fix push cannot restart: the recovery has no fix operation to continue from';
+      }
+      // A `confirmed` fix alone cannot tell an unsent push from an applied one; require the new-format receipt.
+      const receipt = provenPushReceipt(reconciliation.record, fixRecord.headSha);
+      if (receipt === undefined) {
+        return 'CI fix push cannot restart: the recovery action result is not confirmed';
+      }
+      if (receipt.status !== 'confirmed') {
+        return `CI fix push cannot restart: the recovery action result is not confirmed (${receipt.status})`;
+      }
+      return reconciliation.refusal.fix;
+    }
+    const kind = step.name === CI_RECOVERY_PUSH_STEP || step.name === CI_RECOVERY_FIX_STEP
+      || step.name === CI_RECOVERY_REVIEW_STEP ? 'fix' : 'rerun';
+    return reconciliation.refusal[kind];
+  }
+
+  /**
+   * #292 "試行枠の永続化" step 2: consume one fix slot *before* the editable `fix_ci` agent starts, bound to the
+   * target HEAD. Completion, review and push add nothing later. A refusal or a record failure stops the agent.
+   */
+  private async ciRecoveryReserveFix(step: WorkflowStep): Promise<string | undefined> {
+    // Before a rerun reservess its shared slot, confirm the fix rounds of this run whose push already ran.
+    if (step.name === 'rerun_ci') {
+      await this.settlePushedFixRounds(this.state.iteration + 1);
+      return undefined;
+    }
+    if (step.name !== CI_RECOVERY_FIX_STEP) return undefined;
+    const modifier = this.config.steps.find((candidate) => candidate.name === 'collect_ci_failure');
+    if (modifier?.systemInputs?.some((input) => input.type === 'pr_ci_failure') !== true) return undefined;
+    if (this.options.prExecutionContext === undefined) return undefined;
+    const failure = this.state.systemContexts.get('collect_ci_failure')?.failure;
+    const verdict = typeof failure === 'object' && failure !== null ? (failure as { evidenceVerdict?: unknown }).evidenceVerdict : undefined;
+    const headSha = typeof failure === 'object' && failure !== null ? (failure as { headSha?: unknown }).headSha : undefined;
+    if (this.state.structuredOutputs.get('investigate_ci')?.verdict !== 'defect'
+      || verdict !== 'logged' || typeof headSha !== 'string') return undefined;
+    const key = this.state.iteration;
+    const existing = this.reservedFixOperations.get(key);
+    if (existing !== undefined) return undefined;
+    const context = this.options.prExecutionContext;
+    await this.settlePushedFixRounds(key);
+    const record = await beginCiRecoveryRun({
+      runPaths: this.runPaths, recoveryRunId: this.runPaths.slug,
+      repository: context.headRepositoryUrl, prNumber: context.prNumber,
+    });
+    const operationId = ciRecoveryOperationId({ recoveryRunId: record.recoveryRunId, kind: 'fix',
+      generation: record.generation, headSha });
+    const reservation = await reserveCiRecoveryOperation({
+      runPaths: this.runPaths, recoveryRunId: record.recoveryRunId, kind: 'fix',
+      generation: record.generation, headSha, runs: [], operationId,
+    });
+    if (!reservation.ok) {
+      return `CI fix cannot start: ${reservation.reason}`;
+    }
+    this.reservedFixOperations.set(key, operationId);
+    return undefined;
+  }
+
+  /**
+   * A fix round whose `push_ci_fix` step already ran in this run reached its terminal action; confirm the
+   * reservation it left pending so later fix rounds and reruns of the same run are not blocked by it.
+   */
+  private async settlePushedFixRounds(beforeIteration: number): Promise<void> {
+    if ((this.state.stepIterations.get('push_ci_fix') ?? 0) === 0) return;
+    for (const [iteration, operationId] of this.reservedFixOperations) {
+      if (iteration >= beforeIteration) continue;
+      await settleCiRecoveryOperation({ runPaths: this.runPaths, recoveryRunId: this.runPaths.slug,
+        operationId, status: 'confirmed' }).catch(() => undefined);
+    }
+  }
+
+  /**
+   * #292 "既知終端": fixes still reserved when the run reaches its normal terminal never ran their push (for
+   * example a review REJECT routes to `ci_stopped`). Settle each still-`pending` reservation as `failed`; an
+   * already confirmed or unknown operation is left untouched, and no push receipt is written.
+   */
+  private async settleUnpushedFixReservationsAtTerminal(): Promise<void> {
+    if (this.reservedFixOperations.size === 0) return;
+    const record = await readCiRecoveryLedgerForResume({ runPaths: this.runPaths, recoveryRunId: this.runPaths.slug })
+      .catch(() => undefined);
+    if (record === undefined) return;
+    const pending = new Set(record.record.operations
+      .filter((operation) => operation.status === 'pending')
+      .map((operation) => operation.id));
+    for (const operationId of this.reservedFixOperations.values()) {
+      if (!pending.has(operationId)) continue;
+      await settleCiRecoveryOperation({ runPaths: this.runPaths, recoveryRunId: this.runPaths.slug,
+        operationId, status: 'failed',
+        error: 'CI fix reached a known terminal without a push' }).catch(() => undefined);
     }
   }
 
@@ -1071,6 +1245,10 @@ export class WorkflowEngine extends EventEmitter {
       await this.recordLiveInterventionTerminal('failed');
       throw error;
     }
+    // #292 "作用結果と試行枠": a run that reached its terminal here (completed or aborted, not a crash) knows each
+    // remaining fix reservation was never pushed. Record those as failed terminal results so they do not stay
+    // pending; no push receipt is created because no push ran.
+    await this.settleUnpushedFixReservationsAtTerminal();
     await this.recordLiveInterventionTerminal(
       result.state.status === 'completed' ? 'completed' : 'failed',
     );

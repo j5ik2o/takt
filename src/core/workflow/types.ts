@@ -188,6 +188,11 @@ export interface StepRunResult {
     stepIteration: number;
   };
   commitTransition?: (receipt: StepTransitionReceipt) => void;
+  /** The step stopped itself before evaluating its rules; the run ends with this terminal abort. */
+  terminalAbort?: {
+    readonly kind: WorkflowAbortKind;
+    readonly reason: string;
+  };
 }
 
 export type StepTransitionReceipt =
