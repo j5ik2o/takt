@@ -7,6 +7,7 @@ import type { WorkflowExecutionRequest } from '../features/tasks/execute/workflo
 import type { WorkflowExecutionEvent } from '../features/tasks/execute/types.js';
 import type { WorkflowResumePoint } from '../core/models/workflow-types.js';
 import type { runSyncConflictResolver } from '../infra/service/runSyncConflictResolver.js';
+import { cloneSwapSibling } from '../features/merge/pr-merge-clone-swap.js';
 
 const mocks = vi.hoisted(() => ({ details: vi.fn(), status: vi.fn(), workflow: vi.fn(), logError: vi.fn(), agent: vi.fn(), comment: vi.fn(), merge: vi.fn(), resolver: vi.fn() }));
 vi.mock('../infra/service/runSyncConflictResolver.js', () => ({ runSyncConflictResolver: mocks.resolver }));
@@ -1097,8 +1098,19 @@ describe('Merge PR persistent clone ownership', () => {
 
   // #294 / PR #309: the product passes the approved fault-injection points it can observe without
   // a real GitHub. The approved design's full table stays with the fault-injection owner.
+  function cleanGitEnv(): NodeJS.ProcessEnv {
+    const env = { ...process.env };
+    delete env.GIT_DIR;
+    delete env.GIT_WORK_TREE;
+    delete env.GIT_INDEX_FILE;
+    delete env.GIT_OBJECT_DIRECTORY;
+    delete env.GIT_ALTERNATE_OBJECT_DIRECTORIES;
+    delete env.GIT_COMMON_DIR;
+    return env;
+  }
+
   function git(cwd: string, ...args: string[]) {
-    return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+    return execFileSync('git', args, { cwd, env: cleanGitEnv(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
   }
   // #294: a fresh swap is looked for next to the saved clone, whichever clone parent the config uses.
   function normalized(dir: string, value: unknown): unknown {
@@ -1107,7 +1119,7 @@ describe('Merge PR persistent clone ownership', () => {
 
   function expectPrFileRetained(clone: string) {
     expect(existsSync(clone)).toBe(true);
-    const before = execFileSync('git', ['show', `${prHead}:code.txt`], { cwd: fork });
+    const before = execFileSync('git', ['show', `${prHead}:code.txt`], { cwd: fork, env: cleanGitEnv() });
     expect(readFileSync(join(clone, 'code.txt'))).toEqual(before);
   }
   beforeEach(() => {
@@ -2194,13 +2206,13 @@ describe('Merge PR persistent clone ownership', () => {
       vi.stubEnv('GIT_ALLOW_PROTOCOL', 'file');
       const { runner, name, clonePath } = await prepareUnpreparedClone();
       const operationId = 'b'.repeat(32);
-      const journalDirectory = join(clonePath, '..', `${clonePath.split('/').at(-1)}--journal-${operationId}`);
+      const { candidatePath, backupPath, journalDirectory } = cloneSwapSibling(clonePath, operationId);
       mkdirSync(journalDirectory);
       writeFileSync(join(journalDirectory, '001.json'), JSON.stringify({
         type: 'start', operationId, projectDir: project, taskName: name, prNumber: 123,
         headBranch: 'feature/pr', headSha: prHead, baseRepositoryUrl: fork,
-        cwd: clonePath, candidatePath: `${clonePath}--candidate-${operationId}`,
-        backupPath: `${clonePath}--backup-${operationId}`, journalDirectory,
+        cwd: clonePath, candidatePath,
+        backupPath, journalDirectory,
         checked: { head: baseHead, refs: '', worktree: '', prHead },
         candidate: { head: prHead, refs: '', worktree: '', prHead },
         git: { headRepositoryUrl: fork, baseRepositoryUrl: fork },

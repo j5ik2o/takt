@@ -514,6 +514,7 @@ async function runPrMergeWorkflow(
     const prepared = await preparePrMergeCloneReplacement(prMergeClonePreparationInput(task, {
       projectCwd: request.projectCwd, abortSignal: request.abortSignal, prNumber: request.prNumber,
       cwd, headBranch: details.headBranch, baseBranch: details.baseBranch, headSha: details.headSha,
+      ...(task.data?.merge_initial_head_sha === undefined ? {} : { initialHeadSha: task.data.merge_initial_head_sha }),
       headRepositoryUrl: details.headRepositoryUrl, headRepositoryPushUrls: details.headRepositoryPushUrls,
       baseRepositoryUrl: baseUrl, baseDiffRef: prContext.baseDiffRef!,
       ...(gateLease === undefined ? {} : { gateLease }),

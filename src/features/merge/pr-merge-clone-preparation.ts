@@ -19,6 +19,8 @@ export interface CloneSwapPreparationInput {
   readonly headBranch: string;
   readonly baseBranch: string;
   readonly headSha: string;
+  /** #294: the initial PR head SHA saved when the task was created, still valid for clean re-preparation. */
+  readonly initialHeadSha?: string;
   readonly headRepositoryUrl: string;
   readonly headRepositoryPushUrls: string[];
   readonly baseRepositoryUrl: string;
@@ -112,7 +114,8 @@ export async function assertCloneSwapEligible(input: CloneSwapPreparationInput):
   }
   const cloneHead = (await git(input.cwd, ['rev-parse', 'HEAD'])).trim();
   const projectHead = (await git(input.projectCwd, ['rev-parse', 'HEAD'])).trim();
-  if (cloneHead !== projectHead && cloneHead !== input.headSha) {
+  if (cloneHead !== projectHead && cloneHead !== input.headSha
+    && (input.initialHeadSha === undefined || cloneHead !== input.initialHeadSha)) {
     throw new Error('Incomplete PR merge clone has local commits');
   }
 }
@@ -203,7 +206,12 @@ async function prepareReplacementUnderGate(
     },
   }, {
     // The gate is held for the whole preparation; the swap re-enters it with the same lease.
-    async gated() { await acquireCloneGateForPath(input.projectCwd, input.cwd, { lease }); },
+    async gated() {
+      const verified = await acquireCloneGateForPath(input.projectCwd, input.cwd, { lease });
+      if (verified.outcome !== 'acquired') {
+        throw new Error(`PR merge clone gate is unavailable: ${verified.reason}`);
+      }
+    },
     async recordPrepared(operationId) {
       if (input.recordPreparedForOperation === undefined) {
         throw new Error('The caller cannot record a clone swap operation for this task');

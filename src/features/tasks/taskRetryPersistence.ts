@@ -105,9 +105,10 @@ export async function persistFailedTaskRetry(options: FailedTaskRetryPersistence
     } catch {
       // A logger must not decide whether the retry is remembered.
     }
+    throw error;
   }
-  // #294: the gate taken above is released once the retry is written; a clone whose gate or swap
-  // state cannot be checked keeps the task failed.
+  // #294: the gate taken above is released once the retry is written or any check fails; a clone
+  // whose gate or swap state cannot be checked keeps the task failed.
   const assertWorktree = (): void => {
     if (remote || options.freshStart) return;
     const worktreePath = options.worktreePath;
@@ -121,20 +122,20 @@ export async function persistFailedTaskRetry(options: FailedTaskRetryPersistence
       assertReusableWorktreePath(options.projectDir, worktreePath);
     }
   };
-  assertWorktree();
-  const preflightTask = options.runtimeAssignment === undefined || options.task.data === undefined
-    ? options.task
-    : { ...options.task, data: { ...options.task.data, runtime_assignment: options.runtimeAssignment } };
-  if (!remote) {
-    await checkQueuedTaskProviders(options.projectDir,
-      options.freshStart ? { ...preflightTask, kind: 'pending' } : preflightTask,
-      {}, terminalProviderConfirmation(), undefined, {
-        workflow: options.workflow,
-        worktreePath: options.worktreePath,
-      });
-  }
   let revision: PersistedTaskOrderRevision | undefined;
   try {
+    assertWorktree();
+    const preflightTask = options.runtimeAssignment === undefined || options.task.data === undefined
+      ? options.task
+      : { ...options.task, data: { ...options.task.data, runtime_assignment: options.runtimeAssignment } };
+    if (!remote) {
+      await checkQueuedTaskProviders(options.projectDir,
+        options.freshStart ? { ...preflightTask, kind: 'pending' } : preflightTask,
+        {}, terminalProviderConfirmation(), undefined, {
+          workflow: options.workflow,
+          worktreePath: options.worktreePath,
+        });
+    }
     if (options.revisedOrder !== undefined) {
       revision = persistTaskOrderRevision(
         options.projectDir,

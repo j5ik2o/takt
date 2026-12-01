@@ -68,8 +68,41 @@ describe('PR merge clone gate', () => {
       .toMatchObject({ outcome: 'busy' });
     await first.release();
     const second = await acquireCloneGateForPath(project, clonePath, { nonBlocking: true });
-    expect(second).toBeTruthy();
+    expect(second.outcome).toBe('acquired');
     if (second.outcome === 'acquired') await second.release();
+  });
+
+  it('allows independent concurrent executions to hold different clone gates', async () => {
+    const otherClonePath = join(parent, '20260101T0000-merge-pr-126-0123456789abcdef');
+    mkdirSync(otherClonePath, { recursive: true });
+    const first = await acquireCloneGateForPath(project, clonePath);
+    expect(first.outcome).toBe('acquired');
+    if (first.outcome !== 'acquired') return;
+    try {
+      const second = await acquireCloneGateForPath(project, otherClonePath, { nonBlocking: true });
+      expect(second.outcome).toBe('acquired');
+      if (second.outcome === 'acquired') await second.release();
+    } finally {
+      await first.release();
+    }
+  });
+
+  it('issues a fresh token on each acquisition so a released lease cannot re-enter a later holder', async () => {
+    const first = await acquireCloneGateForPath(project, clonePath);
+    expect(first.outcome).toBe('acquired');
+    if (first.outcome !== 'acquired') return;
+    const staleLease = first.lease;
+    await first.release();
+    const second = await acquireCloneGateForPath(project, clonePath);
+    expect(second.outcome).toBe('acquired');
+    if (second.outcome !== 'acquired') return;
+    try {
+      expect(second.lease.token).not.toBe(staleLease.token);
+      await expect(withCloneGate({ projectCwd: project, key: second.lease.key, held: staleLease }, async () => 'x'))
+        .rejects.toBeInstanceOf(CloneGateOrderError);
+    } finally {
+      await second.release();
+    }
   });
 
   it('re-enters only with the same key and the token it took', async () => {

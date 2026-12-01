@@ -33,27 +33,38 @@ describe('clone swap journal ownership', () => {
     return join(parent, `${CLONE_NAME}--journal-${operationId}`);
   }
 
+  function operationFor(operationId: string) {
+    return {
+      operationId,
+      projectDir: project,
+      taskName: 'merge-pr-123',
+      prNumber: 123,
+      headBranch: 'feature/pr',
+      headSha: '1'.repeat(40),
+      baseRepositoryUrl: 'https://example.invalid/base.git',
+      cwd: recorded,
+      candidatePath: `${recorded}--candidate-${operationId}`,
+      backupPath: `${recorded}--backup-${operationId}`,
+      journalDirectory: journalAt(operationId),
+      checked: { head: '1'.repeat(40), refs: '', worktree: '', prHead: '1'.repeat(40) },
+    };
+  }
+
   it('writes each record as a new file that is synced and renamed into place', () => {
-    const journalDirectory = journalAt(OPERATION);
-    const sink = createJournalSink({
-      operationId: OPERATION, cwd: recorded, candidatePath: `${recorded}--candidate-${OPERATION}`,
-      backupPath: `${recorded}--backup-${OPERATION}`, journalDirectory,
-    });
+    const operation = operationFor(OPERATION);
+    const sink = createJournalSink(operation);
     sink.append({ type: 'stage', operationId: OPERATION, stage: 'staged' });
     sink.append({ type: 'stage', operationId: OPERATION, stage: 'checked' });
-    expect(JSON.parse(readFileSync(join(journalDirectory, '001.json'), 'utf-8')))
+    expect(JSON.parse(readFileSync(join(operation.journalDirectory, '001.json'), 'utf-8')))
       .toEqual({ type: 'stage', operationId: OPERATION, stage: 'staged' });
-    expect(JSON.parse(readFileSync(join(journalDirectory, '002.json'), 'utf-8')))
+    expect(JSON.parse(readFileSync(join(operation.journalDirectory, '002.json'), 'utf-8')))
       .toEqual({ type: 'stage', operationId: OPERATION, stage: 'checked' });
-    expect(existsSync(join(journalDirectory, '001.json.tmp'))).toBe(false);
+    expect(existsSync(join(operation.journalDirectory, '001.json.tmp'))).toBe(false);
   });
 
   it('propagates Windows parent directory fsync EPERM after publishing a journal record', () => {
-    const journalDirectory = journalAt(OPERATION);
-    const sink = createJournalSink({
-      operationId: OPERATION, cwd: recorded, candidatePath: `${recorded}--candidate-${OPERATION}`,
-      backupPath: `${recorded}--backup-${OPERATION}`, journalDirectory,
-    });
+    const operation = operationFor(OPERATION);
+    const sink = createJournalSink(operation);
     const fs = process.getBuiltinModule('node:fs') as typeof import('node:fs');
     const realBuiltin = process.getBuiltinModule.bind(process);
     const failure = Object.assign(new Error('synthetic journal parent sync failure'), { code: 'EPERM' });
@@ -70,8 +81,8 @@ describe('clone swap journal ownership', () => {
     try {
       expect(() => sink.append(record)).toThrow(failure);
       expect(sync).toHaveBeenCalledTimes(2);
-      expect(JSON.parse(readFileSync(join(journalDirectory, '001.json'), 'utf8'))).toEqual(record);
-      expect(existsSync(join(journalDirectory, '001.json.tmp'))).toBe(false);
+      expect(JSON.parse(readFileSync(join(operation.journalDirectory, '001.json'), 'utf8'))).toEqual(record);
+      expect(existsSync(join(operation.journalDirectory, '001.json.tmp'))).toBe(false);
     } finally {
       vi.unstubAllGlobals();
     }
@@ -82,17 +93,11 @@ describe('clone swap journal ownership', () => {
   });
 
   it('reports an unfinished swap and its last recorded stage', () => {
-    const journalDirectory = journalAt(OPERATION);
-    const sink = createJournalSink({
-      operationId: OPERATION, cwd: recorded, candidatePath: `${recorded}--candidate-${OPERATION}`,
-      backupPath: `${recorded}--backup-${OPERATION}`, journalDirectory,
-    });
+    const operation = operationFor(OPERATION);
+    const sink = createJournalSink(operation);
     sink.append({
-      type: 'start', operationId: OPERATION, projectDir: project, taskName: 'merge-pr-123', prNumber: 123,
-      headBranch: 'feature/pr', headSha: '1'.repeat(40), baseRepositoryUrl: 'https://example.invalid/base.git',
-      cwd: recorded, candidatePath: `${recorded}--candidate-${OPERATION}`,
-      backupPath: `${recorded}--backup-${OPERATION}`, journalDirectory,
-      checked: { head: '1'.repeat(40), refs: '', worktree: '', prHead: '1'.repeat(40) },
+      type: 'start',
+      ...operation,
       candidate: { head: '1'.repeat(40), refs: '', worktree: '', prHead: '1'.repeat(40) },
       git: { headRepositoryUrl: 'https://example.invalid/fork.git', baseRepositoryUrl: 'https://example.invalid/base.git' },
     });

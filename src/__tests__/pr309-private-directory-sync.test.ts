@@ -111,13 +111,18 @@ it.each([
   directory = mkdtempSync(join(tmpdir(), 'takt-parent-sync-'));
   const target = join(directory, 'value');
   writeFileSync(target, 'FAKE_OLD', { mode: 0o400 });
+  const realPlatform = process.platform;
   vi.stubGlobal('process', Object.create(process, { platform: { value: 'win32' } }));
   injection.failure = { operation, code };
 
   expect.soft(thrownBy(() => writePrivateFileWithMode(target, 'FAKE_NEW', 0o600))).toMatchObject({ code });
   expect.soft(injection.hits).toBe(1);
   expect.soft(readFileSync(target, 'utf8')).toBe(content);
-  expect.soft(statSync(target).mode & 0o777).toBe(mode);
+  if (realPlatform === 'win32') {
+    expect.soft(statSync(target).mode & 0o200).toBe(mode & 0o200);
+  } else {
+    expect.soft(statSync(target).mode & 0o777).toBe(mode);
+  }
   expect(readdirSync(directory)).toEqual(['value']);
 });
 

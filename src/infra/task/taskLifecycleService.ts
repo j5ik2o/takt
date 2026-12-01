@@ -248,7 +248,8 @@ export class TaskLifecycleService {
     reason: string,
   ): TaskState | undefined {
     const failure = { error: reason };
-    return this.store.update((current) => {
+    let failedRecord: TaskRecord | undefined;
+    this.store.update((current) => {
       const index = current.tasks.findIndex((task) => task.name === taskName);
       if (index === -1) return undefined;
       const task = current.tasks[index]!;
@@ -268,10 +269,12 @@ export class TaskLifecycleService {
           },
         }),
       });
+      failedRecord = failed;
       const tasks = [...current.tasks];
       tasks[index] = failed;
       return { tasks };
-    }) && toTaskState(this.tasksFile, this.store.read().tasks.find((task) => task.name === taskName)!);
+    });
+    return failedRecord === undefined ? undefined : toTaskState(this.tasksFile, failedRecord);
   }
 
   /**
@@ -464,8 +467,9 @@ export class TaskLifecycleService {
     count: number,
     goalSetupGuard?: GoalTaskSetupGuard,
     onSetupFailed?: (task: TaskState) => void,
+    excludeTaskNames?: ReadonlySet<string>,
   ): TaskInfo[] {
-    return this.claimPendingTasksForClaim(count, undefined, goalSetupGuard, onSetupFailed).claimed;
+    return this.claimPendingTasksForClaim(count, undefined, goalSetupGuard, onSetupFailed, excludeTaskNames).claimed;
   }
 
   claimTask(taskName: string, workerName: string): TaskClaimResult {
@@ -486,7 +490,11 @@ export class TaskLifecycleService {
     selection?: { readonly workerName: string },
     goalSetupGuard?: GoalTaskSetupGuard,
     onSetupFailed?: (task: TaskState) => void,
+    maxCount?: number,
   ): { claimed: TaskInfo[]; failed: TaskState[] } {
+    if (maxCount !== undefined && maxCount <= 0) {
+      return { claimed: [], failed: [] };
+    }
     const ownedByTask = new Map(owned.map((entry) => [entry.taskName, normalizeClonePath(entry.clonePath)]));
     const claimed: TaskInfo[] = [];
     const setupFailures: TaskRecord[] = [];
@@ -499,6 +507,7 @@ export class TaskLifecycleService {
         const blockedByGoal = new Map<string, boolean>();
         let changed = false;
         const tasks = current.tasks.map((task) => {
+          if (maxCount !== undefined && claimed.length >= maxCount) return task;
           const ownedPath = ownedByTask.get(task.name);
           if (ownedPath === undefined) return task;
           if (task.status !== 'pending' || task.deletion !== undefined || task.remote_assignment !== undefined) {
@@ -640,6 +649,7 @@ export class TaskLifecycleService {
     selection?: { taskName: string; workerName: string },
     goalSetupGuard?: GoalTaskSetupGuard,
     onSetupFailed?: (task: TaskState) => void,
+    excludeTaskNames?: ReadonlySet<string>,
   ): { claimed: TaskInfo[]; failed: TaskState[] } {
     if (count <= 0) {
       return { claimed: [], failed: [] };
@@ -665,6 +675,7 @@ export class TaskLifecycleService {
         const blockedByGoal = new Map<string, boolean>();
         const tasks = current.tasks.map((task) => {
           if (remaining > 0 && task.status === 'pending' && task.deletion === undefined && task.remote_assignment === undefined
+            && !excludeTaskNames?.has(task.name)
             && (selection === undefined || selection.taskName === task.name)
             && (this.goalTasksOnly !== true || task.goal_id !== undefined)) {
             if (task.goal_id !== undefined) {
@@ -723,8 +734,8 @@ export class TaskLifecycleService {
         },
       }));
     } catch (error) {
-      if (written) {
-        // The claim is saved; a lock release failure after the write must not lose it (#169).
+      if (written || (writeStarted && isPublishedPrivateArtifactError(error))) {
+        // The claim is saved; a lock release or post-publication sync failure must not lose it (#169).
         this.warnLockReleaseAfterWrite(error);
       } else if (!writeStarted && error instanceof PrivateFileLockTimeoutError) {
         // Nothing is written before the update callback starts, so only then is a goal-execution.lock

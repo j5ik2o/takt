@@ -14,6 +14,7 @@ export interface PrMergeClonePreparationFields {
   readonly headBranch: string;
   readonly baseBranch: string;
   readonly headSha: string;
+  readonly initialHeadSha?: string;
   readonly headRepositoryUrl: string;
   readonly headRepositoryPushUrls: readonly string[];
   readonly baseRepositoryUrl: string;
@@ -43,6 +44,7 @@ export function prMergeClonePreparationInput(
   return {
     projectCwd: input.projectCwd, cwd: input.cwd, taskName: task.name, prNumber: input.prNumber,
     headBranch: input.headBranch, baseBranch: input.baseBranch, headSha: input.headSha,
+    ...(input.initialHeadSha === undefined ? {} : { initialHeadSha: input.initialHeadSha }),
     headRepositoryUrl: input.headRepositoryUrl, headRepositoryPushUrls: [...input.headRepositoryPushUrls],
     baseRepositoryUrl: input.baseRepositoryUrl, baseDiffRef: input.baseDiffRef, abortSignal: input.abortSignal,
     allowGitHooks: resolveConfigValue(input.projectCwd, 'allowGitHooks') === true,

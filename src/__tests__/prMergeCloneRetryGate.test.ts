@@ -81,20 +81,34 @@ describe('PR merge clone gate before a failed-task retry', () => {
     const held = await acquireCloneGateForPath(project, clonePath);
     expect(held.outcome).toBe('acquired');
     if (held.outcome !== 'acquired') return;
+    const before = new TaskStore(project).read().tasks;
     try {
       // An attempt already running this clone keeps the failed retry from being written under it;
       // it stops before the provider preflight and leaves the record as it was.
-      const outcome = await persistFailedTaskRetry({
+      await expect(persistFailedTaskRetry({
         task: failed, projectDir: project, worktreePath: clonePath, startStep: undefined,
         retryNote: undefined, resumePoint: undefined, workflow: undefined, taskDir: undefined,
         sourceRunSlug: null, restartPoint: undefined,
-      }).then(() => 'remembered', (error: unknown) => String(error));
-      expect(String(outcome)).toMatch(/Managed provider|retry is held|gate/u);
+      })).rejects.toThrow(/PR merge clone retry is held/u);
     } finally {
       await held.release();
     }
-    // The retry may or may not be remembered; either way the failed record is not duplicated.
-    expect(new TaskStore(project).read().tasks).toHaveLength(1);
+    expect(new TaskStore(project).read().tasks).toEqual(before);
+  });
+
+  it('releases the clone gate when retry validation fails after acquisition', async () => {
+    const runner = saveFailedMergeTask();
+    const failed = runner.listFailedTasks()[0]!;
+    rmSync(clonePath, { recursive: true, force: true });
+    await expect(persistFailedTaskRetry({
+      task: failed, projectDir: project, worktreePath: clonePath, startStep: undefined,
+      retryNote: undefined, resumePoint: undefined, workflow: undefined, taskDir: undefined,
+      sourceRunSlug: null, restartPoint: undefined,
+    })).rejects.toThrow();
+    const { acquireCloneGateForPath } = await import('../features/merge/clone-swap-gate.js');
+    const after = await acquireCloneGateForPath(project, clonePath, { nonBlocking: true });
+    expect(after.outcome).toBe('acquired');
+    if (after.outcome === 'acquired') await after.release();
   });
 
   it('claims only the named task the caller already holds the gate for', async () => {
@@ -107,12 +121,12 @@ describe('PR merge clone gate before a failed-task retry', () => {
     if (held.outcome !== 'acquired') return;
     try {
       const result = runner.claimTasksForClaimedClones([
-        { taskName: failed.name, clonePath, lease: held.lease },
+        { taskName: failed.name, clonePath },
       ]);
       expect(result.claimed.map((task) => task.worktreePath)).toEqual([clonePath]);
       expect(result.failed).toEqual([]);
       // A second claim of the same name finds it running and takes nothing else.
-      expect(runner.claimTasksForClaimedClones([{ taskName: failed.name, clonePath, lease: held.lease }]).claimed)
+      expect(runner.claimTasksForClaimedClones([{ taskName: failed.name, clonePath }]).claimed)
         .toEqual([]);
     } finally {
       await held.release();

@@ -63,9 +63,10 @@ export class TaskRunner {
     goalSetupGuard?: GoalTaskSetupGuard,
     onSetupFailed?: (task: TaskState) => void,
     workerName?: string,
+    maxCount?: number,
   ): { claimed: TaskInfo[]; failed: TaskState[] } {
     return this.lifecycle.claimTasksForClaimedClones(owned,
-      workerName === undefined ? undefined : { workerName }, goalSetupGuard, onSetupFailed);
+      workerName === undefined ? undefined : { workerName }, goalSetupGuard, onSetupFailed, maxCount);
   }
 
   failUnreadableGoalTask(taskName: string): TaskState | undefined {
@@ -172,8 +173,9 @@ export class TaskRunner {
     count: number,
     goalSetupGuard?: GoalTaskSetupGuard,
     onSetupFailed?: (task: TaskState) => void,
+    excludeTaskNames?: ReadonlySet<string>,
   ): TaskInfo[] {
-    return this.lifecycle.claimNextTasks(count, goalSetupGuard, onSetupFailed);
+    return this.lifecycle.claimNextTasks(count, goalSetupGuard, onSetupFailed, excludeTaskNames);
   }
 
   failInterruptedRunningTasks(goalId?: string, onRecovered?: (task: TaskState) => void): number {

@@ -41,8 +41,15 @@ const ROOT_PREFIX = 'takt-294-swap-fault-';
 const TAG = 'v-fetched-294';
 
 function git(cwd: string, ...args: string[]): string {
+  const env = { ...process.env };
+  delete env.GIT_DIR;
+  delete env.GIT_WORK_TREE;
+  delete env.GIT_INDEX_FILE;
+  delete env.GIT_OBJECT_DIRECTORY;
+  delete env.GIT_ALTERNATE_OBJECT_DIRECTORIES;
+  delete env.GIT_COMMON_DIR;
   return execFileSync('git', args, {
-    cwd, encoding: 'utf8', env: process.env, stdio: ['ignore', 'pipe', 'pipe'],
+    cwd, encoding: 'utf8', env, stdio: ['ignore', 'pipe', 'pipe'],
   }).trim();
 }
 

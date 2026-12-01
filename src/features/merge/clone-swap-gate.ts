@@ -7,7 +7,8 @@
  * execution lock or the task store lock. Re-entry needs the same key and the same ownership token,
  * and only the outermost call releases the gate file.
  */
-import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, realpathSync } from 'node:fs';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { cloneBaseDirectoryForGate } from '../../infra/task/clone.js';
@@ -133,7 +134,8 @@ export function normalizeCloneParent(projectCwd: string, clonePath: string): str
     if (lstatSync(parentCandidate).isSymbolicLink()) throw new Error(`Clone parent must not be a symlink: ${parentCandidate}`);
     parent = realpathSync(parentCandidate);
   }
-  if (!roots.some((root) => inside(parent, root)) && !isQuietManagedClonePath(projectCwd, clonePath)) {
+  if (!roots.some((root) => inside(parent, root))
+    && !isQuietManagedClonePath(projectCwd, join(parent, basename(candidate)))) {
     throw new Error(`Clone parent is outside the managed clone base directory: ${parent}`);
   }
   return parent;
@@ -215,22 +217,14 @@ interface HeldGate {
 }
 
 const heldGates = new Map<string, HeldGate>();
+const executionGates = new AsyncLocalStorage<ReadonlySet<string>>();
 
 function heldId(key: CloneGateKey): string {
   return `${key.parent}\u0000${key.name}`;
 }
 
-/**
- * The ownership token is derived from a process-local secret and the key, so the same token is
- * handed through one execution while a token for another key, or a token read from a file, can
- * never re-enter this gate.
- */
-const leaseSecret = createHmac('sha256', 'takt-pr-merge-clone-gate')
-  .update(`${process.pid}\u0000${process.ppid}\u0000${Date.now().toString(36)}\u0000${Math.random()}`)
-  .digest('hex');
-
-function cloneGateToken(key: CloneGateKey): string {
-  return createHmac('sha256', leaseSecret).update(`${key.parent}\u0000${key.name}`).digest('hex').slice(0, 32);
+function hasNestedExecutionGate(): boolean {
+  return (executionGates.getStore()?.size ?? 0) > 0;
 }
 
 function sameToken(left: string, right: string): boolean {
@@ -239,15 +233,16 @@ function sameToken(left: string, right: string): boolean {
 }
 
 function enter(key: CloneGateKey): CloneGateLease {
-  const token = cloneGateToken(key);
-  const held = heldGates.get(heldId(key));
+  const id = heldId(key);
+  const held = heldGates.get(id);
   if (held === undefined) {
-    heldGates.set(heldId(key), { key, token, depth: 1 });
-  } else {
-    if (!sameToken(held.token, token)) throw new CloneGateOrderError('Clone gate token changed while it was held');
-    held.depth += 1;
+    // Each outermost acquisition mints a fresh token so a released lease cannot re-enter a later holder.
+    const token = randomBytes(16).toString('hex');
+    heldGates.set(id, { key, token, depth: 1 });
+    return { key, token };
   }
-  return { key, token };
+  held.depth += 1;
+  return { key, token: held.token };
 }
 
 function leave(lease: CloneGateLease): void {
@@ -286,7 +281,7 @@ export async function withCloneGate<Result>(
     }
   }
   const key = options.key;
-  if (heldGates.size > 0) {
+  if (hasNestedExecutionGate() || heldGates.has(heldId(key))) {
     throw new CloneGateOrderError('A clone gate is already held; close it before taking another clone gate');
   }
   const timeoutMs = options.timeoutMs ?? DEFAULT_GATE_TIMEOUT_MS;
@@ -312,7 +307,9 @@ export async function withCloneGate<Result>(
     options.nonBlocking === true ? NON_BLOCKING_TIMEOUT_MS : timeoutMs);
   const lease = enter(key);
   try {
-    return await action(lease);
+    const nextExecutionGates = new Set(executionGates.getStore());
+    nextExecutionGates.add(heldId(key));
+    return await executionGates.run(nextExecutionGates, () => action(lease));
   } finally {
     heldGates.delete(heldId(key));
     handle.release();
@@ -405,7 +402,7 @@ export async function acquireCloneGateForPath(
       async (lease) => lease);
     return { outcome: 'acquired', lease: acquired, release: async () => undefined };
   }
-  if (heldGates.size > 0) {
+  if (hasNestedExecutionGate() || heldGates.has(heldId(keyed.key))) {
     // A second gate never waits inside another: the caller either re-enters with its lease or stops.
     return { outcome: 'busy', reason: 'A clone gate is already held by this execution' };
   }
@@ -466,7 +463,9 @@ export async function acquireCloneGateIfGated(
 export async function acquirePlannedCloneGateKey(
   projectCwd: string, plannedPath: string,
 ): ReturnType<typeof acquireCloneGateForPath> {
-  if (isQuietManagedClonePath(projectCwd, plannedPath)) return acquireCloneGateForPath(projectCwd, plannedPath);
+  if (!outsideManagedCloneBoundary(projectCwd, plannedPath)) {
+    return acquireCloneGateForPath(projectCwd, plannedPath);
+  }
   const parent = dirname(resolve(plannedPath));
   const configuredBase = resolve(dirname(resolve(projectCwd)), 'takt-worktrees');
   if (parent !== configuredBase) {
@@ -478,7 +477,7 @@ export async function acquirePlannedCloneGateKey(
 /** A gate held in memory for a planned clone whose parent is not a named boundary yet. */
 function acquireMemoryCloneGate(key: CloneGateKey): { readonly outcome: 'acquired'; readonly lease: CloneGateLease; readonly release: () => Promise<void> }
   | { readonly outcome: 'unavailable'; readonly reason: string } {
-  if (heldGates.size > 0) {
+  if (hasNestedExecutionGate() || heldGates.has(heldId(key))) {
     return { outcome: 'unavailable', reason: 'A clone gate is already held by this execution' };
   }
   const lease = enter(key);

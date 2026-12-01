@@ -138,8 +138,6 @@ export interface CloneSwapHooks {
 
 const OPERATION_ID_PATTERN = /^[0-9a-f]{32}$/u;
 const SIBLING_NAME_PATTERN = /^[A-Za-z0-9._-]{1,128}$/u;
-// Complete ref name and complete OID. `%(objectname)` is the tag object for annotated tags.
-const EVIDENCE_REF_NAMESPACES = ['refs/heads', 'refs/tags', 'refs/stash', 'refs/remotes', 'refs/notes'] as const;
 
 export function parseRefListing(stdout: string): Map<string, string> {
   const refs = new Map<string, string>();
@@ -211,7 +209,8 @@ export function isOperationId(value: string): boolean {
 }
 
 export function evidenceArguments(): string[] {
-  return ['for-each-ref', '--format=%(refname)%09%(objectname)', ...EVIDENCE_REF_NAMESPACES];
+  // List all refs under refs/ (complete ref name and full OID) so custom namespaces are not missed.
+  return ['for-each-ref', '--format=%(refname)%09%(objectname)', 'refs/'];
 }
 
 export function realIdentity(candidate: string): string | undefined {
@@ -292,8 +291,14 @@ function readText(target: string): string {
 
 export function readJournal(directory: string): CloneSwapJournalRecord[] | undefined {
   if (!existsSync(directory)) return undefined;
+  let entries: string[];
+  try {
+    entries = readdirSync(directory).filter((name) => name.endsWith('.json')).sort();
+  } catch {
+    return undefined;
+  }
   const records: CloneSwapJournalRecord[] = [];
-  for (const entry of readdirSync(directory).filter((name) => name.endsWith('.json')).sort()) {
+  for (const entry of entries) {
     try {
       records.push(JSON.parse(readText(join(directory, entry))) as CloneSwapJournalRecord);
     } catch {
@@ -532,6 +537,7 @@ export async function swapUnpreparedPrMergeClone(
       operationId, projectDir: request.projectDir, taskName: request.taskName, prNumber: request.prNumber,
       headBranch: request.headBranch, headSha: request.headSha, baseRepositoryUrl: request.baseRepositoryUrl,
       cwd: request.cwd, candidatePath, backupPath, journalDirectory, checked: oldEvidence,
+      ...(request.finalizeCandidate === undefined ? {} : { onClosed: request.finalizeCandidate }),
     };
     const journal = createJournalSink(operation);
     // #294: the three paths are identified once; the committed stage compares the installed
@@ -568,6 +574,8 @@ export async function swapUnpreparedPrMergeClone(
       return held('The task store cannot be synced, so the old clone is kept', operation, 'checked');
     }
     journal.append({ type: 'stage', operationId, stage: 'parkIntent' });
+    // Ensure the journal directory entry in the clone parent is durable before the first rename.
+    syncParent(operation.journalDirectory);
     await hooks.gated();
     await renamesDirectory(request.cwd, backupPath);
     journal.append({ type: 'stage', operationId, stage: 'parked' });
@@ -616,7 +624,7 @@ export async function swapUnpreparedPrMergeClone(
     }
     // #294: the record of the completed operation is kept, so a restart can tell a finished swap from
     // an unfinished one by the same operation ID; only the journal is removed to close the swap.
-    journal.append({ type: 'stage', operationId, stage: 'done' });
+    journal.append({ type: 'done', operationId });
     journal.close();
     return { outcome: 'replaced', evidence: installed };
   } catch (error) {
@@ -683,7 +691,11 @@ function sameDirectoryIdentity(
 
 /** A resume reports an unfinished swap to its caller and leaves both copies in place. */
 export function unfinishedSwapReport(operation: CloneSwapOperation, stage: CloneSwapStage): string {
+  const uncheckedCandidate = `${operation.candidatePath}--unchecked`;
+  const candidateLocation = existsSync(operation.candidatePath)
+    ? operation.candidatePath
+    : (existsSync(uncheckedCandidate) ? uncheckedCandidate : operation.cwd);
   return `PR merge clone swap ${operation.operationId} stopped at ${stage};`
     + ` the old clone is ${existsSync(operation.backupPath) ? operation.backupPath : operation.cwd}`
-    + ` and the candidate is ${existsSync(operation.candidatePath) ? operation.candidatePath : operation.cwd}`;
+    + ` and the candidate is ${candidateLocation}`;
 }

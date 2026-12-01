@@ -105,8 +105,8 @@ async function claimTasksUnderCloneGates(
     // finish hook. The claim reports exactly the setup failures it saved, so tasks.yaml is not read again.
     const setupFailedTasks: TaskState[] = [];
     // #294: a saved PR merge clone's gate is taken before the provider path check and the setup
-    // failure save. A competing candidate stays pending; the claim never moves on to another task.
-    const ownedGates = takeSavedCloneGates(taskRunner, cwd, goalTasksOnly);
+    // failure save. A competing candidate stays pending; the claim never moves on to an ungated merge task.
+    const { ownedGates, ungatedMergeTaskNames } = takeSavedCloneGates(taskRunner, cwd, goalTasksOnly);
     try {
       const reportSetupFailure = (task: TaskState): void => {
         setupFailedTasks.push(task);
@@ -114,11 +114,18 @@ async function claimTasksUnderCloneGates(
         if (pending !== undefined) pendingSetupFailures?.add(pending);
       };
       const tasks = ownedGates.length === 0
-        ? taskRunner.claimNextTasks(count, createRuntimeAssignmentSetupGuard(cwd), reportSetupFailure)
-        : taskRunner.claimTasksForClaimedClones(
-          ownedGates.map((gate) => ({ taskName: gate.taskName, clonePath: gate.clonePath, lease: gate })),
+        ? taskRunner.claimNextTasks(
+          count,
           createRuntimeAssignmentSetupGuard(cwd),
           reportSetupFailure,
+          ungatedMergeTaskNames.size > 0 ? ungatedMergeTaskNames : undefined,
+        )
+        : taskRunner.claimTasksForClaimedClones(
+          ownedGates.map((gate) => ({ taskName: gate.taskName, clonePath: gate.clonePath })),
+          createRuntimeAssignmentSetupGuard(cwd),
+          reportSetupFailure,
+          undefined,
+          count,
         ).claimed;
       return { tasks, setupFailedTasks };
     } finally {
@@ -145,31 +152,56 @@ interface HeldClaimGate {
  */
 function takeSavedCloneGates(
   taskRunner: TaskRunner, cwd: string, goalTasksOnly: boolean,
-): HeldClaimGate[] {
-  if (typeof taskRunner.listTaskStateItems !== 'function') return [];
+): { readonly ownedGates: HeldClaimGate[]; readonly ungatedMergeTaskNames: Set<string> } {
+  if (typeof taskRunner.listTaskStateItems !== 'function') {
+    return { ownedGates: [], ungatedMergeTaskNames: new Set() };
+  }
   const pending = taskRunner.listTaskStateItems().filter((task) => task.status === 'pending'
     && (!goalTasksOnly || task.goalId !== undefined));
-  const gates: HeldClaimGate[] = [];
-  for (const task of pending) {
-    if (!isSavedPrMergeTaskState(task)) continue;
-    const clonePath = task.worktreePath!;
-    if (!isQuietManagedClonePath(cwd, clonePath)) continue;
-    const reason = prMergeCloneHoldReason(cwd, clonePath);
-    if (reason !== undefined) {
-      logGateHeld(reason);
-      continue;
+  const ownedGates: HeldClaimGate[] = [];
+  const ungatedMergeTaskNames = new Set<string>();
+  const syncReleases: (() => void)[] = [];
+  try {
+    for (const task of pending) {
+      if (!isSavedPrMergeTaskState(task)) continue;
+      const clonePath = task.worktreePath!;
+      if (!isQuietManagedClonePath(cwd, clonePath)) continue;
+      const reason = prMergeCloneHoldReason(cwd, clonePath);
+      if (reason !== undefined) {
+        logGateHeld(reason);
+        ungatedMergeTaskNames.add(task.name);
+        continue;
+      }
+      const gate = tryAcquireCloneGateFile(cwd, clonePath);
+      if (gate.outcome !== 'acquired') {
+        logGateHeld(gate.reason, undefined);
+        ungatedMergeTaskNames.add(task.name);
+        continue;
+      }
+      const postAcquireReason = prMergeCloneHoldReason(cwd, clonePath);
+      if (postAcquireReason !== undefined) {
+        gate.release();
+        logGateHeld(postAcquireReason);
+        ungatedMergeTaskNames.add(task.name);
+        continue;
+      }
+      syncReleases.push(gate.release);
+      ownedGates.push({
+        taskName: task.name, clonePath, lease: gate.key,
+        release: async () => { gate.release(); },
+      });
     }
-    const gate = tryAcquireCloneGateFile(cwd, clonePath);
-    if (gate.outcome !== 'acquired') {
-      logGateHeld(gate.reason, undefined);
-      continue;
+  } catch (error) {
+    for (const release of syncReleases) {
+      try {
+        release();
+      } catch {
+        // Best-effort cleanup of already-acquired gates when a later gate acquisition fails.
+      }
     }
-    gates.push({
-      taskName: task.name, clonePath, lease: gate.key,
-      release: async () => { gate.release(); },
-    });
+    throw error;
   }
-  return gates;
+  return { ownedGates, ungatedMergeTaskNames };
 }
 
 /**
@@ -340,6 +372,6 @@ export async function failInterruptedTasksWithGoalEvents(taskRunner: TaskRunner,
   if (typeof taskRunner.staleInterruptedTaskCandidates !== 'function') {
     return taskRunner.failInterruptedRunningTasks(undefined, report);
   }
-  const saveable = await withStaleSwapCloneGates(taskRunner, cwd, async (names) => names);
-  return taskRunner.saveInterruptedRunningTasks(saveable, report);
+  return await withStaleSwapCloneGates(taskRunner, cwd, async (saveable) =>
+    taskRunner.saveInterruptedRunningTasks(saveable, report));
 }

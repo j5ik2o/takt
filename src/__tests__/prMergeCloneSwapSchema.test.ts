@@ -50,7 +50,7 @@ describe('PR merge clone swap operation ID schema', () => {
     const data = toTaskData('/project', record);
     expect(data.merge_clone_prepared).toBe(true);
     expect(data.merge_clone_prepared_operation_id).toBe(OPERATION);
-    expect(TaskFileSchema.parse({ task: 'Merge PR #123', ...data })).toMatchObject({
+    expect(TaskFileSchema.parse({ ...data, task: 'Merge PR #123' })).toMatchObject({
       merge_clone_prepared: true, merge_clone_prepared_operation_id: OPERATION,
     });
   });
