@@ -14,6 +14,7 @@ import { z } from 'zod/v4';
 import { ConversationIdSchema } from '../../infra/conversations/schema.js';
 import type { TurnOutcome } from '../../core/daemon/messages.js';
 import { managerInboxTurnEvent } from './inboxEvent.js';
+import { completionInboxEventId, resolveCompletionAttemptRef } from '../../infra/task/goalCompletionIdentity.js';
 
 /** 旧形式のゴール単位の patrol は、新しい見回りとして再生しない。 */
 export async function retireLegacyPatrols(directory: string): Promise<void> {
@@ -42,15 +43,19 @@ export async function receiveInboxChange(change: WatchFileChange, files: DaemonP
     await conversations.ensure(assignment);
     const event = managerInboxTurnEvent(directory, saved);
     const inboxDir = await files.inboxDirectory(directory);
+    const completionAttempt = saved.kind === 'completion'
+      ? resolveCompletionAttemptRef({
+        ...(saved.runSlug === undefined ? {} : { runSlug: saved.runSlug }),
+        ...(saved.executionId === undefined ? {} : { executionId: saved.executionId }),
+      })
+      : undefined;
     const id = saved.kind === 'answer'
       ? saved.goalId === null
         ? `standalone-answer-${createHash('sha256').update(JSON.stringify([inboxDir, saved.questionId])).digest('hex')}`
         : `goal-answer-${createHash('sha256').update(JSON.stringify([inboxDir, saved.goalId, saved.questionId])).digest('hex')}`
-      : saved.kind === 'completion' && saved.runSlug !== undefined
-        ? `goal-completion-${createHash('sha256').update(JSON.stringify([inboxDir, saved.goalId, saved.taskName, 'run', saved.runSlug])).digest('hex')}`
-        : saved.kind === 'completion' && saved.executionId !== undefined
-          ? `goal-completion-${createHash('sha256').update(JSON.stringify([inboxDir, saved.goalId, saved.taskName, 'execution', saved.executionId])).digest('hex')}`
-          : `inbox-${createHash('sha256').update(change.path).digest('hex')}`;
+      : saved.kind === 'completion' && completionAttempt !== undefined
+        ? completionInboxEventId(inboxDir, saved.goalId, saved.taskName, completionAttempt)
+        : `inbox-${createHash('sha256').update(change.path).digest('hex')}`;
     const input: EventInput = { eventId: id, requestId: id, conversationId: conversationId(assignment), source: 'run', occurredAt: saved.createdAt, event };
     const admission = await ingress.accept(input);
     if (admission.kind !== 'accepted') throw new Error(`Inbox event was not accepted: ${admission.reason}`);

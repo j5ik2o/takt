@@ -30,6 +30,7 @@ import { runTaskFinishHooksForStates } from './taskFinishHook.js';
 import { isPublishedPrivateArtifactError } from '../../../shared/utils/private-file.js';
 import { checkQueuedTaskProviders, checkPendingTaskProviders } from './providerPreflight.js';
 import { acquireSavedPrMergeCloneGate } from './prMergeCloneClaimGate.js';
+import { resolveCompletionAttemptRef } from '../../../infra/task/goalCompletionContract.js';
 
 const log = createLogger('worker-pool');
 
@@ -530,11 +531,16 @@ function fillSlots(
       ? executeRunTaskAndComplete(task, taskRunner, cwd, taskExecutionOptions, executionOptions, context)
       : executeRunTaskAndCompleteWithDetails(task, taskRunner, cwd, taskExecutionOptions, goalExecutionOptions, context)
         .then(async (result) => {
-          if (result.completion === undefined || result.runSlug === undefined) {
-            log.error('Goal task completion is missing its saved result or run identifier', { goalId, task: task.name });
+          if (result.completion === undefined
+            || resolveCompletionAttemptRef({ ...(result.runSlug === undefined ? {} : { runSlug: result.runSlug }), executionId: result.executionId ?? task.executionId }) === undefined) {
+            log.error('Goal task completion is missing its saved result or attempt identifier', { goalId, task: task.name });
             return result.success;
           }
-          publishTaskCompletion(taskRunner, cwd, { name: task.name, goalId, executionId: task.executionId }, { runSlug: result.runSlug, completion: result.completion });
+          publishTaskCompletion(taskRunner, cwd, { name: task.name, goalId, executionId: task.executionId }, {
+            ...(result.runSlug === undefined ? {} : { runSlug: result.runSlug }),
+            ...(result.executionId === undefined ? {} : { executionId: result.executionId }),
+            completion: result.completion,
+          });
           return result.success;
         });
     active.set(promise, task);

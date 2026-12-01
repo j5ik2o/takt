@@ -30,6 +30,7 @@ import {
   selectRunSessionContext,
 } from './requeueHelpers.js';
 import { executeAndCompleteTask } from '../execute/taskExecution.js';
+import { publishTaskCompletion } from '../execute/claimTasks.js';
 import { prepareTaskForExecution } from './prepareTaskForExecution.js';
 import {
   cleanupPersistedTaskOrderRevision,
@@ -289,7 +290,39 @@ export async function instructBranch(
       workflow: selectedWorkflow,
     });
 
-    return executeAndCompleteTask(taskForExecution, runner, projectDir, agentOverrides);
+    const goalId = taskForExecution.data?.goal_id;
+    if (goalId === undefined) {
+      return executeAndCompleteTask(taskForExecution, runner, projectDir, agentOverrides);
+    }
+    // A goal task re-executed from `takt list` joins the same publication contract as the
+    // automatic paths (#217): the save marks the attempt and the notice goes to the manager.
+    const { executeTaskAndCompleteWithDetails, executeTaskWithResult } = await import('../execute/taskExecution.js');
+    const details = await executeTaskAndCompleteWithDetails(
+      taskForExecution,
+      runner,
+      projectDir,
+      executeTaskWithResult,
+      agentOverrides,
+      { publishesGoalCompletion: true },
+    );
+    if (details.completion !== undefined) {
+      const executionId = details.executionId ?? taskForExecution.executionId;
+      publishTaskCompletion(
+        runner,
+        projectDir,
+        {
+          name: taskForExecution.name,
+          goalId,
+          ...(executionId === undefined ? {} : { executionId }),
+        },
+        {
+          ...(details.runSlug === undefined ? {} : { runSlug: details.runSlug }),
+          ...(details.executionId === undefined ? {} : { executionId: details.executionId }),
+          completion: details.completion,
+        },
+      );
+    }
+    return details.success;
   };
 
   try {

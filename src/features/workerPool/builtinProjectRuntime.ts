@@ -21,6 +21,7 @@ import { isPublishedPrivateArtifactError } from '../../shared/utils/private-file
 import { createLogger } from '../../shared/utils/debug.js';
 import { getErrorMessage } from '../../shared/utils/error.js';
 import { sanitizeSensitiveText } from '../../shared/utils/sensitiveText.js';
+import { resolveCompletionAttemptRef } from '../../infra/task/goalCompletionContract.js';
 import { terminateManagedProcesses } from '../../shared/utils/spawn.js';
 import { prepareSharedServerPoolForForcedShutdown } from '../../infra/opencode/server-pool.js';
 import { RemoteTaskLifecycle } from '../../infra/task/remoteTaskLifecycle.js';
@@ -320,8 +321,9 @@ export class BuiltinProjectRuntime implements WorkerProject {
         { abortSignal: this.controller.signal, outputMode: 'silent', publishesGoalCompletion: true },
         this.config.ignoreExceed ? { ignoreIterationLimit: true } : undefined)
         .then((result) => {
-          if (result.completion === undefined || result.runSlug === undefined) {
-            log.error('Goal task completion is missing its saved result or run identifier', { goalId: record.goal_id, task: taskName });
+          if (result.completion === undefined
+            || resolveCompletionAttemptRef({ ...(result.runSlug === undefined ? {} : { runSlug: result.runSlug }), executionId: result.executionId ?? task.executionId }) === undefined) {
+            log.error('Goal task completion is missing its saved result or attempt identifier', { goalId: record.goal_id, task: taskName });
             settled = true;
             return;
           }

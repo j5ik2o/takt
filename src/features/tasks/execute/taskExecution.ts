@@ -45,6 +45,8 @@ export type { TaskExecutionOptions, ExecuteTaskOptions };
 export interface TaskCompletionResult {
   completion?: GoalTaskResult;
   runSlug?: string;
+  /** The persisted attempt id; a pre-workflow pause has no runSlug but always has this (#222). */
+  executionId?: string;
   success: boolean;
   failureReason?: string;
   prFailed?: boolean;
@@ -149,17 +151,20 @@ async function executeTaskAndCompleteWithDetailsInScope(
         taskDisplayLabel: parallelOptions?.taskDisplayLabel,
       }, parallelOptions?.publishesGoalCompletion);
       return { success: result.success,
+        executionId: task.executionId,
         ...(result.completion === undefined ? {} : {
           completion: result.completion, runSlug: result.runSlug, failureReason: result.completion.failureReason,
         }) };
     } catch (error) {
       const saved = taskRunner.listTaskStateItems().find((item) => item.name === task.name);
       return { success: false, failureReason: getErrorMessage(error),
+        executionId: task.executionId,
         ...(saved?.completion === undefined ? {} : { completion: saved.completion, runSlug: saved.runSlug }) };
     }
   }
   const startedAt = new Date().toISOString();
   let taskForPersistence = task;
+  const completionExecutionId = (): string | undefined => taskForPersistence.executionId ?? task.executionId;
   const taskAbortController = new AbortController();
   const externalAbortSignal = parallelOptions?.abortSignal;
   const goalId = task.data?.goal_id;
@@ -353,6 +358,7 @@ async function executeTaskAndCompleteWithDetailsInScope(
         success: false,
         failureReason,
         ...(completion === undefined ? {} : { completion, runSlug }),
+        executionId: completionExecutionId(),
       };
     }
 
@@ -421,6 +427,7 @@ async function executeTaskAndCompleteWithDetailsInScope(
         failureReason: taskResult.response,
         taskResult,
         ...(completion === undefined ? {} : { completion, runSlug }),
+        executionId: completionExecutionId(),
       };
     }
 
@@ -445,6 +452,7 @@ async function executeTaskAndCompleteWithDetailsInScope(
         postExecutionFailureReason: prFailedError,
         taskResult,
         ...(completion === undefined ? {} : { completion, runSlug }),
+        executionId: completionExecutionId(),
       };
     }
 
@@ -456,6 +464,7 @@ async function executeTaskAndCompleteWithDetailsInScope(
       ...(taskRunResult.success ? {} : { failureReason: taskResult.response }),
       taskResult,
       ...(completion === undefined ? {} : { completion, runSlug }),
+      executionId: completionExecutionId(),
     };
   } catch (err) {
     const error = err instanceof TaskStoppedError ? err
@@ -463,8 +472,9 @@ async function executeTaskAndCompleteWithDetailsInScope(
     const completedAt = new Date().toISOString();
     const saveFailure = (failure: unknown): TaskCompletionResult => {
       if (failure instanceof GoalPausedError && !workflowStarted) {
-        // 準備中の識別子を再試行元の run として保存しない。
+        // 準備中の識別子を再試行元の run として保存せず、返値も保存レコードと executionId に揃える (#222)。
         taskForPersistence = { ...taskForPersistence, runSlug: undefined };
+        runSlug = undefined;
       }
       if (failure instanceof TaskStoppedError) taskStopError = failure;
       if (isManagedTaskInterruption(failure)) {
@@ -480,7 +490,8 @@ async function executeTaskAndCompleteWithDetailsInScope(
         ...(parallelOptions?.publishesGoalCompletion === undefined ? {} : { completionPublicationPending: parallelOptions.publishesGoalCompletion }),
       });
       return { success: false, failureReason,
-        ...(completion === undefined ? {} : { completion, runSlug }) };
+        ...(completion === undefined ? {} : { completion, runSlug }),
+        executionId: completionExecutionId() };
     };
     try {
       return saveFailure(error);
