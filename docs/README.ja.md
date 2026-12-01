@@ -135,6 +135,7 @@ TAKT の実行には Node.js `>=22.22.0` と Git `>=2.38` が必要です。ゴ�
 - `cursor`: [Cursor Agent](https://docs.cursor.com/)
 - `kiro`: [Kiro CLI](https://kiro.dev/docs/cli/headless/)
 - `devin`: [Devin CLI](https://devin.ai/)
+- `agy`: Antigravity CLI（`agy`、Headless NDJSON モード。ホストの `agy` 既定 OAuth 認証を使用、既定モデル `gemini-4-neon-medium`、Phase 1 は MCP 非対応）
 
 次のツールは、使う機能に応じてインストールしてください。
 
@@ -396,7 +397,7 @@ manager は担当するリポジトリまたは workspace のゴールを進め�
 最小限の `~/.takt/config.yaml` は次の通りです。
 
 ```yaml
-provider: claude-sdk    # claude-sdk, claude (alias), claude-headless, claude-terminal, codex, opencode, deepseek-harness, cursor, copilot, kiro, devin, pi, or mock
+provider: claude-sdk    # claude-sdk, claude (alias), claude-headless, claude-terminal, codex, opencode, deepseek-harness, cursor, copilot, kiro, devin, agy, pi, or mock
 model: sonnet       # プロバイダーにそのまま渡されます
 language: ja        # en or ja
 ```

@@ -21,6 +21,7 @@ export {
   resolveCopilotCliPath,
   resolveKiroCliPath,
   resolveDevinCliPath,
+  resolveAgyCliPath,
   resolveCopilotGithubToken,
   resolveKiroApiKey,
   resolveOpencodeApiKey,

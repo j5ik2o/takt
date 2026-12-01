@@ -319,6 +319,7 @@ describe('runGeneratedWorkflow integration', () => {
     const overrides = buildExecReadonlyProviderProfileOverrides(createTwoJudgeConfig());
 
     expect(Object.keys(overrides).sort()).toEqual([
+      'agy',
       'claude',
       'claude-headless',
       'claude-sdk',
