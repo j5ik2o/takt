@@ -1,4 +1,4 @@
-import type { WorkflowEffect, WorkflowState, WorkflowStep } from '../../models/types.js';
+import type { WorkflowConfig, WorkflowEffect, WorkflowState, WorkflowStep } from '../../models/types.js';
 import type { MergeMethod } from '../../models/config-types.js';
 import type { PrMergeOptions, PrStatus, PrStatusFetchOptions } from './pr-execution-context.js';
 import type { PrCiFailure, PrCiRerunResult } from './pr-ci.js';
@@ -133,6 +133,19 @@ export interface SystemStepServicesOptions extends PrMergeOptions {
   readonly taskContext?: SystemStepTaskContext;
   readonly runtimeState?: SystemStepRuntimeState;
   readonly gitProvider?: SystemStepGitProvider;
+  /**
+   * #292: set when this run restarts a saved one. A run that starts at `startStep` holds restored results whose
+   * evidence was not re-collected by it, so the direct-resume guards of CI recovery apply.
+   */
+  readonly ciRecoveryResume?: {
+    readonly startStep?: string;
+    readonly sourceWorkflow?: WorkflowConfig;
+  };
+  /**
+   * #292: the first missing reference for CI recovery in this run, or `undefined`. Set by the engine before
+   * inputs, effects and rules; a system step asked to stop reports it instead of running the stop effect.
+   */
+  readonly ciRecoveryStopDiagnostic?: () => string | undefined;
 }
 
 export interface SystemStepInputResolutionContext {

@@ -1090,6 +1090,11 @@ async function runWorkflowToCompletionCore(deps: WorkflowRunLoopDeps): Promise<W
         );
       }
 
+      if (result.terminalAbort !== undefined) {
+        abort = abortWorkflow(deps, result.terminalAbort.kind, result.terminalAbort.reason);
+        break;
+      }
+
       if (response.status === 'rate_limited') {
         const terminalOperation = result.terminalOperation ?? {
           origin: reviewerOperationOrigin(step.name),
@@ -1473,6 +1478,11 @@ async function runSingleWorkflowIterationCore(deps: WorkflowRunLoopDeps): Promis
       activeIteration,
     );
     settleFallbackAttempt(deps.state, stepRuntime, response.status);
+  }
+
+  if (result.terminalAbort !== undefined) {
+    const abort = abortWorkflow(deps, result.terminalAbort.kind, result.terminalAbort.reason);
+    return { response, nextStep: ABORT_STEP, isComplete: true, loopDetected: loopCheck.isLoop, abort };
   }
 
   if (response.status === 'blocked') {

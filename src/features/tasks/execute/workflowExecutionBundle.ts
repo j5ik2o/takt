@@ -680,12 +680,46 @@ function writePreparedBundle(bundleRoot: string, prepared: PreparedWorkflowExecu
   writeFileSync(join(bundleRoot, 'manifest.sha256'), `${sha256(manifest)}\n`, { mode: 0o600 });
 }
 
+/**
+ * #292 requeue lineage: identity of the target a managed requeue reopened. The execution boundary supplies it only
+ * after the ledger proved that the same recovery request already selected and created this target, so an existing
+ * published bundle may be reopened instead of reserving a new one.
+ */
+export interface WorkflowBundleReopenProof {
+  readonly recoveryRunId: string;
+  readonly requestKey: string;
+  readonly ownerToken: string;
+  readonly ownerGeneration: number;
+  readonly checkpointHash: string;
+  readonly targetSlug: string;
+}
+
+/**
+ * Publishes a prepared bundle for a fresh target. When the bundle already exists, the run is refused unless a
+ * verified {@link WorkflowBundleReopenProof} names this exact run slug; then the already published bundle is
+ * validated with the same integrity checks the execution loader applies and reopened read-only. The existing
+ * bundle is never deleted or overwritten, and an unverifiable or corrupt bundle is never swallowed.
+ */
 export function publishWorkflowExecutionBundle(
   runPaths: RunPaths,
   prepared: PreparedWorkflowExecutionBundle,
+  reopen?: WorkflowBundleReopenProof,
 ): void {
   if (existsSync(runPaths.workflowBundleAbs)) {
-    throw new Error(`Workflow execution bundle already exists for run "${runPaths.slug}"`);
+    if (!matchesReopenProof(runPaths.slug, reopen)) {
+      throw new Error(`Workflow execution bundle already exists for run "${runPaths.slug}"`);
+    }
+    // The published bundle must load with the same integrity checks the executor relies on; a corrupt or
+    // mismatched bundle keeps the existence error instead of being treated as a valid reopen.
+    try {
+      loadWorkflowExecutionBundle(runPaths);
+    } catch (error) {
+      throw new Error(
+        `Workflow execution bundle for reopened run "${runPaths.slug}" failed validation`,
+        { cause: error },
+      );
+    }
+    return;
   }
   mkdirSync(dirname(runPaths.workflowBundleAbs), { recursive: true });
   const temporary = mkdtempSync(join(dirname(runPaths.workflowBundleAbs), '.workflow-bundle-'));
@@ -696,6 +730,17 @@ export function publishWorkflowExecutionBundle(
     rmSync(temporary, { recursive: true, force: true });
     throw error;
   }
+}
+
+/** True only when the reopen proof is complete and names the same target slug as this run directory. */
+function matchesReopenProof(runSlug: string, reopen: WorkflowBundleReopenProof | undefined): boolean {
+  if (reopen === undefined) return false;
+  return reopen.targetSlug === runSlug
+    && reopen.recoveryRunId.length > 0
+    && reopen.requestKey.length > 0
+    && reopen.ownerToken.length > 0
+    && reopen.ownerGeneration > 0
+    && reopen.checkpointHash.length > 0;
 }
 
 function requireRecord(value: unknown, label: string): Record<string, unknown> {

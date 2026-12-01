@@ -727,12 +727,28 @@ describe('PR status acquisition', () => {
       expect(evidence.checks.find(({ name }) => name === 'e2e')?.jobs[0]).not.toHaveProperty('cancelledBySibling');
     });
 
+    // #292: a check that names a job must be matched to that job. A missing job cannot be replaced by
+    // another failed job of the same run, and a successful job contradicts the failed check.
     it.each([
       ['runのattemptに存在しないjobを指す', `${run}/job/23`],
       ['成功したjobを指す', `${run}/job/22`],
-      ['databaseIdではない番号の/jobs/形式で指す', `${run}/jobs/7`],
-    ] as const)('失敗チェックが%s場合はrunの失敗jobを証拠にする', async (_label, detailsUrl) => {
-      install([{ ...check('COMPLETED', 'FAILURE'), name: 'deploy', detailsUrl }],
+    ] as const)('失敗チェックが%s場合、対象を照合できないためrunの失敗jobで代用せず証拠不足にする',
+      async (_label, detailsUrl) => {
+        install([{ ...check('COMPLETED', 'FAILURE'), name: 'deploy', detailsUrl }],
+          [job(20, 'unit', 'failure', ranStep), job(22, 'lint', 'success', ranStep)], { 20: 'expected 2 to equal 3' });
+
+        const evidence = await failureEvidence() as PrCiFailure;
+        expect(evidence).toMatchObject({ complete: false,
+          unavailable: [{ name: 'deploy', url: detailsUrl, reason: expect.any(String) }] });
+        // The named check is not backed by another failed job. The sibling job remains a separate
+        // run-level entry because the attempt's other failed jobs are still evaluated.
+        expect(evidence.checks.find(({ name }) => name === 'deploy')).toBeUndefined();
+        expect(evidence.checks).toEqual([{ name: 'unit', run: { id: 10, attempt: 1, headSha: 'a'.repeat(40),
+          url: run }, jobs: [{ id: 20, name: 'unit', url: `${run}/job/20`, log: 'expected 2 to equal 3' }] }]);
+      });
+
+    it('databaseIdではない番号の/jobs/形式で指すcheckはrunだけを指すものとして正当な失敗jobを集める', async () => {
+      install([{ ...check('COMPLETED', 'FAILURE'), name: 'deploy', detailsUrl: `${run}/jobs/7` }],
         [job(20, 'unit', 'failure', ranStep), job(22, 'lint', 'success', ranStep)], { 20: 'expected 2 to equal 3' });
 
       expect(await failureEvidence()).toMatchObject({ complete: true, unavailable: [],
@@ -1119,6 +1135,33 @@ describe('PR status acquisition', () => {
     });
     expect(await provider.rerunPrCi(evidence, '/project')).toMatchObject({ success: false,
       runs: [{ id: 10, attempt: 1 }, { id: 11, attempt: 1 }], error: expect.any(String) });
+    expect(execFile.mock.calls.filter(([, args]) => args[1] === 'rerun').map(([, args]) => args))
+      .toEqual([['run', 'rerun', '10', '--failed'], ['run', 'rerun', '11', '--failed']]);
+  });
+
+  // #292 N6: one rerun budget is shared by all runs; a failed or unknown send stops the rest.
+  it('複数runの途中で送信結果が不明になれば、残りのrunを送らず全対象と失敗を返す（対照）', async () => {
+    const provider = new GitHubProvider();
+    const headSha = 'a'.repeat(40);
+    const evidence: PrCiFailure = { number: 123, headSha, complete: true, unavailable: [],
+      checks: [10, 11, 12].map((id) => ({ name: 'unit', run: { id, attempt: 1, headSha,
+        url: `https://github.com/org/repo/actions/runs/${id}` },
+        jobs: [{ id: id + 10, name: 'unit', url: `https://github.com/org/repo/actions/runs/${id}/job/${id + 10}`,
+          log: 'runner outage' }] })) };
+    response.mockImplementation(() => {
+      const args = execFile.mock.calls.at(-1)?.[1] as string[];
+      if (args[0] === 'pr') return JSON.stringify({ number: 123, headRefOid: headSha });
+      if (args[1] === 'rerun') {
+        if (args[2] === '11') throw Object.assign(new Error('request timed out'), { code: 'ETIMEDOUT' });
+        return '';
+      }
+      const id = Number(args[2]);
+      return JSON.stringify({ databaseId: id, url: `https://github.com/org/repo/actions/runs/${id}`,
+        headSha, attempt: 1, status: 'completed', conclusion: 'failure', jobs: [] });
+    });
+
+    expect(await provider.rerunPrCi(evidence, '/project')).toMatchObject({ success: false, failed: true,
+      runs: [{ id: 10, attempt: 1 }, { id: 11, attempt: 1 }, { id: 12, attempt: 1 }], error: expect.any(String) });
     expect(execFile.mock.calls.filter(([, args]) => args[1] === 'rerun').map(([, args]) => args))
       .toEqual([['run', 'rerun', '10', '--failed'], ['run', 'rerun', '11', '--failed']]);
   });
