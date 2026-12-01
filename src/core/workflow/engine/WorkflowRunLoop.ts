@@ -1480,6 +1480,11 @@ async function runSingleWorkflowIterationCore(deps: WorkflowRunLoopDeps): Promis
     settleFallbackAttempt(deps.state, stepRuntime, response.status);
   }
 
+  if (result.terminalAbort !== undefined) {
+    const abort = abortWorkflow(deps, result.terminalAbort.kind, result.terminalAbort.reason);
+    return { response, nextStep: ABORT_STEP, isComplete: true, loopDetected: loopCheck.isLoop, abort };
+  }
+
   if (response.status === 'blocked') {
     const abort = abortWorkflow(deps, 'blocked', 'Workflow blocked and no user input provided');
     return { response, nextStep: ABORT_STEP, isComplete: true, loopDetected: loopCheck.isLoop, abort };

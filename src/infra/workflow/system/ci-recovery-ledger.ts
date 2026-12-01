@@ -249,7 +249,9 @@ export async function beginCiRecoveryRun(input: {
   /** The run's execution record (used for its slug and the saved run it restarts); defaults to the run's own meta. */
   readonly runMetaPath?: string;
 }): Promise<CiRecoveryLedgerRecord> {
-  const target = await resolveLedgerTarget(input.runPaths, input.recoveryRunId);
+  const guarded = await guardCiRecoveryTarget(input.runPaths, input.recoveryRunId);
+  if ('stop' in guarded) throw new CiRecoveryLedgerError(guarded.stop);
+  const target = guarded.target;
   // A managed continuation whose reference could not prove the checkpoint must not open a fresh record: that would
   // re-initialise the lineage to zero. Stop before touching the canonical record.
   assertContinuationCheckpoint(target);
@@ -683,11 +685,11 @@ Promise<{ readonly record: CiRecoveryLedgerRecord; readonly targetSlug: string; 
   if (reference.targetSlug !== runPaths.slug) {
     throw new CiRecoveryLedgerError('CI recovery reference does not match this run');
   }
-  // The parent named by the run's own record is the record the selection continues; it must be the reference's
-  // physical record (the canonical one), not merely the run the request came from.
+  // The parent named by the run's own record is the run this continuation restarted (`reference.sourceSlug`),
+  // while `ledgerSlug` identifies the physical canonical record (A in A->B->C).
   const parent = readRunMeta(runPaths.metaAbs)?.sourceRunSlug;
   const ledgerSlug = reference.ledgerSlug ?? reference.sourceSlug;
-  if (parent !== undefined && parent !== ledgerSlug) {
+  if (parent !== undefined && parent !== reference.sourceSlug) {
     throw new CiRecoveryLedgerError('CI recovery reference does not match the saved run of this run');
   }
   const sourcePaths = buildRunPathsFromRunsDirectory(dirname(runPaths.runRootAbs), ledgerSlug);
@@ -850,13 +852,17 @@ export async function recordCiRecoveryEvidenceGeneration(input: {
   readonly recoveryRunId: string;
   readonly evidenceKey: string;
 }): Promise<CiRecoveryLedgerOutcome> {
+  const guarded = await guardCiRecoveryTarget(input.runPaths, input.recoveryRunId);
+  if ('stop' in guarded) return { ok: false, reason: guarded.stop };
   let refusal: string | undefined;
-  const { record, committed } = await updateRecord(input.runPaths, (current) => {
+  let unchanged = false;
+  const { record, committed } = await updateRecord(guarded.target.runPaths, (current) => {
     if (current === undefined) { refusal = 'CI recovery ledger is missing'; return undefined; }
-    if (current.recoveryRunId !== input.recoveryRunId) { refusal = 'CI recovery ledger belongs to another run'; return undefined; }
-    if (current.evidenceKey === input.evidenceKey) return undefined;
+    if (current.recoveryRunId !== guarded.target.recoveryRunId) { refusal = 'CI recovery ledger belongs to another run'; return undefined; }
+    if (current.evidenceKey === input.evidenceKey) { unchanged = true; return undefined; }
     return { ...current, version: current.version + 1, generation: current.generation + 1, evidenceKey: input.evidenceKey };
   });
+  if (unchanged && record !== undefined) return { ok: true, record };
   if (!committed) return { ok: false, reason: refusal ?? 'CI recovery ledger could not record the evidence generation' };
   if (record === undefined) return { ok: false, reason: 'CI recovery ledger could not record the evidence generation' };
   return { ok: true, record };
@@ -874,10 +880,13 @@ export async function recordCiRecoveryPushReceipt(input: {
   readonly commitStatus?: 'pending' | 'delivered' | 'unknown';
   readonly destinations?: ReadonlyArray<{ readonly destination: string; readonly status: 'notSent' | 'delivered' | 'unknown' }>;
 }): Promise<CiRecoveryLedgerOutcome> {
+  const guarded = await guardCiRecoveryTarget(input.runPaths, input.recoveryRunId);
+  if ('stop' in guarded) return { ok: false, reason: guarded.stop };
   let refusal: string | undefined;
-  const { record, committed } = await updateRecord(input.runPaths, (current) => {
+  let unchanged = false;
+  const { record, committed } = await updateRecord(guarded.target.runPaths, (current) => {
     if (current === undefined) { refusal = 'CI recovery ledger is missing'; return undefined; }
-    if (current.recoveryRunId !== input.recoveryRunId) { refusal = 'CI recovery ledger belongs to another run'; return undefined; }
+    if (current.recoveryRunId !== guarded.target.recoveryRunId) { refusal = 'CI recovery ledger belongs to another run'; return undefined; }
     const operation = current.operations.find((candidate) => candidate.id === input.operationId);
     if (operation === undefined || operation.kind !== 'fix' || operation.headSha !== input.headSha) {
       refusal = 'CI recovery push receipt has no matching fix operation';
@@ -885,7 +894,15 @@ export async function recordCiRecoveryPushReceipt(input: {
     }
     const existing = (current.pushReceipts ?? []).find((receipt) => receipt.operationId === input.operationId);
     if (existing !== undefined) {
-      if (existing.status === input.status) return undefined;
+      const sameContent = existing.status === input.status
+        && existing.headSha === input.headSha
+        && existing.error === input.error
+        && existing.commitStatus === input.commitStatus
+        && JSON.stringify(existing.destinations ?? null) === JSON.stringify(input.destinations ?? null);
+      if (sameContent) {
+        unchanged = true;
+        return undefined;
+      }
       refusal = `CI recovery push receipt for ${input.operationId} already ended as ${existing.status}`;
       return undefined;
     }
@@ -900,6 +917,7 @@ export async function recordCiRecoveryPushReceipt(input: {
       }],
     };
   });
+  if (unchanged && record !== undefined) return { ok: true, record };
   if (!committed) return { ok: false, reason: refusal ?? 'CI recovery ledger could not record the push receipt' };
   if (record === undefined) return { ok: false, reason: 'CI recovery ledger could not record the push receipt' };
   return { ok: true, record };
@@ -950,6 +968,13 @@ export async function selectCiRecoveryTarget(input: {
     const otherForSource = lineage.find((entry) => entry.sourceSlug === input.sourceSlug && !entry.closed);
     if (otherForSource !== undefined) {
       refusal = `CI recovery source ${input.sourceSlug} already selected target ${otherForSource.targetSlug}`;
+      return undefined;
+    }
+    // A continuation target (e.g. B) cannot spawn its successor (C) until B itself has released ownership as the
+    // current tip; otherwise two targets (B and C) could own the canonical record concurrently.
+    const sourceAsTarget = lineage.find((entry) => entry.targetSlug === input.sourceSlug);
+    if (sourceAsTarget !== undefined && (!sourceAsTarget.closed || sourceAsTarget.currentTip !== true)) {
+      refusal = `CI recovery source ${input.sourceSlug} has not released ownership as the current tip`;
       return undefined;
     }
     // A released tip whose action has not reached a confirmed terminal has not finished its effects: the next
@@ -1048,6 +1073,7 @@ export interface CiRecoveryTerminalResult {
     readonly reportDirectory?: string;
     readonly ndjsonLogPath?: string;
     readonly iterations?: number;
+    readonly workflowHasCaccia?: boolean;
   };
 }
 
@@ -1069,6 +1095,7 @@ function restoreResultPaths(runPaths: RunPaths, saved: CiRecoveryTerminalResult[
     runDirectory: runPaths.runRootAbs,
     reportDirectory: runPaths.reportsAbs,
     ...(saved.ndjsonLogPath === undefined ? {} : { ndjsonLogPath: saved.ndjsonLogPath }),
+    ...(saved.workflowHasCaccia === undefined ? {} : { workflowHasCaccia: saved.workflowHasCaccia }),
   };
 }
 
@@ -1298,11 +1325,11 @@ export function readCiRecoveryTaskOuterStateForRun(runPaths: RunPaths): CiRecove
   return saved;
 }
 
-/** Advances the outer state of a run under its lock, deriving the evidence from the run's own files. */
+/** Advances the outer state of a run under its lock, returning `true` only when this call performed the transition. */
 export function advanceCiRecoveryTaskOuterStateForRun(input: {
   readonly runPaths: RunPaths;
   readonly state: 'not-started' | 'started' | 'completed';
-}): void {
+}): boolean {
   const evidence = evidenceFromRun(input.runPaths);
   if (evidence === undefined) {
     throw new CiRecoveryLedgerError('CI recovery task outer state has no workflow terminal result to reference');
@@ -1314,10 +1341,10 @@ export function advanceCiRecoveryTaskOuterStateForRun(input: {
     targetSlug: input.runPaths.slug, resultContentHash: evidence.resultContentHash,
     runSlug: input.runPaths.slug, state: input.state, updatedAt: new Date().toISOString(),
   };
-  runLedgerExclusive(`${path}.lock`, () => {
+  return runLedgerExclusive(`${path}.lock`, () => {
     const existing = readCiRecoveryTaskOuterStateForRun(input.runPaths);
     if (existing !== undefined) {
-      if (existing.state === next.state) return;
+      if (existing.state === next.state) return false;
       const order = { 'not-started': 0, started: 1, completed: 2 } as const;
       if (order[next.state] <= order[existing.state]) {
         throw new CiRecoveryLedgerError('CI recovery task outer state cannot move backwards');
@@ -1325,6 +1352,7 @@ export function advanceCiRecoveryTaskOuterStateForRun(input: {
     }
     ensurePrivateDirectory(dirname(path));
     writeDurableLedgerFile(path, `${JSON.stringify(next, null, 2)}\n`);
+    return true;
   });
 }
 
@@ -1491,6 +1519,7 @@ export async function migrateCiRecoveryLedgerV1(input: {
   if (!/^[0-9a-f]{64}$/i.test(input.legacyHash)) {
     return { ok: false, reason: 'CI recovery migration requires the old record hash' };
   }
+  const normalizedLegacyHash = input.legacyHash.toLowerCase();
   let refusal: string | undefined;
   let migrated = false;
   const { committed, record } = await updateRecord(input.runPaths, (current) => {
@@ -1500,7 +1529,7 @@ export async function migrateCiRecoveryLedgerV1(input: {
         return undefined;
       }
       const migration = current.migration;
-      if (migration !== undefined && migration.legacyHash === input.legacyHash) {
+      if (migration !== undefined && migration.legacyHash === normalizedLegacyHash) {
         // Same hash: the earlier migration's result is returned without adding counts a second time.
         return undefined;
       }
@@ -1516,7 +1545,7 @@ export async function migrateCiRecoveryLedgerV1(input: {
       format: 'takt.ci-recovery-ledger/1', recoveryRunId: input.recoveryRunId, repository: input.repository,
       prNumber: input.prNumber, generation: 0, version: 1,
       consumedFixes: input.legacyConsumedFixes, consumedReruns: input.legacyConsumedReruns, operations: [],
-      migration: { legacyHash: input.legacyHash.toLowerCase(), migratedAt: new Date().toISOString() },
+      migration: { legacyHash: normalizedLegacyHash, migratedAt: new Date().toISOString() },
     };
   });
   if (record === undefined) return { ok: false, reason: refusal ?? 'CI recovery migration could not persist' };

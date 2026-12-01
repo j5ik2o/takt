@@ -451,10 +451,15 @@ export async function createWorkflowExecutionBootstrap(
   let resumeArtifactsManifest: ReturnType<typeof inheritResumeReportSnapshot> | undefined;
   // #292 requeue lineage: a managed requeue reopens the target the first owner already published. Its inherited
   // reports are already in place, so re-inheriting would overwrite the intent-owned snapshot. Only skip when the
-  // target is the proven reopened target and still carries the snapshot the first run produced.
-  const reopenedSnapshotPresent = reopenedTarget !== undefined
-    && readResumeReportSnapshotManifest(cwd, runSlug, options.runPathsDirectory) !== undefined;
-  if (sourceRunSlug && sourceRunSlug !== runSlug && !reopenedSnapshotPresent) {
+  // target is the proven reopened target and still carries the snapshot the first run produced, while preserving
+  // the existing manifest reference in run metadata.
+  const reopenedSnapshotManifest = reopenedTarget === undefined
+    ? undefined
+    : readResumeReportSnapshotManifest(cwd, runSlug, options.runPathsDirectory);
+  if (reopenedSnapshotManifest !== undefined) {
+    resumeArtifactsManifest = reopenedSnapshotManifest;
+  }
+  if (sourceRunSlug && sourceRunSlug !== runSlug && reopenedSnapshotManifest === undefined) {
     try {
       const resumeReportConsumer = options.resumePoint === undefined
         ? undefined

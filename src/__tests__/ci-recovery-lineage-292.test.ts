@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { WorkflowResumePoint } from '../core/models/types.js';
 import { buildRunPaths } from '../core/workflow/run/run-paths.js';
 import {
+  checkpointHashOf,
   decideCiRecoveryRequeue,
   markCiRecoveryTargetCreated,
   markCiRecoveryTargetPublished,
@@ -151,5 +152,36 @@ describe('#292 requeue lineage request keys and migration', () => {
       .toMatchObject({ ok: false });
     expect(findCiRecoveryLineage((await readCiRecoveryLedgerForResume({ runPaths: legacy,
       recoveryRunId: 'legacy' }))!.record, 'missing')).toBeUndefined();
+  });
+
+  it('大文字legacyHashの再移行・別PR番号の再利用拒否・checkpointレポート状態のハッシュ反映を保証する', async () => {
+    const legacy = buildRunPaths(project, 'legacy-upper');
+    const upperHash = 'A'.repeat(64);
+    expect(await migrateCiRecoveryLedgerV1({ runPaths: legacy, recoveryRunId: 'legacy-upper',
+      repository: '/remote', prNumber: 123, legacyHash: upperHash,
+      legacyConsumedFixes: 1, legacyConsumedReruns: 0, oldWriterStopped: true }))
+      .toEqual({ ok: true, migrated: true });
+    expect(await migrateCiRecoveryLedgerV1({ runPaths: legacy, recoveryRunId: 'legacy-upper',
+      repository: '/remote', prNumber: 123, legacyHash: upperHash,
+      legacyConsumedFixes: 1, legacyConsumedReruns: 0, oldWriterStopped: true }))
+      .toEqual({ ok: true, migrated: false });
+
+    const basePoint = resumePoint(1);
+    const withMissing: WorkflowResumePoint = { ...basePoint, missing_report_generations: { 'r.md': ['gen-1'] } };
+    const withRecovery: WorkflowResumePoint = { ...basePoint, report_input_recoveries: { 'r.md': basePoint.stack } };
+    expect(checkpointHashOf(basePoint)).not.toBe(checkpointHashOf(withMissing));
+    expect(checkpointHashOf(basePoint)).not.toBe(checkpointHashOf(withRecovery));
+
+    const source = buildRunPaths(project, 'source-pr-mismatch');
+    const first = await decideCiRecoveryRequeue({
+      runPaths: source, source: { sourceRunSlug: 'source-pr-mismatch', resumeMode: 'requeue' },
+      resumePoint: basePoint, repository: '/remote', prNumber: 123,
+    }, 'target-1');
+    expect(first.kind).toBe('select');
+    const wrongPr = await decideCiRecoveryRequeue({
+      runPaths: source, source: { sourceRunSlug: 'source-pr-mismatch', resumeMode: 'requeue' },
+      resumePoint: basePoint, repository: '/remote', prNumber: 124,
+    }, 'target-2');
+    expect(wrongPr).toMatchObject({ kind: 'refuse', reason: expect.stringContaining('different PR') });
   });
 });

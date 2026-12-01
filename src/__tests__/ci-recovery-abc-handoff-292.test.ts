@@ -135,6 +135,17 @@ describe('#292 A -> B -> C continuation handoff', () => {
     const again = await begin('target-b2', 1);
 
     expect([b.runSlug, again.runSlug]).toEqual(['target-b', 'target-b']);
+    const lineage = (await sourceRecord()).lineage;
+    expect(lineage).toHaveLength(1);
+    expect(lineage?.[0]?.published).toBe(true);
+  });
+
+  it('未解放のB自体を再開元にしてCを選ぶ要求は拒否する', async () => {
+    await seedSource();
+    const b = await begin('target-b', 1);
+
+    await expect(begin('target-c', 2, b.runSlug)).rejects.toThrow();
+    expect(existsSync(join(project, '.takt', 'runs', 'target-c'))).toBe(false);
     expect((await sourceRecord()).lineage).toHaveLength(1);
   });
 });

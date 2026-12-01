@@ -43,6 +43,12 @@ export function checkpointHashOf(resumePoint: WorkflowResumePoint | undefined): 
     iteration: resumePoint.iteration,
     workflow_call_invocations: resumePoint.workflow_call_invocations,
     workflow_step_participations: resumePoint.workflow_step_participations,
+    ...(resumePoint.missing_report_generations === undefined
+      ? {}
+      : { missing_report_generations: resumePoint.missing_report_generations }),
+    ...(resumePoint.report_input_recoveries === undefined
+      ? {}
+      : { report_input_recoveries: resumePoint.report_input_recoveries }),
   });
   return createHash('sha256').update(canonical).digest('hex');
 }
@@ -96,6 +102,9 @@ export async function decideCiRecoveryRequeue(
   }
   if (ledger.record.recoveryRunId !== recoveryRunId) {
     return { kind: 'refuse', reason: 'CI recovery ledger belongs to a different recovery run' };
+  }
+  if (ledger.record.prNumber !== request.prNumber) {
+    return { kind: 'refuse', reason: 'CI recovery ledger belongs to a different PR' };
   }
   const existing = findCiRecoveryLineage(ledger.record, requestKey);
   if (existing !== undefined) {

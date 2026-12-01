@@ -80,7 +80,10 @@ export async function resolvePrCiFailure(
   const context = options.prExecutionContext;
   if (!context || !state) throw new Error('CI failure input requires PR context and workflow state');
   const resume = options.ciRecoveryResume;
-  if (resume?.startStep !== undefined && resume.startStep !== COLLECT_STEP
+  const postCollectionSteps = new Set([
+    'investigate_ci', 'refresh_ci', 'fix_ci', 'review_ci_fix', 'push_ci_fix', 'rerun_ci', 'ci_stopped',
+  ]);
+  if (resume?.startStep !== undefined && postCollectionSteps.has(resume.startStep)
     && !hasInvestigationSummary(state)) {
     // #292: a restored investigation without the summary the stop comment needs cannot lead anywhere.
     throw new Error(CI_RECOVERY_STOPPED_MISSING_EVIDENCE);
@@ -144,9 +147,12 @@ export async function resolvePrCiFailure(
         repository: ledgerContext.headRepositoryUrl, prNumber: ledgerContext.prNumber,
       });
       // Persist the collected evidence generation; totals and operation results carry across HEAD changes.
-      await recordCiRecoveryEvidenceGeneration({
+      const evidenceOutcome = await recordCiRecoveryEvidenceGeneration({
         runPaths: options.runPaths, recoveryRunId: opened.recoveryRunId, evidenceKey,
-      }).catch(() => undefined);
+      });
+      if (!evidenceOutcome.ok) {
+        throw new Error(evidenceOutcome.reason);
+      }
     }
   } catch (error) {
     fetchOptions.signal?.throwIfAborted();

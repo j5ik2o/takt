@@ -237,6 +237,7 @@ function assertStopCommentReferences(
  */
 async function assertCiPushRestartAllowed(
   effect: WorkflowEffect,
+  payload: Record<string, unknown>,
   state: WorkflowState,
   options: SystemStepServicesOptions,
 ): Promise<void> {
@@ -260,7 +261,11 @@ async function assertCiPushRestartAllowed(
   if (ledger === undefined) {
     throw new Error('CI fix push cannot restart: no recovery trial record for this run');
   }
-  const headSha = ledger.record.operations.find((operation) => operation.kind === 'fix')?.headSha;
+  const requestedHeadSha = typeof payload.headSha === 'string' ? payload.headSha : options.prExecutionContext?.headSha;
+  const matchedFix = requestedHeadSha !== undefined
+    ? [...ledger.record.operations].reverse().find((operation) => operation.kind === 'fix' && operation.headSha === requestedHeadSha)
+    : [...ledger.record.operations].reverse().find((operation) => operation.kind === 'fix');
+  const headSha = matchedFix?.headSha;
   if (headSha === undefined) {
     throw new Error('CI fix push cannot restart: the recovery has no fix operation to continue from');
   }
@@ -342,11 +347,15 @@ async function commitAndPushWithFixReservation(
   try {
     const commitOutcome = result.commitOutcome as { status?: 'pending' | 'delivered' | 'unknown' } | undefined;
     const pushOutcomes = result.pushOutcomes as Array<{ destination: string; status: 'notSent' | 'delivered' | 'unknown' }> | undefined;
-    await recordCiRecoveryPushReceipt({ runPaths: options.runPaths, recoveryRunId: record.recoveryRunId,
+    const receiptOutcome = await recordCiRecoveryPushReceipt({ runPaths: options.runPaths, recoveryRunId: record.recoveryRunId,
       operationId: fixOperation.id, headSha, status: succeeded ? 'confirmed' : 'unknown',
       ...(succeeded || typeof result.error !== 'string' ? {} : { error: result.error }),
       ...(commitOutcome?.status === undefined ? {} : { commitStatus: commitOutcome.status }),
       ...(pushOutcomes === undefined ? {} : { destinations: pushOutcomes }) });
+    if (!receiptOutcome.ok) {
+      return { success: false, failed: true,
+        error: `CI fix push receipt could not be persisted; the push outcome is unknown: ${receiptOutcome.reason}` };
+    }
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
     return { success: false, failed: true,
@@ -367,7 +376,7 @@ async function runEffect(
   state: WorkflowState,
 ): Promise<Record<string, unknown>> {
   assertStopCommentReferences(effect, state, options);
-  await assertCiPushRestartAllowed(effect, state, options);
+  await assertCiPushRestartAllowed(effect, payload, state, options);
   switch (effect.type) {
     case 'rerun_ci':
       return rerunCiEffect(options, payload, state);

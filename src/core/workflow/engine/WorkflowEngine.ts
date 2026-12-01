@@ -456,7 +456,11 @@ export class WorkflowEngine extends EventEmitter {
         const nestedEngine = new WorkflowEngine(nestedConfig, nestedCwd, nestedTask, nestedOptions);
         return {
           on: nestedEngine.on.bind(nestedEngine),
-          runWithResult: () => getWorkflowRunExecutor(nestedEngine)(),
+          runWithResult: async () => {
+            const result = await getWorkflowRunExecutor(nestedEngine)();
+            await nestedEngine.settleUnpushedFixReservationsAtTerminal();
+            return result;
+          },
         };
       },
     });
@@ -767,7 +771,8 @@ export class WorkflowEngine extends EventEmitter {
    */
   private ciRecoveryPreflight(step: WorkflowStep): string | undefined {
     const resumed = this.options.startStep !== undefined || this.options.resumePoint !== undefined;
-    if (!resumed || (this.options.startStep !== undefined && this.options.startStep !== step.name)) return undefined;
+    const effectiveStartStep = this.options.startStep ?? this.options.resumePoint?.stack.at(-1)?.step;
+    if (!resumed || (effectiveStartStep !== undefined && effectiveStartStep !== step.name)) return undefined;
     const modifier = this.config.steps.find((candidate) => candidate.name === 'collect_ci_failure');
     if (modifier === undefined) return undefined;
     const recheck = (reason: string): string | undefined => {

@@ -38,6 +38,7 @@ import {
 } from '../../../infra/workflow/system/ci-recovery-lineage.js';
 import {
   beginCiRecoveryRun,
+  markCiRecoveryTarget,
   publishCiRecoveryReference,
   publishCiRecoverySelection,
   readCiRecoveryConfirmedResult,
@@ -277,6 +278,10 @@ class WorkflowRunLifecycleAdapter {
         // `continuation` marker still stops managed actions that cannot prove the checkpoint.
       }
     }
+    // A managed continuation that could not resolve its canonical record stops before reserving any target directory.
+    if (isContinuation && managedContinuation === undefined) {
+      throw new Error('CI recovery continuation refused: the saved source run has no recovery record');
+    }
     const runPaths = reopenExistingTarget
       ? buildRunPathsFromRunsDirectory(runsDirectoryForTarget, targetSlug)
       : this.reserveRunDirectory({
@@ -284,10 +289,6 @@ class WorkflowRunLifecycleAdapter {
         task: input.task,
         requestedRunSlug: input.requestedRunSlug === undefined ? undefined : targetSlug,
       });
-    // A managed continuation that could not resolve its canonical record stops before it can execute anything.
-    if (isContinuation && managedContinuation === undefined) {
-      throw new Error('CI recovery continuation refused: the saved source run has no recovery record');
-    }
     if (lineage !== undefined) {
       await markCiRecoveryTargetCreated({
         runPaths: managedContinuation?.canonicalRunPaths
@@ -314,6 +315,9 @@ class WorkflowRunLifecycleAdapter {
           && candidate.targetSlug === runPaths.slug && candidate.ownerToken === owned.ownerToken);
       if (owned !== undefined && entry === undefined) {
         throw new Error('CI recovery continuation refused: selected target is not recorded for this request');
+      }
+      if (entry !== undefined && entry.closed) {
+        throw new Error('CI recovery continuation refused: selected target was already closed by its owner');
       }
       const referenceBase = {
         format: 'takt.ci-recovery-reference/1' as const,
@@ -378,6 +382,18 @@ class WorkflowRunLifecycleAdapter {
         workflow: input.workflowConfig.name, startedAt: input.startedAt,
       });
       await publishCiRecoveryReference({ runPaths, reference });
+      if (lineage !== undefined) {
+        const published = await markCiRecoveryTarget({
+          runPaths: managedContinuation.canonicalRunPaths,
+          recoveryRunId: ledger.record.recoveryRunId,
+          requestKey: lineage.requestKey,
+          ownerToken: lineage.ownerToken,
+          published: true,
+        });
+        if (!published.ok) {
+          throw new Error(`CI recovery continuation publication could not be confirmed: ${published.reason}`);
+        }
+      }
     }
     const abortController = new AbortController();
     const terminalPublisher = createFileWorkflowRunTerminalPublisher({
@@ -420,6 +436,7 @@ class WorkflowRunLifecycleAdapter {
                 reportDirectory: runPaths.reportsAbs,
                 ndjsonLogPath: join(runPaths.logsAbs, payload.ndjsonLogFile),
                 iterations: payload.iterations,
+                ...(outcome.workflowHasCaccia === undefined ? {} : { workflowHasCaccia: outcome.workflowHasCaccia }),
               },
             },
           });

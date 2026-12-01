@@ -32,6 +32,20 @@ function hasMergeHead(git: (args: string[]) => string): boolean {
   }
 }
 
+function sanitizePushDestination(url: string): string {
+  try {
+    const parsed = new URL(url);
+    if (parsed.username !== '' || parsed.password !== '') {
+      parsed.username = '';
+      parsed.password = '';
+      return parsed.toString();
+    }
+    return url;
+  } catch {
+    return url;
+  }
+}
+
 export async function commitAndPushEffect(
   options: SystemStepServicesOptions,
   payload: { pr: number },
@@ -57,10 +71,11 @@ export async function commitAndPushEffect(
         throw new Error('Explicit PR head push URLs are required');
       }
       const env = await buildSafeGitEnvironment(options.cwd, options);
-      for (const url of urls) pushOutcomes.push({ destination: url, status: 'notSent' });
-      for (const outcome of pushOutcomes) {
+      for (const url of urls) pushOutcomes.push({ destination: sanitizePushDestination(url), status: 'notSent' });
+      for (let index = 0; index < urls.length; index += 1) {
+        const outcome = pushOutcomes[index]!;
         outcome.status = 'unknown';
-        await runGitCommandAbortable(options.cwd, ['push', outcome.destination, refspec], options.abortSignal, env);
+        await runGitCommandAbortable(options.cwd, ['push', urls[index]!, refspec], options.abortSignal, env);
         outcome.status = 'delivered';
       }
     }

@@ -196,4 +196,24 @@ describe('#292 partial send outcomes', () => {
     await h.service.executeEffect({ type: 'commit_and_push', pr: 123 }, { pr: 123 }, h.state);
     expect(mocks.commitEffect).toHaveBeenCalledOnce();
   });
+
+  it('push宛先にuserinfo付きURLが含まれてもpushOutcomesへ認証情報を保存しない', async () => {
+    const actual = await vi.importActual<typeof import('../infra/workflow/system/system-pr-code-effects.js')>(
+      '../infra/workflow/system/system-pr-code-effects.js');
+    const pushed: string[] = [];
+    mocks.push.mockImplementation(async (_cwd: string, args: string[]) => {
+      pushed.push(args[1]!);
+    });
+    const authUrl = 'https://x-access-token:ghs_secret@github.com/org/repo.git';
+
+    const result = await actual.commitAndPushEffect({ cwd: '/clone', projectCwd: '/project',
+      prExecutionContext: { prNumber: 123, headBranch: 'feature/pr', baseBranch: 'main', headSha,
+        headRepositoryUrl: '/remote', headRepositoryPushUrls: [authUrl] } } as never, { pr: 123 });
+
+    expect(pushed).toEqual([authUrl]);
+    expect(result).toMatchObject({
+      success: true,
+      pushOutcomes: [{ destination: 'https://github.com/org/repo.git', status: 'delivered' }],
+    });
+  });
 });

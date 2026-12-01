@@ -380,6 +380,12 @@ async function executeTaskAndCompleteWithDetailsInScope(
     const completedAt = new Date().toISOString();
     // A continuation proven `not-started` by an earlier attempt resumes the normal post-processing once.
     let resumingNotStarted: RunPaths | undefined;
+    // A stop here is reported as a plain failure and never re-runs any outer step: no result save, no finish hook,
+    // no post-processing. It is not routed through the normal interruption catch, which would save a failure again.
+    const stop = (failureReason: string): TaskCompletionResult => {
+      onOuterStop?.(failureReason);
+      return { success: false, failureReason };
+    };
     // #292: a reused confirmed workflow result never re-enters the outer task processing. Its post-processing (result
     // save, commit/push) and finish hook already ran for the original attempt, so they must not run twice. Only
     // durable evidence of that completed outer processing for this exact request and terminal result lets us return
@@ -389,23 +395,27 @@ async function executeTaskAndCompleteWithDetailsInScope(
       // The verified run paths carried by the execution result are the only accepted location: no project `.takt/runs`
       // guess, no caller-supplied path. A result without them cannot prove where its evidence lives.
       const verifiedPaths = taskRunResult.runPaths;
-      // A stop here is reported as a plain failure and never re-runs any outer step: no result save, no finish hook,
-      // no post-processing. It is not routed through the normal interruption catch, which would save a failure again.
-      const stop = (failureReason: string): TaskCompletionResult => {
-        onOuterStop?.(failureReason);
-        return { success: false, failureReason };
-      };
       if (verifiedPaths === undefined || verifiedPaths.slug !== evidence.targetSlug) {
         return stop('CI recovery retry stopped: the saved result has no verified run directory');
       }
       const runsDirectory = dirname(verifiedPaths.runRootAbs);
-      const completed = readCiRecoveryTaskCompletion({
-        runsDirectory, targetSlug: evidence.targetSlug, evidence, runSlug: evidence.targetSlug,
-      });
+      let completed: ReturnType<typeof readCiRecoveryTaskCompletion>;
+      try {
+        completed = readCiRecoveryTaskCompletion({
+          runsDirectory, targetSlug: evidence.targetSlug, evidence, runSlug: evidence.targetSlug,
+        });
+      } catch {
+        return stop('CI recovery retry stopped: saved outer completion evidence could not be read');
+      }
       if (completed === undefined) {
         // Only a durable `not-started` mark proves the earlier attempt failed before any commit/push effect: the one
         // state safe to resume. `started`, a missing state or a conflicting one is an unknown effect and stops.
-        const outer = readCiRecoveryTaskOuterStateForRun(verifiedPaths);
+        let outer: ReturnType<typeof readCiRecoveryTaskOuterStateForRun>;
+        try {
+          outer = readCiRecoveryTaskOuterStateForRun(verifiedPaths);
+        } catch {
+          return stop('CI recovery retry stopped: saved outer state evidence could not be read');
+        }
         if (outer?.state !== 'not-started') {
           return stop('CI recovery retry stopped: the previous post-processing result is unknown or unconfirmed');
         }
@@ -434,10 +444,14 @@ async function executeTaskAndCompleteWithDetailsInScope(
     // `started` immediately before the effect, so a later attempt can tell "definitely not started" (resume) from
     // "started, outcome unknown" (never resend). The reservation is written before postExecutionFlow can act.
     const outerStatePaths = resumingNotStarted ?? taskRunResult.runPaths;
+    let trackingOuterState = resumingNotStarted !== undefined;
     if (taskSuccess && isWorktree && outerStatePaths !== undefined) {
       try {
         // The original attempt first records that the effect has not begun; only then does it reserve the start.
-        if (resumingNotStarted === undefined) advanceCiRecoveryTaskOuterStateForRun({ runPaths: outerStatePaths, state: 'not-started' });
+        if (resumingNotStarted === undefined) {
+          advanceCiRecoveryTaskOuterStateForRun({ runPaths: outerStatePaths, state: 'not-started' });
+          trackingOuterState = true;
+        }
         // The pre-effect failures (issue lookup, clone resolution) must leave the durable `not-started` intact; the
         // reservation to `started` happens after them and immediately before postExecutionFlow.
       } catch {
@@ -449,11 +463,15 @@ async function executeTaskAndCompleteWithDetailsInScope(
         ? resolveTaskIssue(issueNumber, projectRootCwd)
         : resolveTaskIssue(issueNumber, projectRootCwd, gitProvider);
       // Reserve the effect immediately before it can act: from here on the outcome is unknown until it returns.
-      if (outerStatePaths !== undefined) {
+      if (outerStatePaths !== undefined && trackingOuterState) {
+        let claimed = false;
         try {
-          advanceCiRecoveryTaskOuterStateForRun({ runPaths: outerStatePaths, state: 'started' });
+          claimed = advanceCiRecoveryTaskOuterStateForRun({ runPaths: outerStatePaths, state: 'started' });
         } catch {
-          // No state to track for a run without a saved terminal result.
+          return stop('CI recovery post-processing stopped: could not persist started reservation');
+        }
+        if (!claimed) {
+          return stop('CI recovery post-processing stopped: another attempt already claimed started state');
         }
       }
       const postResult = await postExecutionFlow({
