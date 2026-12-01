@@ -27,9 +27,16 @@ it.each(['OPEN', 'CLOSED', 'MERGED'])('returns matching PR evidence with state %
     pullRequest: { ...response(), state } });
 });
 
-it('reads the saved PR identity without tying the shared read to one caller', async () => {
-  await readGoalPullRequestStatus('/project', goal, new AbortController().signal);
-  expect(fetch).toHaveBeenCalledWith(expect.objectContaining({ number: 1950, url: goal.pullRequest!.url }), '/project');
+it('reads the saved PR identity with a shared cancellation signal distinct from the caller signal', async () => {
+  const caller = new AbortController();
+  await readGoalPullRequestStatus('/project', goal, caller.signal);
+  expect(fetch).toHaveBeenCalledWith(
+    expect.objectContaining({ number: 1950, url: goal.pullRequest!.url }),
+    '/project',
+    { signal: expect.any(AbortSignal) },
+  );
+  const fetchOptions = fetch.mock.calls[0]?.[2] as { signal?: AbortSignal } | undefined;
+  expect(fetchOptions?.signal).not.toBe(caller.signal);
 });
 
 it.each([{ headRefName: 'other' }, { baseRefName: 'develop' }])('marks different goal branches as mismatched: %j', async (overrides) => {
@@ -124,7 +131,11 @@ describe('gh pr view call budget', () => {
 
   it('cancels only the caller that aborts a shared read', async () => {
     let resolve!: (value: PrMergeStatus) => void;
-    fetch.mockReturnValue(new Promise((r) => { resolve = r; }));
+    let fetchSignal: AbortSignal | undefined;
+    fetch.mockImplementation((_target: unknown, _cwd: unknown, options?: { signal?: AbortSignal }) => {
+      fetchSignal = options?.signal;
+      return new Promise((r) => { resolve = r; });
+    });
     const first = new AbortController();
     const joiner = new AbortController();
     const firstRead = readGoalPullRequestStatus('/project', goal, first.signal);
@@ -132,8 +143,10 @@ describe('gh pr view call budget', () => {
     const otherRead = read();
     first.abort();
     await expect(firstRead).rejects.toBe(first.signal.reason);
+    expect(fetchSignal?.aborted).toBe(false);
     joiner.abort();
     await expect(joinerRead).rejects.toBe(joiner.signal.reason);
+    expect(fetchSignal?.aborted).toBe(false);
     resolve({ ...response(), state: 'OPEN' });
     expect(await otherRead).toMatchObject({ status: 'available', pullRequest: { state: 'OPEN' } });
     expect(await read()).toMatchObject({ status: 'available' });
@@ -148,7 +161,6 @@ describe('gh pr view call budget', () => {
     for (const elapsed of [60_001, 90_000, 119_999]) {
       expect(await at(elapsed)).toMatchObject({ status: 'available', pullRequest: { state: 'OPEN' } });
     }
-    expect(await refresh()).toEqual({ status: 'unavailable' });
     expect(fetch).toHaveBeenCalledTimes(2);
     await at(120_000);
     expect(fetch).toHaveBeenCalledTimes(3);
@@ -171,7 +183,7 @@ describe('gh pr view call budget', () => {
     now = 330_000;
     expect(await refresh()).toEqual({ status: 'unavailable' });
     expect(await read()).toMatchObject({ status: 'available', pullRequest: { state: 'CLOSED' } });
-    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(fetch).toHaveBeenCalledTimes(3);
   });
 
   it('starts a new read for a refresh instead of joining an earlier one, and keeps the newer result', async () => {
@@ -206,5 +218,220 @@ describe('gh pr view call budget', () => {
     expect(await at(0)).toEqual({ status: 'unavailable' });
     expect(await at(59_999)).toEqual({ status: 'unavailable' });
     expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('bypasses failure backoff on refresh after an initial gh failure', async () => {
+    fetch.mockRejectedValueOnce(rateLimited()).mockResolvedValueOnce(response());
+    expect(await at(0)).toEqual({ status: 'unavailable' });
+    expect(await at(5_000)).toEqual({ status: 'unavailable' });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    now = 10_000;
+    expect(await refresh()).toMatchObject({ status: 'available', pullRequest: { state: 'MERGED' } });
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(await at(15_000)).toMatchObject({ status: 'available', pullRequest: { state: 'MERGED' } });
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('bypasses failure backoff on refresh when a previous status is cached', async () => {
+    fetch
+      .mockResolvedValueOnce({ ...response(), state: 'OPEN' })
+      .mockRejectedValueOnce(rateLimited())
+      .mockResolvedValueOnce({ ...response(), state: 'CLOSED' });
+    expect(await at(0)).toMatchObject({ status: 'available', pullRequest: { state: 'OPEN' } });
+    expect(await at(60_000)).toMatchObject({ status: 'available', pullRequest: { state: 'OPEN' } });
+    expect(fetch).toHaveBeenCalledTimes(2);
+    now = 90_000;
+    expect(await refresh()).toMatchObject({ status: 'available', pullRequest: { state: 'CLOSED' } });
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(await at(95_000)).toMatchObject({ status: 'available', pullRequest: { state: 'CLOSED' } });
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it('aborts the underlying fetch signal immediately when the sole caller aborts', async () => {
+    let fetchSignal: AbortSignal | undefined;
+    fetch.mockImplementation((_target: unknown, _cwd: unknown, options?: { signal?: AbortSignal }) => {
+      fetchSignal = options?.signal;
+      return new Promise<PrMergeStatus>(() => {});
+    });
+    const controller = new AbortController();
+    const reason = new Error('caller cancelled');
+    const pending = readGoalPullRequestStatus('/project', goal, controller.signal);
+    expect(fetchSignal).toBeInstanceOf(AbortSignal);
+    expect(fetchSignal).not.toBe(controller.signal);
+    expect(fetchSignal!.aborted).toBe(false);
+    controller.abort(reason);
+    expect(fetchSignal!.aborted).toBe(true);
+    expect(fetchSignal!.reason).toBe(reason);
+    await expect(pending).rejects.toBe(reason);
+  });
+
+  it('keeps a shared read running while one of two callers remains and aborts it once the second caller aborts', async () => {
+    let fetchSignal: AbortSignal | undefined;
+    fetch.mockImplementation((_target: unknown, _cwd: unknown, options?: { signal?: AbortSignal }) => {
+      fetchSignal = options?.signal;
+      return new Promise<PrMergeStatus>(() => {});
+    });
+    const first = new AbortController();
+    const second = new AbortController();
+    const firstReason = new Error('first cancelled');
+    const secondReason = new Error('second cancelled');
+    const firstRead = readGoalPullRequestStatus('/project', goal, first.signal);
+    const secondRead = readGoalPullRequestStatus('/project', goal, second.signal);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetchSignal).toBeInstanceOf(AbortSignal);
+    first.abort(firstReason);
+    await expect(firstRead).rejects.toBe(firstReason);
+    expect(fetchSignal!.aborted).toBe(false);
+    second.abort(secondReason);
+    expect(fetchSignal!.aborted).toBe(true);
+    expect(fetchSignal!.reason).toBe(secondReason);
+    await expect(secondRead).rejects.toBe(secondReason);
+  });
+
+  it('aborts a shared read when two concurrent callers share the same AbortSignal', async () => {
+    let fetchSignal: AbortSignal | undefined;
+    fetch.mockImplementation((_target: unknown, _cwd: unknown, options?: { signal?: AbortSignal }) => {
+      fetchSignal = options?.signal;
+      return new Promise<PrMergeStatus>(() => {});
+    });
+    const controller = new AbortController();
+    const reason = new Error('shared signal aborted');
+    const firstRead = readGoalPullRequestStatus('/project', goal, controller.signal);
+    const secondRead = readGoalPullRequestStatus('/project', goal, controller.signal);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetchSignal).toBeInstanceOf(AbortSignal);
+    controller.abort(reason);
+    expect(fetchSignal!.aborted).toBe(true);
+    expect(fetchSignal!.reason).toBe(reason);
+    await expect(firstRead).rejects.toBe(reason);
+    await expect(secondRead).rejects.toBe(reason);
+  });
+
+  it('detaches an aborted inflight read immediately before the aborted fetch settles without poisoning the cache', async () => {
+    let rejectAborted!: (error: unknown) => void;
+    let firstSignal: AbortSignal | undefined;
+    fetch
+      .mockImplementationOnce((_target: unknown, _cwd: unknown, options?: { signal?: AbortSignal }) => {
+        firstSignal = options?.signal;
+        return new Promise<PrMergeStatus>((_resolve, reject) => { rejectAborted = reject; });
+      })
+      .mockResolvedValueOnce({ ...response(), state: 'OPEN' });
+    const controller = new AbortController();
+    const reason = new Error('cancelled before settlement');
+    const abortedRead = readGoalPullRequestStatus('/project', goal, controller.signal);
+    controller.abort(reason);
+    await expect(abortedRead).rejects.toBe(reason);
+    expect(firstSignal?.aborted).toBe(true);
+
+    expect(await at(1_000)).toMatchObject({ status: 'available', pullRequest: { state: 'OPEN' } });
+    expect(fetch).toHaveBeenCalledTimes(2);
+
+    rejectAborted(reason);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(await at(2_000)).toMatchObject({ status: 'available', pullRequest: { state: 'OPEN' } });
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not enter failure backoff after a cancelled read rejects', async () => {
+    let rejectAborted!: (error: unknown) => void;
+    fetch
+      .mockImplementationOnce(() => new Promise<PrMergeStatus>((_resolve, reject) => { rejectAborted = reject; }))
+      .mockResolvedValueOnce({ ...response(), state: 'OPEN' });
+    const controller = new AbortController();
+    const reason = new Error('cancelled and rejected');
+    const abortedRead = readGoalPullRequestStatus('/project', goal, controller.signal);
+    controller.abort(reason);
+    await expect(abortedRead).rejects.toBe(reason);
+    rejectAborted(reason);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(await at(1_000)).toMatchObject({ status: 'available', pullRequest: { state: 'OPEN' } });
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not extend an existing failure backoff when a refresh is cancelled', async () => {
+    let rejectAbortedRefresh!: (error: unknown) => void;
+    fetch
+      .mockRejectedValueOnce(rateLimited())
+      .mockImplementationOnce(() => new Promise<PrMergeStatus>((_resolve, reject) => { rejectAbortedRefresh = reject; }))
+      .mockResolvedValueOnce({ ...response(), state: 'OPEN' });
+    expect(await at(0)).toEqual({ status: 'unavailable' });
+    now = 30_000;
+    const controller = new AbortController();
+    const reason = new Error('refresh cancelled');
+    const cancelledRefresh = readGoalPullRequestStatus('/project', goal, controller.signal, { refresh: true });
+    expect(fetch).toHaveBeenCalledTimes(2);
+    controller.abort(reason);
+    await expect(cancelledRefresh).rejects.toBe(reason);
+    rejectAbortedRefresh(reason);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(await at(60_000)).toMatchObject({ status: 'available', pullRequest: { state: 'OPEN' } });
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it.each(['resolve', 'reject', 'abort'] as const)('removes the caller abort listener on %s', async (outcome) => {
+    const controller = new AbortController();
+    const addSpy = vi.spyOn(controller.signal, 'addEventListener');
+    const removeSpy = vi.spyOn(controller.signal, 'removeEventListener');
+    if (outcome === 'resolve') {
+      fetch.mockResolvedValueOnce({ ...response(), state: 'OPEN' });
+      expect(await readGoalPullRequestStatus('/project', goal, controller.signal)).toMatchObject({ status: 'available' });
+    } else if (outcome === 'reject') {
+      fetch.mockRejectedValueOnce(rateLimited());
+      expect(await readGoalPullRequestStatus('/project', goal, controller.signal)).toEqual({ status: 'unavailable' });
+    } else {
+      fetch.mockReturnValueOnce(new Promise<PrMergeStatus>(() => {}));
+      const pending = readGoalPullRequestStatus('/project', goal, controller.signal);
+      controller.abort(new Error('cancelled'));
+      await expect(pending).rejects.toBe(controller.signal.reason);
+    }
+    const registered = addSpy.mock.calls.filter(([event]) => event === 'abort').map(([, listener]) => listener);
+    expect(registered).toHaveLength(1);
+    expect(removeSpy).toHaveBeenCalledWith('abort', registered[0]);
+  });
+
+  it('does not let an aborted concurrent refresh cancel or discard an earlier read', async () => {
+    let resolveEarlier!: (value: PrMergeStatus) => void;
+    let rejectRefresh!: (error: unknown) => void;
+    let earlierSignal: AbortSignal | undefined;
+    let refreshSignal: AbortSignal | undefined;
+    fetch
+      .mockImplementationOnce((_target: unknown, _cwd: unknown, options?: { signal?: AbortSignal }) => {
+        earlierSignal = options?.signal;
+        return new Promise<PrMergeStatus>((resolve) => { resolveEarlier = resolve; });
+      })
+      .mockImplementationOnce((_target: unknown, _cwd: unknown, options?: { signal?: AbortSignal }) => {
+        refreshSignal = options?.signal;
+        return new Promise<PrMergeStatus>((_resolve, reject) => { rejectRefresh = reject; });
+      });
+
+    const earlierController = new AbortController();
+    const refreshController = new AbortController();
+    const refreshReason = new Error('refresh cancelled');
+
+    const earlierRead = readGoalPullRequestStatus('/project', goal, earlierController.signal);
+    const refreshRead = readGoalPullRequestStatus('/project', goal, refreshController.signal, { refresh: true });
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(earlierSignal).toBeInstanceOf(AbortSignal);
+    expect(refreshSignal).toBeInstanceOf(AbortSignal);
+
+    refreshController.abort(refreshReason);
+    await expect(refreshRead).rejects.toBe(refreshReason);
+    expect(earlierSignal!.aborted).toBe(false);
+    expect(refreshSignal!.aborted).toBe(true);
+
+    rejectRefresh(refreshReason);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    resolveEarlier({ ...response(), state: 'OPEN' });
+    expect(await earlierRead).toMatchObject({ status: 'available', pullRequest: { state: 'OPEN' } });
+
+    expect(await at(1_000)).toMatchObject({ status: 'available', pullRequest: { state: 'OPEN' } });
+    expect(fetch).toHaveBeenCalledTimes(2);
   });
 });
