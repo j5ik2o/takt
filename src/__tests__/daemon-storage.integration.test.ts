@@ -2,7 +2,7 @@ import { once } from 'node:events';
 import * as spawnModule from '../shared/utils/spawn.js';
 import { AsyncCommand } from '../infra/daemon/command.js';
 import { createHash, randomUUID } from 'node:crypto';
-import { appendFile, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { appendFile, mkdtemp, readFile, readdir, rm, stat, unlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -34,7 +34,7 @@ import { deferred } from './helpers/controlledDaemon.js';
 import { goalId, goalRecord } from './helpers/goal-fixtures.js';
 import { scenarioText, secretFragmentsIn, splitSecretScenarios } from './helpers/split-secret-scenarios.js';
 
-const injection = vi.hoisted(() => ({ beforeSync: undefined as (() => Promise<void>) | undefined, afterRename: undefined as (() => void) | undefined, renameFailure: false, afterRenameFailure: false, lockReleaseFailure: false, unlinkBeforeOpen: undefined as string | undefined, opened: undefined as string[] | undefined }));
+const injection = vi.hoisted(() => ({ beforeSync: undefined as (() => Promise<void>) | undefined, afterRename: undefined as (() => void) | undefined, renameFailure: false, afterRenameFailure: false, lockReleaseFailure: false, unlinkBeforeOpen: undefined as string | undefined, beforeOpen: undefined as ((path: string) => Promise<void>) | undefined, opened: undefined as string[] | undefined }));
 vi.mock('node:fs/promises', async (original) => {
   const fs = await original<typeof import('node:fs/promises')>();
   return { ...fs,
@@ -47,6 +47,7 @@ vi.mock('node:fs/promises', async (original) => {
     },
     open: async (...args: Parameters<typeof fs.open>) => {
       injection.opened?.push(String(args[0]));
+      if (injection.beforeOpen !== undefined) await injection.beforeOpen(String(args[0]));
       if (injection.unlinkBeforeOpen !== undefined && String(args[0]).endsWith(injection.unlinkBeforeOpen)) {
         injection.unlinkBeforeOpen = undefined; injection.opened = undefined;
         await fs.unlink(String(args[0])).catch(() => undefined);
@@ -116,7 +117,7 @@ function record() {
 afterEach(async () => {
   vi.restoreAllMocks();
   vi.useRealTimers();
-  injection.beforeSync = undefined; injection.afterRename = undefined; injection.renameFailure = false; injection.afterRenameFailure = false; injection.lockReleaseFailure = false; injection.unlinkBeforeOpen = undefined;
+  injection.beforeSync = undefined; injection.afterRename = undefined; injection.renameFailure = false; injection.afterRenameFailure = false; injection.lockReleaseFailure = false; injection.unlinkBeforeOpen = undefined; injection.beforeOpen = undefined; injection.opened = undefined;
   for (const path of roots.splice(0)) await rm(path, { recursive: true, force: true });
 });
 
@@ -305,13 +306,23 @@ describe('durable daemon event storage', () => {
     const own = event('own message', 1);
     const other = { ...event('other message', 2), conversationId: 'another' };
     await store.accept(own); await store.accept(other);
-    // Damage the other conversation's stored event after both events have
-    // been indexed. Reading one conversation's turns must not depend on the
-    // files of other conversations.
-    const otherFile = join(directory, 'daemon-events', `${createHash('sha256').update(other.eventId).digest('hex')}.json`);
-    await writeFile(otherFile, 'not json');
+    // After both events have been indexed, reading one conversation's turns
+    // must open only that conversation's event files and leave unchanged files
+    // of other conversations unopened.
+    const ownFile = eventFile(directory, own);
+    const otherFile = eventFile(directory, other);
+    injection.opened = [];
     const turns = await store.readTurns(own.conversationId);
+    const opened = injection.opened.filter((path) => path.endsWith('.json'));
+    expect(opened).toEqual([ownFile]);
+    expect(opened).not.toContain(otherFile);
     expect(turns.filter((turn) => turn.message !== undefined).map((turn) => turn.message)).toEqual(['own message']);
+    // External corruption of another conversation's file changes its stamp and
+    // is surfaced consistently with a fresh store rather than hidden.
+    injection.opened = undefined;
+    await writeFile(otherFile, 'not json');
+    await expect(new FileEventStore(directory).readTurns(own.conversationId)).rejects.toThrow();
+    await expect(store.readTurns(own.conversationId)).rejects.toThrow();
   });
 
   it('readTurns survives an indexed event file disappearing after a rollback in another instance', async () => {
@@ -811,6 +822,741 @@ describe('durable daemon event storage', () => {
     for await (const value of restored.pending) expect(value.state).toBe('queued');
     await store.markStarted('a', result(input));
     expect((await readdir(join(directory, 'daemon-events'))).some((name) => name.endsWith('.tmp'))).toBe(false);
+  });
+
+  describe('event index consistency across in-place and path replacements (#253)', () => {
+    const managerA = conversationId({ kind: 'repository', repositoryDirectory: '/repo-253-a' });
+    const managerB = conversationId({ kind: 'repository', repositoryDirectory: '/repo-253-b' });
+    const directorConversation = conversationId({ kind: 'daemon' });
+
+    const replyOutcome = (message: string): TurnResult['outcome'] => ({
+      kind: 'completed',
+      result: { kind: 'reply', message },
+    });
+
+    function delegationEvent(
+      eventId: string,
+      sequence: number,
+      managerId: string,
+      operationId: string,
+      text: string,
+      requestId = eventId,
+    ): AcceptedEvent {
+      return {
+        ...event(eventId, sequence, text),
+        requestId,
+        conversationId: managerId,
+        operationId,
+        source: 'director',
+        lane: 'other',
+        event: { kind: 'director_message', directorConversationId: directorConversation, text },
+      };
+    }
+
+    function observationEvent(
+      eventId: string,
+      sequence: number,
+      operationId: string,
+      managerId: string,
+      state: string,
+    ): AcceptedEvent {
+      return {
+        ...event(eventId, sequence),
+        conversationId: directorConversation,
+        operationId,
+        source: 'watcher',
+        lane: 'other',
+        event: {
+          kind: 'watch_observation',
+          observation: {
+            kind: 'director_state_changed',
+            targetId: managerId,
+            generation: 'gen-1',
+            observedAt: '2026-11-03T00:00:00Z',
+            managerConversationId: managerId,
+            repositoryDirectory: '/repo-253-a',
+            goalId: null,
+            state,
+          },
+        },
+      };
+    }
+
+    async function replaceEventFile(
+      path: string,
+      stored:
+        | { state: 'queued'; event: AcceptedEvent }
+        | { state: 'settling' | 'settled'; event: AcceptedEvent; result: TurnResult },
+    ): Promise<void> {
+      await unlink(path);
+      await writePrivateFile(path, JSON.stringify(stored));
+    }
+
+    it.each(['old-first', 'new-first'] as const)(
+      'R1: does not expose a replacement settling delegation under the replaced operation id (%s)',
+      async (order) => {
+        const directory = await root();
+        const resident = new FileEventStore(directory);
+        const oldEvent = delegationEvent('e1', 1, managerA, 'op-old', 'old request');
+        await resident.accept(oldEvent);
+        await settle(resident, oldEvent, replyOutcome('reply-old'));
+        expect(await resident.readDirectorDelegation('op-old', signal())).toMatchObject({
+          operationId: 'op-old',
+          state: 'settled',
+          reply: 'reply-old',
+        });
+
+        const newEvent = delegationEvent('e1', 1, managerA, 'op-new', 'new request');
+        await replaceEventFile(eventFile(directory, oldEvent), {
+          state: 'settling',
+          event: newEvent,
+          result: { ...result(newEvent), outcome: replyOutcome('reply-new') },
+        });
+
+        const fresh = new FileEventStore(directory);
+        const expectedOld = await fresh.readDirectorDelegation('op-old', signal());
+        const expectedNew = await fresh.readDirectorDelegation('op-new', signal());
+        expect(expectedOld).toBeUndefined();
+        expect(expectedNew).toMatchObject({
+          operationId: 'op-new',
+          managerId: managerA,
+          state: 'settling',
+          request: 'new request',
+          reply: 'reply-new',
+        });
+
+        if (order === 'old-first') {
+          expect(await resident.readDirectorDelegation('op-old', signal())).toEqual(expectedOld);
+          expect(await resident.readDirectorDelegation('op-new', signal())).toEqual(expectedNew);
+        } else {
+          expect(await resident.readDirectorDelegation('op-new', signal())).toEqual(expectedNew);
+          expect(await resident.readDirectorDelegation('op-old', signal())).toEqual(expectedOld);
+        }
+      },
+    );
+
+    it.each(['old-manager-first', 'new-manager-first'] as const)(
+      'R2: reconciles manager filter, sequence order, pagination, and totalCount after delegation replacement (%s)',
+      async (order) => {
+        const directory = await root();
+        const resident = new FileEventStore(directory);
+        const d1 = delegationEvent('d1', 1, managerA, 'op-1', 'first request');
+        const d2 = delegationEvent('d2', 2, managerA, 'op-2', 'second request');
+        const d3 = delegationEvent('d3', 3, managerB, 'op-3', 'third request');
+        for (const item of [d1, d2, d3]) {
+          await resident.accept(item);
+          await settle(resident, item, replyOutcome(`reply-${item.eventId}`));
+        }
+        expect((await resident.readDirectorDelegations(0, 10, managerA, signal())).totalCount).toBe(2);
+        expect((await resident.readDirectorDelegations(0, 10, managerB, signal())).totalCount).toBe(1);
+
+        const moved = delegationEvent('d1', 4, managerB, 'op-1-moved', 'moved request');
+        await replaceEventFile(eventFile(directory, d1), {
+          state: 'settling',
+          event: moved,
+          result: { ...result(moved), outcome: replyOutcome('reply-moved') },
+        });
+
+        const fresh = new FileEventStore(directory);
+        const expectedA = await fresh.readDirectorDelegations(0, 10, managerA, signal());
+        const expectedBPage0 = await fresh.readDirectorDelegations(0, 1, managerB, signal());
+        const expectedBPage1 = await fresh.readDirectorDelegations(1, 1, managerB, signal());
+        const expectedAllPage0 = await fresh.readDirectorDelegations(0, 2, undefined, signal());
+        const expectedAllPage1 = await fresh.readDirectorDelegations(2, 2, undefined, signal());
+
+        expect(expectedA.totalCount).toBe(1);
+        expect(expectedA.entries.map((entry) => entry.operationId)).toEqual(['op-2']);
+        expect(expectedBPage0.totalCount).toBe(2);
+        expect(expectedBPage0.entries.map((entry) => entry.operationId)).toEqual(['op-3']);
+        expect(expectedBPage1.totalCount).toBe(2);
+        expect(expectedBPage1.entries.map((entry) => entry.operationId)).toEqual(['op-1-moved']);
+        expect([...expectedAllPage0.entries, ...expectedAllPage1.entries].map((entry) => entry.operationId)).toEqual([
+          'op-2',
+          'op-3',
+          'op-1-moved',
+        ]);
+
+        if (order === 'old-manager-first') {
+          expect(await resident.readDirectorDelegations(0, 10, managerA, signal())).toEqual(expectedA);
+          expect(await resident.readDirectorDelegations(0, 1, managerB, signal())).toEqual(expectedBPage0);
+          expect(await resident.readDirectorDelegations(1, 1, managerB, signal())).toEqual(expectedBPage1);
+        } else {
+          expect(await resident.readDirectorDelegations(0, 1, managerB, signal())).toEqual(expectedBPage0);
+          expect(await resident.readDirectorDelegations(1, 1, managerB, signal())).toEqual(expectedBPage1);
+          expect(await resident.readDirectorDelegations(0, 10, managerA, signal())).toEqual(expectedA);
+        }
+        expect(await resident.readDirectorDelegations(0, 2, undefined, signal())).toEqual(expectedAllPage0);
+        expect(await resident.readDirectorDelegations(2, 2, undefined, signal())).toEqual(expectedAllPage1);
+      },
+    );
+
+    it.each(['settled', 'settling'] as const)(
+      'R3: invalidates cached settled turns on same-inode same-mtime same-size in-place rewrite (%s replacement)',
+      async (replacementState) => {
+        const directory = await root();
+        const resident = new FileEventStore(directory);
+        const oldEvent: AcceptedEvent = { ...event('t2', 1, 'message-old'), operationId: 'operation-a' };
+        await resident.accept(oldEvent);
+        await settle(resident, oldEvent, replyOutcome('reply-old-pad'));
+
+        const path = eventFile(directory, oldEvent);
+        const pinnedSeconds = 1_700_000_000;
+        await utimes(path, pinnedSeconds, pinnedSeconds);
+        expect(await resident.readTurns(oldEvent.conversationId)).toEqual([
+          {
+            operationId: 'operation-a',
+            message: 'message-old',
+            acceptedSequence: 1,
+            pending: false,
+            outcome: replyOutcome('reply-old-pad'),
+          },
+        ]);
+
+        const before = await stat(path, { bigint: true });
+        const oldBytes = (await readFile(path)).length;
+        const newEvent: AcceptedEvent = { ...event('t2', 1, 'message-new'), operationId: 'operation-b' };
+        // "settling" is 1 byte longer than "settled", so shorten reply by 1 byte to keep identical file size.
+        const replacementReply = replacementState === 'settled' ? 'reply-new-pad' : 'reply-new-pa';
+        const content = JSON.stringify({
+          state: replacementState,
+          event: newEvent,
+          result: { ...result(newEvent), outcome: replyOutcome(replacementReply) },
+        });
+        expect(Buffer.byteLength(content)).toBe(oldBytes);
+
+        await writeFile(path, content);
+        await utimes(path, pinnedSeconds, pinnedSeconds);
+        const after = await stat(path, { bigint: true });
+        expect({ ino: after.ino, mtimeNs: after.mtimeNs, size: after.size }).toEqual({
+          ino: before.ino,
+          mtimeNs: before.mtimeNs,
+          size: before.size,
+        });
+
+        const freshTurns = await new FileEventStore(directory).readTurns(oldEvent.conversationId);
+        if (replacementState === 'settled') {
+          expect(freshTurns).toEqual([
+            {
+              operationId: 'operation-b',
+              message: 'message-new',
+              acceptedSequence: 1,
+              pending: false,
+              outcome: replyOutcome(replacementReply),
+            },
+          ]);
+        } else {
+          expect(freshTurns).toEqual([
+            {
+              operationId: 'operation-b',
+              message: 'message-new',
+              acceptedSequence: 1,
+              pending: false,
+            },
+          ]);
+        }
+        expect(await resident.readTurns(oldEvent.conversationId)).toEqual(freshTurns);
+      },
+    );
+
+    it.each(['settled-cached', 'queued-uncached', 'settling-uncached', 'settled-evicted'] as const)(
+      'R4: keeps readTurns consistent across conversation moves in both call orders (%s)',
+      async (cacheState) => {
+        for (const order of ['new-first', 'old-first'] as const) {
+          const directory = await root();
+          const resident = cacheState === 'settled-evicted'
+            ? new FileEventStore(directory, undefined, { settledTurnLimit: 1 })
+            : new FileEventStore(directory);
+          const original: AcceptedEvent = {
+            ...event('t-move', 1, 'message-old'),
+            conversationId: 'conversation-x',
+            operationId: 'operation-a',
+          };
+          await resident.accept(original);
+          if (cacheState === 'settling-uncached') {
+            const output = result(original);
+            await resident.markStarted(original.eventId, output);
+            await resident.saveResult(original.eventId, output);
+          } else if (cacheState === 'settled-cached' || cacheState === 'settled-evicted') {
+            await settle(resident, original);
+          }
+          if (cacheState === 'settled-evicted') {
+            const keeper: AcceptedEvent = {
+              ...event('t-keeper', 2, 'keeper-message'),
+              conversationId: 'conversation-x',
+              operationId: 'operation-keeper',
+            };
+            await resident.accept(keeper);
+            await settle(resident, keeper);
+          }
+          // Populate the resident index (and cache / evict according to cacheState).
+          await resident.readTurns('conversation-x');
+
+          const moved: AcceptedEvent = {
+            ...event('t-move', 1, 'message-moved'),
+            conversationId: 'conversation-y',
+            operationId: 'operation-b',
+          };
+          await replaceEventFile(eventFile(directory, original), {
+            state: 'settled',
+            event: moved,
+            result: result(moved),
+          });
+
+          const fresh = new FileEventStore(directory);
+          const expectedX = await fresh.readTurns('conversation-x');
+          const expectedY = await fresh.readTurns('conversation-y');
+          expect(expectedY).toEqual([
+            {
+              operationId: 'operation-b',
+              message: 'message-moved',
+              acceptedSequence: 1,
+              pending: false,
+              outcome: { kind: 'interrupted' },
+            },
+          ]);
+
+          if (order === 'new-first') {
+            expect(await resident.readTurns('conversation-y')).toEqual(expectedY);
+            expect(await resident.readTurns('conversation-x')).toEqual(expectedX);
+            expect(await resident.readTurns('conversation-y')).toEqual(expectedY);
+          } else {
+            expect(await resident.readTurns('conversation-x')).toEqual(expectedX);
+            expect(await resident.readTurns('conversation-y')).toEqual(expectedY);
+          }
+        }
+      },
+    );
+
+    it('R5a: handles delegation-to-human replacement without throwing identity mismatch', async () => {
+      const directory = await root();
+      const resident = new FileEventStore(directory);
+      const delegation = delegationEvent('e-kind-1', 1, managerA, 'op-del', 'delegation text');
+      await resident.accept(delegation);
+      await settle(resident, delegation, replyOutcome('del-reply'));
+      expect(await resident.readDirectorDelegation('op-del', signal())).toBeDefined();
+
+      const human: AcceptedEvent = {
+        ...event('e-kind-1', 1, 'human text'),
+        conversationId: 'conversation-x',
+        operationId: 'op-human',
+      };
+      await replaceEventFile(eventFile(directory, delegation), {
+        state: 'settled',
+        event: human,
+        result: result(human),
+      });
+
+      const fresh = new FileEventStore(directory);
+      expect(await resident.readDirectorDelegation('op-del', signal())).toEqual(
+        await fresh.readDirectorDelegation('op-del', signal()),
+      );
+      expect(await resident.readDirectorDelegations(0, 10, undefined, signal())).toEqual(
+        await fresh.readDirectorDelegations(0, 10, undefined, signal()),
+      );
+      expect(await resident.readTurns('conversation-x')).toEqual(await fresh.readTurns('conversation-x'));
+    });
+
+    it('R5b: discovers human-to-delegation replacement on resident store', async () => {
+      const directory = await root();
+      const resident = new FileEventStore(directory);
+      const human: AcceptedEvent = {
+        ...event('e-kind-2', 1, 'human text'),
+        conversationId: 'conversation-x',
+        operationId: 'op-human',
+      };
+      await resident.accept(human);
+      await settle(resident, human);
+      expect(await resident.readTurns('conversation-x')).toHaveLength(1);
+
+      const delegation = delegationEvent('e-kind-2', 1, managerA, 'op-del', 'new delegation');
+      await replaceEventFile(eventFile(directory, human), {
+        state: 'settled',
+        event: delegation,
+        result: { ...result(delegation), outcome: replyOutcome('new-del-reply') },
+      });
+
+      const fresh = new FileEventStore(directory);
+      expect(await resident.readDirectorDelegation('op-del', signal())).toEqual(
+        await fresh.readDirectorDelegation('op-del', signal()),
+      );
+      expect(await resident.readDirectorDelegations(0, 10, managerA, signal())).toEqual(
+        await fresh.readDirectorDelegations(0, 10, managerA, signal()),
+      );
+      expect(await resident.readTurns('conversation-x')).toEqual([]);
+    });
+
+    it('R5c: handles observation-to-human replacement without throwing identity mismatch', async () => {
+      const directory = await root();
+      const resident = new FileEventStore(directory);
+      const obsToHuman = observationEvent('e-obs-1', 1, 'op-obs-1', managerA, 'running');
+      await resident.accept(obsToHuman);
+      await settle(resident, obsToHuman);
+      expect(await resident.readDirectorObservation('op-obs-1', signal())).toBeDefined();
+
+      const replacedHuman: AcceptedEvent = {
+        ...event('e-obs-1', 1, 'now human'),
+        conversationId: 'conversation-x',
+        operationId: 'op-now-human',
+      };
+      await replaceEventFile(eventFile(directory, obsToHuman), {
+        state: 'settled',
+        event: replacedHuman,
+        result: result(replacedHuman),
+      });
+
+      const fresh = new FileEventStore(directory);
+      expect(await resident.readDirectorObservation('op-obs-1', signal())).toEqual(
+        await fresh.readDirectorObservation('op-obs-1', signal()),
+      );
+      expect(await resident.readTurns('conversation-x')).toEqual(await fresh.readTurns('conversation-x'));
+    });
+
+    it('R5d: reconciles observation-to-observation operation replacement and human-to-observation promotion', async () => {
+      const directory = await root();
+      const resident = new FileEventStore(directory);
+      const obsToObs = observationEvent('e-obs-2', 1, 'op-obs-2-old', managerA, 'queued');
+      const humanToObs: AcceptedEvent = {
+        ...event('e-obs-3', 2, 'human text'),
+        conversationId: 'conversation-x',
+        operationId: 'op-human-3',
+      };
+      for (const item of [obsToObs, humanToObs]) {
+        await resident.accept(item);
+        await settle(resident, item);
+      }
+      expect(await resident.readDirectorObservation('op-obs-2-old', signal())).toBeDefined();
+      expect(await resident.readTurns('conversation-x')).toHaveLength(1);
+
+      const replacedObs = observationEvent('e-obs-2', 1, 'op-obs-2-new', managerB, 'settled');
+      const promotedObs = observationEvent('e-obs-3', 2, 'op-obs-3-new', managerA, 'idle');
+      await replaceEventFile(eventFile(directory, obsToObs), {
+        state: 'settled',
+        event: replacedObs,
+        result: result(replacedObs),
+      });
+      await replaceEventFile(eventFile(directory, humanToObs), {
+        state: 'settled',
+        event: promotedObs,
+        result: result(promotedObs),
+      });
+
+      const fresh = new FileEventStore(directory);
+      expect(await resident.readDirectorObservation('op-obs-2-old', signal())).toBeUndefined();
+      expect(await resident.readDirectorObservation('op-obs-2-new', signal())).toEqual(
+        await fresh.readDirectorObservation('op-obs-2-new', signal()),
+      );
+      expect(await resident.readDirectorObservation('op-obs-3-new', signal())).toEqual(
+        await fresh.readDirectorObservation('op-obs-3-new', signal()),
+      );
+    });
+
+    it('R6: reconciles swapped acceptedSequence and requestId across two replaced files without index conflicts', async () => {
+      const directory = await root();
+      const resident = new FileEventStore(directory);
+      const e1 = delegationEvent('swap-1', 1, managerA, 'op-swap-1', 'first', 'req-1');
+      const e2 = delegationEvent('swap-2', 2, managerA, 'op-swap-2', 'second', 'req-2');
+      await resident.accept(e1);
+      await resident.accept(e2);
+      await settle(resident, e1, replyOutcome('reply-1'));
+      await settle(resident, e2, replyOutcome('reply-2'));
+      expect((await resident.readDirectorDelegations(0, 10, managerA, signal())).entries.map((entry) => entry.operationId))
+        .toEqual(['op-swap-1', 'op-swap-2']);
+      expect((await resident.readTurns(managerA)).map((entry) => entry.operationId)).toEqual(['op-swap-1', 'op-swap-2']);
+
+      const e1Swapped = delegationEvent('swap-1', 2, managerA, 'op-swap-1', 'first-swapped', 'req-2');
+      const e2Swapped = delegationEvent('swap-2', 1, managerA, 'op-swap-2', 'second-swapped', 'req-1');
+      await replaceEventFile(eventFile(directory, e1), {
+        state: 'settled',
+        event: e1Swapped,
+        result: { ...result(e1Swapped), outcome: replyOutcome('reply-1-swapped') },
+      });
+      await replaceEventFile(eventFile(directory, e2), {
+        state: 'settled',
+        event: e2Swapped,
+        result: { ...result(e2Swapped), outcome: replyOutcome('reply-2-swapped') },
+      });
+
+      const fresh = new FileEventStore(directory);
+      expect(await resident.readDirectorDelegations(0, 10, managerA, signal())).toEqual(
+        await fresh.readDirectorDelegations(0, 10, managerA, signal()),
+      );
+      expect(await resident.readTurns(managerA)).toEqual(await fresh.readTurns(managerA));
+      expect((await resident.readTurns(managerA)).map((entry) => entry.operationId)).toEqual(['op-swap-2', 'op-swap-1']);
+    });
+
+    it('R7a: tolerates concurrent deletion between refresh and file read in readDirectorDelegation', async () => {
+      const directory = await root();
+      const resident = new FileEventStore(directory);
+      const delegation = delegationEvent('race-del-1', 1, managerA, 'op-race-del', 'request');
+      await resident.accept(delegation);
+      await settle(resident, delegation, replyOutcome('reply'));
+      expect(await resident.readDirectorDelegation('op-race-del', signal())).toBeDefined();
+
+      injection.unlinkBeforeOpen = `${createHash('sha256').update(delegation.eventId).digest('hex')}.json`;
+      expect(await resident.readDirectorDelegation('op-race-del', signal())).toBeUndefined();
+    });
+
+    it('R7b: tolerates concurrent deletion between refresh and file read in readDirectorObservation', async () => {
+      const directory = await root();
+      const resident = new FileEventStore(directory);
+      const observation = observationEvent('race-obs-1', 1, 'op-race-obs', managerA, 'running');
+      await resident.accept(observation);
+      await settle(resident, observation);
+      expect(await resident.readDirectorObservation('op-race-obs', signal())).toBeDefined();
+
+      injection.unlinkBeforeOpen = `${createHash('sha256').update(observation.eventId).digest('hex')}.json`;
+      expect(await resident.readDirectorObservation('op-race-obs', signal())).toBeUndefined();
+    });
+
+    it('R7c: reconciles concurrent replacement between refresh and file read in readDirectorDelegation', async () => {
+      const directory = await root();
+      const resident = new FileEventStore(directory);
+      const original = delegationEvent('race-rep-del', 1, managerA, 'op-old', 'old');
+      await resident.accept(original);
+      await settle(resident, original, replyOutcome('reply-old'));
+      expect(await resident.readDirectorDelegation('op-old', signal())).toBeDefined();
+
+      const targetPath = eventFile(directory, original);
+      const replacement = delegationEvent('race-rep-del', 1, managerA, 'op-new', 'new');
+      injection.beforeOpen = async (path) => {
+        if (path !== targetPath) return;
+        injection.beforeOpen = undefined;
+        await replaceEventFile(targetPath, {
+          state: 'settling',
+          event: replacement,
+          result: { ...result(replacement), outcome: replyOutcome('reply-new') },
+        });
+      };
+      expect(await resident.readDirectorDelegation('op-old', signal())).toBeUndefined();
+      expect(await resident.readDirectorDelegation('op-new', signal())).toMatchObject({
+        operationId: 'op-new',
+        state: 'settling',
+        reply: 'reply-new',
+      });
+    });
+
+    it('R7d: reconciles concurrent replacement between refresh and file read in readDirectorObservation', async () => {
+      const directory = await root();
+      const resident = new FileEventStore(directory);
+      const original = observationEvent('race-rep-obs', 1, 'op-obs-old', managerA, 'old');
+      await resident.accept(original);
+      await settle(resident, original);
+      expect(await resident.readDirectorObservation('op-obs-old', signal())).toBeDefined();
+
+      const targetPath = eventFile(directory, original);
+      const replacement = observationEvent('race-rep-obs', 1, 'op-obs-new', managerB, 'new');
+      injection.beforeOpen = async (path) => {
+        if (path !== targetPath) return;
+        injection.beforeOpen = undefined;
+        await replaceEventFile(targetPath, {
+          state: 'settled',
+          event: replacement,
+          result: result(replacement),
+        });
+      };
+      expect(await resident.readDirectorObservation('op-obs-old', signal())).toBeUndefined();
+      expect(await resident.readDirectorObservation('op-obs-new', signal())).toMatchObject({ state: 'new' });
+    });
+
+    it('R7e: reconciles concurrent replacement with bounded 2-pass retry in readDirectorDelegations', async () => {
+      const directory = await root();
+      const resident = new FileEventStore(directory);
+      const original = delegationEvent('race-rep-list', 1, managerA, 'op-a', 'req-a');
+      await resident.accept(original);
+      await settle(resident, original, replyOutcome('reply-a'));
+      expect((await resident.readDirectorDelegations(0, 10, managerA, signal())).totalCount).toBe(1);
+
+      const targetPath = eventFile(directory, original);
+      let openCount = 0;
+      const replacements = [
+        delegationEvent('race-rep-list', 1, managerA, 'op-b', 'req-b'),
+        delegationEvent('race-rep-list', 1, managerA, 'op-c', 'req-c'),
+        delegationEvent('race-rep-list', 1, managerB, 'op-d', 'req-d'),
+      ];
+      injection.beforeOpen = async (path) => {
+        if (path !== targetPath) return;
+        const next = replacements[openCount++];
+        if (next === undefined) {
+          injection.beforeOpen = undefined;
+          return;
+        }
+        const savedHook = injection.beforeOpen;
+        injection.beforeOpen = undefined;
+        await replaceEventFile(targetPath, {
+          state: 'settled',
+          event: next,
+          result: { ...result(next), outcome: replyOutcome(`reply-${next.operationId}`) },
+        });
+        injection.beforeOpen = savedHook;
+      };
+      const duringRace = await resident.readDirectorDelegations(0, 10, managerA, signal());
+      injection.beforeOpen = undefined;
+      expect(duringRace).toEqual({ entries: [], totalCount: 0 });
+      expect(await resident.readDirectorDelegations(0, 10, undefined, signal())).toEqual(
+        await new FileEventStore(directory).readDirectorDelegations(0, 10, undefined, signal()),
+      );
+    });
+
+    it('R7f: reconciles concurrent conversation-moving replacement between refresh and file read in readTurns', async () => {
+      const directory = await root();
+      const resident = new FileEventStore(directory);
+      const original: AcceptedEvent = {
+        ...event('race-rep-turn', 1, 'old-turn'),
+        conversationId: 'conversation-x',
+        operationId: 'op-x',
+      };
+      await resident.accept(original);
+      expect(await resident.readTurns('conversation-x')).toHaveLength(1);
+
+      const targetPath = eventFile(directory, original);
+      const replacement: AcceptedEvent = {
+        ...event('race-rep-turn', 1, 'moved-turn'),
+        conversationId: 'conversation-y',
+        operationId: 'op-y',
+      };
+      injection.beforeOpen = async (path) => {
+        if (path !== targetPath) return;
+        injection.beforeOpen = undefined;
+        await replaceEventFile(targetPath, {
+          state: 'settled',
+          event: replacement,
+          result: result(replacement),
+        });
+      };
+      expect(await resident.readTurns('conversation-x')).toEqual([]);
+      expect(await resident.readTurns('conversation-y')).toEqual(
+        await new FileEventStore(directory).readTurns('conversation-y'),
+      );
+    });
+
+    it.each(['turns-first', 'delegations-first', 'restore-first'] as const)(
+      'R8: preserves restore lastAcceptedSequence and method call-order invariance after replacements and deletions (%s)',
+      async (permutation) => {
+        const directory = await root();
+        const resident = new FileEventStore(directory);
+        const h1: AcceptedEvent = { ...event('r8-h1', 1, 'human-1'), conversationId: 'conv-a', operationId: 'op-h1' };
+        const d1 = delegationEvent('r8-d1', 2, managerA, 'op-d1-old', 'del-old');
+        const o1 = observationEvent('r8-o1', 3, 'op-o1-old', managerA, 'old-state');
+        const h2: AcceptedEvent = { ...event('r8-h2', 10, 'human-max'), conversationId: 'conv-a', operationId: 'op-h2' };
+        for (const item of [h1, d1, o1, h2]) {
+          await resident.accept(item);
+          await settle(resident, item, replyOutcome(`reply-${item.eventId}`));
+        }
+        // Prime every index and cache on resident.
+        await resident.readTurns('conv-a');
+        await resident.readDirectorDelegations(0, 10, undefined, signal());
+        await resident.readDirectorDelegation('op-d1-old', signal());
+        await resident.readDirectorObservation('op-o1-old', signal());
+        expect((await resident.restore()).lastAcceptedSequence).toBe(10);
+
+        // Mutate disk: remove highest sequence (10), move human to conv-b, replace delegation (seq 4, settling) & observation.
+        await unlink(eventFile(directory, h2));
+        const h1Moved: AcceptedEvent = { ...event('r8-h1', 1, 'human-moved'), conversationId: 'conv-b', operationId: 'op-h1-moved' };
+        const d1Replaced = delegationEvent('r8-d1', 4, managerB, 'op-d1-new', 'del-new');
+        const o1Replaced = observationEvent('r8-o1', 3, 'op-o1-new', managerB, 'new-state');
+        await replaceEventFile(eventFile(directory, h1), { state: 'settled', event: h1Moved, result: result(h1Moved) });
+        await replaceEventFile(eventFile(directory, d1), {
+          state: 'settling',
+          event: d1Replaced,
+          result: { ...result(d1Replaced), outcome: replyOutcome('reply-d1-new') },
+        });
+        await replaceEventFile(eventFile(directory, o1), { state: 'settled', event: o1Replaced, result: result(o1Replaced) });
+
+        type Snapshot = {
+          turnsA: unknown;
+          turnsB: unknown;
+          delegationsAll: unknown;
+          delegationsManagerA: unknown;
+          delegationOld: unknown;
+          delegationNew: unknown;
+          observationOld: unknown;
+          observationNew: unknown;
+          lastAcceptedSequence: number;
+        };
+
+        async function collect(store: FileEventStore, order: 'turns-first' | 'delegations-first' | 'restore-first'): Promise<Snapshot> {
+          const out: Partial<Snapshot> = {};
+          const steps: Record<string, () => Promise<void>> = {
+            turns: async () => {
+              out.turnsA = await store.readTurns('conv-a');
+              out.turnsB = await store.readTurns('conv-b');
+            },
+            delegations: async () => {
+              out.delegationsAll = await store.readDirectorDelegations(0, 10, undefined, signal());
+              out.delegationsManagerA = await store.readDirectorDelegations(0, 10, managerA, signal());
+              out.delegationOld = await store.readDirectorDelegation('op-d1-old', signal());
+              out.delegationNew = await store.readDirectorDelegation('op-d1-new', signal());
+            },
+            restoreAndObservation: async () => {
+              out.observationOld = await store.readDirectorObservation('op-o1-old', signal());
+              out.observationNew = await store.readDirectorObservation('op-o1-new', signal());
+              out.lastAcceptedSequence = (await store.restore()).lastAcceptedSequence;
+            },
+          };
+          const sequence = order === 'turns-first'
+            ? ['turns', 'delegations', 'restoreAndObservation']
+            : order === 'delegations-first'
+              ? ['delegations', 'restoreAndObservation', 'turns']
+              : ['restoreAndObservation', 'turns', 'delegations'];
+          for (const step of sequence) await steps[step]!();
+          return out as Snapshot;
+        }
+
+        const freshSnapshot = await collect(new FileEventStore(directory), 'turns-first');
+        expect(freshSnapshot.lastAcceptedSequence).toBe(4);
+        const residentSnapshot = await collect(resident, permutation);
+        expect(residentSnapshot).toEqual(freshSnapshot);
+      },
+    );
+
+    async function setupAcceptPair(
+      initial: AcceptedEvent,
+      replacement: { state: 'queued'; event: AcceptedEvent } | { state: 'settled'; event: AcceptedEvent; result: TurnResult },
+    ): Promise<{ resident: FileEventStore; fresh: FileEventStore }> {
+      const residentDir = await root();
+      const freshDir = await root();
+      const resident = new FileEventStore(residentDir);
+      const freshSeeder = new FileEventStore(freshDir);
+      await resident.accept(initial);
+      await freshSeeder.accept(initial);
+      await replaceEventFile(eventFile(residentDir, initial), replacement);
+      await replaceEventFile(eventFile(freshDir, initial), replacement);
+      return { resident, fresh: new FileEventStore(freshDir) };
+    }
+
+    it('R9a: accept stores a new event when external replacement freed the previous requestId', async () => {
+      const initial: AcceptedEvent = { ...event('acc-1', 1, 'old'), requestId: 'req-old', conversationId: 'conv-acc' };
+      const replaced: AcceptedEvent = { ...initial, requestId: 'req-new' };
+      const { resident, fresh } = await setupAcceptPair(initial, { state: 'queued', event: replaced });
+      const incoming: AcceptedEvent = { ...event('acc-2', 2, 'incoming'), requestId: 'req-old', conversationId: 'conv-acc' };
+      const expected = await fresh.accept(incoming);
+      expect(expected).toEqual({ kind: 'stored' });
+      expect(await resident.accept(incoming)).toEqual(expected);
+    });
+
+    it('R9b: accept reports duplicate when external replacement introduced the incoming requestId', async () => {
+      const initial: AcceptedEvent = { ...event('acc-3', 1, 'old'), requestId: 'req-old', conversationId: 'conv-acc' };
+      const replaced: AcceptedEvent = { ...initial, requestId: 'req-target' };
+      const { resident, fresh } = await setupAcceptPair(initial, { state: 'settled', event: replaced, result: result(replaced) });
+      const incoming: AcceptedEvent = { ...event('acc-4', 2, 'incoming'), requestId: 'req-target', conversationId: 'conv-acc' };
+      const expected = await fresh.accept(incoming);
+      expect(expected).toEqual({ kind: 'duplicate', event: replaced, state: 'settled' });
+      expect(await resident.accept(incoming)).toEqual(expected);
+    });
+
+    it('R9c: accept reconciles freed and newly occupied acceptedSequence after external replacement', async () => {
+      const initial: AcceptedEvent = { ...event('acc-5', 1, 'old'), requestId: 'req-5', conversationId: 'conv-acc' };
+      const replaced: AcceptedEvent = { ...initial, acceptedSequence: 5 };
+      const { resident, fresh } = await setupAcceptPair(initial, { state: 'queued', event: replaced });
+      const reuseOldSeq: AcceptedEvent = { ...event('acc-6', 1, 'reuse'), requestId: 'req-6', conversationId: 'conv-acc' };
+      const collideNewSeq: AcceptedEvent = { ...event('acc-7', 5, 'collide'), requestId: 'req-7', conversationId: 'conv-acc' };
+
+      expect(await fresh.accept(reuseOldSeq)).toEqual({ kind: 'stored' });
+      await expect(fresh.accept(collideNewSeq)).rejects.toThrow('Accepted sequence is already stored');
+
+      expect(await resident.accept(reuseOldSeq)).toEqual({ kind: 'stored' });
+      await expect(resident.accept(collideNewSeq)).rejects.toThrow('Accepted sequence is already stored');
+    });
   });
 });
 

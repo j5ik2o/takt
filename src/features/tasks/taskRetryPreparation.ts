@@ -17,6 +17,7 @@ import { getLabel } from '../../shared/i18n/index.js';
 import { resolveTaskOrderContent } from './orderRevision.js';
 import { assertPrMergeRetryWorktreePath } from './execute/reusedWorktree.js';
 import { resolveReusedWorktreeExecution, toReusedTaskInfo } from './execute/reusedWorktree.js';
+import { isSavedSwapRecordConsistent, prMergeCloneHoldReason } from './execute/prMergeCloneClaimGate.js';
 import { resolveTaskRetryRunSelection, type TaskRetryRunSelection } from './taskRetryRunSelection.js';
 import { resolveSelectedWorkflowOverride } from './list/requeueHelpers.js';
 import {
@@ -30,6 +31,8 @@ import {
 export interface FailedTaskRetryPreparation extends TaskRetryRunSelection {
   readonly worktreePath: string | undefined;
   readonly freshStart: boolean;
+  /** #294: set when a saved clone swap must be checked by hand before a retry is prepared. */
+  readonly cloneSwapHold?: string;
   readonly interactionCwd: string;
   readonly runsBaseDir: string;
   readonly failure: TaskFailure;
@@ -114,6 +117,19 @@ function resolveFailureStepForRequeueNote(
   return resumeStep || undefined;
 }
 
+/** Why a saved PR merge clone cannot prepare a retry yet, or undefined. */
+function cloneSwapHoldReason(projectDir: string, task: TaskListItem): string | undefined {
+  if (task.worktreePath === undefined) return undefined;
+  // A read-only check: the retry's own gate is taken when the retry is written.
+  if (task.data?.merge_task === true && !isSavedSwapRecordConsistent({
+    merge_clone_prepared: task.data.merge_clone_prepared,
+    merge_clone_prepared_operation_id: task.data.merge_clone_prepared_operation_id,
+  })) {
+    return 'The saved clone swap operation ID disagrees with its prepared flag';
+  }
+  return prMergeCloneHoldReason(projectDir, task.worktreePath);
+}
+
 export function prepareFailedTaskRetry(
   task: TaskListItem,
   projectDir: string,
@@ -124,6 +140,10 @@ export function prepareFailedTaskRetry(
 
   const failure = requireFailedTaskFailure(task);
   const remote = task.remoteAssignment !== undefined;
+  // #294: the saved clone swap record and its journal are read before the clone path is judged.
+  const cloneSwapHold = task.data?.merge_task === true && !remote
+    ? cloneSwapHoldReason(projectDir, task) : undefined;
+  if (cloneSwapHold !== undefined) throw new Error(cloneSwapHold);
   const worktreePath = remote ? task.worktreePath : resolveWorktreePath(projectDir, task);
   const freshStart = !remote && worktreePath === undefined;
   const interactionCwd = remote || freshStart || task.data?.merge_task === true && task.data.merge_clone_prepared === false

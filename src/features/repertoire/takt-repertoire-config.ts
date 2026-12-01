@@ -12,7 +12,7 @@
 
 import { existsSync, lstatSync, readdirSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
-import { parse as parseYaml } from 'yaml';
+import { parseYaml } from '../../shared/utils/yaml.js';
 import { isPathInside } from '../../shared/utils/index.js';
 import { TAKT_REPERTOIRE_MANIFEST_FILENAME } from './constants.js';
 import { ALLOWED_DIRS, isStepFragmentExtension } from './file-filter.js';
@@ -37,7 +37,9 @@ const SEMVER_PATTERN = /^\d+\.\d+\.\d+$/;
  * Applies default path "." when not specified.
  */
 export function parseTaktRepertoireConfig(yaml: string): TaktRepertoireConfig {
-  const raw = (yaml.trim() ? parseYaml(yaml) : {}) as Record<string, unknown> | null;
+  const raw = (yaml.trim()
+    ? parseYaml(yaml, { errorPrefix: `Failed to parse ${TAKT_REPERTOIRE_MANIFEST_FILENAME}` })
+    : {}) as Record<string, unknown> | null;
   const data = raw ?? {};
 
   const description = typeof data['description'] === 'string' ? data['description'] : undefined;

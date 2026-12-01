@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
-import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
+import { stringify as stringifyYaml } from 'yaml';
+import { parseYaml } from '../../shared/utils/yaml.js';
 import { getGlobalConfigDir } from '../../infra/config/paths.js';
 import type { ProviderType } from '../../infra/providers/index.js';
 import { getResourcesDir } from '../../infra/resources/index.js';
@@ -181,7 +182,7 @@ function readYamlFile(filePath: string, projectDir?: string): unknown {
   const content = projectDir === undefined
     ? readFileSync(filePath, 'utf-8')
     : readProjectLocalTextFile(projectDir, filePath, 'exec preset');
-  return parseYaml(content);
+  return parseYaml(content, { errorPrefix: `Invalid exec preset at ${filePath}` });
 }
 
 function readPresetFile(filePath: string, source: ExecPresetScope, expectedName: string, projectDir?: string): ExecPreset {

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TaskRunner } from '../infra/task/runner.js';
 import { TaskStore } from '../infra/task/store.js';
 import { TaskRecordSchema, TasksFileSchema, type TasksFileData } from '../infra/task/schema.js';
-import type { TaskState } from '../infra/task/types.js';
+import type { TaskInfo, TaskState } from '../infra/task/types.js';
 import { goalRecord } from './helpers/goal-fixtures.js';
 const save = vi.hoisted(() => vi.fn());
 vi.mock('../infra/goals/events.js', () => ({ saveManagerEvent: save }));
@@ -30,34 +30,38 @@ it('publishes task setup failures once when claiming changes their state', () =>
     },
   };
   const taskRunner = runner as unknown as TaskRunner;
-  const claimed = claimTasksWithGoalCompletions(taskRunner, 1, '/project', new AbortController().signal);
+  const claimed = claimTasksWithGoalCompletions(taskRunner, 1, '/project', new AbortController().signal) as {
+    tasks: TaskInfo[]; setupFailedTasks: TaskState[] };
   // #169: the claim returns the saved states instead of the names; the names checked are the same.
   expect(claimed.tasks).toEqual([]);
   expect(claimed.setupFailedTasks.map((task) => task.name)).toEqual(['task-a']);
+  // #294: a batch without a saved PR merge task keeps the single read it always had.
   expect(runner.listTaskStateItems).toHaveBeenCalledOnce();
   expect(save).toHaveBeenCalledExactlyOnceWith('/project', { kind: 'completion', goalId: goalRecord().id, taskName: 'task-a', runSlug: 'setup-run', result: { success: false, interrupted: false } });
   claimTasksWithGoalCompletions(taskRunner, 1, '/project', new AbortController().signal); expect(save).toHaveBeenCalledOnce();
 });
-it('publishes newly interrupted goal tasks while leaving older results untouched', () => {
+it('publishes newly interrupted goal tasks while leaving older results untouched', async () => {
   let status: TaskState['status'] = 'running';
   const completion = { success: false, interrupted: true };
   const record = (): TaskState => ({ name: 'task-a', goalId: goalRecord().id, status, kind: status,
     runSlug: 'run-a', completion, createdAt: '2026-10-06T00:00:00Z', filePath: '/project/.takt/tasks.yaml' });
   const runner = {
     listTaskStateItems: () => [record(), { ...record(), name: 'old', status: 'failed', kind: 'failed', runSlug: 'old-run' }],
-    failInterruptedRunningTasks: (_goalId?: string, onRecovered?: (task: TaskState) => void) => {
-      if (status !== 'running') return 0;
+    // #294: the recovery snapshot is read first, then the selected names are saved.
+    staleInterruptedTaskCandidates: () => status === 'running' ? [record()] : [],
+    saveInterruptedRunningTasks: (names: readonly string[], onRecovered?: (task: TaskState) => void) => {
+      if (!names.includes('task-a')) return 0;
       status = 'failed';
       onRecovered?.(record());
       return 1;
     },
   } as unknown as TaskRunner;
-  expect(failInterruptedTasksWithGoalEvents(runner, '/project')).toBe(1);
+  expect(await failInterruptedTasksWithGoalEvents(runner, '/project')).toBe(1);
   expect(save).toHaveBeenCalledExactlyOnceWith('/project', { kind: 'completion', goalId: goalRecord().id, taskName: 'task-a', runSlug: 'run-a', result: completion });
-  expect(failInterruptedTasksWithGoalEvents(runner, '/project')).toBe(0); expect(save).toHaveBeenCalledOnce();
+  expect(await failInterruptedTasksWithGoalEvents(runner, '/project')).toBe(0); expect(save).toHaveBeenCalledOnce();
 });
 
-it('publishes only goal tasks actually recovered and saved by the lifecycle', () => {
+it('publishes only goal tasks actually recovered and saved by the lifecycle', async () => {
   const running = TaskRecordSchema.parse({
     name: 'recovered', content: 'Task', status: 'running', owner_pid: null, owner_start_time: null,
     goal_id: goalRecord().id, created_at: '2026-10-06T00:00:00Z',
@@ -83,18 +87,18 @@ it('publishes only goal tasks actually recovered and saved by the lifecycle', ()
   });
   const runner = new TaskRunner('/project');
 
-  expect(failInterruptedTasksWithGoalEvents(runner, '/project')).toBe(2);
+  expect(await failInterruptedTasksWithGoalEvents(runner, '/project')).toBe(2);
 
   expect(state.tasks.map(({ status }) => status)).toEqual(['failed', 'running', 'running', 'failed', 'failed']);
   expect(save).toHaveBeenCalledExactlyOnceWith('/project', {
     kind: 'completion', goalId: goalRecord().id, taskName: 'recovered', runSlug: expect.stringMatching(/^setup-/),
     result: expect.objectContaining({ success: false, interrupted: true, workflowResult: 'error', branch: 'latest-branch' }),
   });
-  expect(failInterruptedTasksWithGoalEvents(runner, '/project')).toBe(0);
+  expect(await failInterruptedTasksWithGoalEvents(runner, '/project')).toBe(0);
   expect(save).toHaveBeenCalledOnce();
 });
 
-it.each([false, true])('publishes only its own saved recovery when another caller commits first (own task: %s)', (hasOwnTask) => {
+it.each([false, true])('publishes only its own saved recovery when another caller commits first (own task: %s)', async (hasOwnTask) => {
   const completion = { success: false, interrupted: true };
   const record = (name: string, status: TaskState['status']): TaskState => ({
     name, kind: status, status, goalId: goalRecord().id, runSlug: `run-${name}`, completion,
@@ -103,8 +107,11 @@ it.each([false, true])('publishes only its own saved recovery when another calle
   let tasks = [record('other-caller', 'running'), ...(hasOwnTask ? [record('own', 'running')] : [])];
   const runner = {
     listTaskStateItems: () => tasks,
-    failInterruptedRunningTasks: (_goalId?: string, onRecovered?: (task: TaskState) => void) => {
-      const own = tasks.find((task) => task.name === 'own' && task.status === 'running');
+    // #294: the snapshot is taken first; only the task this caller held is saved.
+    staleInterruptedTaskCandidates: () => tasks.filter((task) => task.status === 'running'),
+    saveInterruptedRunningTasks: (names: readonly string[], onRecovered?: (task: TaskState) => void) => {
+      const own = tasks.find((task) => task.name === 'own' && task.status === 'running'
+        && names.includes('own'));
       // 一覧取得と更新の間に、競合相手が other-caller を保存した状態を再現する。
       tasks = tasks.map((task) => record(task.name, 'failed'));
       if (own === undefined) return 0;
@@ -113,16 +120,16 @@ it.each([false, true])('publishes only its own saved recovery when another calle
     },
   } as unknown as TaskRunner;
 
-  expect(failInterruptedTasksWithGoalEvents(runner, '/project')).toBe(hasOwnTask ? 1 : 0);
+  expect(await failInterruptedTasksWithGoalEvents(runner, '/project')).toBe(hasOwnTask ? 1 : 0);
 
   expect(save.mock.calls).toEqual(hasOwnTask ? [[
     '/project', { kind: 'completion', goalId: goalRecord().id, taskName: 'own', runSlug: 'run-own', result: completion },
   ]] : []);
-  expect(failInterruptedTasksWithGoalEvents(runner, '/project')).toBe(0);
+  expect(await failInterruptedTasksWithGoalEvents(runner, '/project')).toBe(0);
   expect(save).toHaveBeenCalledTimes(hasOwnTask ? 1 : 0);
 });
 
-it.each(['goalId', 'completion', 'runSlug'] as const)('does not publish a recovered task without %s', (missing) => {
+it.each(['goalId', 'completion', 'runSlug'] as const)('does not publish a recovered task without %s', async (missing) => {
   const task: TaskState = { name: 'task-a', kind: 'failed', status: 'failed', goalId: goalRecord().id,
     runSlug: 'run-a', completion: { success: false, interrupted: true },
     createdAt: '2026-10-06T00:00:00Z', filePath: '/project/.takt/tasks.yaml' };
@@ -130,14 +137,15 @@ it.each(['goalId', 'completion', 'runSlug'] as const)('does not publish a recove
   let recovered = false;
   const runner = {
     listTaskStateItems: () => [{ ...task, status: recovered ? 'failed' : 'running' }],
-    failInterruptedRunningTasks: (_goalId?: string, onRecovered?: (task: TaskState) => void) => {
+    staleInterruptedTaskCandidates: () => recovered ? [] : [{ ...task, status: 'running' }],
+    saveInterruptedRunningTasks: (_names: readonly string[], onRecovered?: (task: TaskState) => void) => {
       recovered = true;
       onRecovered?.(task);
       return 1;
     },
   } as unknown as TaskRunner;
 
-  expect(failInterruptedTasksWithGoalEvents(runner, '/project')).toBe(1);
+  expect(await failInterruptedTasksWithGoalEvents(runner, '/project')).toBe(1);
 
   expect(save).not.toHaveBeenCalled();
 });

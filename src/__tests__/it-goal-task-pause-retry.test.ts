@@ -778,8 +778,9 @@ describe('clone 準備中に停止したゴールのタスクを manager MCP か
       const executor = vi.fn(executeTaskWithResult);
       const stopped = await executeTaskAndCompleteWithDetails(task, runner, cwd, executor, { provider: 'mock' }, { outputMode: 'silent' });
       const saved = store.read().tasks[0]!;
-      expect(stopped).toMatchObject({ success: false, runSlug: expect.stringMatching(/^setup-/),
+      expect(stopped).toMatchObject({ success: false, executionId: task.executionId,
         completion: { interrupted: true, workflowResult: 'error' } });
+      expect(stopped.runSlug).toEqual(status === 'paused' ? undefined : expect.stringMatching(/^setup-/));
       expect(executor).not.toHaveBeenCalled();
       expect(saved).toMatchObject({ status: 'failed', owner_pid: null });
       expect(saved.failure!.retryable === false).toBe(status === 'aborted');

@@ -1,48 +1,71 @@
-import { saveManagerEvent } from '../goals/events.js';
 import type { TaskState } from './types.js';
-import { warn } from '../../shared/ui/index.js';
-import { createLogger, getErrorMessage } from '../../shared/utils/index.js';
-import { sanitizeSensitiveText } from '../../shared/utils/sensitiveText.js';
-import { sanitizeTerminalText } from '../../shared/utils/text.js';
+import {
+  findRecordPendingCompletionPublication,
+  pendingCompletionRecordFromTaskState,
+  publishAndClearPendingCompletion,
+  type ClearPendingCompletion,
+  type CompletionPublicationEntry,
+  type GoalCompletionPublicationResult,
+} from './goalCompletionContract.js';
 
-const log = createLogger('goal-completion-publication');
+export type ClearCompletionPublicationPending = ClearPendingCompletion;
 
-export type ClearCompletionPublicationPending = (
-  taskName: string,
-  identity: { goalId?: string; status: TaskState['status']; runSlug?: string; executionId?: string },
-) => unknown;
-
-export function publishGoalCompletion(cwd: string, task: TaskState): boolean {
-  if (task.goalId === undefined || task.completion === undefined) return false;
-  if (task.runSlug !== undefined) {
-    saveManagerEvent(cwd, { kind: 'completion', goalId: task.goalId, taskName: task.name, runSlug: task.runSlug, result: task.completion });
-    return true;
-  }
-  if (task.executionId !== undefined) {
-    saveManagerEvent(cwd, { kind: 'completion', goalId: task.goalId, taskName: task.name, executionId: task.executionId, result: task.completion });
-    return true;
-  }
-  return false;
+function savedEntry(task: TaskState) {
+  const entries = task.pendingCompletionPublications ?? [];
+  const byRun = task.runSlug === undefined ? undefined
+    : entries.find((entry) => entry.goal_id === task.goalId && entry.run_slug === task.runSlug);
+  const byExecution = task.executionId === undefined ? undefined
+    : entries.find((entry) => entry.goal_id === task.goalId && entry.execution_id === task.executionId);
+  return byRun ?? byExecution ?? findRecordPendingCompletionPublication(pendingCompletionRecordFromTaskState(task), {
+    ...(task.goalId === undefined ? {} : { goalId: task.goalId }),
+    ...(task.runSlug === undefined ? {} : { runSlug: task.runSlug }),
+    ...(task.executionId === undefined ? {} : { executionId: task.executionId }),
+  });
 }
 
 /**
- * Publishes one saved completion and then clears its pending mark (#170). A failed clear never
- * undoes the publication: the daemon resends with a deterministic eventId and clears the mark.
- * The caller supplies the mark-clearing function, because the worker pool's remote path holds a
- * TaskStore rather than a TaskRunner.
+ * Publishes the completion of one task state through the shared typed contract (#287). The saved
+ * outbox entry of the same attempt is preferred over the task's top-level fields, so a late
+ * rewrite of the record cannot change which completion is delivered.
+ */
+export function publishGoalCompletion(cwd: string, task: TaskState): GoalCompletionPublicationResult {
+  return publishAndClearPendingCompletion(undefined, cwd, publicationEntry(task));
+}
+
+/**
+ * Publishes one saved completion and then clears its publication record. A failed clear never
+ * undoes the publication: the daemon resends with a deterministic eventId. The caller supplies
+ * the clearing function, because the worker pool's remote path holds a TaskStore rather than a
+ * TaskRunner.
  */
 export function publishAndClearPendingMark(
-  clearMark: ClearCompletionPublicationPending, cwd: string, task: TaskState,
-): void {
-  if (!publishGoalCompletion(cwd, task)) return;
-  if (task.completionPublicationPending !== true) return;
-  try {
-    clearMark(task.name, {
-      goalId: task.goalId, status: task.status, runSlug: task.runSlug, executionId: task.executionId,
-    });
-  } catch (error) {
-    const detail = sanitizeSensitiveText(getErrorMessage(error));
-    warn(`Goal task ${sanitizeTerminalText(task.name)} (goal ${task.goalId ?? 'unknown'}) was saved as ${task.status} in .takt/tasks.yaml and the manager was notified, but clearing its completion publication mark failed; the daemon will resend it: ${detail}`);
-    log.error('Clearing the completion publication mark failed', { taskName: task.name, goalId: task.goalId, error: detail });
+  clearMark: ClearPendingCompletion, cwd: string, task: TaskState,
+  options?: { readonly quiet?: boolean },
+): GoalCompletionPublicationResult {
+  const entry = publicationEntry(task);
+  return publishAndClearPendingCompletion(clearMark, cwd, options?.quiet === true ? { ...entry, quiet: true } : entry);
+}
+
+function publicationEntry(task: TaskState): CompletionPublicationEntry {
+  const entry = savedEntry(task);
+  if (entry !== undefined) {
+    return {
+      taskName: task.name,
+      goalId: entry.goal_id,
+      status: entry.status,
+      ...(entry.run_slug === undefined ? {} : { runSlug: entry.run_slug }),
+      ...(entry.execution_id === undefined ? {} : { executionId: entry.execution_id }),
+      completion: entry.completion,
+      durable: true,
+    };
   }
+  return {
+    taskName: task.name,
+    ...(task.goalId === undefined ? {} : { goalId: task.goalId }),
+    status: task.status,
+    ...(task.runSlug === undefined ? {} : { runSlug: task.runSlug }),
+    ...(task.executionId === undefined ? {} : { executionId: task.executionId }),
+    ...(task.completion === undefined ? {} : { completion: task.completion }),
+    durable: task.completionPublicationPending === true,
+  };
 }

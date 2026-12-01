@@ -98,7 +98,6 @@ describe('tell command and live intervention file store', () => {
   const externalDirectories: string[] = [];
 
   function createMergeRun(cloneCwd: string, runSlug: string) {
-    mkdirSync(cloneCwd, { recursive: true });
     const runner = new TaskRunner(projectCwd);
     const task = runner.startPrMergeTask({
       prNumber: 1805,
@@ -112,6 +111,7 @@ describe('tell command and live intervention file store', () => {
       worktreePath: cloneCwd,
       threatCheckMaxDiffBytes: 100_000,
     });
+    mkdirSync(cloneCwd, { recursive: true });
     runner.recordPrMergeClonePrepared(task.name);
     runner.updateRunningTaskExecution(task.name, { runSlug });
     writeRunMeta(projectCwd, runSlug, task.name);

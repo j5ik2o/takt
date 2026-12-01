@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile, readdir, realpath } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
-import { parse as parseYaml, parseDocument } from 'yaml';
 import { z } from 'zod/v4';
+import { parseYaml, parseYamlDocument, type SafeYamlDocument } from '../../shared/utils/yaml.js';
 import { GoalAnswerSchema, GoalExecutionOriginSchema, GoalIdSchema, StandaloneInquirySchema, GoalSchema, GoalTaskResultSchema, type Goal, type GoalQuestion } from '../goals/schema.js';
 import { projectIdForCanonicalDirectory } from '../config/global/projectRegistry.js';
 import type { ConversationAssignment } from '../conversations/schema.js';
@@ -73,7 +73,7 @@ function nodeContentEnd(node: unknown): number | undefined {
  * parsed document's node ranges to find them. Returns undefined when the record's shape
  * is not the plain block style this surgery understands.
  */
-function removeTaskRecordLines(text: string, document: ReturnType<typeof parseDocument>, index: number, keys: readonly string[]): string | undefined {
+function removeTaskRecordLines(text: string, document: SafeYamlDocument, index: number, keys: readonly string[]): string | undefined {
   const sequence = document.getIn(['tasks'], true) as { items?: unknown[] } | undefined;
   const item = sequence?.items?.[index] as { items?: Array<{ key?: { range?: [number, number, number] }; value?: unknown }> } | undefined;
   if (item === undefined || !Array.isArray(item.items)) return undefined;
@@ -185,7 +185,7 @@ export class DaemonPersistedFiles {
 
   async readTasks(repositoryDirectory: string) {
     const content = await readPrivateFile(join(repositoryDirectory, '.takt', 'tasks.yaml'), MAX_PROJECTION_BYTES);
-    return content === undefined ? { tasks: [] } : tasksFile.parse(parseYaml(content.toString('utf8')) as unknown);
+    return content === undefined ? { tasks: [] } : tasksFile.parse(parseYaml(content.toString('utf8'), { warningPolicy: 'suppress' }) as unknown);
   }
 
   async inboxDirectory(repositoryDirectory: string): Promise<string> {
@@ -253,22 +253,44 @@ export class DaemonPersistedFiles {
     return lock.exclusive(`${path}.lock`, async () => {
       const content = await readEntirePrivateFile(path);
       if (content === undefined) return false;
-      const document = parseDocument(content.toString('utf8'));
+      const document = parseYamlDocument(content.toString('utf8'), { warningPolicy: 'suppress' });
       if (document.errors.length > 0) return false;
       const value = document.toJS({ maxAliasCount: 0 }) as { tasks?: unknown } | null;
       if (value === null || typeof value !== 'object' || !Array.isArray(value.tasks)) return false;
       const index = value.tasks.findIndex((entry) => {
         if (typeof entry !== 'object' || entry === null) return false;
         const record = entry as Record<string, unknown>;
-        return record.name === identity.taskName
-          && record.goal_id === identity.goalId
-          && record.status === identity.status
-          && record.run_slug === identity.runSlug
-          && record.execution_id === identity.executionId
-          && record.completion_publication_pending === true;
+        return record.name === identity.taskName && record.goal_id === identity.goalId;
       });
       if (index === -1) return false;
       const record = value.tasks[index] as Record<string, unknown>;
+
+      // One attempt is named by its run slug, or by its execution id when no run was recorded.
+      const attemptKey = (runSlug: unknown, executionId: unknown): string | undefined => (
+        typeof runSlug === 'string' ? `run:${runSlug}`
+          : typeof executionId === 'string' ? `execution:${executionId}` : undefined
+      );
+      const identityAttempt = attemptKey(identity.runSlug, identity.executionId);
+
+      // The durable outbox entry of exactly this attempt (#227).
+      const outbox = Array.isArray(record.pending_completion_publications)
+        ? record.pending_completion_publications as unknown[] : [];
+      const outboxIndex = outbox.findIndex((entry) => {
+        if (typeof entry !== 'object' || entry === null) return false;
+        const candidate = entry as Record<string, unknown>;
+        return candidate.goal_id === identity.goalId
+          && candidate.status === identity.status
+          && identityAttempt !== undefined
+          && attemptKey(candidate.run_slug, candidate.execution_id) === identityAttempt;
+      });
+
+      // The legacy single-boolean mark, matched by attempt rather than by the record's current
+      // status, so a late clear still works after a status rewrite (#227, completePublishedTask).
+      const legacyMatches = record.completion_publication_pending === true
+        && identityAttempt !== undefined
+        && attemptKey(record.run_slug, record.execution_id) === identityAttempt;
+      if (outboxIndex === -1 && !legacyMatches) return false;
+
       let removeDeletion = false;
       if (record.deletion !== undefined) {
         const deletion = record.deletion as Record<string, unknown> | null;
@@ -282,13 +304,24 @@ export class DaemonPersistedFiles {
         if (owner !== 'dead') return false;
         removeDeletion = true;
       }
+
+      if (outboxIndex !== -1 && (outbox.length > 1 || legacyMatches)) {
+        // Removing one element of a multi-entry outbox keeps every sibling entry and comment.
+        document.deleteIn(['tasks', index, 'pending_completion_publications', outboxIndex]);
+        if (legacyMatches) document.deleteIn(['tasks', index, 'completion_publication_pending']);
+        if (removeDeletion) document.deleteIn(['tasks', index, 'deletion']);
+        await writePrivateFile(path, document.toString());
+        return true;
+      }
+
       // Remove only the mark's own lines from the original text, so every other record,
       // column, comment and spacing stays byte-for-byte as it was.
       const text = content.toString('utf8');
+      const key = outboxIndex === -1 ? 'completion_publication_pending' : 'pending_completion_publications';
       const rewritten = removeTaskRecordLines(text, document, index, removeDeletion
-        ? ['completion_publication_pending', 'deletion'] : ['completion_publication_pending']);
+        ? [key, 'deletion'] : [key]);
       if (rewritten === undefined) {
-        document.deleteIn(['tasks', index, 'completion_publication_pending']);
+        document.deleteIn(['tasks', index, key]);
         if (removeDeletion) document.deleteIn(['tasks', index, 'deletion']);
         await writePrivateFile(path, document.toString());
         return true;
