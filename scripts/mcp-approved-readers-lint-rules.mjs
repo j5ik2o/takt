@@ -126,14 +126,22 @@ function aliasedStandaloneInquirySymbol(context, localNode) {
   return aliasedReaderSymbol(context, localNode, STANDALONE_INQUIRY_MODULE, STANDALONE_INQUIRY_READERS);
 }
 
+function escapeRegExp(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 // 型情報が無い場合の予備経路: 再 export の連鎖をファイル本文でたどり、台帳 reader の別名再 export かを見る。
-function reexportedReaderName(context, source, importedName, readers, modulePattern, depth = 0) {
-  if (depth > 4) return undefined;
+function reexportedReaderName(context, source, importedName, readers, modulePattern, depth = 0, visited = new Set()) {
+  if (depth > 4 || typeof source !== 'string' || !source.startsWith('.')) return undefined;
+  const base = resolve(dirname(context.filename), source.replace(/\.js$/, '.ts'));
+  if (visited.has(base)) return undefined;
+  visited.add(base);
   const text = readModuleText(context, source);
   if (text === undefined) return undefined;
   const names = [...readers].join('|');
+  const escaped = escapeRegExp(importedName);
   const direct = new RegExp(
-    `export\\s*\\{[^}]*\\b(${names})\\s+as\\s+${importedName}\\b[^}]*\\}\\s*from\\s*['"][^'"]*${modulePattern}[^'"]*['"]`,
+    `export\\s*\\{[^}]*\\b(${names})\\s+as\\s+${escaped}(?![A-Za-z0-9_$])[^}]*\\}\\s*from\\s*['"][^'"]*${modulePattern}[^'"]*['"]`,
   );
   const directMatch = direct.exec(text);
   if (directMatch !== null) return directMatch[1];
@@ -142,26 +150,87 @@ function reexportedReaderName(context, source, importedName, readers, modulePatt
   );
   const sameMatch = sameName.exec(text);
   if (sameMatch !== null && importedName === sameMatch[1]) return sameMatch[1];
+  const fakeContext = { ...context, filename: base };
   // 次の段: export { X as importedName } from './next' または export { importedName } from './next'。
   const relay = new RegExp(
-    `export\\s*\\{[^}]*\\b([A-Za-z_$][A-Za-z0-9_$]*)\\s+as\\s+${importedName}\\b[^}]*\\}\\s*from\\s*['"](\\.[^'"]+)['"]`,
+    `export\\s*\\{[^}]*\\b([A-Za-z_$][A-Za-z0-9_$]*)\\s+as\\s+${escaped}(?![A-Za-z0-9_$])[^}]*\\}\\s*from\\s*['"](\\.[^'"]+)['"]`,
   );
   const relayMatch = relay.exec(text);
   if (relayMatch !== null) {
-    const base = resolve(dirname(context.filename), source.replace(/\.js$/, '.ts'));
-    const fakeContext = { ...context, filename: base };
-    return reexportedReaderName(fakeContext, relayMatch[2], relayMatch[1], readers, modulePattern, depth + 1);
+    return reexportedReaderName(fakeContext, relayMatch[2], relayMatch[1], readers, modulePattern, depth + 1, visited);
   }
   const relaySame = new RegExp(
-    `export\\s*\\{[^}]*\\b${importedName}\\b[^}]*\\}\\s*from\\s*['"](\\.[^'"]+)['"]`,
+    `export\\s*\\{[^}]*(?<![A-Za-z0-9_$])${escaped}(?![A-Za-z0-9_$])(?!\\s+as\\s)[^}]*\\}\\s*from\\s*['"](\\.[^'"]+)['"]`,
   );
   const relaySameMatch = relaySame.exec(text);
   if (relaySameMatch !== null) {
-    const base = resolve(dirname(context.filename), source.replace(/\.js$/, '.ts'));
-    const fakeContext = { ...context, filename: base };
-    return reexportedReaderName(fakeContext, relaySameMatch[1], importedName, readers, modulePattern, depth + 1);
+    return reexportedReaderName(fakeContext, relaySameMatch[1], importedName, readers, modulePattern, depth + 1, visited);
+  }
+  for (const match of text.matchAll(/export\s*\*\s*from\s*['"](\.[^'"]+)['"]/g)) {
+    if (readers.has(importedName) && match[1].includes(modulePattern)) return importedName;
+    const found = reexportedReaderName(fakeContext, match[1], importedName, readers, modulePattern, depth + 1, visited);
+    if (found !== undefined) return found;
   }
   return undefined;
+}
+
+/** `export * as ns from '...'` 形式の名前空間再 export の参照先をたどる。 */
+function reexportedNamespaceTarget(context, source, importedName, depth = 0, visited = new Set()) {
+  if (depth > 4 || typeof source !== 'string' || !source.startsWith('.')) return undefined;
+  const base = resolve(dirname(context.filename), source.replace(/\.js$/, '.ts'));
+  if (visited.has(base)) return undefined;
+  visited.add(base);
+  const text = readModuleText(context, source);
+  if (text === undefined) return undefined;
+  const fakeContext = { ...context, filename: base };
+  const escaped = escapeRegExp(importedName);
+  const nsExport = new RegExp(
+    `export\\s*\\*\\s*as\\s+${escaped}(?![A-Za-z0-9_$])\\s*from\\s*['"](\\.[^'"]+)['"]`,
+  );
+  const nsMatch = nsExport.exec(text);
+  if (nsMatch !== null) {
+    return { context: fakeContext, source: nsMatch[1] };
+  }
+  const relay = new RegExp(
+    `export\\s*\\{[^}]*\\b([A-Za-z_$][A-Za-z0-9_$]*)\\s+as\\s+${escaped}(?![A-Za-z0-9_$])[^}]*\\}\\s*from\\s*['"](\\.[^'"]+)['"]`,
+  );
+  const relayMatch = relay.exec(text);
+  if (relayMatch !== null) {
+    return reexportedNamespaceTarget(fakeContext, relayMatch[2], relayMatch[1], depth + 1, visited);
+  }
+  const relaySame = new RegExp(
+    `export\\s*\\{[^}]*(?<![A-Za-z0-9_$])${escaped}(?![A-Za-z0-9_$])(?!\\s+as\\s)[^}]*\\}\\s*from\\s*['"](\\.[^'"]+)['"]`,
+  );
+  const relaySameMatch = relaySame.exec(text);
+  if (relaySameMatch !== null) {
+    return reexportedNamespaceTarget(fakeContext, relaySameMatch[1], importedName, depth + 1, visited);
+  }
+  for (const match of text.matchAll(/export\s*\*\s*from\s*['"](\.[^'"]+)['"]/g)) {
+    const found = reexportedNamespaceTarget(fakeContext, match[1], importedName, depth + 1, visited);
+    if (found !== undefined) return found;
+  }
+  return undefined;
+}
+
+function checksForReexportSource(context, source) {
+  const checks = [];
+  if (targetMentionsLedger(context, source)) {
+    checks.push({
+      callee: LEDGER_MODULE,
+      messageId: 'ledgerCall',
+      aliased: aliasedLedgerSymbol,
+      reexported: reexportedLedgerName,
+    });
+  }
+  if (targetMentionsStandaloneInquiry(context, source)) {
+    checks.push({
+      callee: STANDALONE_INQUIRY_MODULE,
+      messageId: 'standaloneCall',
+      aliased: aliasedStandaloneInquirySymbol,
+      reexported: reexportedStandaloneInquiryName,
+    });
+  }
+  return checks;
 }
 
 function reexportedLedgerName(context, source, importedName) {
@@ -202,8 +271,73 @@ const mcpApprovedReadersOnly = {
   create(context) {
     // 名前空間・既定の import の束縛（local 名 -> { callee, readers, messageId }）。
     const memberBindings = new Map();
-    // 再 export 元への名前空間 import の束縛（local 名 -> { source, checks }）。
+    // 再 export 元への名前空間 import・動的 import の束縛（local 名 -> { context, source, checks }）。
     const reexportNamespaceBindings = new Map();
+
+    function addReexportNamespaceBinding(localName, bindingContext, source, checksToAdd) {
+      const existing = reexportNamespaceBindings.get(localName);
+      if (existing === undefined) {
+        reexportNamespaceBindings.set(localName, { context: bindingContext, source, checks: [...checksToAdd] });
+      } else {
+        for (const check of checksToAdd) {
+          if (!existing.checks.includes(check)) {
+            existing.checks.push(check);
+          }
+        }
+      }
+    }
+
+    function registerReexportedNamespace(localName, targetContext, targetSource) {
+      const targetCallee = resolveCallee(targetContext, targetSource);
+      if (targetCallee === LEDGER_MODULE) {
+        memberBindings.set(localName, { callee: LEDGER_MODULE, readers: LEDGER_READERS, messageId: 'ledgerCall' });
+        return;
+      }
+      if (targetCallee === STANDALONE_INQUIRY_MODULE) {
+        memberBindings.set(localName, {
+          callee: STANDALONE_INQUIRY_MODULE, readers: STANDALONE_INQUIRY_READERS, messageId: 'standaloneCall',
+        });
+        return;
+      }
+      const targetChecks = checksForReexportSource(targetContext, targetSource);
+      if (targetChecks.length > 0) {
+        addReexportNamespaceBinding(localName, targetContext, targetSource, targetChecks);
+      }
+    }
+
+    function bindDynamicImportTarget(pattern, source, checks) {
+      if (pattern.type === 'Identifier') {
+        addReexportNamespaceBinding(pattern.name, context, source, checks);
+        return;
+      }
+      if (pattern.type !== 'ObjectPattern') return;
+      for (const prop of pattern.properties) {
+        if (prop.type !== 'Property') continue;
+        const importedName = prop.computed
+          ? (prop.key.type === 'Literal' ? String(prop.key.value) : undefined)
+          : (prop.key.type === 'Identifier'
+            ? prop.key.name
+            : (prop.key.type === 'Literal' ? String(prop.key.value) : undefined));
+        if (importedName === undefined) continue;
+        let reported = false;
+        for (const check of checks) {
+          const original = (!prop.computed ? check.aliased(context, prop.key) : undefined)
+            ?? check.reexported(context, source, importedName);
+          if (original !== undefined && !isAllowed(context, check.callee, original)) {
+            context.report({ node: prop, messageId: check.messageId });
+            reported = true;
+            break;
+          }
+        }
+        if (!reported && prop.value.type === 'Identifier') {
+          const nsTarget = reexportedNamespaceTarget(context, source, importedName);
+          if (nsTarget !== undefined) {
+            registerReexportedNamespace(prop.value.name, nsTarget.context, nsTarget.source);
+          }
+        }
+      }
+    }
+
     return {
       ImportDeclaration(node) {
         const source = node.source.value;
@@ -260,23 +394,7 @@ const mcpApprovedReadersOnly = {
           }
           return;
         }
-        const checks = [];
-        if (targetMentionsLedger(context, source)) {
-          checks.push({
-            callee: LEDGER_MODULE,
-            messageId: 'ledgerCall',
-            aliased: aliasedLedgerSymbol,
-            reexported: reexportedLedgerName,
-          });
-        }
-        if (targetMentionsStandaloneInquiry(context, source)) {
-          checks.push({
-            callee: STANDALONE_INQUIRY_MODULE,
-            messageId: 'standaloneCall',
-            aliased: aliasedStandaloneInquirySymbol,
-            reexported: reexportedStandaloneInquiryName,
-          });
-        }
+        const checks = checksForReexportSource(context, source);
         if (checks.length === 0) return;
         for (const check of checks) {
           for (const specifier of node.specifiers) {
@@ -289,37 +407,55 @@ const mcpApprovedReadersOnly = {
                 break;
               }
             } else if (specifier.type === 'ImportNamespaceSpecifier') {
-              const existing = reexportNamespaceBindings.get(specifier.local.name);
-              if (existing === undefined) {
-                reexportNamespaceBindings.set(specifier.local.name, { source, checks: [check] });
-              } else if (!existing.checks.includes(check)) {
-                existing.checks.push(check);
-              }
+              addReexportNamespaceBinding(specifier.local.name, context, source, [check]);
             }
+          }
+        }
+        for (const specifier of node.specifiers) {
+          if (specifier.type !== 'ImportSpecifier') continue;
+          const nsTarget = reexportedNamespaceTarget(context, source, specifier.imported.name);
+          if (nsTarget !== undefined) {
+            registerReexportedNamespace(specifier.local.name, nsTarget.context, nsTarget.source);
           }
         }
       },
       MemberExpression(node) {
-        if (node.object.type !== 'Identifier') return;
         const property = node.computed
           ? (node.property.type === 'Literal' ? String(node.property.value) : undefined)
-          : node.property.name;
+          : (node.property.type === 'Identifier' ? node.property.name : undefined);
         if (property === undefined) return;
-        const binding = memberBindings.get(node.object.name);
-        if (binding !== undefined) {
-          if (binding.readers.has(property) && !isAllowed(context, binding.callee, property)) {
-            context.report({ node, messageId: binding.messageId });
+        if (node.object.type === 'Identifier') {
+          const binding = memberBindings.get(node.object.name);
+          if (binding !== undefined) {
+            if (binding.readers.has(property) && !isAllowed(context, binding.callee, property)) {
+              context.report({ node, messageId: binding.messageId });
+            }
+            return;
+          }
+          const reexportBinding = reexportNamespaceBindings.get(node.object.name);
+          if (reexportBinding === undefined) return;
+          for (const check of reexportBinding.checks) {
+            const original = (!node.computed ? check.aliased(context, node.property) : undefined)
+              ?? check.reexported(reexportBinding.context, reexportBinding.source, property);
+            if (original !== undefined && !isAllowed(context, check.callee, original)) {
+              context.report({ node, messageId: check.messageId });
+              return;
+            }
           }
           return;
         }
-        const reexportBinding = reexportNamespaceBindings.get(node.object.name);
-        if (reexportBinding === undefined) return;
-        for (const check of reexportBinding.checks) {
-          const original = (!node.computed ? check.aliased(context, node.property) : undefined)
-            ?? check.reexported(context, reexportBinding.source, property);
-          if (original !== undefined && !isAllowed(context, check.callee, original)) {
-            context.report({ node, messageId: check.messageId });
-            return;
+        const awaitedImport = node.object.type === 'AwaitExpression' && node.object.argument.type === 'ImportExpression'
+          ? node.object.argument
+          : undefined;
+        if (awaitedImport !== undefined && awaitedImport.source.type === 'Literal' && typeof awaitedImport.source.value === 'string') {
+          const source = awaitedImport.source.value;
+          for (const check of checksForReexportSource(context, source)) {
+            const original = (!node.computed ? check.aliased(context, node.property) : undefined)
+              ?? check.reexported(context, source, property);
+            if (original !== undefined && !isAllowed(context, check.callee, original)) {
+              context.report({ node, messageId: check.messageId });
+              return;
+            }
           }
         }
       },
@@ -336,20 +472,44 @@ const mcpApprovedReadersOnly = {
         }
       },
       ImportExpression(node) {
-        if (node.source.type !== 'Literal') return;
-        if (isLedgerModule(context, node.source.value)
+        if (node.source.type !== 'Literal' || typeof node.source.value !== 'string') return;
+        const source = node.source.value;
+        if (isLedgerModule(context, source)
           && !isAllowed(context, LEDGER_MODULE, DYNAMIC_IMPORT_SYMBOL)) {
           context.report({ node, messageId: 'ledgerDynamicImport' });
           return;
         }
-        if (resolveCallee(context, node.source.value) === STANDALONE_INQUIRY_MODULE
+        if (resolveCallee(context, source) === STANDALONE_INQUIRY_MODULE
           && !isAllowed(context, STANDALONE_INQUIRY_MODULE, DYNAMIC_IMPORT_SYMBOL)) {
           context.report({ node, messageId: 'standaloneDynamicImport' });
           return;
         }
-        const fsCallee = FS_MODULES.get(node.source.value);
+        const fsCallee = FS_MODULES.get(source);
         if (fsCallee !== undefined && !isAllowed(context, fsCallee, DYNAMIC_IMPORT_SYMBOL)) {
           context.report({ node, messageId: 'fsRead' });
+          return;
+        }
+        const checks = checksForReexportSource(context, source);
+        if (checks.length === 0) return;
+        const valueNode = node.parent?.type === 'AwaitExpression' ? node.parent : node;
+        if (valueNode.parent?.type === 'VariableDeclarator' && valueNode.parent.init === valueNode) {
+          bindDynamicImportTarget(valueNode.parent.id, source, checks);
+        } else if (valueNode.parent?.type === 'AssignmentExpression' && valueNode.parent.right === valueNode) {
+          bindDynamicImportTarget(valueNode.parent.left, source, checks);
+        } else if (
+          node.parent?.type === 'MemberExpression'
+          && node.parent.object === node
+          && !node.parent.computed
+          && node.parent.property.type === 'Identifier'
+          && node.parent.property.name === 'then'
+          && node.parent.parent?.type === 'CallExpression'
+          && node.parent.parent.callee === node.parent
+        ) {
+          const callback = node.parent.parent.arguments[0];
+          if ((callback?.type === 'ArrowFunctionExpression' || callback?.type === 'FunctionExpression')
+            && callback.params[0] !== undefined) {
+            bindDynamicImportTarget(callback.params[0], source, checks);
+          }
         }
       },
     };
