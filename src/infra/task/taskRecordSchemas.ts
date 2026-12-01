@@ -8,10 +8,16 @@ import { boundPersistedFailureText } from '../../shared/utils/persistedFailureTe
 import { RemoteAssignmentSchema } from '../../core/worker-pool/remoteProtocol.js';
 import { RemoteArtifactsSchema } from '../../core/worker-pool/remoteExecutionProtocol.js';
 import { createLogger, sanitizeTerminalText } from '../../shared/utils/index.js';
+import {
+  TERMINAL_TASK_STATUSES,
+  completionAttemptKey,
+  resolveCompletionAttemptRef,
+  type PendingCompletionPublication,
+} from './goalCompletionIdentity.js';
 
 const log = createLogger('task-record-schema');
 
-const TERMINAL_TASK_STATUSES: ReadonlySet<string> = new Set(['completed', 'failed', 'exceeded', 'pr_failed']);
+export type { PendingCompletionPublication } from './goalCompletionIdentity.js';
 
 /**
  * The four conditions under which a `completion_publication_pending` mark is valid (#170):
@@ -25,6 +31,53 @@ export function isValidCompletionPublicationPending(record: unknown): boolean {
     && value.completion !== undefined
     && typeof value.status === 'string' && TERMINAL_TASK_STATUSES.has(value.status)
     && (value.run_slug !== undefined || value.execution_id !== undefined);
+}
+
+/** One immutable, not-yet-published completion snapshot inside a task record (#227). */
+export const PendingCompletionPublicationSchema = z.object({
+  goal_id: z.uuid(),
+  status: z.enum(['completed', 'failed', 'exceeded', 'pr_failed']),
+  run_slug: z.string().min(1).optional(),
+  execution_id: z.string().min(1).optional(),
+  completion: GoalTaskResultSchema,
+}).refine(
+  (value) => value.run_slug !== undefined || value.execution_id !== undefined,
+  { message: 'A pending completion publication needs a run_slug or an execution_id.' },
+);
+
+/**
+ * Normalizes the outbox of one record: only entries of the same goal with a valid attempt are
+ * kept, one per attempt. An invalid entry is dropped with a warning instead of rejecting the
+ * whole tasks.yaml (#227, review-r1 #5).
+ */
+function normalizePendingCompletionPublications(
+  value: unknown,
+  goalId: string | undefined,
+  taskName: unknown,
+): PendingCompletionPublication[] {
+  if (goalId === undefined || !Array.isArray(value)) return [];
+  const kept: PendingCompletionPublication[] = [];
+  const seen = new Set<string>();
+  for (const raw of value) {
+    const parsed = PendingCompletionPublicationSchema.safeParse(raw);
+    if (!parsed.success || parsed.data.goal_id !== goalId) {
+      log.warn(`Dropping an invalid pending completion publication for task ${sanitizeTerminalText(String(taskName))}: it must name this goal and carry a run_slug or execution_id.`);
+      continue;
+    }
+    const attempt = resolveCompletionAttemptRef({ runSlug: parsed.data.run_slug, executionId: parsed.data.execution_id });
+    if (attempt === undefined) continue;
+    const key = completionAttemptKey(attempt);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    kept.push({
+      goal_id: parsed.data.goal_id,
+      status: parsed.data.status,
+      ...(parsed.data.run_slug === undefined ? {} : { run_slug: parsed.data.run_slug }),
+      ...(parsed.data.execution_id === undefined ? {} : { execution_id: parsed.data.execution_id }),
+      completion: parsed.data.completion,
+    });
+  }
+  return kept;
 }
 
 export const TaskStatusSchema = z.enum(['pending', 'running', 'completed', 'failed', 'exceeded', 'pr_failed']);
@@ -79,6 +132,7 @@ const TaskRecordObjectSchema = buildTaskSchema(
     failure: TaskFailureSchema.optional(),
     completion: GoalTaskResultSchema.optional(),
     completion_publication_pending: z.unknown().optional(),
+    pending_completion_publications: z.unknown().optional(),
     auto_requeue_count: z.number().int().min(0).optional(),
   }),
 ).superRefine((value, ctx) => {
@@ -313,21 +367,29 @@ const TaskRecordObjectSchema = buildTaskSchema(
  * The transform below returns this shape on both paths, so readers and writers never
  * face a union of a with-mark record and a without-mark record.
  */
-export type TaskRecord = Omit<z.infer<typeof TaskRecordObjectSchema>, 'completion_publication_pending'> & {
-  completion_publication_pending?: true;
-};
+export type TaskRecord =
+  Omit<z.infer<typeof TaskRecordObjectSchema>, 'completion_publication_pending' | 'pending_completion_publications'> & {
+    completion_publication_pending?: true;
+    pending_completion_publications?: readonly PendingCompletionPublication[];
+  };
 
 export const TaskRecordSchema = TaskRecordObjectSchema.transform((value): TaskRecord => {
   const mark = value.completion_publication_pending;
-  const { completion_publication_pending: _dropped, ...rest } = value;
+  const {
+    completion_publication_pending: _dropped,
+    pending_completion_publications: rawOutbox,
+    ...rest
+  } = value;
   void _dropped;
+  const outbox = normalizePendingCompletionPublications(rawOutbox, value.goal_id, value.name);
+  const outboxFields = outbox.length === 0 ? {} : { pending_completion_publications: outbox };
   if (mark === true && isValidCompletionPublicationPending(value)) {
-    return { ...rest, completion_publication_pending: true };
+    return { ...rest, ...outboxFields, completion_publication_pending: true };
   }
   if (mark !== undefined) {
     log.warn(`Dropping invalid completion_publication_pending for task ${sanitizeTerminalText(String(value.name))}: the mark is only valid on a terminal goal task with a completion and a run_slug or execution_id.`);
   }
-  return rest;
+  return { ...rest, ...outboxFields };
 });
 
 export const TasksFileSchema = z.object({
