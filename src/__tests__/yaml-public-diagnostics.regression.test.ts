@@ -21,7 +21,11 @@ import {
   resolveRuntimeProviderFileWithOrigins,
 } from '../infra/config/runtime-provider/loader.js';
 import { DaemonPersistedFiles } from '../infra/daemon/persistedFiles.js';
-import { readDeepSeekCredentialSelector } from '../infra/deepseek-harness/credential-settings.js';
+import { scaledMs } from '../../scripts/test-time-factor.mjs';
+import {
+  DeepSeekCredentialSettingsError,
+  readDeepSeekCredentialSelector,
+} from '../infra/deepseek-harness/credential-settings.js';
 import { firstTextContent } from './helpers/mcp-content.js';
 import { TSX_ESM_LOADER } from './helpers/typescript-source.js';
 
@@ -327,7 +331,7 @@ function runCliCommand(options: {
       cwd: options.projectDir,
       env: options.env,
       encoding: 'utf-8',
-      timeout: 30_000,
+      timeout: scaledMs(30_000),
     },
   );
   if (spawned.error !== undefined) {
@@ -716,6 +720,8 @@ describe('issue #286 YAML public diagnostics regressions', () => {
           args: { cwd: subProjectDir, workflow: workflowPath },
         });
 
+        expect(response.isError, response.text).toBe(false);
+        expect(JSON.parse(response.text)).toMatchObject({ name: 'unsafe-workflow' });
         expect(response.stderr).toContain('TAG_RESOLVE_FAILED');
         expect(response.stderr).toContain('line 2, column 14');
         expect(response.stderr).not.toContain(MARKER);
@@ -1023,6 +1029,11 @@ describe('issue #286 YAML public diagnostics regressions', () => {
           const { result: error, warnings } = await captureProcessWarningsAsync(() =>
             captureRejectedError(() => readDeepSeekCredentialSelector(settingsPath)),
           );
+          expect(error).toBeInstanceOf(DeepSeekCredentialSettingsError);
+          if (!(error instanceof DeepSeekCredentialSettingsError)) {
+            throw error;
+          }
+          expect(error.classification).toBe('invalid-settings');
           expect(error.message).not.toContain('b: 2');
           expect(warnings.allTexts).toEqual([]);
         }
