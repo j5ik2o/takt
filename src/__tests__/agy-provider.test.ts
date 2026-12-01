@@ -12,9 +12,11 @@ import {
 import { reportPhaseEventTools } from '../core/workflow/report-phase-tools.js';
 import {
   EXEC_PROVIDERS,
+  getSupportedExecEfforts,
   providerAllowsOmittedExecModel,
   providerSupportsExecEffort,
 } from '../features/exec/configValidation.js';
+import { createExecSessionContext } from '../features/exec/assistantSession.js';
 import { normalizeProviderOptions } from '../infra/config/providerOptions.js';
 import { ProviderRegistry, getProvider } from '../infra/providers/index.js';
 import { createMcpAdapter } from '../infra/providers/mcp/index.js';
@@ -78,6 +80,8 @@ describe('AgyProvider registration, capabilities, schema, and wiring contracts (
                 command: 'docs-mcp',
               },
             },
+            serverNames: ['docs'],
+            identity: 'docs',
           },
           { sourcePath: 'workflow.yaml' },
         ),
@@ -92,6 +96,8 @@ describe('AgyProvider registration, capabilities, schema, and wiring contracts (
           {
             enabled: false,
             servers: {},
+            serverNames: [],
+            identity: '',
           },
           undefined,
         ),
@@ -104,10 +110,29 @@ describe('AgyProvider registration, capabilities, schema, and wiring contracts (
       expect(reportPhaseEventTools(AGY_PROVIDER)).toEqual(['read_file']);
     });
 
-    it('enables agy in exec provider validation sets', () => {
+    it('enables agy in exec provider validation sets and matches AgyEffortSchema values', () => {
       expect(EXEC_PROVIDERS).toContain('agy');
       expect(providerAllowsOmittedExecModel(AGY_PROVIDER)).toBe(true);
       expect(providerSupportsExecEffort(AGY_PROVIDER, 'medium')).toBe(true);
+      expect(providerSupportsExecEffort(AGY_PROVIDER, 'minimal')).toBe(false);
+      expect(getSupportedExecEfforts(AGY_PROVIDER)).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
+    });
+
+    it('builds exec session provider options for agy effort without throwing Unreachable', () => {
+      const ctx = createExecSessionContext(process.cwd(), {
+        session: {
+          provider: AGY_PROVIDER,
+          model: DEFAULT_TEST_MODEL,
+          effort: 'medium',
+        },
+        replan: { instruction: 'replan', knowledge: [], policy: [] },
+        workers: [],
+        reviews: [],
+        loop: { smallThreshold: 2, largeThreshold: 4, maxSteps: 8 },
+      });
+
+      expect(ctx.providerType).toBe('agy');
+      expect(ctx.providerOptions?.agy?.effort).toBe('medium');
     });
   });
 

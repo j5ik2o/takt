@@ -25,7 +25,8 @@ let nextFakePid = 2_120_000_000;
 
 interface SpawnPlan {
   stdoutLines?: string[];
-  stderrChunks?: string[];
+  stdoutRawChunks?: Buffer[];
+  stderrChunks?: Array<string | Buffer>;
   exitCode?: number | null;
   signal?: NodeJS.Signals | null;
   keepOpen?: boolean;
@@ -47,6 +48,7 @@ describe('Agy NDJSON parser, StreamEvent mapping, N2/Trap error detection, and A
   let savedCliPath: string | undefined;
   let lastArgs: string[];
   let lastSettingsPath: string | undefined;
+  let lastSettingsExistedAtSpawn: boolean;
   let lastKill: ReturnType<typeof vi.fn> | undefined;
 
   beforeEach(() => {
@@ -66,6 +68,7 @@ describe('Agy NDJSON parser, StreamEvent mapping, N2/Trap error detection, and A
 
     lastArgs = [];
     lastSettingsPath = undefined;
+    lastSettingsExistedAtSpawn = false;
     lastKill = undefined;
   });
 
@@ -87,12 +90,13 @@ describe('Agy NDJSON parser, StreamEvent mapping, N2/Trap error detection, and A
     vi.mocked(spawn).mockImplementation((_command, args) => {
       lastArgs = [...(args as string[])];
       lastSettingsPath = getFlagValue(lastArgs, '--settings');
+      lastSettingsExistedAtSpawn = lastSettingsPath !== undefined && existsSync(lastSettingsPath);
 
       const stdin = new PassThrough();
       const stdout = new PassThrough();
       const stderr = new PassThrough();
       const proc = new EventEmitter() as EventEmitter & Partial<ChildProcess>;
-      proc.pid = nextFakePid++;
+      Object.defineProperty(proc, 'pid', { value: nextFakePid++, configurable: true });
       proc.stdin = stdin;
       proc.stdout = stdout;
       proc.stderr = stderr;
@@ -107,6 +111,9 @@ describe('Agy NDJSON parser, StreamEvent mapping, N2/Trap error detection, and A
       proc.kill = lastKill as unknown as ChildProcess['kill'];
 
       queueMicrotask(() => {
+        for (const chunk of plan.stdoutRawChunks ?? []) {
+          stdout.write(chunk);
+        }
         for (const line of plan.stdoutLines ?? []) {
           stdout.write(`${line}\n`);
         }
@@ -116,7 +123,8 @@ describe('Agy NDJSON parser, StreamEvent mapping, N2/Trap error detection, and A
         if (!plan.keepOpen) {
           stdout.end();
           stderr.end();
-          proc.emit('close', plan.exitCode ?? 0, plan.signal ?? null);
+          const exitCode = plan.exitCode === undefined ? 0 : plan.exitCode;
+          proc.emit('close', exitCode, plan.signal ?? null);
         }
       });
 
@@ -571,14 +579,294 @@ describe('Agy NDJSON parser, StreamEvent mapping, N2/Trap error detection, and A
       const outcome = await callPromise;
       expect(spawn).toHaveBeenCalledTimes(1);
       expect(lastKill).toHaveBeenCalled();
-      if (lastSettingsPath) {
-        expect(existsSync(lastSettingsPath)).toBe(false);
-      }
+      expect(lastSettingsPath).toBeDefined();
+      expect(lastSettingsExistedAtSpawn).toBe(true);
+      expect(existsSync(lastSettingsPath!)).toBe(false);
       if (outcome instanceof Error) {
         expect(outcome.name).toBe('AbortError');
       } else {
         expect((outcome as { status: string }).status).not.toBe('done');
       }
+    });
+  });
+
+  describe('Regression coverage for nested step_update, usage, UTF-8 decoding, onStream throw, and post-SUCCESS exit', () => {
+    it('unwraps nested step_update payloads, preserves whitespace-only text_delta, and does not map thinking_tokens to cacheCreationInputTokens', async () => {
+      stubSpawn({
+        stdoutLines: [
+          JSON.stringify({
+            event: 'init',
+            conversation_id: 'conv-nested-1',
+            init: { model: DEFAULT_TEST_MODEL, cwd: workspaceDir, permission_mode: 'request-review' },
+          }),
+          JSON.stringify({
+            event: 'step_update',
+            step_update: {
+              step_type: 'tool',
+              state: 'ACTIVE',
+              tool_name: 'run_command',
+              tool_info: { name: 'run_command', parameters: { CommandLine: 'echo hi' } },
+            },
+          }),
+          JSON.stringify({
+            event: 'step_update',
+            step_update: {
+              step_type: 'tool',
+              state: 'DONE',
+              tool_name: 'run_command',
+              tool_info: { name: 'run_command', output: 'hi' },
+            },
+          }),
+          JSON.stringify({
+            event: 'step_update',
+            step_update: {
+              step_type: 'agent_response',
+              state: 'ACTIVE',
+              text_delta: 'Line A',
+            },
+          }),
+          JSON.stringify({
+            event: 'step_update',
+            step_update: {
+              step_type: 'agent_response',
+              state: 'ACTIVE',
+              text_delta: '\n',
+            },
+          }),
+          JSON.stringify({
+            event: 'step_update',
+            step_update: {
+              step_type: 'agent_response',
+              state: 'DONE',
+              text_delta: 'Line B',
+              usage: {
+                input_tokens: 50,
+                output_tokens: 15,
+                thinking_tokens: 25,
+                cache_read_tokens: 10,
+                total_tokens: 65,
+              },
+            },
+          }),
+          JSON.stringify({
+            event: 'result',
+            result: {
+              conversation_id: 'conv-nested-1',
+              status: 'SUCCESS',
+            },
+          }),
+        ],
+      });
+
+      const events: StreamEvent[] = [];
+      const agent = getProvider(AGY_PROVIDER).setup({ name: 'coder' });
+      const res = await agent.call('Nested stream.', {
+        cwd: workspaceDir,
+        model: DEFAULT_TEST_MODEL,
+        permissionMode: 'readonly',
+        onStream: (event) => events.push(event),
+      });
+
+      expect(res.status).toBe('done');
+      expect(res.content).toBe('Line A\nLine B');
+      expect(res.providerUsage?.inputTokens).toBe(50);
+      expect(res.providerUsage?.outputTokens).toBe(15);
+      expect(res.providerUsage?.cacheReadInputTokens).toBe(10);
+      expect(res.providerUsage?.cacheCreationInputTokens).toBeUndefined();
+      expect(events.filter((e) => e.type === 'text').map((e) => e.data.text)).toEqual([
+        'Line A',
+        '\n',
+        'Line B',
+      ]);
+      expect(events.filter((e) => e.type === 'tool_use').map((e) => e.data.tool)).toEqual(['Bash']);
+    });
+
+    it('omits cumulative result.usage when resuming a session without step_update usage', async () => {
+      stubSpawn({
+        stdoutLines: [
+          JSON.stringify({
+            event: 'init',
+            conversation_id: 'conv-resume-1',
+            init: { model: DEFAULT_TEST_MODEL, cwd: workspaceDir, permission_mode: 'request-review' },
+          }),
+          JSON.stringify({
+            event: 'result',
+            result: {
+              conversation_id: 'conv-resume-1',
+              status: 'SUCCESS',
+              response: 'Resumed reply.',
+              usage: {
+                input_tokens: 500,
+                output_tokens: 100,
+                total_tokens: 600,
+              },
+            },
+          }),
+        ],
+      });
+
+      const agent = getProvider(AGY_PROVIDER).setup({ name: 'inspector' });
+      const res = await agent.call('Continue.', {
+        cwd: workspaceDir,
+        model: DEFAULT_TEST_MODEL,
+        sessionId: 'conv-resume-1',
+        permissionMode: 'readonly',
+      });
+
+      expect(res.status).toBe('done');
+      expect(res.providerUsage).toBeUndefined();
+    });
+
+    it('fails with provider_error when child exits non-zero or by signal after emitting SUCCESS', async () => {
+      stubSpawn({
+        exitCode: 1,
+        stdoutLines: [
+          JSON.stringify({
+            event: 'init',
+            conversation_id: 'conv-late-crash',
+            init: { model: DEFAULT_TEST_MODEL, cwd: workspaceDir, permission_mode: 'request-review' },
+          }),
+          JSON.stringify({
+            event: 'result',
+            result: {
+              conversation_id: 'conv-late-crash',
+              status: 'SUCCESS',
+              response: 'Looks done',
+            },
+          }),
+        ],
+        stderrChunks: ['fatal: post-flush crash\n'],
+      });
+
+      const agent = getProvider(AGY_PROVIDER).setup({ name: 'inspector' });
+      const nonZeroRes = await agent.call('Run.', {
+        cwd: workspaceDir,
+        model: DEFAULT_TEST_MODEL,
+        permissionMode: 'readonly',
+      });
+
+      expect(nonZeroRes.status).toBe('error');
+      expect(nonZeroRes.failureCategory).toBe('provider_error');
+      expect(nonZeroRes.error).toContain('post-flush crash');
+      expect(nonZeroRes.partialOutput).toBe('Looks done');
+
+      stubSpawn({
+        exitCode: null,
+        signal: 'SIGKILL',
+        stdoutLines: [
+          JSON.stringify({
+            event: 'result',
+            result: {
+              conversation_id: 'conv-late-signal',
+              status: 'SUCCESS',
+              response: 'Signal crash',
+            },
+          }),
+        ],
+      });
+
+      const signalRes = await agent.call('Run signal.', {
+        cwd: workspaceDir,
+        model: DEFAULT_TEST_MODEL,
+        permissionMode: 'readonly',
+      });
+
+      expect(signalRes.status).toBe('error');
+      expect(signalRes.failureCategory).toBe('provider_error');
+      expect(signalRes.error).toMatch(/SIGKILL/);
+    });
+
+    it('does not report session_continuation_unsupported when strict-readonly receives a new conversation_id', async () => {
+      stubSpawn({
+        stdoutLines: [
+          JSON.stringify({
+            event: 'init',
+            conversation_id: 'conv-fresh-isolated',
+            init: { model: DEFAULT_TEST_MODEL, cwd: workspaceDir, permission_mode: 'request-review' },
+          }),
+          JSON.stringify({
+            event: 'result',
+            result: {
+              conversation_id: 'conv-fresh-isolated',
+              status: 'SUCCESS',
+              response: '{"verdict":"ok"}',
+              structured_output: { verdict: 'ok' },
+            },
+          }),
+        ],
+      });
+
+      const agent = getProvider(AGY_PROVIDER).setup({ name: 'selector' });
+      const res = await agent.call('Classify.', {
+        cwd: workspaceDir,
+        model: DEFAULT_TEST_MODEL,
+        sessionId: 'conv-original-session',
+        internalAgentIsolation: 'strict-readonly',
+      });
+
+      expect(lastArgs).not.toContain('--conversation');
+      expect(res.status).toBe('done');
+      expect(res.sessionId).toBe('conv-fresh-isolated');
+    });
+
+    it('decodes split multi-byte UTF-8 characters across stdout chunks without corruption', async () => {
+      const fullLine = `${JSON.stringify({
+        event: 'result',
+        result: {
+          conversation_id: 'conv-utf8',
+          status: 'SUCCESS',
+          response: '日本語テスト',
+        },
+      })}\n`;
+      const raw = Buffer.from(fullLine, 'utf-8');
+      const kanjiStart = raw.indexOf(Buffer.from('日', 'utf-8'));
+      expect(kanjiStart).toBeGreaterThan(0);
+
+      stubSpawn({
+        stdoutRawChunks: [
+          raw.subarray(0, kanjiStart + 1),
+          raw.subarray(kanjiStart + 1),
+        ],
+      });
+
+      const agent = getProvider(AGY_PROVIDER).setup({ name: 'inspector' });
+      const res = await agent.call('UTF-8 check.', {
+        cwd: workspaceDir,
+        model: DEFAULT_TEST_MODEL,
+        permissionMode: 'readonly',
+      });
+
+      expect(res.status).toBe('done');
+      expect(res.content).toBe('日本語テスト');
+    });
+
+    it('catches onStream callback exceptions and surfaces them through AgentResponse.error', async () => {
+      stubSpawn({
+        keepOpen: true,
+        stdoutLines: [
+          JSON.stringify({
+            event: 'init',
+            conversation_id: 'conv-throw',
+            init: { model: DEFAULT_TEST_MODEL, cwd: workspaceDir, permission_mode: 'request-review' },
+          }),
+        ],
+      });
+
+      const agent = getProvider(AGY_PROVIDER).setup({ name: 'inspector' });
+      const res = await agent.call('Stream throw.', {
+        cwd: workspaceDir,
+        model: DEFAULT_TEST_MODEL,
+        permissionMode: 'readonly',
+        onStream: (event) => {
+          if (event.type === 'init') {
+            throw new Error('stream listener exploded');
+          }
+        },
+      });
+
+      expect(res.status).toBe('error');
+      expect(res.error).toContain('stream listener exploded');
+      expect(lastKill).toHaveBeenCalled();
     });
   });
 });

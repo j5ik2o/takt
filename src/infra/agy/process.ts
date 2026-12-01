@@ -1,4 +1,5 @@
 import type { ChildProcess } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 import { createLogger, crossSpawn, getErrorMessage } from '../../shared/utils/index.js';
 import { pickNestedObservabilityEnv } from '../../shared/telemetry/index.js';
 import type { AgyCallOptions } from './types.js';
@@ -101,9 +102,18 @@ export function executeAgyProcess(
     let bufferOverflow = false;
     let settled = false;
     let closed = false;
+    let spawned = typeof child.pid === 'number';
+    let terminating = false;
+    let forceKillAttempted = false;
+    let hasKillError = false;
+    let killError: unknown;
+    let hasStreamCallbackError = false;
+    let streamCallbackError: unknown;
     let stdinFinished = child.stdin === undefined || child.stdin === null;
     let stdoutLineBuffer = '';
     let forceKillTimer: ReturnType<typeof setTimeout> | undefined;
+    const stdoutDecoder = new StringDecoder('utf8');
+    const stderrDecoder = new StringDecoder('utf8');
 
     const clearForceKillTimer = (): void => {
       if (forceKillTimer !== undefined) {
@@ -112,23 +122,34 @@ export function executeAgyProcess(
       }
     };
 
+    const cleanup = (): void => {
+      clearForceKillTimer();
+      options.abortSignal?.removeEventListener('abort', abortHandler);
+    };
+
     const terminate = (): void => {
       if (closed) return;
+      terminating = true;
       try {
         child.kill('SIGTERM');
       } catch (error) {
+        hasKillError = true;
+        killError = error;
         log.debug('agy SIGTERM failed', { error: getErrorMessage(error) });
       }
       if (forceKillTimer === undefined) {
         forceKillTimer = setTimeout(() => {
-          if (!closed) {
-            try {
-              child.kill('SIGKILL');
-            } catch (error) {
-              log.debug('agy SIGKILL failed', { error: getErrorMessage(error) });
-            }
-          }
           forceKillTimer = undefined;
+          if (closed || settled) return;
+          forceKillAttempted = true;
+          try {
+            child.kill('SIGKILL');
+          } catch (error) {
+            log.debug('agy SIGKILL failed', { error: getErrorMessage(error) });
+            settled = true;
+            cleanup();
+            reject(new Error(`Failed to terminate agy process: ${getErrorMessage(error)}`));
+          }
         }, AGY_FORCE_KILL_DELAY_MS);
         forceKillTimer.unref?.();
       }
@@ -138,26 +159,20 @@ export function executeAgyProcess(
       terminate();
     };
 
-    const cleanup = (): void => {
-      clearForceKillTimer();
-      options.abortSignal?.removeEventListener('abort', abortHandler);
-    };
-
-    const flushStdoutLine = (): void => {
-      if (stdoutLineBuffer.length > 0) {
-        const line = stdoutLineBuffer;
-        stdoutLineBuffer = '';
-        onStdoutLine(line);
-      }
-    };
-
-    const handleStdout = (text: string): void => {
-      stdoutBytes += Buffer.byteLength(text);
-      if (stdoutBytes > AGY_MAX_BUFFER_BYTES) {
-        bufferOverflow = true;
-        terminate();
+    const invokeOnStdoutLine = (line: string): void => {
+      if (hasStreamCallbackError) {
         return;
       }
+      try {
+        onStdoutLine(line);
+      } catch (error) {
+        hasStreamCallbackError = true;
+        streamCallbackError = error;
+        terminate();
+      }
+    };
+
+    const appendStdoutText = (text: string): void => {
       stdout += text;
       stdoutLineBuffer += text;
       while (true) {
@@ -165,18 +180,60 @@ export function executeAgyProcess(
         if (newlineIndex < 0) break;
         const line = stdoutLineBuffer.slice(0, newlineIndex).replace(/\r$/u, '');
         stdoutLineBuffer = stdoutLineBuffer.slice(newlineIndex + 1);
-        onStdoutLine(line);
+        invokeOnStdoutLine(line);
       }
     };
 
-    const handleStderr = (text: string): void => {
-      stderrBytes += Buffer.byteLength(text);
+    const flushDecoders = (): void => {
+      if (bufferOverflow) {
+        return;
+      }
+      const remainingStdout = stdoutDecoder.end();
+      if (remainingStdout.length > 0) {
+        appendStdoutText(remainingStdout);
+      }
+      const remainingStderr = stderrDecoder.end();
+      if (remainingStderr.length > 0) {
+        stderr += remainingStderr;
+      }
+    };
+
+    const flushStdoutLine = (): void => {
+      if (stdoutLineBuffer.length > 0) {
+        const line = stdoutLineBuffer.replace(/\r$/u, '');
+        stdoutLineBuffer = '';
+        invokeOnStdoutLine(line);
+      }
+    };
+
+    const handleStdoutChunk = (chunk: Buffer | string): void => {
+      if (bufferOverflow) return;
+      const chunkBytes = typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.length;
+      stdoutBytes += chunkBytes;
+      if (stdoutBytes > AGY_MAX_BUFFER_BYTES) {
+        bufferOverflow = true;
+        terminate();
+        return;
+      }
+      const text = typeof chunk === 'string' ? chunk : stdoutDecoder.write(chunk);
+      if (text.length > 0) {
+        appendStdoutText(text);
+      }
+    };
+
+    const handleStderrChunk = (chunk: Buffer | string): void => {
+      if (bufferOverflow) return;
+      const chunkBytes = typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.length;
+      stderrBytes += chunkBytes;
       if (stderrBytes > AGY_MAX_BUFFER_BYTES) {
         bufferOverflow = true;
         terminate();
         return;
       }
-      stderr += text;
+      const text = typeof chunk === 'string' ? chunk : stderrDecoder.write(chunk);
+      if (text.length > 0) {
+        stderr += text;
+      }
     };
 
     let exitCode: number | null = null;
@@ -186,7 +243,16 @@ export function executeAgyProcess(
       if (!closed || !stdinFinished || settled) return;
       settled = true;
       cleanup();
+      flushDecoders();
       flushStdoutLine();
+      if (hasStreamCallbackError) {
+        reject(streamCallbackError);
+        return;
+      }
+      if (hasKillError && !options.abortSignal?.aborted && !bufferOverflow) {
+        reject(killError);
+        return;
+      }
       resolve({
         code: exitCode,
         signal: exitSignal,
@@ -196,6 +262,10 @@ export function executeAgyProcess(
         aborted: options.abortSignal?.aborted === true,
       });
     };
+
+    child.once('spawn', () => {
+      spawned = true;
+    });
 
     child.stdin?.once('finish', () => {
       stdinFinished = true;
@@ -207,17 +277,28 @@ export function executeAgyProcess(
     });
 
     child.stdout?.on('data', (chunk: Buffer | string) => {
-      handleStdout(typeof chunk === 'string' ? chunk : chunk.toString('utf-8'));
+      handleStdoutChunk(chunk);
     });
     child.stderr?.on('data', (chunk: Buffer | string) => {
-      handleStderr(typeof chunk === 'string' ? chunk : chunk.toString('utf-8'));
+      handleStderrChunk(chunk);
     });
 
     child.on('error', (error: unknown) => {
       if (settled) return;
-      settled = true;
-      cleanup();
-      reject(error);
+      if (!spawned && !terminating) {
+        settled = true;
+        cleanup();
+        reject(error);
+        return;
+      }
+      hasKillError = true;
+      killError = error;
+      log.debug('agy child error while running', { error: getErrorMessage(error) });
+      if (forceKillAttempted && !closed) {
+        settled = true;
+        cleanup();
+        reject(new Error(`Failed to terminate agy process: ${getErrorMessage(error)}`));
+      }
     });
 
     child.on('close', (code: number | null, signal: NodeJS.Signals | null) => {

@@ -64,16 +64,14 @@ function addUsage(totals: UsageTotals, value: unknown): boolean {
   const output = toNumber(usage.output_tokens);
   const total = toNumber(usage.total_tokens);
   const cacheRead = toNumber(usage.cache_read_tokens);
-  const thinking = toNumber(usage.thinking_tokens);
   if (input === undefined && output === undefined && total === undefined
-    && cacheRead === undefined && thinking === undefined) {
+    && cacheRead === undefined) {
     return false;
   }
   totals.inputTokens = (totals.inputTokens ?? 0) + (input ?? 0);
   totals.outputTokens = (totals.outputTokens ?? 0) + (output ?? 0);
   totals.totalTokens = (totals.totalTokens ?? 0) + (total ?? 0);
   totals.cacheReadInputTokens = (totals.cacheReadInputTokens ?? 0) + (cacheRead ?? 0);
-  totals.cacheCreationInputTokens = (totals.cacheCreationInputTokens ?? 0) + (thinking ?? 0);
   return true;
 }
 
@@ -252,7 +250,9 @@ export function createAgyStreamAccumulator(
     }
     const stepType = firstNonEmptyString([record.step_type]);
     if (stepType === 'agent_response') {
-      const delta = firstNonEmptyString([record.text_delta]);
+      const delta = typeof record.text_delta === 'string' && record.text_delta.length > 0
+        ? record.text_delta
+        : undefined;
       if (delta !== undefined) {
         state.assistantText += delta;
         emit({ type: 'text', data: { text: delta } });
@@ -303,7 +303,7 @@ export function createAgyStreamAccumulator(
           handleInit(record);
           return;
         case 'step_update':
-          handleStepUpdate(record);
+          handleStepUpdate(toRecord(record.step_update) ?? record);
           return;
         case 'result':
           handleResult(record);

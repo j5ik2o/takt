@@ -17,6 +17,10 @@ export function isValidAgySessionId(sessionId: string): boolean {
   return AGY_SESSION_ID_PATTERN.test(sessionId);
 }
 
+export function shouldContinueAgySession(options: AgyCallOptions): boolean {
+  return options.sessionId !== undefined && options.internalAgentIsolation !== 'strict-readonly';
+}
+
 function dedupe(values: readonly string[]): string[] {
   const seen = new Set<string>();
   const result: string[] = [];
@@ -71,12 +75,15 @@ function collectExplicitAddDirs(options: AgyCallOptions): string[] {
   return dirs;
 }
 
-function buildPermissionSettings(options: AgyCallOptions): Record<string, unknown> | undefined {
-  const isFull = options.bypassPermissions === true || options.permissionMode === 'full';
+function buildPermissionSettings(
+  options: AgyCallOptions,
+  readonlyAddDirs: ReadonlyAddDirs,
+): Record<string, unknown> | undefined {
   const isStrictReadonly = options.internalAgentIsolation === 'strict-readonly';
+  const isFull = !isStrictReadonly
+    && (options.bypassPermissions === true || options.permissionMode === 'full');
   const isEdit = !isFull && !isStrictReadonly && options.permissionMode === 'edit';
   const userDeny = options.denyRules ?? [];
-  const readonlyAddDirs = collectReadonlyAddDirs(options);
 
   if (isFull) {
     if (userDeny.length === 0) {
@@ -88,24 +95,30 @@ function buildPermissionSettings(options: AgyCallOptions): Record<string, unknow
   if (isEdit) {
     const realWorkspace = canonicalizeExistingPath(options.cwd);
     const sandboxEnabled = options.sandbox !== false;
-    const baseDeny = dedupe([
-      'unsandboxed(*)',
-      'mcp(*)',
-      ...readonlyAddDirs.writeDenyRules,
-      ...userDeny,
-    ]);
 
     if (sandboxEnabled) {
+      const sandboxDeny = dedupe([
+        'unsandboxed(*)',
+        'mcp(*)',
+        ...readonlyAddDirs.writeDenyRules,
+        ...userDeny,
+      ]);
       return {
         toolPermission: 'proceed-in-sandbox',
         enableTerminalSandbox: true,
         allowNonWorkspaceAccess: false,
         permissions: {
           allow: [`write_file(${realWorkspace})`],
-          deny: baseDeny,
+          deny: sandboxDeny,
         },
       };
     }
+
+    const unsandboxedDeny = dedupe([
+      'mcp(*)',
+      ...readonlyAddDirs.writeDenyRules,
+      ...userDeny,
+    ]);
 
     if (options.allowUnsandboxedCommands === true) {
       return {
@@ -114,7 +127,7 @@ function buildPermissionSettings(options: AgyCallOptions): Record<string, unknow
         allowNonWorkspaceAccess: false,
         permissions: {
           allow: [`write_file(${realWorkspace})`, 'command(*)', 'unsandboxed(*)'],
-          deny: baseDeny,
+          deny: unsandboxedDeny,
         },
       };
     }
@@ -126,7 +139,7 @@ function buildPermissionSettings(options: AgyCallOptions): Record<string, unknow
       permissions: {
         allow: [`write_file(${realWorkspace})`],
         ask: ['command(*)', 'unsandboxed(*)'],
-        deny: baseDeny,
+        deny: unsandboxedDeny,
       },
     };
   }
@@ -162,7 +175,8 @@ export function buildAgyInvocation(
   options: AgyCallOptions,
   settingsPath: string | undefined,
 ): AgyInvocationPlan {
-  const settings = buildPermissionSettings(options);
+  const readonlyAddDirs = collectReadonlyAddDirs(options);
+  const settings = buildPermissionSettings(options, readonlyAddDirs);
   const args: string[] = [
     '--input-format',
     'stream-json',
@@ -184,7 +198,7 @@ export function buildAgyInvocation(
   if (options.agent !== undefined) {
     args.push('--agent', options.agent);
   }
-  if (options.sessionId !== undefined && options.internalAgentIsolation !== 'strict-readonly') {
+  if (shouldContinueAgySession(options) && options.sessionId !== undefined) {
     args.push('--conversation', options.sessionId);
   }
   if (options.outputSchema !== undefined) {
@@ -193,17 +207,18 @@ export function buildAgyInvocation(
 
   const addDirs = dedupe([
     ...collectExplicitAddDirs(options),
-    ...collectReadonlyAddDirs(options).dirs,
+    ...readonlyAddDirs.dirs,
   ]);
   for (const dir of addDirs) {
     args.push('--add-dir', dir);
   }
 
-  const isFull = options.bypassPermissions === true || options.permissionMode === 'full';
+  const isStrictReadonly = options.internalAgentIsolation === 'strict-readonly';
+  const isFull = !isStrictReadonly
+    && (options.bypassPermissions === true || options.permissionMode === 'full');
   const sandboxEnabled = isFull
     ? options.sandbox === true
-    : options.permissionMode === 'edit' && options.internalAgentIsolation !== 'strict-readonly'
-      && options.sandbox !== false;
+    : !isStrictReadonly && options.permissionMode === 'edit' && options.sandbox !== false;
 
   if (isFull) {
     args.push('--dangerously-skip-permissions');

@@ -173,7 +173,7 @@ describe('Agy CLI arguments, --settings policy, N1 paired deny, and env isolatio
       captured = record;
 
       const proc = new EventEmitter() as EventEmitter & Partial<ChildProcess>;
-      proc.pid = nextFakePid++;
+      Object.defineProperty(proc, 'pid', { value: nextFakePid++, configurable: true });
       proc.stdin = stdin;
       proc.stdout = stdout;
       proc.stderr = stderr;
@@ -283,6 +283,24 @@ describe('Agy CLI arguments, --settings policy, N1 paired deny, and env isolatio
       });
 
       expect(getFlagValue(captured!.args, '--print-timeout')).toBe('120000ms');
+    });
+
+    it('defaults --model to gemini-4-neon-medium when model is omitted and preserves explicit model', async () => {
+      stubSuccessfulSpawn();
+      const agent = getProvider(AGY_PROVIDER).setup({ name: 'inspector' });
+
+      await agent.call('Default model run.', {
+        cwd: workspaceDir,
+        permissionMode: 'readonly',
+      });
+      expect(getFlagValue(captured!.args, '--model')).toBe(DEFAULT_TEST_MODEL);
+
+      await agent.call('Explicit model run.', {
+        cwd: workspaceDir,
+        model: 'custom-agy-model',
+        permissionMode: 'readonly',
+      });
+      expect(getFlagValue(captured!.args, '--model')).toBe('custom-agy-model');
     });
   });
 
@@ -421,6 +439,7 @@ describe('Agy CLI arguments, --settings policy, N1 paired deny, and env isolatio
         expect.arrayContaining(['command(*)', 'unsandboxed(*)']),
       );
       expect(settings.permissions?.deny).toContain('mcp(*)');
+      expect(settings.permissions?.deny).not.toContain('unsandboxed(*)');
     });
 
     it('allows command(*) and unsandboxed(*) in edit mode only when sandbox: false AND allowUnsandboxedCommands: true', async () => {
@@ -447,6 +466,66 @@ describe('Agy CLI arguments, --settings policy, N1 paired deny, and env isolatio
         expect.arrayContaining([`write_file(${realWs})`, 'command(*)', 'unsandboxed(*)']),
       );
       expect(settings.permissions?.deny).toContain('mcp(*)');
+      expect(settings.permissions?.deny).not.toContain('unsandboxed(*)');
+    });
+
+    it('preserves explicit user deny rules when sandbox: false and allowUnsandboxedCommands: true', async () => {
+      stubSuccessfulSpawn();
+      const agent = getProvider(AGY_PROVIDER).setup({ name: 'coder' });
+
+      await agent.call('Run build with user deny.', {
+        cwd: workspaceDir,
+        model: DEFAULT_TEST_MODEL,
+        permissionMode: 'edit',
+        providerOptions: {
+          agy: {
+            sandbox: false,
+            allowUnsandboxedCommands: true,
+            permissions: {
+              deny: ['unsandboxed(*)', 'command(rm -rf)'],
+            },
+          },
+        } as never,
+      });
+
+      const settings = captured?.settingsJson as ParsedAgySettings;
+      expect(settings.permissions?.deny).toEqual(
+        expect.arrayContaining(['mcp(*)', 'unsandboxed(*)', 'command(rm -rf)']),
+      );
+    });
+
+    it('enforces strict-readonly even when permissionMode is full or bypassPermissions is true', async () => {
+      stubSuccessfulSpawn();
+      const isolated = getProvider(AGY_PROVIDER).setupIsolatedStructured!({ name: 'selector' });
+
+      await isolated.call('Classify safely.', {
+        cwd: workspaceDir,
+        model: DEFAULT_TEST_MODEL,
+        permissionMode: 'full',
+        bypassPermissions: true,
+        outputSchema: {
+          type: 'object',
+          properties: { verdict: { type: 'string' } },
+          required: ['verdict'],
+        },
+      });
+
+      expect(captured!.args).not.toContain('--dangerously-skip-permissions');
+      expect(captured!.args).not.toContain('--sandbox');
+      const settings = captured?.settingsJson as ParsedAgySettings;
+      expect(settings.toolPermission).toBe('request-review');
+      expect(settings.allowNonWorkspaceAccess).toBe(false);
+      expect(settings.permissions?.deny).toEqual(
+        expect.arrayContaining([
+          'write_file(*)',
+          'edit_file(*)',
+          'command(*)',
+          'unsandboxed(*)',
+          'mcp(*)',
+          'read_url(*)',
+          'execute_url(*)',
+        ]),
+      );
     });
 
     it('adds paired write_file(<realExtra>) and edit_file(<realExtra>) denies for readonly --add-dir directories in edit mode (C5/N1)', async () => {

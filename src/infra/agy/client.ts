@@ -10,7 +10,12 @@ import { ensureCurrentTmpDirExists } from '../../shared/utils/index.js';
 import { lstatIfExists } from '../../shared/utils/pathBoundary.js';
 import { removePrivateDirectory } from '../../shared/utils/private-file.js';
 import { firstNonEmptyString } from '../structured-cli-output.js';
-import { buildAgyInvocation, buildAgyStdin, isValidAgySessionId } from './settings.js';
+import {
+  buildAgyInvocation,
+  buildAgyStdin,
+  isValidAgySessionId,
+  shouldContinueAgySession,
+} from './settings.js';
 import { executeAgyProcess } from './process.js';
 import {
   createAgyStreamAccumulator,
@@ -78,8 +83,12 @@ function describeHardDenials(state: AgyStreamState): string {
     .join(', ');
 }
 
-function buildProviderUsage(state: AgyStreamState) {
-  const totals = state.usageSeen ? state.usage : usageFromRaw(state.result?.usage);
+function buildProviderUsage(state: AgyStreamState, isResumedSession: boolean) {
+  const totals = state.usageSeen
+    ? state.usage
+    : isResumedSession
+      ? {}
+      : usageFromRaw(state.result?.usage);
   const snapshot = toProviderUsage(totals);
   return snapshot.usageMissing ? undefined : snapshot;
 }
@@ -89,18 +98,22 @@ function emitResultEvent(
   response: AgentResponse,
   success: boolean,
 ): void {
-  options.onStream?.({
-    type: 'result',
-    data: {
-      result: response.content,
-      success,
-      sessionId: response.sessionId ?? '',
-      ...(response.error === undefined ? {} : { error: response.error }),
-      ...(response.failureCategory === undefined
-        ? {}
-        : { failureCategory: response.failureCategory }),
-    },
-  });
+  try {
+    options.onStream?.({
+      type: 'result',
+      data: {
+        result: response.content,
+        success,
+        sessionId: response.sessionId ?? '',
+        ...(response.error === undefined ? {} : { error: response.error }),
+        ...(response.failureCategory === undefined
+          ? {}
+          : { failureCategory: response.failureCategory }),
+      },
+    });
+  } catch {
+    // Stream callback errors must not escape after the response is built.
+  }
 }
 
 function buildErrorResponse(
@@ -133,7 +146,7 @@ function buildDoneResponse(
   state: AgyStreamState,
 ): AgentResponse {
   const content = readResultString(state, 'response') ?? state.assistantText;
-  const providerUsage = buildProviderUsage(state);
+  const providerUsage = buildProviderUsage(state, shouldContinueAgySession(options));
   const response: AgentResponse = {
     persona: agentType,
     status: 'done',
@@ -149,11 +162,24 @@ function buildDoneResponse(
   return response;
 }
 
+function formatAbnormalExit(exitCode: number | null, signal: NodeJS.Signals | null): string {
+  if (signal !== null) {
+    return `agy terminated by signal ${signal}`;
+  }
+  return `agy exited with code ${String(exitCode)}`;
+}
+
 function classifyFailure(
   agentType: string,
   options: AgyCallOptions,
   state: AgyStreamState,
-  processResult: { exitCode: number | null; stderr: string; stdout: string; bufferOverflow: boolean },
+  processResult: {
+    exitCode: number | null;
+    signal: NodeJS.Signals | null;
+    stderr: string;
+    stdout: string;
+    bufferOverflow: boolean;
+  },
 ): AgentResponse | undefined {
   if (processResult.bufferOverflow) {
     return buildErrorResponse(agentType, options, state, 'agy output exceeded the 10 MiB buffer limit', {
@@ -181,10 +207,12 @@ function classifyFailure(
     });
   }
 
+  const abnormalExit = processResult.exitCode !== 0 || processResult.signal !== null;
+
   if (state.result === undefined) {
-    if (processResult.exitCode !== 0) {
+    if (abnormalExit) {
       const detail = trimDetail(processResult.stderr) || trimDetail(processResult.stdout)
-        || `agy exited with code ${String(processResult.exitCode)}`;
+        || formatAbnormalExit(processResult.exitCode, processResult.signal);
       return buildErrorResponse(agentType, options, state, detail, {
         failureCategory: 'provider_error',
       });
@@ -212,7 +240,16 @@ function classifyFailure(
     );
   }
 
-  if (options.sessionId !== undefined && state.conversationId !== options.sessionId) {
+  if (abnormalExit) {
+    const detail = trimDetail(processResult.stderr)
+      || formatAbnormalExit(processResult.exitCode, processResult.signal);
+    return buildErrorResponse(agentType, options, state, detail, {
+      failureCategory: 'provider_error',
+      ...(resultResponse.trim().length > 0 ? { partialOutput: resultResponse } : {}),
+    });
+  }
+
+  if (shouldContinueAgySession(options) && state.conversationId !== options.sessionId) {
     return buildErrorResponse(
       agentType,
       options,
@@ -310,6 +347,7 @@ export async function callAgy(
 
   const failure = classifyFailure(agentType, options, state, {
     exitCode: processResult.code,
+    signal: processResult.signal,
     stderr: processResult.stderr,
     stdout: processResult.stdout,
     bufferOverflow: processResult.bufferOverflow,

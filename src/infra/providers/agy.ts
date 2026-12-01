@@ -11,6 +11,7 @@ import {
 } from './types.js';
 
 const log = createLogger('agy-provider');
+const AGY_DEFAULT_MODEL = 'gemini-4-neon-medium';
 
 function toAgyOptions(options: ProviderCallOptions, systemPrompt?: string): AgyCallOptions {
   const agyOptions = options.providerOptions?.agy;
@@ -25,7 +26,7 @@ function toAgyOptions(options: ProviderCallOptions, systemPrompt?: string): AgyC
     cwd: options.cwd,
     abortSignal: options.abortSignal,
     sessionId: options.sessionId,
-    model: options.model,
+    model: options.model ?? AGY_DEFAULT_MODEL,
     effort: options.effort ?? agyOptions?.effort,
     agent: agyOptions?.agent,
     systemPrompt,

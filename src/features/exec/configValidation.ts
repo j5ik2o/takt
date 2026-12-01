@@ -1,3 +1,4 @@
+import type { AgyEffort } from '../../core/models/workflow-provider-options.js';
 import { validateProviderModelRequirements } from '../../core/workflow/provider-model-requirements.js';
 import type { ProviderType } from '../../infra/providers/index.js';
 import type { ExecActorConfig, ExecConfig, ExecEffort, ResolvedExecConfig } from './types.js';
@@ -20,6 +21,8 @@ export const EXEC_PROVIDERS: readonly ProviderType[] = [
 ];
 
 export const EXEC_EFFORTS: readonly ExecEffort[] = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+const AGY_EXEC_EFFORTS: readonly AgyEffort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
+const AGY_EXEC_EFFORT_SET: ReadonlySet<string> = new Set(AGY_EXEC_EFFORTS);
 const EXEC_OPTIONAL_MODEL_PROVIDERS: ReadonlySet<ProviderType> = new Set(['cursor', 'copilot', 'kiro', 'pi', 'deepseek-harness', 'devin', 'agy']);
 
 export const CLAUDE_TOOL_PROVIDERS: ReadonlySet<ProviderType> = new Set(['claude', 'claude-sdk', 'claude-headless', 'claude-terminal']);
@@ -47,12 +50,29 @@ const RESERVED_EXEC_SESSION_KEY_BASES = new Set([
   '_loop_judge_replan_execute_review',
 ]);
 
+export function isAgyExecEffort(effort: string): effort is AgyEffort {
+  return AGY_EXEC_EFFORT_SET.has(effort);
+}
+
 export function providerSupportsExecEffort(provider: ProviderType, effort: ExecEffort): boolean {
-  return EXEC_EFFORT_PROVIDERS.has(provider) && normalizeExecEffort(effort).length > 0;
+  const normalized = normalizeExecEffort(effort);
+  if (!EXEC_EFFORT_PROVIDERS.has(provider) || normalized.length === 0) {
+    return false;
+  }
+  if (provider === 'agy') {
+    return AGY_EXEC_EFFORT_SET.has(normalized);
+  }
+  return true;
 }
 
 export function getSupportedExecEfforts(provider: ProviderType): ExecEffort[] {
-  return EXEC_EFFORT_PROVIDERS.has(provider) ? [...EXEC_EFFORTS] : [];
+  if (!EXEC_EFFORT_PROVIDERS.has(provider)) {
+    return [];
+  }
+  if (provider === 'agy') {
+    return [...AGY_EXEC_EFFORTS];
+  }
+  return [...EXEC_EFFORTS];
 }
 
 export function providerAllowsOmittedExecModel(provider: ProviderType): boolean {
