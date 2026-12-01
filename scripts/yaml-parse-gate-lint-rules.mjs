@@ -35,9 +35,14 @@ function isBareYamlModule(specifier) {
 }
 
 function literalValue(node) {
-  return node !== undefined && node !== null && node.type === 'Literal' && typeof node.value === 'string'
-    ? node.value
-    : undefined;
+  if (node === undefined || node === null) return undefined;
+  if (node.type === 'Literal' && typeof node.value === 'string') return node.value;
+  if (node.type === 'TemplateLiteral' && node.expressions.length === 0) {
+    const quasi = node.quasis[0]?.value;
+    if (typeof quasi?.cooked === 'string') return quasi.cooked;
+    return typeof quasi?.raw === 'string' ? quasi.raw : undefined;
+  }
+  return undefined;
 }
 
 /** True when a `require`-style call receives a YAML specifier. */
@@ -67,10 +72,19 @@ const yamlParseThroughGate = {
   create(context) {
     const gate = isGateFile(context);
     const createRequireNames = new Set(['createRequire']);
+    const createRequireNamespaces = new Set();
     const requireNames = new Set(['require']);
 
     function report(node, messageId) {
       context.report({ node, messageId });
+    }
+
+    function isCreateRequireCallee(node) {
+      if (node.type === 'Identifier') return createRequireNames.has(node.name);
+      if (node.type !== 'MemberExpression' || node.computed) return false;
+      const property = node.property;
+      if (property.type !== 'Identifier' || property.name !== 'createRequire') return false;
+      return node.object.type === 'Identifier' && createRequireNamespaces.has(node.object.name);
     }
 
     function checkYamlImport(node) {
@@ -128,6 +142,10 @@ const yamlParseThroughGate = {
       ImportDeclaration(node) {
         if (node.source.value === 'node:module' || node.source.value === 'module') {
           for (const specifier of node.specifiers) {
+            if (specifier.type === 'ImportNamespaceSpecifier') {
+              createRequireNamespaces.add(specifier.local.name);
+              continue;
+            }
             if (specifier.type !== 'ImportSpecifier') continue;
             const imported = specifier.imported.type === 'Identifier'
               ? specifier.imported.name
@@ -153,25 +171,23 @@ const yamlParseThroughGate = {
       VariableDeclarator(node) {
         if (node.id.type !== 'Identifier' || node.init === null || node.init === undefined) return;
         const init = node.init;
-        if (init.type !== 'CallExpression' || init.callee.type !== 'Identifier') return;
-        if (!createRequireNames.has(init.callee.name)) return;
+        if (init.type !== 'CallExpression') return;
+        if (!isCreateRequireCallee(init.callee)) return;
         requireNames.add(node.id.name);
       },
       CallExpression(node) {
-        if (node.callee.type === 'Identifier') {
-          const name = node.callee.name;
-          if (createRequireNames.has(name)) {
-            // createRequire(import.meta.url)('yaml') calls the returned require directly.
-            const parent = node.parent;
-            if (parent !== null && parent !== undefined
-              && parent.type === 'CallExpression' && parent.callee === node && callsYaml(parent)) {
-              report(parent, 'requireCall');
-            }
-            return;
+        if (isCreateRequireCallee(node.callee)) {
+          // createRequire(import.meta.url)('yaml') calls the returned require directly.
+          const parent = node.parent;
+          if (parent !== null && parent !== undefined
+            && parent.type === 'CallExpression' && parent.callee === node && callsYaml(parent)) {
+            report(parent, 'requireCall');
           }
-          if (requireNames.has(name) && callsYaml(node)) {
-            report(node, 'requireCall');
-          }
+          return;
+        }
+        if (node.callee.type === 'Identifier'
+          && requireNames.has(node.callee.name) && callsYaml(node)) {
+          report(node, 'requireCall');
         }
       },
     };

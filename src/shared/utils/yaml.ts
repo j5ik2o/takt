@@ -316,7 +316,12 @@ export function parseYamlDocument(
       document.deleteIn(path);
     },
     toString(): string {
-      return document.toString();
+      try {
+        return document.toString();
+      } catch (error) {
+        const diagnostic = toRuntimeYamlDiagnostic(error);
+        throw new YamlDiagnosticError(diagnostic, [diagnostic], options?.errorPrefix);
+      }
     },
   };
 }
