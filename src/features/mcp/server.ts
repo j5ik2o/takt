@@ -85,7 +85,8 @@ import { finishTaktAbortedGoal } from './goalFinishOperations.js';
 import { finishGoalInputSchema } from './goalFinishSchemas.js';
 import { mergeTaktGoalTask, mergeTaktGoalPr, completeTaktGoal, checkTaktGoalCompletion, reopenTaktGoal, updateTaktGoalBranches } from './goalIntegrationOperations.js';
 import { getTaktGoalDiff, getTaktGoalHistory, getTaktGoalRelation } from './goalReadOperations.js';
-import { assertCwdAllowedByMcpRoot, errorResult } from './operations.js';
+import { errorResult } from './operations.js';
+import { createMcpPathScope } from './scope/pathScope.js';
 import { workspaceResult } from './workspaceResponse.js';
 import type { Workspace } from '../../infra/config/global/workspaceRegistry.js';
 import type { ListTasksInput } from './schemas.js';
@@ -179,7 +180,7 @@ function buildMcpOperationDependencies(
 ): McpOperationDependencies {
   return {
     ...deps,
-    allowedProjectRoot: fs.realpathSync(options.allowedProjectRoot ?? process.cwd()),
+    allowedProjectRoot: fs.realpathSync.native(options.allowedProjectRoot ?? process.cwd()),
     includeReferenceMarkers: options.includeReferenceMarkers,
     readOnly: options.toolSet === 'read-only',
   };
@@ -199,7 +200,7 @@ export function createTaktMcpServer(
     return withConfigSnapshot(snapshot, action);
   };
   const globalConfigDirectory = getGlobalConfigDir();
-  const standaloneAllowedRoot = fs.realpathSync.native(operationDeps.allowedProjectRoot!);
+  const standaloneAllowedRoot = operationDeps.allowedProjectRoot!;
   let managerIdentity: ManagerAssignmentIdentity = options.managerAssignment ?? { kind: 'repository', repositoryDirectory: operationDeps.allowedProjectRoot! };
   const turnImageIdentity = managerIdentity;
   const currentAssignment = () => resolveCurrentManagerAssignment(managerIdentity, globalConfigDirectory);
@@ -221,7 +222,7 @@ export function createTaktMcpServer(
       const currentDeps = assignment !== undefined
         ? { ...scopedDeps, allowedProjectRoot: await resolveAssignedProjectRoot(cwd, assignment) }
         : scopedDeps;
-      assertCwdAllowedByMcpRoot(cwd, currentDeps.allowedProjectRoot);
+      createMcpPathScope(currentDeps.allowedProjectRoot!).assertCwdAllowed(cwd);
       // 承認は、起動根の照合と担当の解決が通った後にだけ発行し、実体を handler へ渡す。
       // 単独質問は関所が対象を束縛した後に自ら発行するので、ここでは発行しない。
       const approval = approvalMode === 'eager' ? approvalIssuerStorage.getStore()?.issueForTool() : undefined;

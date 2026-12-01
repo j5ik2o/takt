@@ -9,12 +9,25 @@ import {
   APPROVAL_PURPOSE_LIST, APPROVAL_PURPOSE_MUTATE,
   type ApprovalIssuer, type Approved, type StandaloneInquiryVisibility,
 } from './scope/approval.js';
+import {
+  canonicalizePathWithExistingAncestor,
+  isCanonicalPathInside,
+  isSameCanonicalPath,
+  type PathPlatform,
+} from '../../shared/utils/pathBoundary.js';
 
 type PathApi = Pick<typeof path, 'relative' | 'isAbsolute' | 'sep'>;
 
+function platformOf(paths: PathApi): PathPlatform {
+  return paths.sep === '\\' ? 'win32' : 'posix';
+}
+
+/**
+ * パスが許可根の内側か（同一を含む）を単一関所の純粋比較で判定する。
+ * 既存の呼出し形を保つため paths 引数は残し、区切り文字からプラットフォームを選ぶ。
+ */
 export function isInsideDirectory(target: string, root: string, paths: PathApi = path): boolean {
-  const relative = paths.relative(root, target);
-  return relative === '' || (relative !== '..' && !relative.startsWith(`..${paths.sep}`) && !paths.isAbsolute(relative));
+  return isCanonicalPathInside(target, root, platformOf(paths));
 }
 
 /**
@@ -99,7 +112,8 @@ async function resolveSubject(request: StandaloneInquiryAuthorizationRequest): P
   }
   const repositoryDirectory = await resolveRepositoryInsideRoot(request.cwd, request.launchRoot);
   const workspace = (await readWorkspaceRegistry(request.globalConfigDirectory))
-    .find((candidate) => candidate.repositoryDirectories.includes(repositoryDirectory));
+    .find((candidate) => candidate.repositoryDirectories
+      .some((directory) => isSameCanonicalPath(directory, repositoryDirectory)));
   if (workspace === undefined) {
     return {
       owner: { kind: 'repository', repositoryDirectory },
@@ -107,9 +121,9 @@ async function resolveSubject(request: StandaloneInquiryAuthorizationRequest): P
       repositoryDirectory,
     };
   }
-  const members = await Promise.all(workspace.repositoryDirectories.map(normalizeExisting));
+  const members = workspace.repositoryDirectories.map(normalizeExisting);
   const originRepositories = [...new Set(members.filter((member) => isInsideDirectory(member, request.launchRoot)))];
-  if (!originRepositories.includes(repositoryDirectory)) {
+  if (!originRepositories.some((origin) => isSameCanonicalPath(origin, repositoryDirectory))) {
     throw new Error(`Git repository of cwd is outside the allowed project root; start takt-mcp at the repository root: ${repositoryDirectory}`);
   }
   return {
@@ -127,9 +141,8 @@ async function resolveRepositoryInsideRoot(cwd: string, launchRoot: string): Pro
   return repositoryDirectory;
 }
 
-async function normalizeExisting(directory: string): Promise<string> {
-  try { return await realpath(directory); }
-  catch (error) { if (hasCode(error, 'ENOENT')) return directory; throw error; }
+function normalizeExisting(directory: string): string {
+  return canonicalizePathWithExistingAncestor(directory) ?? directory;
 }
 
 function requireIssued<K extends 'questionStore' | 'question'>(target: Approved<K> | undefined): Approved<K> {
