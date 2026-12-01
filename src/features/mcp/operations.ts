@@ -1,6 +1,5 @@
-import * as fs from 'node:fs';
-import * as path from 'node:path';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
+import { createMcpPathScope } from './scope/pathScope.js';
 import { GoalStore } from '../../infra/goals/store.js';
 import { isGoalFinished } from '../../infra/goals/activity.js';
 import { readRunMetaBySlug } from '../../core/workflow/run/run-meta.js';
@@ -164,7 +163,7 @@ function taskSummary(cwd: string, task: ReturnType<TaskRunner['listTaskStateItem
   const summary: Record<string, unknown> = {
     name: task.name,
     ...(task.workerName === undefined ? {} : { workerName: task.workerName }),
-    ...(task.remoteAssignment?.retryReservation ? { retryReservation: { workerName: task.remoteAssignment.workerName } } : {}),
+    ...(task.status === 'pending' && task.remoteAssignment?.retryReservation ? { retryReservation: { workerName: task.remoteAssignment.workerName } } : {}),
     ...(task.remoteAssignment?.restartReason === undefined ? {} : { restartReason: task.remoteAssignment.restartReason }),
     ...(task.waitingReason === undefined ? {} : { waitingReason: task.waitingReason }),
     ...(task.executionId === undefined ? {} : { executionId: task.executionId }),
@@ -269,19 +268,25 @@ export async function tellTaktRun(
   }
 }
 
+/** 単一関所への薄い委譲。起動根を渡さない内部呼出しだけは従来どおり全許可とする。 */
 export function isPathAllowedByMcpRoot(target: string, allowedProjectRoot: string | undefined): boolean {
   if (allowedProjectRoot === undefined) {
     return true;
   }
 
-  const relative = path.relative(fs.realpathSync(allowedProjectRoot), fs.realpathSync(target));
-  return relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+  try {
+    return createMcpPathScope(allowedProjectRoot).isPathInside(target);
+  } catch {
+    return false;
+  }
 }
 
 export function assertCwdAllowedByMcpRoot(cwd: string, allowedProjectRoot: string | undefined): void {
-  if (!isPathAllowedByMcpRoot(cwd, allowedProjectRoot)) {
-    throw new Error(`MCP cwd is outside the allowed project root: ${cwd}`);
+  if (allowedProjectRoot === undefined) {
+    return;
   }
+
+  createMcpPathScope(allowedProjectRoot).assertCwdAllowed(cwd);
 }
 
 function issueFailureResult(failure: IssueEnqueueFailure): CallToolResult {

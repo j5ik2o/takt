@@ -165,6 +165,7 @@ function buildPermissionSettings(
 export interface AgyInvocationPlan {
   readonly args: string[];
   readonly settings: Record<string, unknown> | undefined;
+  readonly sandboxEnabled: boolean;
 }
 
 /**
@@ -230,7 +231,7 @@ export function buildAgyInvocation(
     args.push('--settings', settingsPath);
   }
 
-  return { args, settings };
+  return { args, settings, sandboxEnabled };
 }
 
 export function buildAgyStdin(prompt: string, systemPrompt?: string): string {

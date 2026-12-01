@@ -35,6 +35,21 @@ import type { OptionsBuilder } from './OptionsBuilder.js';
 
 interface WorkflowEngineStepCoordinatorDeps {
   persistResults?: () => void;
+  /**
+   * #292 CI recovery: a reason when this step must stop before its agent or effect starts, otherwise
+   * `undefined`. Checked before instruction preparation so no prompt is built for a stopped step.
+   */
+  ciRecoveryPreflight?: (step: WorkflowStep) => string | undefined;
+  /**
+   * #292 trial ledger: reserves the fix slot for this run *before* the editable `fix_ci` agent starts. Returns a
+   * reason when the slot cannot be persisted, so the agent never starts without a durable reservation.
+   */
+  ciRecoveryReserveFix?: (step: WorkflowStep) => Promise<string | undefined>;
+  /**
+   * #292 trial ledger: re-reads the persisted record on a resume and returns a reason when the step may not
+   * act because a budget is unconfirmed, exhausted, missing or belongs to another run.
+   */
+  ciRecoveryLedgerGate?: (step: WorkflowStep) => string | undefined | Promise<string | undefined>;
   beginReportExecution?: (step: WorkflowStep) => string | undefined;
   finishReportExecution?: (id: string, completed: boolean) => void;
   config: {
@@ -119,6 +134,7 @@ interface WorkflowEngineStepCoordinatorDeps {
       state: WorkflowState,
       runtime?: RuntimeStepResolution,
     ) => Promise<AgentResponse>;
+    takeTerminalAbort?: () => NonNullable<StepRunResult['terminalAbort']> | undefined;
   };
   loopMonitorJudgeRunner: {
     run: (
@@ -348,6 +364,21 @@ export class WorkflowEngineStepCoordinator {
     workflowCallExecution?: WorkflowCallExecutionToken,
   ): Promise<StepRunResult> {
     const updateSession = this.deps.updatePersonaSession;
+    const ciRecoveryStop = this.deps.ciRecoveryPreflight?.(step)
+      ?? await this.deps.ciRecoveryLedgerGate?.(step)
+      ?? await this.deps.ciRecoveryReserveFix?.(step);
+    if (ciRecoveryStop !== undefined) {
+      // An agent step stopped here never receives a prompt; a system step never runs its effect.
+      const response: AgentResponse = {
+        persona: step.persona ?? step.name,
+        status: 'done',
+        content: ciRecoveryStop,
+        timestamp: new Date(),
+      };
+      this.deps.state.stepOutputs.set(step.name, response);
+      this.deps.state.lastOutput = response;
+      return { response, instruction: '', terminalAbort: { kind: 'step_error', reason: ciRecoveryStop } };
+    }
     const executionDeadlineContext = this.createExecutionDeadlineContext(step, stepIteration);
     let result: StepRunResult;
     const reportExecution = this.deps.beginReportExecution?.(step);
@@ -383,9 +414,12 @@ export class WorkflowEngineStepCoordinator {
           executionDeadlineContext,
         );
       } else if (isSystemWorkflowStep(step)) {
+        const response = await this.deps.systemStepExecutor.run(step, this.deps.state, runtime);
+        const terminalAbort = this.deps.systemStepExecutor.takeTerminalAbort?.();
         result = {
-          response: await this.deps.systemStepExecutor.run(step, this.deps.state, runtime),
+          response,
           instruction: '',
+          ...(terminalAbort === undefined ? {} : { terminalAbort }),
         };
       } else if (isWorkflowCallStep(step)) {
         if (workflowCallExecution === undefined) {
@@ -468,6 +502,10 @@ export class WorkflowEngineStepCoordinator {
     stepIteration: number,
     fallbackContext?: FallbackContext,
   ): PreparedStepInstruction {
+    // A step that stops before it starts must not build a prompt; `runStep` records the stop first.
+    if (this.deps.ciRecoveryPreflight?.(step) !== undefined) {
+      return { text: '', injectedReports: [], reviewScope: { kind: 'not_a_git_repository' } };
+    }
     return this.deps.stepExecutor.prepareInstruction(
       step,
       stepIteration,
@@ -487,6 +525,8 @@ export class WorkflowEngineStepCoordinator {
       isDelegatedWorkflowStep(step)
       || isSystemWorkflowStep(step)
       || isWorkflowCallStep(step)
+      // A step that stops before it starts needs no prepared instruction; `runStep` records the stop.
+      || this.deps.ciRecoveryPreflight?.(step) !== undefined
     ) {
       return undefined;
     }

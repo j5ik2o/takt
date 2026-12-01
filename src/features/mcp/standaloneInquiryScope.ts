@@ -6,6 +6,12 @@ import { getProjectConfigPath } from '../../infra/config/project/projectConfigPa
 import { hasCode } from '../../infra/daemon/privateFile.js';
 import type { ManagerAssignment } from '../manager/startupResolution.js';
 import type { GoalQuestion } from '../../infra/goals/schema.js';
+import {
+  canonicalizePathWithExistingAncestor,
+  isCanonicalPathInside,
+  isSameCanonicalPath,
+  type PathPlatform,
+} from '../../shared/utils/pathBoundary.js';
 
 export interface StandaloneInquiryScope {
   readonly assignment: ManagerAssignment;
@@ -15,9 +21,16 @@ export interface StandaloneInquiryScope {
 
 type PathApi = Pick<typeof path, 'relative' | 'isAbsolute' | 'sep'>;
 
+function platformOf(paths: PathApi): PathPlatform {
+  return paths.sep === '\\' ? 'win32' : 'posix';
+}
+
+/**
+ * パスが許可根の内側か（同一を含む）を単一関所の純粋比較で判定する。
+ * 既存の呼出し形を保つため paths 引数は残し、区切り文字からプラットフォームを選ぶ。
+ */
 export function isInsideDirectory(target: string, root: string, paths: PathApi = path): boolean {
-  const relative = paths.relative(root, target);
-  return relative === '' || (relative !== '..' && !relative.startsWith(`..${paths.sep}`) && !paths.isAbsolute(relative));
+  return isCanonicalPathInside(target, root, platformOf(paths));
 }
 
 export async function resolveStandaloneInquiryScope(
@@ -28,25 +41,29 @@ export async function resolveStandaloneInquiryScope(
     throw new Error(`Git repository of cwd is outside the allowed project root; start takt-mcp at the repository root: ${repositoryDirectory}`);
   }
   const workspace = (await readWorkspaceRegistry(globalConfigDirectory))
-    .find((candidate) => candidate.repositoryDirectories.includes(repositoryDirectory));
+    .find((candidate) => candidate.repositoryDirectories
+      .some((directory) => isSameCanonicalPath(directory, repositoryDirectory)));
   if (workspace === undefined) {
     return { assignment: { kind: 'repository', repositoryDirectory, repositoryDirectories: [repositoryDirectory] }, repositoryDirectory };
   }
   const assignment: ManagerAssignment = { kind: 'workspace', workspaceId: workspace.id, name: workspace.name, repositoryDirectories: workspace.repositoryDirectories };
-  if (repositoryDirectory === allowedRoot && await isSameWorkTree(cwd, allowedRoot)) return { assignment, repositoryDirectory };
-  const members = await Promise.all(workspace.repositoryDirectories.map(currentMemberDirectory));
+  if (isSameCanonicalPath(repositoryDirectory, allowedRoot) && await isSameWorkTree(cwd, allowedRoot)) return { assignment, repositoryDirectory };
+  const members = workspace.repositoryDirectories.map(currentMemberDirectory);
   if (!members.every((member) => isInsideDirectory(member, allowedRoot))) {
-    throw new Error(outsideMemberMessage(workspace.name, repositoryDirectory, repositoryDirectory === allowedRoot));
+    throw new Error(outsideMemberMessage(workspace.name, repositoryDirectory, isSameCanonicalPath(repositoryDirectory, allowedRoot)));
   }
   return {
     assignment, repositoryDirectory,
-    acceptsInquiry: (question) => question.operation !== undefined && isInsideDirectory(question.operation.cwd, allowedRoot),
+    acceptsInquiry: (question) => question.operation !== undefined
+      && isInsideDirectory(
+        canonicalizePathWithExistingAncestor(question.operation.cwd) ?? question.operation.cwd,
+        allowedRoot,
+      ),
   };
 }
 
-async function currentMemberDirectory(directory: string): Promise<string> {
-  try { return await realpath(directory); }
-  catch (error) { if (hasCode(error, 'ENOENT')) return directory; throw error; }
+function currentMemberDirectory(directory: string): string {
+  return canonicalizePathWithExistingAncestor(directory) ?? directory;
 }
 
 /**
@@ -58,8 +75,9 @@ async function isSameWorkTree(cwd: string, allowedRoot: string): Promise<boolean
     const fromCwd = await resolveGitWorkTree(cwd);
     const fromRoot = await resolveGitWorkTree(allowedRoot);
     return fromCwd !== undefined && fromRoot !== undefined
-      && fromCwd.root === allowedRoot && fromRoot.root === allowedRoot
-      && fromCwd.gitDirectory === fromRoot.gitDirectory;
+      && isSameCanonicalPath(fromCwd.root, allowedRoot)
+      && isSameCanonicalPath(fromRoot.root, allowedRoot)
+      && isSameCanonicalPath(fromCwd.gitDirectory, fromRoot.gitDirectory);
   } catch { return false; }
 }
 

@@ -6,6 +6,12 @@ import { nowIso } from './naming.js';
 import { getSelfTaskProcessIdentity } from './taskProcessIdentity.js';
 import type { TaskRecord, TaskStatus } from './schema.js';
 import { TASK_RESTART_POINT_KEY } from './taskExecutionSchemas.js';
+import {
+  TERMINAL_TASK_STATUSES,
+  completionAttemptKey,
+  resolveCompletionAttemptRef,
+  type PendingCompletionPublication,
+} from './goalCompletionIdentity.js';
 
 export interface ResolvedTaskRetryMetadata {
   startStep?: string;
@@ -44,9 +50,15 @@ interface RetryTaskRecordOptions {
   resumeSource?: RunResumeSource;
   restartPoint?: WorkflowRestartPoint;
   sourceResumePoint?: WorkflowResumePoint;
+  /**
+   * #294: the clone gate already held when a retry is written. The entry that re-queues takes it
+   * before this write; the value is not part of the saved retry record.
+   */
+  cloneGate?: unknown;
 }
 
 export function buildClaimedTaskRecord(task: TaskRecord): TaskRecord {
+  const pending = preservePendingCompletionPublications(task);
   return {
     ...task,
     status: 'running',
@@ -58,7 +70,47 @@ export function buildClaimedTaskRecord(task: TaskRecord): TaskRecord {
     run_slug: undefined,
     completion: undefined,
     completion_publication_pending: undefined,
+    ...outboxField(pending),
   };
+}
+
+function outboxField(
+  entries: readonly PendingCompletionPublication[],
+): { pending_completion_publications?: readonly PendingCompletionPublication[] } {
+  return entries.length === 0 ? {} : { pending_completion_publications: entries };
+}
+
+/** Every unpublished attempt of a record, including a promoted legacy mark (#227). */
+export function preservePendingCompletionPublications(task: TaskRecord): readonly PendingCompletionPublication[] {
+  const entries = [...(task.pending_completion_publications ?? [])];
+  const legacy = legacyEntry(task);
+  if (legacy === undefined) return entries;
+  if (entries.some((entry) => sameCompletionAttempt(entry, legacy))) return entries;
+  return [...entries, legacy];
+}
+
+function legacyEntry(task: TaskRecord): PendingCompletionPublication | undefined {
+  if (task.completion_publication_pending !== true) return undefined;
+  if (task.goal_id === undefined || task.completion === undefined) return undefined;
+  if (!TERMINAL_TASK_STATUSES.has(task.status)) return undefined;
+  if (task.run_slug === undefined && task.execution_id === undefined) return undefined;
+  return {
+    goal_id: task.goal_id,
+    status: task.status as PendingCompletionPublication['status'],
+    ...(task.run_slug === undefined ? {} : { run_slug: task.run_slug }),
+    ...(task.execution_id === undefined ? {} : { execution_id: task.execution_id }),
+    completion: task.completion,
+  };
+}
+
+function sameCompletionAttempt(
+  left: PendingCompletionPublication,
+  right: PendingCompletionPublication,
+): boolean {
+  const leftAttempt = resolveCompletionAttemptRef({ runSlug: left.run_slug, executionId: left.execution_id });
+  const rightAttempt = resolveCompletionAttemptRef({ runSlug: right.run_slug, executionId: right.execution_id });
+  return leftAttempt !== undefined && rightAttempt !== undefined
+    && completionAttemptKey(leftAttempt) === completionAttemptKey(rightAttempt);
 }
 
 export function buildTerminalTaskRecord(
@@ -68,10 +120,16 @@ export function buildTerminalTaskRecord(
 ): TaskRecord {
   const nextTask = retryMetadata?.preserveExisting ? { ...task } : clearRetryMetadata(task);
   const nextRetryMetadata = retryMetadata?.preserveExisting ? undefined : retryMetadata;
+  // Every terminal transition of a remote assignment releases the worker slot while keeping the
+  // work location (#239): the clone stays reusable if the task is requeued later.
+  const nextRemoteAssignment = updates.remote_assignment ?? nextTask.remote_assignment;
 
   return {
     ...nextTask,
     ...updates,
+    ...(nextRemoteAssignment === undefined ? {} : {
+      remote_assignment: { ...nextRemoteAssignment, retryReservation: false, retryReady: false, retryWaitUntil: undefined },
+    }),
     waiting_reason: undefined,
     owner_start_time: null,
     ...(nextRetryMetadata?.startStep ? { start_step: nextRetryMetadata.startStep } : {}),
@@ -118,10 +176,26 @@ export function resumesLocalRun(task: TaskRecord): boolean {
       || task.source_resume_point !== undefined);
 }
 
-export function markNormalCompletionPublicationPending(record: TaskRecord, requested?: boolean): TaskRecord {
+/**
+ * Adds this attempt's completion snapshot to the record's durable outbox (#287, #227). The old
+ * single boolean mark is still mirrored for readers that predate the outbox; the outbox is what
+ * the publication path, the daemon resend, and the late clear all use.
+ */
+export function appendPendingCompletionPublication(record: TaskRecord, requested?: boolean): TaskRecord {
   if (requested !== true) return record;
-  if (record.goal_id === undefined || record.completion === undefined || record.run_slug === undefined) return record;
-  return { ...record, completion_publication_pending: true };
+  if (record.goal_id === undefined || record.completion === undefined) return record;
+  if (!TERMINAL_TASK_STATUSES.has(record.status)) return record;
+  const attempt = resolveCompletionAttemptRef({ runSlug: record.run_slug, executionId: record.execution_id });
+  if (attempt === undefined) return record;
+  const entry = legacyEntry({ ...record, completion_publication_pending: true })!;
+  const entries = preservePendingCompletionPublications(record);
+  const next = entries.some((candidate) => sameCompletionAttempt(candidate, entry)) ? entries : [...entries, entry];
+  return { ...record, completion_publication_pending: true, ...outboxField(next) };
+}
+
+/** @deprecated use `appendPendingCompletionPublication`; kept for callers that only mark a save. */
+export function markNormalCompletionPublicationPending(record: TaskRecord, requested?: boolean): TaskRecord {
+  return appendPendingCompletionPublication(record, requested);
 }
 
 export function buildRetryTaskRecord(
@@ -142,6 +216,7 @@ export function buildRetryTaskRecord(
   const taskSpecSource = options.taskDir
     ? { content: undefined, content_file: undefined, task_dir: options.taskDir }
     : {};
+  const pending = preservePendingCompletionPublications(task);
 
   return {
     ...baseTask,
@@ -151,6 +226,7 @@ export function buildRetryTaskRecord(
     status,
     worker_name: task.remote_assignment?.workerName,
     remote_assignment: task.remote_assignment === undefined ? undefined : { ...task.remote_assignment,
+      retryReservation: status === 'pending' && task.remote_assignment.workLocation !== null,
       retryReady: false, retryWaitUntil: undefined },
     waiting_reason: undefined,
     execution_id: status === 'running' ? randomUUID() : undefined,
@@ -162,6 +238,7 @@ export function buildRetryTaskRecord(
     run_slug: undefined,
     completion: undefined,
     completion_publication_pending: undefined,
+    ...outboxField(pending),
     ...(options.resumeSource?.sourceRunSlug
       ? { source_run_slug: options.resumeSource.sourceRunSlug }
       : {}),

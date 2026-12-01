@@ -223,7 +223,8 @@ describe('a setup failure whose notice failed is resent by the daemon', () => {
     const runner = new TaskRunner(h.project);
     runner.addTask('Broken goal work', { workflow: 'default', goal_id: defaultGoalId, runtime_assignment: 'gone' });
 
-    const claimed = claimTasksWithGoalCompletions(runner, 1, h.project, new AbortController().signal, true);
+    const claimed = await claimTasksWithGoalCompletions(runner, 1, h.project, new AbortController().signal, true) as {
+      tasks: unknown[]; setupFailedTasks: { name: string }[] };
 
     expect(claimed.setupFailedTasks).toHaveLength(1);
     expect(save).toHaveBeenCalledOnce();
@@ -245,7 +246,7 @@ describe('one failed notice does not stop the rest of the interrupted recovery',
     save.mockImplementationOnce(() => { throw ENOSPC(); })
       .mockImplementation((...args: Parameters<typeof actual.saveManagerEvent>) => actual.saveManagerEvent(...args));
 
-    const recovered = failInterruptedTasksWithGoalEvents(new TaskRunner(h.project), h.project);
+    const recovered = await failInterruptedTasksWithGoalEvents(new TaskRunner(h.project), h.project);
 
     // Regression 2: today the exception of the first notice escapes here and the second notice is
     // never attempted. The design catches per task, so the recovered count is 2 and the second
@@ -433,7 +434,8 @@ describe('the inbox folds a writer copy and a daemon resend of the same attempt'
       'clearCompletionPublicationPending').mockImplementation(() => { throw ENOSPC(); });
     const added = runner.addTask('Dedup goal work', { workflow: 'default', goal_id: defaultGoalId, runtime_assignment: 'gone' });
 
-    const claimed = claimTasksWithGoalCompletions(runner, 1, h.project, new AbortController().signal, true);
+    const claimed = await claimTasksWithGoalCompletions(runner, 1, h.project, new AbortController().signal, true) as {
+      tasks: unknown[]; setupFailedTasks: { name: string }[] };
     expect(claimed.setupFailedTasks.map((task) => task.name)).toEqual([added.name]);
     const saved = readTasks(h.project)[0]!;
     const runSlug = String(saved.run_slug);

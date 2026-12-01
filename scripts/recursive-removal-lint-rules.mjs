@@ -14,7 +14,6 @@ const FRESH_CLONE_CALLERS = new Set(['createSharedClone', 'createSharedCloneAbor
 // 件数が一覧とちょうど同じときだけ通し、残った行（stale）も報告する。
 export const recursiveRemovalAllowlist = [
   { file: 'src/infra/task/clone.ts', function: 'removeFreshCloneTree', count: 1, reason: '同じ呼び出しで作ったばかりのクローンを捨てる' },
-  { file: 'src/features/merge/index.ts', function: 'runPrMergeWorkflow', count: 1, reason: '重6。準備が済む前に止まった PR のクローンの作り直し。別の issue で直す' },
   { file: 'src/infra/task/projectLocalTaktSync.ts', function: 'removePath', count: 1, reason: '重7。再実行の準備の `.takt` の同期。別の issue で直す' },
   { file: 'src/infra/task/clone-exec.ts', function: 'cleanupPartialClone', count: 1, reason: '同じ処理で作った一時のクローンと置き場' },
   { file: 'src/infra/workflow/system/system-pr-sync-worktree.ts', function: 'removePrSyncClone', count: 1, reason: '同じ処理で作った一時のクローンと置き場' },
@@ -36,6 +35,7 @@ export const recursiveRemovalAllowlist = [
   { file: 'src/features/repertoire/atomic-update.ts', function: 'cleanupResiduals', count: 2, reason: 'provider・設定・パッケージ・画像・一時ファイルの置き場。クローンに届かない' },
   { file: 'src/features/tasks/githubImages.ts', function: 'cleanup', count: 1, reason: 'provider・設定・パッケージ・画像・一時ファイルの置き場。クローンに届かない' },
   { file: 'src/features/tasks/execute/workflowExecutionBundle.ts', function: 'publishWorkflowExecutionBundle', count: 1, reason: 'provider・設定・パッケージ・画像・一時ファイルの置き場。クローンに届かない' },
+  { file: 'src/features/workerPool/remoteExecutionInput.ts', function: 'prepareRemoteExecutionInput', count: 1, reason: '同じ処理で作ったばかりの remote 実行入力の置き場。作業クローンには触れない' },
   { file: 'src/features/workflowAuthoring/attachExecutionBundle.ts', function: 'validateFullResumeStack', count: 1, reason: 'provider・設定・パッケージ・画像・一時ファイルの置き場。クローンに届かない' },
   { file: 'src/infra/claude/mcp-config.ts', function: 'cleanup', count: 1, reason: 'provider・設定・パッケージ・画像・一時ファイルの置き場。クローンに届かない' },
   { file: 'src/infra/claude/mcp-config.ts', function: 'prepareClaudeMcpConfig', count: 1, reason: 'provider・設定・パッケージ・画像・一時ファイルの置き場。クローンに届かない' },

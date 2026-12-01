@@ -14,10 +14,13 @@ import { evaluateWhenExpression } from '../evaluation/when-evaluator.js';
 import { PR_STATUS_TIMEOUT_MS, PrStatusTimeoutError, type PrMergeOptions } from '../system/pr-execution-context.js';
 import { parseWorkflowRuleCondition } from '../../models/workflow-rule-condition.js';
 import type { ProviderType, StreamCallback } from '../../../shared/types/provider.js';
+import { missingSystemStepReferences } from './system-step-reference-guard.js';
+import type { RunPaths } from '../run/run-paths.js';
 
 interface SystemStepExecutorDeps extends PrMergeOptions {
   readonly task: string;
   readonly projectCwd: string;
+  readonly runPaths?: RunPaths;
   readonly childProcessEnv?: Readonly<Record<string, string>>;
   readonly getCwd: () => string;
   readonly getContextDirectory?: () => string;
@@ -39,6 +42,14 @@ interface SystemStepExecutorDeps extends PrMergeOptions {
   readonly abortSignal?: AbortSignal;
   readonly persistState?: (state: WorkflowState) => void;
   readonly createProviderStream?: (step: WorkflowStep, provider: ProviderType, model: string | undefined) => StreamCallback | undefined;
+  /** Every step of the running workflow; the missing-reference check needs the reachable stop steps. */
+  readonly getWorkflowSteps?: () => readonly WorkflowStep[];
+  readonly ciRecoveryResume?: {
+    readonly startStep?: string;
+    /** Set for a run restarted from a saved resume point. */
+    readonly resumePoint?: boolean;
+    readonly sourceWorkflow?: import('../../models/types.js').WorkflowConfig;
+  };
 }
 
 function isTemplateValue(value: string): boolean {
@@ -79,6 +90,8 @@ export class SystemStepExecutor {
   private waitAbort = new AbortController();
   private abortSignal: AbortSignal;
   private permanentlyCancelled = false;
+  private terminalAbort: { kind: 'step_error'; reason: string } | undefined;
+  private ciRecoveryStopDiagnostic: string | undefined;
   private readonly runtimeState: SystemStepRuntimeState = {
     cache: new Map(),
     cleanupHandlers: new Set(),
@@ -108,7 +121,12 @@ export class SystemStepExecutor {
       task: this.deps.task,
       taskContext: this.deps.taskContext,
       runtimeState: this.runtimeState,
+      ...(this.deps.runPaths === undefined ? {} : { runPaths: this.deps.runPaths }),
       prExecutionContext: this.deps.prExecutionContext,
+      ...(this.deps.ciRecoveryResume === undefined ? {} : { ciRecoveryResume: this.deps.ciRecoveryResume }),
+      ...(this.ciRecoveryStopDiagnostic === undefined
+        ? {}
+        : { ciRecoveryStopDiagnostic: () => this.ciRecoveryStopDiagnostic }),
       mergeMethod: this.deps.mergeMethod,
       prGitOperations: this.deps.prGitOperations,
       abortSignal: this.abortSignal,
@@ -134,6 +152,13 @@ export class SystemStepExecutor {
   cancel(): void {
     this.permanentlyCancelled = true;
     this.waitAbort.abort();
+  }
+
+  /** The terminal abort of the last system step that ended the run before its rules, consumed once. */
+  takeTerminalAbort(): { kind: 'step_error'; reason: string } | undefined {
+    const terminalAbort = this.terminalAbort;
+    this.terminalAbort = undefined;
+    return terminalAbort;
   }
 
   private async waitInterval(intervalMs: number): Promise<void> {
@@ -172,6 +197,30 @@ export class SystemStepExecutor {
     runtime?: RuntimeStepResolution,
   ): Promise<AgentResponse> {
     await waitForStepDelay(step);
+    this.terminalAbort = undefined;
+    // An uninterrupted run fills these references as it reaches each step; only a run restarted from saved
+    // results can reach a stop whose comment references values that were never saved.
+    const resumed = this.deps.ciRecoveryResume?.startStep !== undefined
+      || this.deps.ciRecoveryResume?.resumePoint === true;
+    const missingReference = resumed
+      ? missingSystemStepReferences(step, state, this.deps.getWorkflowSteps?.())
+      : undefined;
+    if (missingReference !== undefined) {
+      // Kept for a direct effect call that would interpolate the same absent value into a stop comment.
+      this.ciRecoveryStopDiagnostic = missingReference;
+      // Stop before inputs, effects and rule interpolation so the run records the diagnostic, not the exception.
+      this.terminalAbort = { kind: 'step_error', reason: missingReference };
+      const response: AgentResponse = {
+        persona: step.name,
+        status: 'done',
+        content: missingReference,
+        timestamp: new Date(),
+      };
+      state.stepOutputs.set(step.name, response);
+      state.lastOutput = response;
+      this.deps.persistState?.(state);
+      return response;
+    }
     const cwd = this.deps.getCwd();
     const ruleContext = this.deps.getRuleContext(step, runtime);
 

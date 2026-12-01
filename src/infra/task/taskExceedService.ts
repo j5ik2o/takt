@@ -1,6 +1,10 @@
 import type { WorkflowResumePoint } from '../../core/models/index.js';
 import type { TaskRecord } from './schema.js';
-import { buildExceededTaskRecord, markNormalCompletionPublicationPending } from './taskRecordMutations.js';
+import {
+  appendPendingCompletionPublication,
+  buildExceededTaskRecord,
+  preservePendingCompletionPublications,
+} from './taskRecordMutations.js';
 import { TaskStore } from './store.js';
 import { assertTaskStopHandled } from './taskStop.js';
 
@@ -33,7 +37,7 @@ export class TaskExceedService {
       }
 
       assertTaskStopHandled(current.tasks[index]!, options.completion);
-      const updated = markNormalCompletionPublicationPending(buildExceededTaskRecord(current.tasks[index]!, options), options.completionPublicationPending);
+      const updated = appendPendingCompletionPublication(buildExceededTaskRecord(current.tasks[index]!, options), options.completionPublicationPending);
 
       const tasks = [...current.tasks];
       tasks[index] = updated;
@@ -51,6 +55,7 @@ export class TaskExceedService {
       }
 
       const target = current.tasks[index]!;
+      const pending = preservePendingCompletionPublications(target);
       const updated: TaskRecord = {
         ...target,
         status: 'pending',
@@ -62,6 +67,7 @@ export class TaskExceedService {
         owner_start_time: null,
         failure: undefined,
         completion_publication_pending: undefined,
+        ...(pending.length === 0 ? {} : { pending_completion_publications: pending }),
         ...(target.run_slug ? { source_run_slug: target.run_slug } : {}),
         resume_mode: 'requeue',
         ...(options?.retryNote === undefined ? {} : { retry_note: options.retryNote }),

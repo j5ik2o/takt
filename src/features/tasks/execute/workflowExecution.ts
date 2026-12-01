@@ -7,6 +7,7 @@ import { hasCacciaEffect } from '../../../core/workflow/workflow-step-traversal.
 import { getAllParallelSubSteps } from '../../../core/models/index.js';
 import { workflowEntryMatchesWorkflow } from '../../../core/workflow/workflow-reference.js';
 import { ManagedProviderInstallRequiredError } from '../../../infra/managed-providers/loader.js';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { resolveConfigValues } from '../../../infra/config/resolveConfigValue.js';
 import { resolveTaskRepositoryIdentityEnv } from '../../../infra/git/repository-env.js';
@@ -262,6 +263,10 @@ async function executeWorkflowInternal(
     ...(options.resumeSource === undefined
       ? {}
       : { resumeSource: options.resumeSource }),
+    ...(options.resumePoint === undefined ? {} : { resumePoint: options.resumePoint }),
+    ...(prContext === undefined
+      ? {}
+      : { recoveryTarget: { repository: `pr:${prContext.prNumber}`, prNumber: prContext.prNumber } }),
   });
   const resumeLineage: WorkflowExecutionResumeLineage =
     availableSourceLineage ?? resolveWorkflowExecutionResumeLineage(
@@ -270,6 +275,26 @@ async function executeWorkflowInternal(
       options.resumeSource,
       options.runPathsDirectory,
     );
+  // #292: a repeated request that resolved to the current tip's saved terminal result never starts an engine and
+  // never rewrites a bundle or record; the saved result is returned as it was written.
+  if (activeRun.confirmedResult !== undefined) {
+    const saved = activeRun.confirmedResult;
+    return {
+      success: saved.success,
+      ...(saved.interrupted === undefined ? {} : { interrupted: saved.interrupted }),
+      ...(saved.reason === undefined ? {} : { reason: saved.reason }),
+      ...(saved.lastStep === undefined ? {} : { lastStep: saved.lastStep }),
+      ...(saved.lastMessage === undefined ? {} : { lastMessage: saved.lastMessage }),
+      ...(saved.runDirectory === undefined ? {} : { runDirectory: saved.runDirectory }),
+      ...(saved.reportDirectory === undefined ? {} : { reportDirectory: saved.reportDirectory }),
+      ...(saved.ndjsonLogPath === undefined ? {} : { ndjsonLogPath: saved.ndjsonLogPath }),
+      ...(saved.workflowHasCaccia === undefined ? {} : { workflowHasCaccia: saved.workflowHasCaccia }),
+      // Marked as reused so the outer task processing never re-fires its post-processing or finish hook for it.
+      ...(activeRun.confirmedEvidence === undefined ? {} : { reusedConfirmedResult: {
+        ...activeRun.confirmedEvidence, targetSlug: activeRun.runSlug } }),
+      runPaths: activeRun.runPaths,
+    };
+  }
   const artifactResumeSource = resumeLineage.artifactResumeSource;
   const publishedResumeSource = resumeLineage.publishedResumeSource;
   let bootstrap: WorkflowExecutionBootstrap;
@@ -278,16 +303,29 @@ async function executeWorkflowInternal(
   let runtimeReportDiagnostics: ReturnType<typeof validateWorkflowReportReferences>;
   const bootstrapFailureOut = createOutputFns(undefined, options.outputMode);
   try {
-    // Prepared after beginRun so an unresolvable workflow_call still leaves run meta and logs.
-    const preparedBundle = options.preparedWorkflowBundle ?? prepareWorkflowExecutionBundle({
-      rootWorkflow: workflowConfig,
-      workflowCallResolver: liveWorkflowCallResolver,
-      projectCwd: options.projectCwd,
-      lookupCwd: cwd,
-      centralExecution: options.runPathsDirectory !== undefined,
-    });
-    publishWorkflowExecutionBundle(activeRun.runPaths, preparedBundle);
-    executionBundle = loadWorkflowExecutionBundle(activeRun.runPaths);
+    // Reopened targets with an existing saved bundle validate and load that bundle directly without re-reading
+    // live workspace files that may have moved or been deleted since initial publication.
+    if (activeRun.reopenedTarget !== undefined && existsSync(activeRun.runPaths.workflowBundleAbs)) {
+      try {
+        executionBundle = loadWorkflowExecutionBundle(activeRun.runPaths);
+      } catch (error) {
+        throw new Error(
+          `Workflow execution bundle for reopened run "${activeRun.runPaths.slug}" failed validation`,
+          { cause: error },
+        );
+      }
+    } else {
+      // Prepared after beginRun so an unresolvable workflow_call still leaves run meta and logs.
+      const preparedBundle = options.preparedWorkflowBundle ?? prepareWorkflowExecutionBundle({
+        rootWorkflow: workflowConfig,
+        workflowCallResolver: liveWorkflowCallResolver,
+        projectCwd: options.projectCwd,
+        lookupCwd: cwd,
+        centralExecution: options.runPathsDirectory !== undefined,
+      });
+      publishWorkflowExecutionBundle(activeRun.runPaths, preparedBundle, activeRun.reopenedTarget);
+      executionBundle = loadWorkflowExecutionBundle(activeRun.runPaths);
+    }
     const bundledWorkflowConfig = executionBundle.rootWorkflow;
     const workflowCallResolver = executionBundle.workflowCallResolver;
     const diagnostics = validateWorkflowReportReferences(bundledWorkflowConfig, workflowCallResolver, {
@@ -318,6 +356,7 @@ async function executeWorkflowInternal(
       },
       activeRun.bootstrap,
       resumeLineage,
+      activeRun.reopenedTarget,
     );
   } catch (bootstrapError) {
     const liveIntervention = cwd === options.projectCwd
@@ -667,6 +706,7 @@ async function executeWorkflowInternal(
         runDirectory: bootstrap.runPaths.runRootAbs,
         reportDirectory: bootstrap.runPaths.reportsAbs,
         ndjsonLogPath: bootstrap.ndjsonLogPath,
+        runPaths: bootstrap.runPaths,
         exceeded: isIterationLimitExceeded,
         ...(isIterationLimitExceeded ? { exceededInfo: eventBridge.state.exceededInfo } : {}),
       };
@@ -749,6 +789,9 @@ async function executeWorkflowInternal(
             ...(terminalPublication.reason === undefined
               ? {}
               : { reason: terminalPublication.reason }),
+            ...(executionResult?.workflowHasCaccia === undefined
+              ? {}
+              : { workflowHasCaccia: executionResult.workflowHasCaccia }),
           },
           terminalPublication,
         );

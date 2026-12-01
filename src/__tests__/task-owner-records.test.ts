@@ -100,4 +100,78 @@ describe('persisted ordinary task owner metadata', () => {
       ...(status === 'failed' ? { failure: { error: 'failed' } } : {}),
     })).toThrow(/owner_start_time/);
   });
+
+  // #288 / #239 R6(a): terminal records release retryReservation/retryReady/retryWaitUntil while preserving workLocation.
+  it.each(['failed', 'completed', 'pr_failed'] as const)(
+    'releases remote retry reservation fields on terminal %s transition while preserving workLocation',
+    (terminalStatus) => {
+      const workLocation = randomUUID();
+      const assignment = RemoteAssignmentSchema.parse({
+        projectId: '/project', taskName: 'owner-test', workerId: 'w1', workerName: 'w1',
+        registrationGeneration: randomUUID(), executionId: randomUUID(), assignmentGeneration: 3, requestId: 'r1',
+        originalSha: 'a'.repeat(40), origin: 'https://example.test/repo.git', branch: 'result', leaseExpiresAt: 60_000,
+        lastAcknowledgedLogSequence: 0, controlSequence: 0, workLocation,
+        retryReservation: true, retryReady: true, retryWaitUntil: 120_000,
+      });
+      const source: TaskRecord = {
+        ...pending(),
+        status: terminalStatus === 'completed' ? 'pr_failed' : 'pending',
+        started_at: terminalStatus === 'completed' ? '2026-10-05T00:00:00.000Z' : null,
+        completed_at: terminalStatus === 'completed' ? '2026-10-05T00:30:00.000Z' : null,
+        remote_assignment: assignment,
+        assignment_generation: 3,
+        worker_name: 'w1',
+      };
+      const terminal = buildTerminalTaskRecord(source, {
+        status: terminalStatus,
+        started_at: '2026-10-05T00:00:00.000Z',
+        completed_at: '2026-10-05T01:00:00.000Z',
+        owner_pid: null,
+        ...(terminalStatus === 'completed' ? { failure: undefined } : { failure: { error: 'terminal failure' } }),
+      });
+      const saved = TaskRecordSchema.parse(serializeTaskRecord(terminal));
+      expect(saved.remote_assignment).toMatchObject({
+        workLocation,
+        retryReservation: false,
+        retryReady: false,
+      });
+      expect(saved.remote_assignment?.retryWaitUntil).toBeUndefined();
+    },
+  );
+
+  // #288 / #239 R6(b): retrying a failed remote task to pending acquires retryReservation iff workLocation !== null.
+  it.each([
+    { label: 'preserved workLocation', workLocation: randomUUID(), initialReservation: false, expectedReservation: true },
+    { label: 'null workLocation', workLocation: null, initialReservation: false, expectedReservation: false },
+    { label: 'null workLocation with legacy reservation', workLocation: null, initialReservation: true, expectedReservation: false },
+  ])('sets retryReservation=$expectedReservation when retrying a failed remote task with $label', ({
+    workLocation, initialReservation, expectedReservation,
+  }) => {
+    const assignment = RemoteAssignmentSchema.parse({
+      projectId: '/project', taskName: 'owner-test', workerId: 'w1', workerName: 'w1',
+      registrationGeneration: randomUUID(), executionId: randomUUID(), assignmentGeneration: 3, requestId: 'r1',
+      originalSha: 'a'.repeat(40), origin: 'https://example.test/repo.git', branch: 'result', leaseExpiresAt: 60_000,
+      lastAcknowledgedLogSequence: 0, controlSequence: 0, workLocation,
+      retryReservation: initialReservation, retryReady: false,
+    });
+    const failedTask: TaskRecord = {
+      ...running(),
+      status: 'failed',
+      completed_at: '2026-10-05T01:00:00.000Z',
+      failure: { error: 'remote failure' },
+      owner_pid: null,
+      owner_start_time: null,
+      remote_assignment: assignment,
+      assignment_generation: 3,
+      worker_name: 'w1',
+    };
+    const retried = buildRetryTaskRecord(failedTask, 'pending', {});
+    const saved = TaskRecordSchema.parse(serializeTaskRecord(retried));
+    expect(saved.remote_assignment).toMatchObject({
+      workLocation,
+      retryReservation: expectedReservation,
+      retryReady: false,
+    });
+    expect(saved.remote_assignment?.retryWaitUntil).toBeUndefined();
+  });
 });

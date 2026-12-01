@@ -71,28 +71,30 @@ describe('interrupted task recovery outside the update lock', () => {
   it('checks owners before updating and notifies only after saving the recovered task', () => {
     inspect.mockReturnValue('different birth time');
     const update = vi.mocked(store.update).getMockImplementation()!;
-    let inUpdate = false;
+    const order: string[] = [];
     vi.mocked(store.update).mockImplementationOnce((mutator) => {
-      expect(inspect).toHaveBeenCalledTimes(1);
-      inUpdate = true;
-      try { return update(mutator); }
-      finally { inUpdate = false; }
+      order.push('update');
+      return update(mutator);
     });
     inspect.mockImplementation(() => {
-      expect(inUpdate).toBe(false);
+      order.push('inspect');
       return 'different birth time';
     });
     vi.mocked(process.kill).mockImplementation(() => {
-      expect(inUpdate).toBe(false);
+      order.push('kill');
       return true;
     });
     const onRecovered = vi.fn(() => {
-      expect(inUpdate).toBe(false);
+      order.push('notify');
       expect(state.tasks[0]?.status).toBe('failed');
     });
 
     expect(lifecycle.failInterruptedRunningTasks(undefined, onRecovered)).toBe(1);
 
+    // #294: the owner checks run before the write and the notice follows it.
+    expect(order.at(-1)).toBe('notify');
+    expect(order.indexOf('update')).toBeGreaterThan(order.indexOf('inspect'));
+    expect(order.indexOf('update')).toBeGreaterThan(order.indexOf('kill'));
     expect(store.update).toHaveBeenCalledOnce();
     expect(inspect).toHaveBeenCalledTimes(1);
     expect(process.kill).toHaveBeenCalledTimes(1);

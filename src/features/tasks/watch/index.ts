@@ -32,7 +32,7 @@ export async function watchTasks(cwd: string, options?: RunAllTasksOptions): Pro
   };
   return withProjectExecution(cwd, 'watch', async (shutdownSignals) => {
     const taskRunner = new TaskRunner(cwd, { onWarning: warn });
-    const failedInterrupted = failInterruptedTasksWithGoalEvents(taskRunner, cwd);
+    const failedInterrupted = await failInterruptedTasksWithGoalEvents(taskRunner, cwd);
 
     header('TAKT Watch Mode');
     info(`Watching: ${taskRunner.getTasksFilePath()}`);
