@@ -10,7 +10,7 @@ import type { TurnBusiness, TurnIo } from './processRuntime.js';
 import { createDaemonConversationRuntime } from '../director/conversationRuntime.js';
 import { createConversationTurnService } from '../manager/conversationService.js';
 import { prepareSharedServerPoolForForcedShutdown } from '../../infra/opencode/server-pool.js';
-import { changeDirectorGoalQuestionRoute } from '../director/goalQuestions.js';
+import { assertDirectorGoalQuestionRouteInstruction, changeDirectorGoalQuestionRoute } from '../director/goalQuestions.js';
 import { assertDirectorManagerHumanMessage } from '../../core/daemon/directorAuthorization.js';
 
 export async function createTurnBusiness(configDirectory: string, assignment: ConversationAssignment): Promise<TurnBusiness> {
@@ -23,6 +23,10 @@ export async function createTurnBusiness(configDirectory: string, assignment: Co
     async setQuestionRoute(target, route, origin) {
       if (current === undefined || current.input.state.assignment.kind !== 'daemon') throw new Error('Director turn required');
       return changeDirectorGoalQuestionRoute(configDirectory, target, route, origin, current.input.event, current.io.signal);
+    },
+    verifyQuestionRouteInstruction(origin) {
+      if (current === undefined || current.input.state.assignment.kind !== 'daemon') throw new Error('Director turn required');
+      assertDirectorGoalQuestionRouteInstruction(origin, current.input.event);
     },
     authorizeAddManager() {
       if (current === undefined || current.input.state.assignment.kind !== 'daemon') throw new Error('Director turn required');

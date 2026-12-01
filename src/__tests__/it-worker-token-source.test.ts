@@ -1,9 +1,8 @@
 /**
  * `takt worker` takes its registration token from exactly one of TAKT_WORKER_TOKEN, --token-file
  * (mode 600) or the deprecated --token, so the token does not have to sit in the process arguments
- * where `ps` shows it (#211). Starts the real CLI (`bin/takt`, which loads `dist/`; run `npm run build`
+ * where `ps` shows it. Starts the real CLI (`bin/takt`, which loads `dist/`; run `npm run build`
  * first) against an HTTP server this test holds open, and reads the started process arguments.
- * Design: docs/design/worker-token-source.md, docs/design/193-worker-pool-requests.md (S14-S17).
  */
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -12,12 +11,11 @@ import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { randomInt, randomUUID } from 'node:crypto';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { scaledMs } from '../../scripts/test-time-factor.mjs';
 import { getGlobalConfigDir } from '../infra/config/paths.js';
 import { UPDATE_NOTIFIER_DISABLED_ARG } from '../shared/utils/updateNotifierProcess.js';
-import { captureOwnedChild, terminateOwnedProcessTree, type OwnedProcess } from './helpers/owned-process.js';
+import { captureOwnedChild, terminateOwnedProcess, type OwnedProcess } from './helpers/owned-process.js';
 
-const START_WAIT_MS = scaledMs(30_000);
+const START_WAIT_MS = 30_000;
 const TAKT_BIN = join(process.cwd(), 'bin', 'takt');
 
 /**
@@ -66,7 +64,13 @@ async function startWorker(args: readonly string[], environmentToken?: string): 
   });
   const entry: { child: ChildProcess; owned: OwnedProcess | undefined } = { child, owned: undefined };
   started.push(entry);
-  entry.owned = await captureOwnedChild(child);
+  try {
+    entry.owned = await captureOwnedChild(child);
+  } catch (error) {
+    child.kill('SIGKILL');
+    await exited.catch(() => undefined);
+    throw error;
+  }
   return { child, stdout: () => stdout, stderr: () => stderr, exited };
 }
 
@@ -105,7 +109,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   for (const { child, owned } of started.splice(0)) {
-    if (owned !== undefined) await terminateOwnedProcessTree(owned, () => child.exitCode !== null || child.signalCode !== null);
+    if (owned !== undefined) await terminateOwnedProcess(owned, () => child.exitCode !== null || child.signalCode !== null);
   }
   server.closeAllConnections();
   await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -145,6 +149,16 @@ it.skipIf(process.platform === 'win32')('refuses a token file that group or othe
   expect(worker.stderr()).toContain('644');
   expect(worker.stderr()).not.toContain(token);
   expect(worker.stdout()).not.toContain(token);
+});
+
+it.skipIf(process.platform === 'win32')('rejects a FIFO token file without waiting for a writer', async () => {
+  const path = join(home, 'token-pipe');
+  const fifo = spawnSync('mkfifo', [path], { encoding: 'utf8' });
+  expect(fifo.status, fifo.stderr).toBe(0);
+
+  const worker = await startWorker(['--token-file', path]);
+  exitedBeforeConnecting(worker, await worker.exited);
+  expect(worker.stderr()).toContain('is not a regular file');
 });
 
 it.each([

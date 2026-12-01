@@ -15,7 +15,7 @@ export async function addManagerRepository(assignment: ManagerAssignment, reposi
       repositoryDirectories: [assignment.repositoryDirectory, repository] });
 }
 
-export async function removeManagerRepository(assignment: ManagerAssignment, repositoryDirectory: string, globalConfigDirectory: string): Promise<Workspace> {
+export async function removeManagerRepository(assignment: ManagerAssignment, repositoryDirectory: string, globalConfigDirectory: string, issueApproval?: () => void): Promise<Workspace> {
   if (assignment.kind !== 'workspace') throw new Error('Manager does not belong to a workspace');
   const repository = assignment.repositoryDirectories.includes(repositoryDirectory)
     ? repositoryDirectory : await resolveGitRepositoryDirectory(repositoryDirectory);
@@ -28,11 +28,15 @@ export async function removeManagerRepository(assignment: ManagerAssignment, rep
     const unfinished = goals.filter((goal) => !isGoalFinished(goal));
     if (unfinished.length > 0) throw new Error(`Repository has unfinished goals: ${unfinished.map((goal) => goal.id).join(', ')}`);
     await assertRepositoryHasNoActiveEpics({ globalConfigDirectory, workspaceId: assignment.workspaceId }, repository);
+    // workspace 所属と削除対象 repo と削除の前提の照合がすべて通った後にだけ、承認の発行を受ける。
+    issueApproval?.();
     return removeWorkspaceRepository(globalConfigDirectory, assignment.workspaceId, repository);
   });
 }
 
-export async function renameManagerWorkspace(assignment: ManagerAssignment, name: string, globalConfigDirectory: string): Promise<Workspace> {
+export async function renameManagerWorkspace(assignment: ManagerAssignment, name: string, globalConfigDirectory: string, issueApproval?: () => void): Promise<Workspace> {
   if (assignment.kind !== 'workspace') throw new Error('Manager does not belong to a workspace');
+  // workspace 所属の照合が通った後にだけ、承認の発行を受ける。
+  issueApproval?.();
   return renameWorkspace(globalConfigDirectory, assignment.workspaceId, name);
 }

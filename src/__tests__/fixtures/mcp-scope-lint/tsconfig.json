@@ -1,0 +1,8 @@
+{
+  // takt/mcp-approved-readers-only の負例と正例。型情報を使う規則のために、この範囲だけの設定を持つ。
+  // 本番のビルドと tsconfig.tests.json には含めない。
+  "extends": "../../../../tsconfig.json",
+  "compilerOptions": { "noEmit": true, "rootDir": "../../.." },
+  "include": ["./*.ts"],
+  "exclude": []
+}
