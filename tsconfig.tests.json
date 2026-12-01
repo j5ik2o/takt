@@ -713,6 +713,7 @@
     "src/__tests__/pending-goal-completion-resend.test.ts",
     "src/__tests__/pending-inquiries.test.ts",
     "src/__tests__/pending-inquiry-answers.test.ts",
+    "src/__tests__/pending-setup-warning-limit.test.ts",
     "src/__tests__/permission-mode.test.ts",
     "src/__tests__/persistedFailureText.test.ts",
     "src/__tests__/phase1-empty-recovery.test.ts",
