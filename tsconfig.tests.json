@@ -692,7 +692,6 @@
     "src/__tests__/opencode-managed-sdk-state.integration.test.ts",
     "src/__tests__/opencode-mcp-pool-identity.test.ts",
     "src/__tests__/opencode-provider.test.ts",
-    "src/__tests__/opencode-readonly-directory-guard.test.ts",
     "src/__tests__/opencode-runtime.test.ts",
     "src/__tests__/opencode-server-process.test.ts",
     "src/__tests__/opencode-skills-options.test.ts",
