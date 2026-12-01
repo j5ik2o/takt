@@ -1,10 +1,10 @@
 import { createHash } from 'node:crypto';
-import { opendir, readdir, stat, unlink } from 'node:fs/promises';
+import { lstat, opendir, readdir, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { truncateUtf8 } from '../../shared/utils/utf8.js';
 import type { TurnIdentity, TurnResult } from '../../core/daemon/messages.js';
-import type { AcceptedEvent } from '../../core/daemon/events.js';
+import type { AcceptedEvent, WatchObservation } from '../../core/daemon/events.js';
 import type { ConversationTurns, EventStore, StoredEvent } from '../../core/daemon/ports.js';
 import { conversationId as idForAssignment } from '../conversations/identity.js';
 import type { ConversationAssignment } from '../conversations/schema.js';
@@ -21,9 +21,38 @@ function isDirectorDelegation(event: AcceptedEvent): event is AcceptedEvent & { 
   return event.source === 'director' && event.event.kind === 'director_message'
     && event.event.inquiryAnswer === undefined && event.event.directorConversationId === directorId && event.conversationId !== directorId;
 }
+type DirectorStateObservation = Extract<WatchObservation, { kind: 'director_state_changed' }>;
+type DirectorObservationEvent = AcceptedEvent & {
+  event: Extract<AcceptedEvent['event'], { kind: 'watch_observation' }> & { observation: DirectorStateObservation };
+};
+function isDirectorObservation(event: AcceptedEvent): event is DirectorObservationEvent {
+  return event.conversationId === directorId && event.event.kind === 'watch_observation'
+    && event.event.observation.kind === 'director_state_changed';
+}
 
 type StoredTurn = Awaited<ReturnType<ConversationTurns['readTurns']>>[number];
-type FileStamp = { ino: bigint; mtimeNs: bigint; size: bigint };
+// A replacement can keep the same inode, mtime, and size (in-place overwrite
+// with utimes restored), so ctime and dev are part of the identity as well.
+type FileStamp = { dev: bigint; ino: bigint; mtimeNs: bigint; ctimeNs: bigint; size: bigint };
+// A rebuilt daemon-events directory can reuse inodes, so birthtime keeps a
+// recreated directory from being mistaken for the previous one.
+type DirectoryStamp = { dev: bigint; ino: bigint; birthtimeNs: bigint };
+type IndexedRole =
+  | { readonly kind: 'delegation'; readonly managerId: string }
+  | { readonly kind: 'observation' }
+  | { readonly kind: 'other' };
+// The single path ledger. Every secondary index can be derived from it in
+// O(1) per entry, so forgetting a file never scans the whole index.
+type IndexedEntry = {
+  readonly path: string;
+  readonly stamp: FileStamp;
+  readonly eventId: string;
+  readonly requestKey: string;
+  readonly acceptedSequence: number;
+  readonly conversationId: string;
+  readonly operationId: string;
+  readonly role: IndexedRole;
+};
 // 20,000 turns hold a few tens of megabytes at the sizes seen in practice.
 // A limit below the event count of one conversation would evict and read
 // that conversation's files again on every call.
@@ -35,9 +64,25 @@ const STAMP_BATCH = 64;
 
 async function fileStamp(path: string): Promise<FileStamp | undefined> {
   try {
-    const { ino, mtimeNs, size } = await stat(path, { bigint: true });
-    return { ino, mtimeNs, size };
+    const info = await lstat(path, { bigint: true });
+    // O_NOFOLLOW on the read side does not follow a link either; refuse one here.
+    if (!info.isFile()) throw new Error(`Invalid stored event file: ${path}`);
+    return { dev: info.dev, ino: info.ino, mtimeNs: info.mtimeNs, ctimeNs: info.ctimeNs, size: info.size };
   } catch (error) { if (hasCode(error, 'ENOENT')) return undefined; throw error; }
+}
+
+async function directoryStamp(path: string): Promise<DirectoryStamp> {
+  try {
+    const info = await lstat(path, { bigint: true });
+    return { dev: info.dev, ino: info.ino, birthtimeNs: info.birthtimeNs };
+  } catch (error) {
+    if (!hasCode(error, 'ENOENT')) throw error;
+    // Another process can remove the directory between the mkdir and the
+    // lstat; recreate it and take the stamp of the new one.
+    await ensurePrivateDirectory(path);
+    const info = await lstat(path, { bigint: true });
+    return { dev: info.dev, ino: info.ino, birthtimeNs: info.birthtimeNs };
+  }
 }
 
 async function fileStamps(paths: readonly string[]): Promise<(FileStamp | undefined)[]> {
@@ -46,6 +91,38 @@ async function fileStamps(paths: readonly string[]): Promise<(FileStamp | undefi
     stamps.push(...await Promise.all(paths.slice(start, start + STAMP_BATCH).map(fileStamp)));
   }
   return stamps;
+}
+
+function sameStamp(left: FileStamp, right: FileStamp): boolean {
+  return left.dev === right.dev && left.ino === right.ino && left.mtimeNs === right.mtimeNs
+    && left.ctimeNs === right.ctimeNs && left.size === right.size;
+}
+
+function sameDirectoryStamp(left: DirectoryStamp, right: DirectoryStamp): boolean {
+  return left.dev === right.dev && left.ino === right.ino && left.birthtimeNs === right.birthtimeNs;
+}
+
+function roleOf(event: AcceptedEvent): IndexedRole {
+  if (isDirectorDelegation(event)) return { kind: 'delegation', managerId: event.conversationId };
+  if (isDirectorObservation(event)) return { kind: 'observation' };
+  return { kind: 'other' };
+}
+
+function sameRole(left: IndexedRole, right: IndexedRole): boolean {
+  if (left.kind !== right.kind) return false;
+  return left.kind !== 'delegation' || right.kind !== 'delegation' || left.managerId === right.managerId;
+}
+
+// The index is only a hint. Every read compares the record it actually loaded
+// against the entry, so a file replaced behind the index is never returned.
+function matchesIndexed(entry: IndexedEntry, record: EventRecord): boolean {
+  const { event } = record;
+  return entry.eventId === event.eventId
+    && entry.requestKey === requestKey(event)
+    && entry.acceptedSequence === event.acceptedSequence
+    && entry.conversationId === event.conversationId
+    && entry.operationId === event.operationId
+    && sameRole(entry.role, roleOf(event));
 }
 
 function deepFreeze<T>(value: T): T {
@@ -81,15 +158,17 @@ export class FileEventStore implements EventStore, ConversationTurns {
   private readonly byConversation = new Map<string, Map<string, string>>();
   private readonly directorDelegations = new Map<string, { path: string; sequence: number; managerId: string }>();
   private readonly directorObservations = new Map<string, string>();
-  private readonly knownFiles = new Set<string>();
+  private readonly byPath = new Map<string, IndexedEntry>();
   // A settled record is never written again, so its turn is read from the
   // file once. The stamp detects a file that was removed by hand and created
-  // again under the same event id. Entries are ordered least recently used first.
+  // again under the same event id, or overwritten in place. Entries are
+  // ordered least recently used first.
   private readonly settledTurns = new Map<string, { turn: StoredTurn; stamp: FileStamp }>();
   private readonly settledTurnLimit: number;
   private readonly lock = new FileAsyncLock();
   private readonly conversations: ConversationStateStore;
   private readonly files: DaemonPersistedFiles;
+  private currentDirectoryStamp: DirectoryStamp | undefined;
   private lastSequence = 0;
 
   constructor(configDirectory: string, private readonly routing?: {
@@ -151,12 +230,20 @@ export class FileEventStore implements EventStore, ConversationTurns {
 
   private path(eventId: string): string { return join(this.directory, `${fileKey(eventId)}.json`); }
 
-  private index(record: EventRecord, path: string): void {
+  // Registers one record under a stamp taken before it was read. The path is
+  // forgotten first so a replacement never collides with its own old keys.
+  private index(record: EventRecord, path: string, stamp: FileStamp): void {
+    if (this.byPath.has(path)) this.forget(path);
     const { event } = record;
     const request = requestKey(event);
     const previous = this.requests.get(request);
     const sequence = this.sequences.get(event.acceptedSequence);
     if (previous !== undefined && previous !== path || sequence !== undefined && sequence !== event.eventId) throw new Error('Conflicting stored event index');
+    const role = roleOf(event);
+    this.byPath.set(path, {
+      path, stamp, eventId: event.eventId, requestKey: request, acceptedSequence: event.acceptedSequence,
+      conversationId: event.conversationId, operationId: event.operationId, role,
+    });
     this.ids.set(event.eventId, path);
     this.requests.set(request, path);
     this.sequences.set(event.acceptedSequence, event.eventId);
@@ -166,54 +253,91 @@ export class FileEventStore implements EventStore, ConversationTurns {
       this.byConversation.set(event.conversationId, conversation);
     }
     conversation.set(event.eventId, path);
-    if (isDirectorDelegation(event)) {
+    if (role.kind === 'delegation') {
       this.directorDelegations.set(event.operationId, { path, sequence: event.acceptedSequence, managerId: event.conversationId });
-    } else if (event.conversationId === directorId && event.event.kind === 'watch_observation'
-      && event.event.observation.kind === 'director_state_changed') {
+    } else if (role.kind === 'observation') {
       this.directorObservations.set(event.operationId, path);
     }
     this.lastSequence = Math.max(this.lastSequence, event.acceptedSequence);
-    this.knownFiles.add(path);
+  }
+
+  // Removes every index entry derived from a path in O(1). The secondary
+  // maps are keyed through the entry, so no map is scanned.
+  private forget(path: string): void {
+    this.settledTurns.delete(path);
+    const entry = this.byPath.get(path);
+    if (entry === undefined) return;
+    this.byPath.delete(path);
+    if (this.ids.get(entry.eventId) === path) this.ids.delete(entry.eventId);
+    if (this.requests.get(entry.requestKey) === path) this.requests.delete(entry.requestKey);
+    if (this.sequences.get(entry.acceptedSequence) === entry.eventId) {
+      this.sequences.delete(entry.acceptedSequence);
+      if (entry.acceptedSequence === this.lastSequence) this.lastSequence = Math.max(0, ...this.sequences.keys());
+    }
+    const conversation = this.byConversation.get(entry.conversationId);
+    if (conversation !== undefined) {
+      if (conversation.get(entry.eventId) === path) conversation.delete(entry.eventId);
+      if (conversation.size === 0) this.byConversation.delete(entry.conversationId);
+    }
+    if (entry.role.kind === 'delegation' && this.directorDelegations.get(entry.operationId)?.path === path) {
+      this.directorDelegations.delete(entry.operationId);
+    }
+    if (entry.role.kind === 'observation' && this.directorObservations.get(entry.operationId) === path) {
+      this.directorObservations.delete(entry.operationId);
+    }
+  }
+
+  private clearAll(): void {
+    this.ids.clear();
+    this.requests.clear();
+    this.sequences.clear();
+    this.byConversation.clear();
+    this.directorDelegations.clear();
+    this.directorObservations.clear();
+    this.byPath.clear();
+    this.settledTurns.clear();
+    this.lastSequence = 0;
   }
 
   readTurns(conversationId: string): ReturnType<ConversationTurns['readTurns']> {
     return this.exclusive(async () => {
-      await this.refresh();
+      const stamps = await this.refresh();
       const turns: StoredTurn[] = [];
       // Completed turns and background-turn order must survive missed live
       // delivery. Read the durable events of this conversation through the
       // index that refresh() and accept() maintain, instead of reading every
       // event file in the shared directory on every call.
       const paths = [...this.byConversation.get(conversationId)?.values() ?? []];
-      // Each stamp is taken before its file is read, so a file replaced in
-      // between is kept under the older stamp and read again next time.
-      const stamps = await fileStamps(paths);
-      for (const [position, path] of paths.entries()) {
-        const stamp = stamps[position];
+      for (const path of paths) {
+        const stamp = stamps.get(path);
         if (stamp === undefined) {
           this.forget(path);
           continue;
         }
         const settled = this.settledTurns.get(path);
-        if (settled !== undefined) {
-          if (stamp.ino === settled.stamp.ino && stamp.mtimeNs === settled.stamp.mtimeNs && stamp.size === settled.stamp.size) {
-            this.settledTurns.delete(path);
-            this.settledTurns.set(path, settled);
-            turns.push(settled.turn);
-            continue;
-          }
-          // The replacement can be a different event, so index it afresh.
-          this.forget(path);
+        if (settled !== undefined && sameStamp(stamp, settled.stamp)) {
+          this.settledTurns.delete(path);
+          this.settledTurns.set(path, settled);
+          turns.push(settled.turn);
+          continue;
         }
+        if (settled !== undefined) this.settledTurns.delete(path);
         const record = await this.readStored(path);
         if (record === undefined) {
           this.forget(path);
           continue;
         }
-        if (settled !== undefined) {
-          this.index(record, path);
-          if (record.event.conversationId !== conversationId) continue;
+        // Even a cache miss re-checks the loaded record against the index, so
+        // a replacement between refresh() and this read is reconciled here.
+        const entry = this.byPath.get(path);
+        if (entry === undefined || !matchesIndexed(entry, record)) {
+          this.forget(path);
+          this.index(record, path, stamp);
         }
+        // The replacement can move the record to a different conversation.
+        // This check runs on every read, not only after a cache miss, so an
+        // unsettled or evicted record never leaks into another conversation.
+        if (record.event.conversationId !== conversationId) continue;
         const { event } = record;
         const message = event.event.kind === 'human_command' && event.event.command.kind === 'message'
           && event.event.command.display !== false ? event.event.command.text : undefined;
@@ -236,100 +360,163 @@ export class FileEventStore implements EventStore, ConversationTurns {
 
   readDirectorDelegations(offset: number, limit: number, managerId: string | undefined, signal: AbortSignal) {
     return this.exclusive(async () => {
-      signal.throwIfAborted();
-      await this.refresh();
-      const candidates = [...this.directorDelegations.values()].filter((entry) => managerId === undefined || entry.managerId === managerId)
-        .sort((left, right) => left.sequence - right.sequence);
-      const entries: ReturnType<typeof summarizeDirectorDelegation>[] = [];
-      let totalCount = candidates.length;
-      for (const { path } of candidates.slice(offset, offset + limit)) {
+      // Bounded retry: a replacement can land between the index and the read.
+      // The first pass reconciles and retries; the second pass drops anything
+      // still inconsistent with the index instead of returning it.
+      for (let pass = 0; pass < 2; pass++) {
         signal.throwIfAborted();
-        const record = await this.readStored(path);
-        if (record === undefined) {
-          totalCount--;
-          this.forget(path);
-          continue;
+        const stamps = await this.refresh();
+        const candidates = [...this.directorDelegations.entries()].filter(([, entry]) => managerId === undefined || entry.managerId === managerId)
+          .sort(([, left], [, right]) => left.sequence - right.sequence);
+        const entries: ReturnType<typeof summarizeDirectorDelegation>[] = [];
+        let totalCount = candidates.length;
+        let drifted = false;
+        for (const [operationId, entry] of candidates.slice(offset, offset + limit)) {
+          signal.throwIfAborted();
+          const record = await this.readStored(entry.path);
+          if (record === undefined) {
+            totalCount--;
+            this.forget(entry.path);
+            continue;
+          }
+          const consistent = isDirectorDelegation(record.event)
+            && record.event.operationId === operationId
+            && record.event.acceptedSequence === entry.sequence
+            && (managerId === undefined || record.event.conversationId === managerId);
+          if (!consistent) {
+            const stamp = stamps.get(entry.path);
+            this.forget(entry.path);
+            if (stamp !== undefined) this.index(record, entry.path, stamp);
+            if (pass === 0) { drifted = true; break; }
+            totalCount--;
+            continue;
+          }
+          entries.push(summarizeDirectorDelegation(record));
         }
-        entries.push(summarizeDirectorDelegation(record));
+        if (drifted) continue;
+        return { entries, totalCount };
       }
-      return { entries, totalCount };
+      return { entries: [], totalCount: 0 };
     });
   }
 
   readDirectorDelegation(operationId: string, signal: AbortSignal) {
     return this.exclusive(async () => {
-      signal.throwIfAborted();
-      await this.refresh();
-      const entry = this.directorDelegations.get(operationId);
-      return entry === undefined ? undefined : toDirectorDelegation(await this.read(entry.path));
+      for (let pass = 0; pass < 2; pass++) {
+        signal.throwIfAborted();
+        const stamps = await this.refresh();
+        const entry = this.directorDelegations.get(operationId);
+        if (entry === undefined) return undefined;
+        const record = await this.readStored(entry.path);
+        if (record === undefined) {
+          this.forget(entry.path);
+          return undefined;
+        }
+        if (!isDirectorDelegation(record.event) || record.event.operationId !== operationId) {
+          const stamp = stamps.get(entry.path);
+          this.forget(entry.path);
+          if (stamp !== undefined) this.index(record, entry.path, stamp);
+          continue;
+        }
+        return toDirectorDelegation(record);
+      }
+      return undefined;
     });
   }
 
   readDirectorObservation(operationId: string, signal: AbortSignal) {
     return this.exclusive(async () => {
-      signal.throwIfAborted();
-      await this.refresh();
-      const path = this.directorObservations.get(operationId);
-      if (path === undefined) return undefined;
-      const { event } = (await this.read(path)).event;
-      if (event.kind !== 'watch_observation' || event.observation.kind !== 'director_state_changed') {
-        throw new Error('Stored director observation identity mismatch');
+      for (let pass = 0; pass < 2; pass++) {
+        signal.throwIfAborted();
+        const stamps = await this.refresh();
+        const path = this.directorObservations.get(operationId);
+        if (path === undefined) return undefined;
+        const record = await this.readStored(path);
+        if (record === undefined) {
+          this.forget(path);
+          return undefined;
+        }
+        if (!isDirectorObservation(record.event) || record.event.operationId !== operationId) {
+          const stamp = stamps.get(path);
+          this.forget(path);
+          if (stamp !== undefined) this.index(record, path, stamp);
+          continue;
+        }
+        return record.event.event.observation;
       }
-      return event.observation;
+      return undefined;
     });
   }
 
-  private async refresh(): Promise<void> {
+  // Reconciles the index with the directory and returns the current stamp of
+  // every readable file. Changed files are forgotten before any is re-indexed
+  // in a second phase, so two files that swap keys never collide.
+  private async refresh(): Promise<Map<string, FileStamp>> {
     await ensurePrivateDirectory(this.directory);
+    const currentDirectory = await directoryStamp(this.directory);
+    if (this.currentDirectoryStamp !== undefined && !sameDirectoryStamp(this.currentDirectoryStamp, currentDirectory)) this.clearAll();
+    this.currentDirectoryStamp = currentDirectory;
     const present = new Set<string>();
     for (const name of await readdir(this.directory)) {
       if (name.endsWith('.json')) present.add(join(this.directory, name));
     }
-    // A file another instance indexed can disappear afterwards (the
-    // rollback in accept() unlinks after releasing the lock). Drop index
-    // entries whose file is gone before registering new files: a new
-    // event may reuse the vanished event's sequence or request key, and
-    // registering it against the stale entry would throw a conflict.
-    for (const path of this.knownFiles) {
+    // A file another instance indexed can disappear afterwards (the rollback
+    // in accept() unlinks after releasing the lock). Drop index entries whose
+    // file is gone before registering new files.
+    for (const path of [...this.byPath.keys()]) {
       if (!present.has(path)) this.forget(path);
     }
-    for (const path of present) {
-      if (!this.knownFiles.has(path)) {
-        const record = await this.readStored(path);
-        if (record === undefined) continue;
-        this.index(record, path);
+    const paths = [...present];
+    const stamps = await fileStamps(paths);
+    const current = new Map<string, FileStamp>();
+    const toIndex: { path: string; stamp: FileStamp }[] = [];
+    for (const [position, path] of paths.entries()) {
+      const stamp = stamps[position];
+      if (stamp === undefined) {
+        this.forget(path);
+        continue;
+      }
+      current.set(path, stamp);
+      const indexed = this.byPath.get(path);
+      if (indexed === undefined || !sameStamp(indexed.stamp, stamp)) {
+        // Discard the old entry and any cached turn before the second phase,
+        // so every changed path is forgotten before any is re-indexed.
+        if (indexed !== undefined) this.forget(path);
+        toIndex.push({ path, stamp });
       }
     }
+    for (const { path, stamp } of toIndex) {
+      const record = await this.readStored(path);
+      if (record === undefined) {
+        this.forget(path);
+        current.delete(path);
+        continue;
+      }
+      this.index(record, path, stamp);
+    }
+    return current;
   }
 
-  private forget(path: string): void {
-    this.knownFiles.delete(path);
+  private async write(record: EventRecord): Promise<FileStamp> {
+    const path = this.path(record.event.eventId);
+    await writePrivateFile(path, JSON.stringify(EventRecordWriteSchema.parse(record)));
+    // A settled turn cached from the previous contents of this path is stale.
     this.settledTurns.delete(path);
-    const removedIds = new Set<string>();
-    for (const [eventId, candidate] of this.ids) {
-      if (candidate === path) {
-        this.ids.delete(eventId);
-        removedIds.add(eventId);
-      }
-    }
-    for (const [request, candidate] of this.requests) {
-      if (candidate === path) this.requests.delete(request);
-    }
-    if (removedIds.size === 0) return;
-    for (const [sequence, eventId] of this.sequences) {
-      if (!removedIds.has(eventId)) continue;
-      this.sequences.delete(sequence);
-    }
-    for (const [id, entry] of this.directorDelegations) if (entry.path === path) this.directorDelegations.delete(id);
-    for (const [id, entry] of this.directorObservations) if (entry === path) this.directorObservations.delete(id);
-    for (const [conversationId, conversation] of this.byConversation) {
-      for (const eventId of removedIds) conversation.delete(eventId);
-      if (conversation.size === 0) this.byConversation.delete(conversationId);
-    }
+    const stamp = await fileStamp(path);
+    if (stamp === undefined) throw new Error(`Missing stored event: ${path}`);
+    return stamp;
   }
 
-  private async write(record: EventRecord): Promise<void> {
-    await writePrivateFile(this.path(record.event.eventId), JSON.stringify(EventRecordWriteSchema.parse(record)));
+  // Updates the index in place for this instance's own state transitions so
+  // the next refresh() does not read the file again. An instance that never
+  // refreshed has no entry and is left untouched.
+  private async writeIndexed(record: EventRecord): Promise<void> {
+    const path = this.path(record.event.eventId);
+    const stamp = await this.write(record);
+    const existing = this.byPath.get(path);
+    if (existing === undefined) return;
+    if (matchesIndexed(existing, record)) this.byPath.set(path, { ...existing, stamp });
+    else { this.forget(path); this.index(record, path, stamp); }
   }
 
   async accept(input: AcceptedEvent): ReturnType<EventStore['accept']> {
@@ -339,9 +526,24 @@ export class FileEventStore implements EventStore, ConversationTurns {
     try {
       return await this.exclusive(async () => {
         await this.refresh();
-        const path = this.ids.get(event.eventId) ?? this.requests.get(requestKey(event));
-        if (path !== undefined) {
-          const stored = await this.read(path);
+        // A replacement between refresh() and the read can make a hit stale;
+        // re-index and re-evaluate a bounded number of times.
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const path = this.ids.get(event.eventId) ?? this.requests.get(requestKey(event));
+          if (path === undefined) break;
+          const preStamp = this.byPath.get(path)?.stamp;
+          const stored = await this.readStored(path);
+          if (stored === undefined) {
+            this.forget(path);
+            continue;
+          }
+          const sameId = stored.event.eventId === event.eventId;
+          const sameRequest = requestKey(stored.event) === requestKey(event);
+          if (!sameId && !sameRequest) {
+            this.forget(path);
+            if (preStamp !== undefined) this.index(stored, path, preStamp);
+            continue;
+          }
           // 廃止した待機・実行中イベントを duplicate 経由で再びキューへ戻さない。
           const state = isRetiredWatchEvent(stored.event) && stored.state !== 'settling' ? 'settled' : stored.state;
           return { kind: 'duplicate', event: stored.event, state };
@@ -350,8 +552,8 @@ export class FileEventStore implements EventStore, ConversationTurns {
         const sequence = this.sequences.get(event.acceptedSequence);
         if (sequence !== undefined) throw new Error('Accepted sequence is already stored');
         writing = true;
-        await this.write(record);
-        this.index(record, this.path(event.eventId));
+        const stamp = await this.write(record);
+        this.index(record, this.path(event.eventId), stamp);
         return { kind: 'stored' };
       });
     } catch (error) {
@@ -383,7 +585,7 @@ export class FileEventStore implements EventStore, ConversationTurns {
         if (stored.generation !== turn.generation) throw new Error('Conflicting started turn');
         return;
       }
-      await this.write({ state: 'running', event: record.event, turn: { conversationId: turn.conversationId, operationId: turn.operationId, generation: turn.generation } });
+      await this.writeIndexed({ state: 'running', event: record.event, turn: { conversationId: turn.conversationId, operationId: turn.operationId, generation: turn.generation } });
     });
   }
 
@@ -397,7 +599,7 @@ export class FileEventStore implements EventStore, ConversationTurns {
         return;
       }
       if (record.state !== 'running' || record.turn.generation !== result.generation) throw new Error('Result has no matching running turn');
-      await this.write({ state: 'settling', event: record.event, result });
+      await this.writeIndexed({ state: 'settling', event: record.event, result });
     });
   }
 
@@ -407,7 +609,7 @@ export class FileEventStore implements EventStore, ConversationTurns {
       const record = await this.read(this.path(eventId));
       if (result.outcome.kind === 'deferred' && record.state === 'queued' && isDeepStrictEqual(record.event, result.event)) return;
       if (record.state !== 'settling' && record.state !== 'settled' || !isDeepStrictEqual(record.result, result)) throw new Error('Result was not saved before settlement');
-      if (record.state === 'settling') await this.write(result.outcome.kind === 'deferred'
+      if (record.state === 'settling') await this.writeIndexed(result.outcome.kind === 'deferred'
         ? { state: 'queued', event: record.event } : { ...record, state: 'settled' });
     });
   }
