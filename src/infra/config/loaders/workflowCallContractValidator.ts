@@ -19,6 +19,7 @@ interface WorkflowCallValidationLookupOptions {
   callableArgs?: Record<string, WorkflowCallArgValue>;
   lookupCwd: string;
   parentTrustInfo?: WorkflowTrustInfo;
+  parentSourcePath?: string;
   skipWorkflowCallContractValidation?: boolean;
   resourceRoot?: string;
 }
@@ -100,6 +101,7 @@ function validateWorkflowCallContractsRecursive(
         lookupCwd,
         callableArgs: step.args,
         parentTrustInfo,
+        parentSourcePath,
         skipWorkflowCallContractValidation: true,
         resourceRoot,
         workflowSystemCommandsPolicy,

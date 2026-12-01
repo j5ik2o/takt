@@ -61,7 +61,7 @@ export function validateWorkflowCallTrustBoundary(
     return;
   }
 
-  if (parentTrustInfo.isProjectWorkflowRoot && childTrustInfo.isProjectWorkflowRoot) {
+  if (parentTrustInfo.isProjectWorkflowRoot && childTrustInfo.isProjectTrustRoot) {
     return;
   }
 

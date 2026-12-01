@@ -22,6 +22,7 @@ import {
   getWorkflowBaseDir,
   type FacetResolutionContext,
 } from './workflowPackageScope.js';
+import { getWorkflowReadPort } from './workflowReadPort.js';
 
 export interface WorkflowSections {
   personas?: Record<string, string>;
@@ -196,7 +197,11 @@ export function resolveResourceContentWithSource(
   }
   if (spec.endsWith('.md') && (!selectorInstruction || !/\s/.test(spec))) {
     const resolved = resolveResourcePath(spec, workflowDir);
-    if (existsSync(resolved)) {
+    const readPort = getWorkflowReadPort();
+    const filePresent = readPort !== undefined
+      ? readPort.fileExists(resolved, workflowDir)
+      : existsSync(resolved);
+    if (filePresent) {
       if (selectorInstruction) {
         assertSelectorInstructionFileIsSafe(resolved, context);
       }
@@ -412,6 +417,10 @@ function readFacetFile(
   facetType: FacetType,
   context: FacetResolutionContext | undefined,
 ): string {
+  const readPort = getWorkflowReadPort();
+  if (readPort !== undefined) {
+    return readPort.readFile(filePath, context?.workflowDir).content;
+  }
   assertFacetFileIsSafe(filePath, facetType, context);
   return readFileSync(filePath, 'utf-8');
 }
@@ -420,6 +429,10 @@ function readScopedFacetFile(
   filePath: string,
   context: FacetResolutionContext,
 ): string {
+  const readPort = getWorkflowReadPort();
+  if (readPort !== undefined) {
+    return readPort.readFile(filePath, context.repertoireDir).content;
+  }
   assertScopedFacetFileIsSafe(filePath, context);
   return readFileSync(filePath, 'utf-8');
 }
@@ -430,6 +443,10 @@ function readResourceFile(
   workflowDir: string,
   context: FacetResolutionContext | undefined,
 ): string {
+  const readPort = getWorkflowReadPort();
+  if (readPort !== undefined) {
+    return readPort.readFile(filePath, workflowDir).content;
+  }
   if (facetType === undefined) {
     const stats = assertPathSegmentsAreSafe(
       workflowDir,
@@ -462,9 +479,24 @@ function resolveFacetFromCandidateDirs(
   excludeSourcePath?: string,
   selectorInstruction = false,
 ): ResolvedFacetContent | undefined {
+  const readPort = getWorkflowReadPort();
   for (const dir of candidateDirs) {
     const filePath = join(dir, `${name}.md`);
     if (excludeSourcePath && samePath(filePath, excludeSourcePath)) {
+      continue;
+    }
+    if (readPort !== undefined) {
+      if (readPort.fileExists(filePath, dir) && readPort.listDir(dirname(filePath), dir).some((e) => e.name === basename(filePath))) {
+        if (selectorInstruction) {
+          assertSelectorInstructionFileIsSafe(filePath, context);
+        }
+        return {
+          content: readFacetFile(filePath, facetType, context),
+          sourcePath: filePath,
+          facetType,
+          refName,
+        };
+      }
       continue;
     }
     if (existsSync(filePath) && readdirSync(dirname(filePath)).includes(basename(filePath))) {

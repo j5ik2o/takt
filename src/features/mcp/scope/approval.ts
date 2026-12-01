@@ -67,11 +67,42 @@ export interface LedgerApprovalTarget {
   readonly workspaceId: string;
 }
 
+export interface WorkflowApprovalTarget {
+  readonly cwd: CheckedCwd;
+  readonly allowedProjectRoot: CheckedCwd;
+  readonly globalConfigDirectory: string;
+}
+
+export interface ConfigApprovalTarget {
+  readonly cwd: CheckedCwd;
+  readonly allowedProjectRoot: CheckedCwd;
+  readonly globalConfigDirectory: string;
+}
+
+export interface ApprovalTargetMap {
+  readonly ledger: LedgerApprovalTarget;
+  readonly workflow: WorkflowApprovalTarget;
+  readonly config: ConfigApprovalTarget;
+  readonly question: undefined;
+  readonly questionStore: undefined;
+  readonly project: undefined;
+  readonly proposal: undefined;
+}
+
+export type ApprovalTarget =
+  | LedgerApprovalTarget
+  | WorkflowApprovalTarget
+  | ConfigApprovalTarget;
+
+export function brandCheckedCwd(cwd: string): CheckedCwd {
+  return cwd as CheckedCwd;
+}
+
 interface ApprovalEntry {
   readonly requestId: string;
   readonly kind: Kind;
   readonly purpose: string;
-  readonly ledger?: LedgerApprovalTarget;
+  readonly target?: ApprovalTarget;
   readonly context: RequestContext;
 }
 
@@ -86,16 +117,12 @@ const approvalRegistry = new WeakMap<object, ApprovalEntry>();
 const requestStorage = new AsyncLocalStorage<RequestContext>();
 
 /**
- * 道具の呼出し1件を承認の要求として実行する。要求 ID は呼出しごとに作り、
- * 実行が終われば文脈を失効させる。観測口はこの文脈の中でだけ承認を受ける。
- */
-/**
  * 登録アダプターだけに渡す発行関数。発行した実体は、呼出し側が handler へ渡す。
  * この型の関数そのものは承認モジュールの中でだけ作る。
  */
 export interface ApprovalIssuer {
-  issue<K extends Kind>(kind: K, purpose: string, ledger?: LedgerApprovalTarget): Approved<K> | undefined;
-  issueForTool(): Approved<Kind> | undefined;
+  issue<K extends Kind>(kind: K, purpose: string, target?: ApprovalTargetMap[K]): Approved<K> | undefined;
+  issueForTool<K extends Kind = Kind>(target?: ApprovalTargetMap[K]): Approved<K> | undefined;
 }
 
 export async function runApprovalRequest<T>(
@@ -105,8 +132,9 @@ export async function runApprovalRequest<T>(
 ): Promise<T> {
   const context: RequestContext = { requestId: randomUUID(), tool, observer, active: true };
   const issuer: ApprovalIssuer = {
-    issue: (kind, purpose, ledger) => issueApproval(context, kind, purpose, ledger),
-    issueForTool: () => issueApproval(context, approvalKindForTool(tool), approvalPurposeForTool(tool)),
+    issue: (kind, purpose, target) => issueApproval(context, kind, purpose, target),
+    issueForTool: <K extends Kind = Kind>(target?: ApprovalTargetMap[K]) =>
+      issueApproval(context, approvalKindForTool(tool) as K, approvalPurposeForTool(tool), target),
   };
   try {
     return await requestStorage.run(context, () => action(issuer));
@@ -124,11 +152,17 @@ function issueApproval<K extends Kind>(
   context: RequestContext,
   kind: K,
   purpose: string,
-  ledger?: LedgerApprovalTarget,
+  targetPayload?: ApprovalTargetMap[K],
 ): Approved<K> | undefined {
   if (!context.active) return undefined;
   const target = Object.freeze({}) as unknown as Approved<K>;
-  approvalRegistry.set(target, { requestId: context.requestId, kind, purpose, ledger, context });
+  approvalRegistry.set(target, {
+    requestId: context.requestId,
+    kind,
+    purpose,
+    target: targetPayload,
+    context,
+  });
   context.observer?.({ requestId: context.requestId, tool: context.tool, kind, purpose, target });
   return target;
 }
@@ -151,7 +185,25 @@ export function requireApproval<K extends Kind>(target: unknown, kind: K, purpos
   return entry;
 }
 
+function isLedgerTarget(target: ApprovalTarget | undefined): target is LedgerApprovalTarget {
+  return target !== undefined && 'workspaceId' in target;
+}
+
+function isScopePathTarget(target: ApprovalTarget | undefined): target is WorkflowApprovalTarget {
+  return target !== undefined && 'cwd' in target && 'allowedProjectRoot' in target;
+}
+
 export function ledgerTargetOf(entry: ApprovalEntry): LedgerApprovalTarget {
-  if (entry.ledger === undefined) throw new Error('Approval has no ledger target');
-  return entry.ledger;
+  if (!isLedgerTarget(entry.target)) throw new Error('Approval has no ledger target');
+  return entry.target;
+}
+
+export function workflowTargetOf(entry: ApprovalEntry): WorkflowApprovalTarget {
+  if (!isScopePathTarget(entry.target)) throw new Error('Approval has no workflow target');
+  return entry.target;
+}
+
+export function configTargetOf(entry: ApprovalEntry): ConfigApprovalTarget {
+  if (!isScopePathTarget(entry.target)) throw new Error('Approval has no config target');
+  return entry.target;
 }

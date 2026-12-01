@@ -1,5 +1,6 @@
 import { realpathSync } from 'node:fs';
 import type { FacetResolutionContext } from './resource-resolver.js';
+import { getWorkflowReadPort } from './workflowReadPort.js';
 import {
   getStepFragmentLookupDirs,
   resolveStepFragment,
@@ -513,7 +514,8 @@ function expandStep(
   }
   let realPath: string;
   try {
-    realPath = realpathSync(resolved.path);
+    const readPort = getWorkflowReadPort();
+    realPath = readPort !== undefined ? readPort.realpath(resolved.path) : realpathSync(resolved.path);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     throw workflowError(options.workflowPath, `failed to access step fragment "${uses}" at ${resolved.path}: ${message}`);
