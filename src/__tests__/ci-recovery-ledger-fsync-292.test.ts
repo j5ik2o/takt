@@ -84,7 +84,7 @@ describe('#292 parent-directory fsync failure at the ledger publication', () => 
   it('予約確定の親fsyncがEIOならpush作用を起こさず、次の所有者は未確定予約を再読して止まる', async () => {
     const h = fixture();
     roots.push(h.root);
-    fsFault.failAt = 2; // begin (1) succeeds; reserve (2) writes then fails its parent fsync.
+    fsFault.failAt = 4; // begin lock+ledger (1, 2) and reserve lock (3) succeed; reserve ledger (4) writes then fails its parent fsync.
 
     await expect(h.service.executeEffect({ type: 'commit_and_push', pr: 123 }, { pr: 123 }, h.state))
       .rejects.toThrow(/publication is not durable.*EIO/);
@@ -100,7 +100,7 @@ describe('#292 parent-directory fsync failure at the ledger publication', () => 
   it('親fsyncのEINVALはディレクトリ非対応として許容し、予約とpushを一回だけ進める', async () => {
     const h = fixture();
     roots.push(h.root);
-    fsFault.failAt = 2;
+    fsFault.failAt = 4; // reserve ledger (4) parent fsync returns EINVAL and is tolerated.
     fsFault.code = 'EINVAL';
 
     expect(await h.service.executeEffect({ type: 'commit_and_push', pr: 123 }, { pr: 123 }, h.state))
@@ -125,7 +125,7 @@ describe('#292 parent-directory fsync failure at the ledger publication', () => 
   it('push受領の永続化に失敗したら成功扱いにせず、結果不明として返す', async () => {
     const h = fixture();
     roots.push(h.root);
-    fsFault.failAt = 3; // begin (1), reserve (2), then the push receipt (3) fails.
+    fsFault.failAt = 6; // begin (1, 2), reserve (3, 4), and push receipt lock (5) succeed; push receipt ledger (6) fails.
 
     expect(await h.service.executeEffect({ type: 'commit_and_push', pr: 123 }, { pr: 123 }, h.state))
       .toMatchObject({ success: false, failed: true,

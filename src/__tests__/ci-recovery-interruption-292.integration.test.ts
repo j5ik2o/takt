@@ -32,7 +32,8 @@ let directories = 0;
 fs.fsyncSync = (descriptor) => {
   if (fs.fstatSync(descriptor).isDirectory()) {
     directories += 1;
-    if (directories === 2) process.exit(86);
+    // begin lock+ledger (1, 2) and reserve lock (3) succeed; stop before reserve ledger (4) parent fsync.
+    if (directories === 4) process.exit(86);
   }
   return original(descriptor);
 };

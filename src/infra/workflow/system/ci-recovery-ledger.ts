@@ -1,10 +1,13 @@
-import { closeSync, fsyncSync, lstatSync, openSync } from 'node:fs';
+import { lstatSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { z } from 'zod/v4';
 import { buildRunPathsFromRunsDirectory } from '../../../core/workflow/run/run-paths.js';
 import type { RunPaths } from '../../../core/workflow/run/run-paths.js';
-import { ensurePrivateDirectory, readPrivateFileState, writePrivateFile } from '../../../shared/utils/private-file.js';
+import {
+  ensurePrivateDirectory, isPublishedPrivateArtifactError, readPrivateFileState, writePrivateFile,
+  type PrivateArtifactPostPublicationError,
+} from '../../../shared/utils/private-file.js';
 import { runPrivateFileExclusive } from '../../../shared/utils/private-file-lock.js';
 import { readRunMeta } from '../../../core/workflow/run/run-meta.js';
 
@@ -169,7 +172,7 @@ function updateRecord(
   // Design "同じ回復を複数プロセスが扱う場合": serialise updates across processes, not just this Node process, so
   // two targets of the same recovery cannot consume the record concurrently. The in-process mutex only queues
   // callers that cannot take the file lock in time; the file lock is the authority.
-  return withPathMutex(path, () => runPrivateFileExclusive(`${path}.lock`, () => {
+  return withPathMutex(path, () => runLedgerExclusive(`${path}.lock`, () => {
     ensurePrivateDirectory(ledgerDirectory(runPaths));
     const current = readRecord(path);
     const next = mutate(current);
@@ -181,34 +184,53 @@ function updateRecord(
     if (current === undefined && parsed.version !== 1) {
       throw new CiRecoveryLedgerError('CI recovery ledger must start at version 1');
     }
-    writePrivateFile(path, `${JSON.stringify(parsed, null, 2)}\n`);
-    fsyncParentDirectory(ledgerDirectory(runPaths));
+    writeDurableLedgerFile(path, `${JSON.stringify(parsed, null, 2)}\n`);
     return { record: parsed, committed: true };
   }));
 }
 
-/** Durably commits the rename of the ledger file by syncing its parent directory (design "保存場所とロック"). */
+const UNSUPPORTED_DIR_FSYNC_CODES = new Set(['EINVAL', 'ENOTSUP', 'EBADF', 'EPERM']);
+
+function toLedgerPublicationError(error: PrivateArtifactPostPublicationError): CiRecoveryLedgerError {
+  return new CiRecoveryLedgerError(
+    `CI recovery ledger publication is not durable (parent fsync failed${error.code === undefined ? '' : `: ${error.code}`})`,
+    { cause: error },
+  );
+}
+
 /**
- * Durably commits the rename of the ledger file by syncing its parent directory (design "保存場所とロック": "親を
- * fsync してから成功を返す"). A genuine fsync failure means the publication is not known to be durable, so the caller
- * must treat the update as failed and start no action; only the platform errno values that mean "this filesystem
- * cannot sync a directory" are tolerated.
+ * Durably publishes a ledger artifact (design "保存場所とロック": "親を fsync してから成功を返す").
+ * `writePrivateFile` syncs the parent directory after rename and throws `PrivateArtifactPostPublicationError`
+ * if that post-publication sync fails. A genuine fsync failure means the publication is not known to be durable,
+ * so the caller must treat the update as failed and start no action; only the platform errno values that mean
+ * "this filesystem cannot sync a directory" are tolerated.
  */
-function fsyncParentDirectory(directory: string): void {
-  let descriptor: number | undefined;
+function writeDurableLedgerFile(path: string, content: string): void {
   try {
-    descriptor = openSync(directory, 'r');
-    fsyncSync(descriptor);
+    writePrivateFile(path, content);
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code !== 'EINVAL' && code !== 'ENOTSUP' && code !== 'EBADF' && code !== 'EPERM') {
-      throw new CiRecoveryLedgerError(
-        `CI recovery ledger publication is not durable (parent fsync failed${code === undefined ? '' : `: ${code}`})`,
-        { cause: error },
-      );
+    if (isPublishedPrivateArtifactError(error)) {
+      if (error.cleanupError === undefined && error.code !== undefined && UNSUPPORTED_DIR_FSYNC_CODES.has(error.code)) {
+        return;
+      }
+      throw toLedgerPublicationError(error);
     }
-  } finally {
-    if (descriptor !== undefined) closeSync(descriptor);
+    throw error;
+  }
+}
+
+/**
+ * Runs a ledger mutation under the cross-process file lock, translating any post-publication parent-directory
+ * sync failure from lock acquisition into a `CiRecoveryLedgerError`.
+ */
+function runLedgerExclusive<Result>(lockPath: string, action: () => Result): Result {
+  try {
+    return runPrivateFileExclusive(lockPath, action);
+  } catch (error) {
+    if (isPublishedPrivateArtifactError(error)) {
+      throw toLedgerPublicationError(error);
+    }
+    throw error;
   }
 }
 
@@ -396,7 +418,7 @@ export function recordCiRecoveryRunLink(input: {
     sourceRunSlug: input.sourceSlug, resumeMode: input.resumeMode,
   };
   ensurePrivateDirectory(dirname(path));
-  writePrivateFile(path, `${JSON.stringify(linked, null, 2)}\n`);
+  writeDurableLedgerFile(path, `${JSON.stringify(linked, null, 2)}\n`);
   const written = readRunMeta(path);
   if (written?.sourceRunSlug !== input.sourceSlug) {
     throw new CiRecoveryLedgerError('CI recovery run link could not be read back from the execution record');
@@ -413,10 +435,9 @@ export async function publishCiRecoverySelection(input: {
   readonly selection: CiRecoverySelection;
 }): Promise<void> {
   const path = selectionPath(input.runPaths);
-  await withPathMutex(path, () => runPrivateFileExclusive(`${path}.lock`, () => {
+  await withPathMutex(path, () => runLedgerExclusive(`${path}.lock`, () => {
     ensurePrivateDirectory(dirname(path));
-    writePrivateFile(path, `${JSON.stringify(CiRecoverySelectionSchema.parse(input.selection), null, 2)}\n`);
-    fsyncParentDirectory(dirname(path));
+    writeDurableLedgerFile(path, `${JSON.stringify(CiRecoverySelectionSchema.parse(input.selection), null, 2)}\n`);
   }));
 }
 
@@ -435,11 +456,10 @@ export async function publishCiRecoveryReference(input: {
 
 async function writeAtomicReference(path: string, reference: CiRecoveryReference): Promise<void> {
   const directory = dirname(path);
-  await runPrivateFileExclusive(`${path}.lock`, () => {
+  await runLedgerExclusive(`${path}.lock`, () => {
     ensurePrivateDirectory(directory);
     const parsed = CiRecoveryReferenceSchema.parse(reference);
-    writePrivateFile(path, `${JSON.stringify(parsed, null, 2)}\n`);
-    fsyncParentDirectory(directory);
+    writeDurableLedgerFile(path, `${JSON.stringify(parsed, null, 2)}\n`);
   });
 }
 
@@ -1078,15 +1098,14 @@ export async function recordCiRecoveryTerminalResult(input: {
   }
   const path = join(input.runPaths.runRootAbs, 'ci-recovery-terminal-result.json');
   const stored: CiRecoveryTerminalResult = { ...input.result, contentHash: hashTerminalResult(input.result) };
-  await withPathMutex(path, () => runPrivateFileExclusive(`${path}.lock`, () => {
+  await withPathMutex(path, () => runLedgerExclusive(`${path}.lock`, () => {
     // A different existing result is never overwritten; an identical one is the same write.
     const existing = readStoredTerminalResult(input.runPaths);
     if (existing !== undefined && existing.contentHash !== stored.contentHash) {
       throw new CiRecoveryLedgerError('CI recovery terminal result already holds a different result');
     }
     ensurePrivateDirectory(dirname(path));
-    writePrivateFile(path, `${JSON.stringify(stored, null, 2)}\n`);
-    fsyncParentDirectory(dirname(path));
+    writeDurableLedgerFile(path, `${JSON.stringify(stored, null, 2)}\n`);
   }));
   const written = readStoredTerminalResult(input.runPaths);
   if (written === undefined || written.contentHash !== stored.contentHash) {
@@ -1295,7 +1314,7 @@ export function advanceCiRecoveryTaskOuterStateForRun(input: {
     targetSlug: input.runPaths.slug, resultContentHash: evidence.resultContentHash,
     runSlug: input.runPaths.slug, state: input.state, updatedAt: new Date().toISOString(),
   };
-  runPrivateFileExclusive(`${path}.lock`, () => {
+  runLedgerExclusive(`${path}.lock`, () => {
     const existing = readCiRecoveryTaskOuterStateForRun(input.runPaths);
     if (existing !== undefined) {
       if (existing.state === next.state) return;
@@ -1305,8 +1324,7 @@ export function advanceCiRecoveryTaskOuterStateForRun(input: {
       }
     }
     ensurePrivateDirectory(dirname(path));
-    writePrivateFile(path, `${JSON.stringify(next, null, 2)}\n`);
-    fsyncParentDirectory(dirname(path));
+    writeDurableLedgerFile(path, `${JSON.stringify(next, null, 2)}\n`);
   });
 }
 
@@ -1328,7 +1346,7 @@ export function advanceCiRecoveryTaskOuterState(input: {
     targetSlug: input.targetSlug, resultContentHash: input.evidence.resultContentHash,
     runSlug: input.targetSlug, state: input.state, updatedAt: new Date().toISOString(),
   };
-  runPrivateFileExclusive(`${path}.lock`, () => {
+  runLedgerExclusive(`${path}.lock`, () => {
     const existing = readCiRecoveryTaskOuterState(input);
     if (existing !== undefined) {
       if (existing.state === next.state) return;
@@ -1338,8 +1356,7 @@ export function advanceCiRecoveryTaskOuterState(input: {
       }
     }
     ensurePrivateDirectory(dirname(path));
-    writePrivateFile(path, `${JSON.stringify(next, null, 2)}\n`);
-    fsyncParentDirectory(dirname(path));
+    writeDurableLedgerFile(path, `${JSON.stringify(next, null, 2)}\n`);
   });
 }
 
@@ -1430,7 +1447,7 @@ export function recordCiRecoveryTaskCompletion(input: {
     targetSlug: input.targetSlug, resultContentHash: input.evidence.resultContentHash,
     runSlug: input.runSlug, completedAt: new Date().toISOString(),
   };
-  runPrivateFileExclusive(`${path}.lock`, () => {
+  runLedgerExclusive(`${path}.lock`, () => {
     const existing = readPrivateFileState(path);
     if ('content' in existing) {
       const saved = JSON.parse(existing.content.toString('utf8')) as CiRecoveryTaskCompletion;
@@ -1441,8 +1458,7 @@ export function recordCiRecoveryTaskCompletion(input: {
       return;
     }
     ensurePrivateDirectory(dirname(path));
-    writePrivateFile(path, `${JSON.stringify(record, null, 2)}\n`);
-    fsyncParentDirectory(dirname(path));
+    writeDurableLedgerFile(path, `${JSON.stringify(record, null, 2)}\n`);
   });
 }
 
