@@ -322,9 +322,6 @@ export function resolveWorkflowExecutionResumeLineage(
     return {
       sourceRunSlug,
       artifactResumeSource: resumeSource,
-      // Starting a new operation journal says nothing about which saved run this one restarts: the run's own
-      // execution record must still name it, so every writer of that record keeps the same source.
-      publishedResumeSource: resumeSource,
       operationJournalRunSlug: runSlug,
       operationClaimToken: randomUUID(),
     };

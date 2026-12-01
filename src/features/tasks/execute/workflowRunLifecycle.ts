@@ -472,11 +472,18 @@ class WorkflowRunLifecycleAdapter {
           if (runMetaManager !== undefined) {
             return runMetaManager;
           }
+          const effectiveResumeSource = metaInput.resumeSource
+            ?? (managedContinuation === undefined
+              ? undefined
+              : {
+                  sourceRunSlug: managedContinuation.sourceRunSlug,
+                  resumeMode: input.resumeSource!.resumeMode,
+                });
           const manager = new RunMetaManager(
             metaInput.runPaths,
             metaInput.task,
             metaInput.workflowName,
-            metaInput.resumeSource,
+            effectiveResumeSource,
             {
               ...metaInput.options,
               startTime: input.startedAt,
