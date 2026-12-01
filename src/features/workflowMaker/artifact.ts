@@ -17,7 +17,8 @@ import {
   resolve,
   sep,
 } from 'node:path';
-import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
+import { stringify as stringifyYaml } from 'yaml';
+import { parseYaml } from '../../shared/utils/yaml.js';
 import { isScopeRef, parseScopeRef } from '#faceted-prompting';
 import type { FacetType } from '../../infra/config/paths.js';
 import {
@@ -147,7 +148,9 @@ function isExplicitFacetPath(ref: string): boolean {
 }
 
 function parseRecord(content: string, sourcePath: string): RawRecord {
-  const parsed: unknown = parseYaml(content);
+  const parsed: unknown = parseYaml(content, {
+    errorPrefix: `Failed to parse Workflow Maker dependency ${sourcePath}`,
+  });
   if (!isRecord(parsed)) {
     throw new Error(`Workflow Maker dependency must be a YAML mapping: ${sourcePath}`);
   }

@@ -1,6 +1,6 @@
 import { open } from 'node:fs/promises';
 import { constants } from 'node:fs';
-import { parseAllDocuments } from 'yaml';
+import { parseYaml } from '../../shared/utils/yaml.js';
 import { DEEPSEEK_HARNESS_DEFAULT_CREDENTIAL_REFERENCE } from './constants.js';
 
 const CREDENTIAL_NAMESPACE = 'llm-deepseek';
@@ -89,24 +89,8 @@ export function extractDeepSeekCredentialSelector(document: unknown): DeepSeekCr
 
 /** Parse a settings document without evaluating custom tags or echoing its content on failure. */
 function parseSettingsDocument(content: string): unknown {
-  let documents: ReturnType<typeof parseAllDocuments>;
   try {
-    documents = parseAllDocuments(content, { logLevel: 'silent' });
-  } catch {
-    throw invalidDocument();
-  }
-  if (documents.length > 1) {
-    throw invalidDocument();
-  }
-  const document = documents[0];
-  if (document === undefined) {
-    return null;
-  }
-  if (document.errors.length > 0 || document.warnings.length > 0) {
-    throw invalidDocument();
-  }
-  try {
-    return document.toJS();
+    return parseYaml(content, { warningPolicy: 'error' });
   } catch {
     throw invalidDocument();
   }
