@@ -111,3 +111,27 @@
 | 穴 | 起きること | issue | 関わるファイル |
 |---|---|---|---|
 | 流れが見つけた値のうち、3つ目の入れ物に持てないものは `sensitiveValues` に入らない | 伏せの流れが見つけた値のうち、3つ目の入れ物（`streamBound`、1,024 個・1 MiB、1つの値は 16 KiB まで）に持てないもの（満杯になった後の値と、16 KiB を超える値）は `sensitiveValues` に入らない（#283 の族。値の多い出力で起き、json の 2,100 行では見つけた 8,401 個のうち 6,353 個を持たない。数 KiB の値が並ぶと、数より先にバイトの上限に届く）。持てない値が出たことは `streamBound.hasUntrackedValues` が真になることで分かる（`streamBound.exhausted` は、16 KiB を超える値とバイトの上限に先に届く形では偽のまま）。 | [#283](https://github.com/j5ik2o/takt/issues/283) | `src/shared/utils/sensitive-value.ts`、`src/shared/utils/sensitive-stream.ts` |
+
+## 軽微な既知の制約と試験の弱さ
+
+2026-12-01 に台帳へまとめた `severity:minor` の既知の制約と試験の弱さです。
+
+| 穴 | 起きること | issue | 関わるファイル |
+|---|---|---|---|
+| `takt_list_tasks` が完了済み goal タスクごとに Git を直列で起動して遅くなる | 完了済みの goal タスクが多いプロジェクトで、`getTaskGoalIntegrations` がタスクごとに `git merge-base --is-ancestor` を直列実行し、`buildSafeGitEnvironment` も起動ごとに filter 設定取得の Git を1回呼ぶため応答が遅くなります（完了54件・全71件の計測で先頭50件あたり Git 起動94回、高負荷時に平均5.4秒・最大16.1秒を観測）。機能は壊れていません。 | [#52](https://github.com/j5ik2o/takt/issues/52) | `src/features/mcp/goalTaskIntegration.ts`、`src/infra/goals/git-command.ts`、`src/infra/task/git-environment.ts` |
+| heavy parallel の高負荷時に一部の試験フックが時間切れになる | heavy parallel の全体実行（4ワーカー）で load average が 48〜50 のとき、`dependency-versions.test.ts` の `beforeAll`（上限30秒）と `afterAll`（既定10秒）、`build-output-clean.test.ts` の `afterEach`（既定10秒）、`merge-clone.integration.test.ts` の `beforeEach`（既定10秒）が時間切れで落ちることがあります。load average が 18〜35 の回では出ていません。 | [#154](https://github.com/j5ik2o/takt/issues/154) | `src/__tests__/dependency-versions.test.ts`、`src/__tests__/build-output-clean.test.ts`、`src/__tests__/merge-clone.integration.test.ts` |
+| 終了フックの MCP stdio 試験が終了フックの経路に届いていない | `it-finish-hook-notice-mcp-stdio.test.ts` は終了フックを呼ぶ MCP の道具を通らないため、何も起きないときに stdout が汚れないことしか確かめていません。`taskFinishHook.ts` の stderr 出力の直しを外しても緑のままで、通知の stderr 出力は `src/__tests__/task-finish-hook-notice.test.ts` が確かめています。 | [#199](https://github.com/j5ik2o/takt/issues/199) | `src/__tests__/it-finish-hook-notice-mcp-stdio.test.ts`、`src/features/tasks/execute/taskFinishHook.ts` |
+| `it-worker-pool-remote` の資格情報試験がロックファイルの ENOENT でときどき落ちる | 試験内の同期走査 `filesContaining` が `readdir` したあと各ファイルを読むあいだに、daemon の定期点検の `store.read` が `tasks.yaml.lock` やその `.tmp` を作って消すため、ENOENT で落ちることがあります（20回中2回を観測）。本番の不具合ではなく試験側の揺れです。 | [#229](https://github.com/j5ik2o/takt/issues/229) | `src/__tests__/it-worker-pool-remote.test.ts`、`src/infra/task/store.ts` |
+
+## 2026-11-29〜11-30 に観測した中・軽の揺れと形式検証の制約
+
+2026-11-29〜11-30 の CI、計測、監査で見つかった未起票の中・軽の揺れと形式検証の制約です。揺れは先端で再現してから起票します。
+
+| 穴 | 起きること | issue | 関わるファイル |
+|---|---|---|---|
+| `it-worker-pool-remote` の再投入による再開試験が macOS CI で20秒の時間切れになることがある | `resumes a failed clone on the same worker through requeue` が Remote worker isolation（macOS）で `vi.waitFor` の20秒以内に `failed` から進まず落ちました（2026-11-30、[#299](https://github.com/j5ik2o/takt/pull/299) の CI run 46284597331・job 141414241279。直前の先端では通過）。[#229](https://github.com/j5ik2o/takt/issues/229) の ENOENT とは別の揺れです。 | なし | `src/__tests__/it-worker-pool-remote.test.ts` |
+| `manager-conversation-client` の Epic 画面待ち合わせ試験が light IT 全体の同時実行で落ちることがある | `shows creation, member changes and stale results on the same IPC-backed Epic screen before explicit completion` の `waitFor` が、light IT 全体（238ファイル並列・高負荷）で時間切れになり1件落ちました（2026-11-29）。同ファイル単独では各3回とも103件すべて通っています。 | なし | `src/__tests__/manager-conversation-client.integration.test.ts` |
+| `private-file-lock-orphan.pbt` が light IT 全体の同時実行で 30ms の時間切れになることがある | `private-file-lock-orphan.pbt.test.ts`（193行目付近）が light IT 全体実行中に 30ms の時間切れで1件落ちました（2026-11-30、[#300](https://github.com/j5ik2o/takt/pull/300) の仕分け時、seed `-485375732`・path 30）。別入力での単独再実行では通っています。 | なし | `src/__tests__/private-file-lock-orphan.pbt.test.ts` |
+| `it-worker-pool-remote` の実行中に未捕捉の `write EPIPE` で CI ジョブが落ちることがある | heavy shard 1/6 で60ファイル・2,108件の試験はすべて通った一方、`it-worker-pool-remote.test.ts` の実行中に Unhandled Error `write EPIPE` が1件出てジョブが失敗しました（2026-11-30、[#300](https://github.com/j5ik2o/takt/pull/300) の CI run 46299611206。同 PR はリモート worker のコードを変更していません）。 | なし | `src/__tests__/it-worker-pool-remote.test.ts` |
+| `it-daemon-conversations` で `dismiss_summary` が2回記録されて配列長が1件多くなることがある | `releases a persisted same-revision reservation and accepts dismissal, messages, and /make-goal` で2回目の `dismiss_summary` により配列要素が1件多くなりました（2026-11-30、[#303](https://github.com/j5ik2o/takt/pull/303) の CI job 141464057731・heavy shard 5/6）。単独再実行では各3回とも通過しており、古い画面状態での自動棄却など TUI 同期の揺れが候補です。 | なし | `src/__tests__/it-daemon-conversations.test.ts`、`src/features/manager/ManagerView.tsx`、`src/features/manager/useManagerInput.ts` |
+| 完了通知の Quint モデルが累計ファイル ID の上限 32 で排出失敗を起こす | 2026-11-30 の [#191](https://github.com/j5ik2o/takt/pull/191) の Quint 監査（`c1e225e325`）で、未変異モデルを累計ファイル ID の上限 32 に誘導すると、`inbox` が空でも publish と clear が進まず `drainedDelivery` が偽になります。現行本番に同じ32ファイルの上限はありません。既存 witness 2本（`wDeletionReserved`、`wReconcileWithoutRunSlugWoke`）の名称と条件の対応も見直し対象です。 | なし（[#191](https://github.com/j5ik2o/takt/pull/191) の監査） | `specs/quint/goal-task-completion-publication/goalTaskCompletionPublication.qnt`、`specs/quint/goal-task-completion-publication/goalTaskCompletionPublication_test.qnt` |

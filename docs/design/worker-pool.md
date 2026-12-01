@@ -84,7 +84,10 @@ daemon マシン上で登録し、出力されたトークンを worker の起�
 ```sh
 takt worker add w1 --concurrency 2
 takt worker list
-TAKT_WORKER_TOKEN='<登録時のトークン>' takt worker --url https://daemon.example.test
+# TAKT_WORKER_TOKEN は秘密情報管理から注入する
+takt worker --url https://daemon.example.test
+# またはファイルから渡す（グループと他人が読めない権限にする）
+takt worker --url https://daemon.example.test --token-file /run/secrets/takt-worker-token
 takt worker remove w1
 ```
 
