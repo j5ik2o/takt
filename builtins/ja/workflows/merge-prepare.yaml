@@ -169,13 +169,13 @@ steps:
         next: wait_ci
       - condition: when(context.refresh_ci.status.headSha == effect.caccia.caccia.headSha && context.refresh_ci.status.ci.finished == false)
         next: wait_ci
-      - condition: when(context.collect_ci_failure.failure.complete == false)
+      - condition: when(context.collect_ci_failure.failure.complete == false || context.collect_ci_failure.failure.evidenceVerdict == "insufficient")
         next: ci_stopped
       - condition: when(context.collect_ci_failure.failure.rerunCount > 0)
         next: ci_stopped
       - condition: when(structured.investigate_ci.verdict == "defect" && context.collect_ci_failure.failure.logCount > 0 && context.collect_ci_failure.failure.fixRounds < 2)
         next: fix_ci
-      - condition: when(structured.investigate_ci.verdict == "external")
+      - condition: when(structured.investigate_ci.verdict == "external" && context.collect_ci_failure.failure.evidenceVerdict != "insufficient")
         next: rerun_ci
       - condition: when(true)
         next: ci_stopped

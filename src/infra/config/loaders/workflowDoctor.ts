@@ -2,8 +2,8 @@ import { existsSync, readdirSync, statSync } from 'node:fs';
 import { readWorkflowFile } from './workflow-file-reader.js';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
-import { parse as parseYaml } from 'yaml';
 import { getProjectWorkflowsDir, getRepertoireDir, isPathSafe } from '../paths.js';
+import { formatYamlDiagnostic, parseYamlWithDiagnostics } from '../../../shared/utils/yaml.js';
 import { resolveWorkflowConfigValue } from '../resolveWorkflowConfigValue.js';
 import { validateDoctorGraph } from './workflowDoctorGraph.js';
 import { validateWorkflowReferences } from './workflowDoctorRefValidator.js';
@@ -263,7 +263,8 @@ export function inspectWorkflowFile(
 ): WorkflowDoctorReport {
   try {
     const context = buildContext(projectDir, filePath);
-    const raw = parseWorkflowRaw(parseYaml(readWorkflowFile(filePath)), {
+    const parseResult = parseYamlWithDiagnostics(readWorkflowFile(filePath));
+    const raw = parseWorkflowRaw(parseResult.value, {
       context,
       workflowPath: filePath,
       trustInfo: resolveWorkflowTrustInfo({
@@ -305,7 +306,10 @@ export function inspectWorkflowFile(
     }
 
     const sections = buildSections(raw, context);
-    const diagnostics: WorkflowDiagnostic[] = [];
+    const diagnostics: WorkflowDiagnostic[] = parseResult.warnings.map((warning) => ({
+      level: 'warning',
+      message: formatYamlDiagnostic(warning),
+    }));
     validateWorkflowReferences(raw, sections, context, diagnostics);
     validateDoctorGraph(raw, diagnostics);
     if (workflow !== undefined) {

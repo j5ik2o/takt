@@ -1,11 +1,12 @@
 import { createHash } from 'node:crypto';
 import { lstat, readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { parseDocument } from 'yaml';
 import { z } from 'zod/v4';
+import { parseYaml } from '../../shared/utils/yaml.js';
 import { RemoteAssignmentSchema } from '../../core/worker-pool/remoteProtocol.js';
 import { GoalTaskResultSchema, type GoalTaskResult } from '../goals/schema.js';
 import { hasCode, readEntirePrivateFile } from '../daemon/privateFile.js';
+import { completionAttemptKey, resolveCompletionAttemptRef } from './goalCompletionIdentity.js';
 
 export const TASKS_FILE_NAME = 'tasks.yaml';
 
@@ -32,9 +33,8 @@ export async function readWatchTasks(cwd: string): Promise<readonly WatchTask[]>
   }
   if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('Unsafe tasks.yaml');
   const text = await readFile(path, 'utf8');
-  const document = parseDocument(text);
-  if (document.errors.length > 0) throw document.errors[0];
-  return TasksSchema.parse(document.toJS({ maxAliasCount: 0 })).tasks;
+  const watchTasks = parseYaml(text, { maxAliasCount: 0, warningPolicy: 'suppress' });
+  return TasksSchema.parse(watchTasks).tasks;
 }
 
 export async function hasTaskDirectory(repositoryDirectory: string, directory: string): Promise<boolean> {
@@ -51,7 +51,7 @@ export const WatchTaskDeletionSchema = z.object({
 });
 export type WatchTaskDeletion = z.infer<typeof WatchTaskDeletionSchema>;
 
-/** A saved goal task completion whose manager notice is still unpublished (#170). */
+/** A saved goal task completion whose manager notice is still unpublished (#170, #227). */
 export interface PendingGoalTaskCompletion {
   name: string;
   goalId: string;
@@ -80,6 +80,17 @@ const PendingGoalTaskCompletionSchema = z.object({
   message: 'A pending completion needs a run_slug or an execution_id.',
 });
 
+/** One element of the immutable `pending_completion_publications` outbox (#227). */
+const PendingOutboxEntrySchema = z.object({
+  goal_id: z.uuid(),
+  status: z.enum(['completed', 'failed', 'exceeded', 'pr_failed']),
+  run_slug: z.string().min(1).optional(),
+  execution_id: z.string().min(1).optional(),
+  completion: GoalTaskResultSchema,
+}).refine((value) => value.run_slug !== undefined || value.execution_id !== undefined, {
+  message: 'A pending completion publication needs a run_slug or an execution_id.',
+});
+
 function recordName(record: unknown, index: number): string {
   if (typeof record === 'object' && record !== null && 'name' in record) {
     const name = (record as { name: unknown }).name;
@@ -88,11 +99,17 @@ function recordName(record: unknown, index: number): string {
   return `index-${index}`;
 }
 
+function recordDeletion(record: Record<string, unknown>): WatchTaskDeletion | undefined {
+  const parsed = WatchTaskDeletionSchema.safeParse(record.deletion);
+  return parsed.success ? parsed.data : undefined;
+}
+
 /**
- * Reads only the records marked `completion_publication_pending: true` from tasks.yaml (#170).
- * A record whose mark is not `true` is skipped without its completion being parsed; a `true`
- * mark whose content is invalid is reported once (per unchanged content) and skipped, so one
- * bad record never stops the valid pending completions in the same file. A file that cannot
+ * Reads every unpublished goal task completion from tasks.yaml (#287): the durable outbox of any
+ * record (terminal or not), plus the promoted legacy `completion_publication_pending: true` mark
+ * when no outbox entry already names the same attempt. A record without either mark is skipped
+ * without its completion being parsed; an invalid entry is reported once (per unchanged content)
+ * and skipped, so one bad entry never stops the valid ones in the same file. A file that cannot
  * be read at all is reported once and yields no completions.
  */
 export async function readPendingGoalTaskCompletions(
@@ -112,9 +129,7 @@ export async function readPendingGoalTaskCompletions(
   }
   let rawTasks: unknown;
   try {
-    const document = parseDocument(text);
-    if (document.errors.length > 0) throw document.errors[0];
-    const value = document.toJS({ maxAliasCount: 0 }) as { tasks?: unknown } | null;
+    const value = parseYaml(text, { maxAliasCount: 0, warningPolicy: 'suppress' }) as { tasks?: unknown } | null;
     if (value === null || typeof value !== 'object' || !Array.isArray(value.tasks)) {
       throw new Error('tasks.yaml does not hold a tasks list');
     }
@@ -124,29 +139,74 @@ export async function readPendingGoalTaskCompletions(
     return [];
   }
   const completions: PendingGoalTaskCompletion[] = [];
+  const reported = new Set<string>();
   const records = rawTasks as unknown[];
   for (let index = 0; index < records.length; index += 1) {
     const record = records[index];
     if (typeof record !== 'object' || record === null) continue;
-    if ((record as Record<string, unknown>).completion_publication_pending !== true) continue;
+    const fields = record as Record<string, unknown>;
     const name = recordName(record, index);
-    const parsed = PendingGoalTaskCompletionSchema.safeParse(record);
-    if (!parsed.success) {
-      const stamp = createHash('sha256').update(JSON.stringify(record)).digest('hex');
-      await reports.invalid(`${path}#${name}#${stamp}`,
-        new Error(`Skipped an invalid pending goal task completion in ${path} for task ${name}: ${parsed.error.issues.map((issue) => `${issue.path.join('.') || '(root)'}: ${issue.message}`).join('; ')}`));
+    const goalId = typeof fields.goal_id === 'string' ? fields.goal_id : undefined;
+    const deletion = recordDeletion(fields);
+    const attempts = new Set<string>();
+
+    const reportInvalid = async (stampSource: unknown, error: Error): Promise<void> => {
+      const stamp = createHash('sha256').update(JSON.stringify(stampSource)).digest('hex');
+      const key = `${path}#${name}#${stamp}`;
+      if (reported.has(key)) return;
+      reported.add(key);
+      await reports.invalid(key, error);
+    };
+
+    if (Array.isArray(fields.pending_completion_publications)) {
+      for (const element of fields.pending_completion_publications) {
+        const parsed = PendingOutboxEntrySchema.safeParse(element);
+        if (!parsed.success || parsed.data.goal_id !== goalId) {
+          await reportInvalid(element, new Error(`Skipped an invalid pending completion publication in ${path} for task ${name}: the entry must name the task goal and carry a run_slug or execution_id.`));
+          continue;
+        }
+        const attempt = resolveCompletionAttemptRef({ runSlug: parsed.data.run_slug, executionId: parsed.data.execution_id });
+        if (attempt === undefined) continue;
+        const key = completionAttemptKey(attempt);
+        if (attempts.has(key)) continue;
+        attempts.add(key);
+        reports.valid(`${path}#${name}#${key}`);
+        completions.push({
+          name,
+          goalId: parsed.data.goal_id,
+          status: parsed.data.status,
+          completion: parsed.data.completion,
+          ...(parsed.data.run_slug === undefined ? {} : { runSlug: parsed.data.run_slug }),
+          ...(parsed.data.execution_id === undefined ? {} : { executionId: parsed.data.execution_id }),
+          ...(deletion === undefined ? {} : { deletion }),
+        });
+      }
+    }
+
+    if (fields.completion_publication_pending !== true) continue;
+    const parsedLegacy = PendingGoalTaskCompletionSchema.safeParse(record);
+    if (!parsedLegacy.success) {
+      await reportInvalid(record, new Error(`Skipped an invalid pending goal task completion in ${path} for task ${name}: ${parsedLegacy.error.issues.map((issue) => `${issue.path.join('.') || '(root)'}: ${issue.message}`).join('; ')}`));
       continue;
     }
-    reports.valid(`${path}#${name}`);
-    const value = parsed.data;
+    const legacyAttempt = resolveCompletionAttemptRef({
+      runSlug: parsedLegacy.data.run_slug,
+      executionId: parsedLegacy.data.execution_id,
+    });
+    const legacyKey = legacyAttempt === undefined ? undefined : completionAttemptKey(legacyAttempt);
+    if (legacyKey !== undefined && attempts.has(legacyKey)) continue;
+    if (legacyKey !== undefined) {
+      attempts.add(legacyKey);
+      reports.valid(`${path}#${name}#${legacyKey}`);
+    }
     completions.push({
-      name: value.name,
-      goalId: value.goal_id,
-      status: value.status,
-      completion: value.completion,
-      ...(value.run_slug === undefined ? {} : { runSlug: value.run_slug }),
-      ...(value.execution_id === undefined ? {} : { executionId: value.execution_id }),
-      ...(value.deletion === undefined ? {} : { deletion: value.deletion }),
+      name: parsedLegacy.data.name,
+      goalId: parsedLegacy.data.goal_id,
+      status: parsedLegacy.data.status,
+      completion: parsedLegacy.data.completion,
+      ...(parsedLegacy.data.run_slug === undefined ? {} : { runSlug: parsedLegacy.data.run_slug }),
+      ...(parsedLegacy.data.execution_id === undefined ? {} : { executionId: parsedLegacy.data.execution_id }),
+      ...(parsedLegacy.data.deletion === undefined ? {} : { deletion: parsedLegacy.data.deletion }),
     });
   }
   return completions;

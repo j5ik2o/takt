@@ -91,13 +91,13 @@ function warningLines(chunks: readonly string[]): string[] {
 }
 
 /** Claims with the same calls `claimAvailableTasks` makes, without the rest of the loop. */
-async function claimAndRunFinishHooks(runner: TaskRunner, count: number): Promise<ReturnType<typeof claimTasksWithGoalCompletions>> {
+async function claimAndRunFinishHooks(runner: TaskRunner, count: number): Promise<Awaited<ReturnType<typeof claimTasksWithGoalCompletions>>> {
   // The save side records each failed manager notification before the claim, and the finish hook of
   // the same save receives the batch. What no hook side answers keeps the usual manager warning.
   const pending = new PendingSetupFailures();
-  let claim: ReturnType<typeof claimTasksWithGoalCompletions>;
+  let claim: Awaited<ReturnType<typeof claimTasksWithGoalCompletions>>;
   try {
-    claim = claimTasksWithGoalCompletions(
+    claim = await claimTasksWithGoalCompletions(
       runner, count, projectDir, new AbortController().signal, false, pending,
     );
     await runTaskFinishHooksForStates(projectDir, claim.setupFailedTasks, undefined, pending);

@@ -644,16 +644,16 @@ describe('deletion while a task is claimed', () => {
   it.each([false, true])('preserves a merge clone requeued and claimed during confirmation: %s', async (claim) => {
     const runner = new TaskRunner(tmpDir);
     const worktreePath = path.join(tmpDir, '.takt', 'worktrees', 'merge-pr-123');
-    fs.mkdirSync(worktreePath, { recursive: true });
-    const marker = path.join(worktreePath, 'work.txt');
-    fs.writeFileSync(marker, 'keep clone');
-    const originalBytes = fs.readFileSync(marker);
     const merge = runner.startPrMergeTask({
       prNumber: 123, headBranch: 'main', baseBranch: 'release', headSha: 'a'.repeat(40),
       headRepositoryUrl: 'https://github.com/example/repo.git',
       headRepositoryPushUrls: ['https://github.com/example/repo.git'],
       workflow: 'merge-review-fix-simple', method: 'merge', worktreePath, threatCheckMaxDiffBytes: 1000,
     });
+    fs.mkdirSync(worktreePath, { recursive: true });
+    const marker = path.join(worktreePath, 'work.txt');
+    fs.writeFileSync(marker, 'keep clone');
+    const originalBytes = fs.readFileSync(marker);
     runner.forceFailRunningTask(merge.name, { error: 'retry' });
     const tasks = runner.listAllTaskItems();
     let approve!: (approved: boolean) => void;

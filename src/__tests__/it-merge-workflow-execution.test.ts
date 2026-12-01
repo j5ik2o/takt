@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { devNull, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1950,6 +1950,203 @@ describe('Builtin PR merge workflow execution', () => {
       expect(state.status, h.failures.join('; ')).toBe('completed');
       expect(steps[steps.indexOf('refresh_ci') + 1]).toBe('fix_ci');
       expect(h.calls).toContain('agent:fix_ci');
+    });
+  });
+
+  describe('#292 CI 回復の直接再開と停止コメントの手前の終端', () => {
+    const headSha = 'a'.repeat(40);
+    const run = { id: 10, attempt: 1, headSha, url: 'https://github.com/org/repo/actions/runs/10' };
+    const job = (id: number, name: string) => ({ id, name, url: `${run.url}/job/${id}` });
+    const savedFailure = { number: 123, headSha, complete: true, fixRounds: 0, rerunCount: 0,
+      unavailable: [], details: '{}' };
+    const savedLogged = { ...savedFailure, logCount: 1, checks: [
+      { name: 'unit', run, jobs: [{ ...job(20, 'unit'), log: 'expected 2 to equal 3' }] },
+    ], promptEvidence: 'complete=true; unique job logs=1' };
+    const defect = { verdict: 'defect' as const, summary: 'Clock-dependent assertion fails' };
+    const missingEvidence = 'CI 回復を停止しました。再開に必要な証拠または調査結果がありません。';
+
+    function installOldCopy(): string {
+      const directory = join(project, '.takt', 'workflows');
+      mkdirSync(directory, { recursive: true });
+      const path = join(directory, 'merge-prepare-old-copy.yaml');
+      writeFileSync(path, readFileSync(join(process.cwd(), 'src', '__tests__', 'fixtures',
+        'ci-recovery-256-old-copy-merge-prepare.yaml'), 'utf8'));
+      return path;
+    }
+
+    const savedStatus = () => ({ number: 123, headSha, ci: { finished: true, passed: false },
+      mergeable: 'MERGEABLE', reviewDecision: 'APPROVED', rerunHeadChanged: false, rerunHeadChangeReason: '' });
+    const savedEffects = () => ({
+      sync: { sync_with_root: { success: true, failed: false, conflicted: false, resyncCount: 0, resyncLimit: 2 } },
+      caccia: { caccia: { success: true, failed: false, outcome: 'skipped', headSha } },
+    });
+
+    function resumeFrom(startStep: string, failure: object,
+      structured: Record<string, Record<string, unknown>>) {
+      const status = savedStatus();
+      return { startStep,
+        context: { identify: { pr: status }, wait_ci: { status }, collect_ci_failure: { failure },
+          refresh_ci: { status } },
+        effect: savedEffects(),
+        structured,
+      };
+    }
+
+    function trackSteps(engine: WorkflowEngine): string[] {
+      const steps: string[] = [];
+      engine.on('step:start', (step: WorkflowStep) => steps.push(step.name));
+      return steps;
+    }
+
+    async function runOutcome(engine: WorkflowEngine) {
+      try { return { state: await engine.run() }; } catch (error) { return { error }; }
+    }
+
+    function recordedOutcome(h: ReturnType<typeof harness>,
+      state: Awaited<ReturnType<WorkflowEngine['run']>>): string {
+      return [h.failures.join('\n'),
+        ...[...state.stepOutputs.values()].map((output) => output.content),
+      ].join('\n');
+    }
+
+    it('旧コピーで保存ログと欠陥を含むrunをfix_ciから直接再開すると、プロンプト・修正・push・再実行の前に停止する', async () => {
+      const h = harness('merge-prepare', { workflowPath: installOldCopy(), ciFailures: [defect],
+        resume: resumeFrom('fix_ci', savedLogged, { investigate_ci: defect }) });
+      const steps = trackSteps(h.engine);
+
+      const state = await h.engine.run();
+
+      expect(state.status, h.failures.join('; ')).toBe('aborted');
+      expect(h.recoveryPrompts.filter(({ step }) => step === 'fix_ci')).toEqual([]);
+      expect(h.calls).not.toContain('commit_and_push');
+      expect(h.rerunPrCi).not.toHaveBeenCalled();
+      expect(steps).not.toContain('review_ci_fix');
+    });
+
+    it('APPROVEを返すstubでもreview_ci_fixから直接再開すると、レビュー起動とpushの前に停止する', async () => {
+      const h = harness('merge-prepare', { ciFailures: [defect], resume: resumeFrom('review_ci_fix', savedLogged,
+        { investigate_ci: defect, review_ci_fix: { result: 'APPROVE' } }) });
+      const steps = trackSteps(h.engine);
+
+      const state = await h.engine.run();
+
+      expect(state.status, h.failures.join('; ')).toBe('aborted');
+      expect(h.recoveryPrompts.filter(({ step }) => step === 'review_ci_fix')).toEqual([]);
+      expect(h.calls).not.toContain('commit_and_push');
+      expect(h.rerunPrCi).not.toHaveBeenCalled();
+      expect(steps).not.toContain('push_ci_fix');
+    });
+
+    it('試行記録の無い旧保存からpush_ci_fixを直接再開すると、作用の結果を確定できないためcommit_and_pushの前に停止する', async () => {
+      const h = harness('merge-prepare', { resume: resumeFrom('push_ci_fix', savedLogged,
+        { investigate_ci: defect }) });
+      const steps = trackSteps(h.engine);
+
+      const state = await h.engine.run();
+
+      expect(state.status, h.failures.join('; ')).toBe('aborted');
+      expect(h.calls).not.toContain('commit_and_push');
+      expect(h.rerunPrCi).not.toHaveBeenCalled();
+      expect(steps).toContain('push_ci_fix');
+    });
+
+    it.each([
+      ['復元したfailureを削除した', { ...savedLogged, number: 0, headSha: '' }, { investigate_ci: defect }],
+      ['調査要約だけを欠いた', savedLogged, { investigate_ci: { verdict: 'defect' } }],
+      ['failureと調査要約の両方を欠いた', { ...savedLogged, number: 0, headSha: '' },
+        { investigate_ci: { verdict: 'defect' } }],
+    ] as const)('旧refresh_ciの再開で%s場合、補間の前に終端ABORTと診断を記録し、コメントも作用も残さない',
+      async (_label, failure, structured) => {
+        const h = harness('merge-prepare', { workflowPath: installOldCopy(), ciFailures: [defect],
+          resume: resumeFrom('refresh_ci', failure, structured) });
+
+        const outcome = await runOutcome(h.engine);
+
+        expect(outcome, '補間の例外で終わらず、エンジンの終端ABORTとして解決する').toHaveProperty('state');
+        if (!('state' in outcome) || outcome.state === undefined) return;
+        const state = outcome.state;
+        expect(state.status, h.failures.join('; ')).toBe('aborted');
+        expect(recordedOutcome(h, state)).toContain(missingEvidence);
+        expect(h.comments).toEqual([]);
+        expect(h.calls.filter((call) => ['comment_pr', 'commit_and_push', 'rerun_ci'].includes(call))).toEqual([]);
+      });
+
+    it('必要な参照がそろった停止は既存のci_stoppedでコメントして終端する（対照）', async () => {
+      const h = harness('merge-prepare', { workflowPath: installOldCopy(),
+        resume: resumeFrom('ci_stopped', savedLogged, { investigate_ci: defect }) });
+
+      const state = await h.engine.run();
+
+      expect(state.status, h.failures.join('; ')).toBe('aborted');
+      expect(h.comments).toHaveLength(1);
+      expect(h.comments[0]).toContain(defect.summary);
+      expect(h.comments[0]).toContain('修正回数: 0');
+      expect(h.comments[0]).toContain('再実行回数: 0');
+      expect(h.calls).toEqual(['comment_pr']);
+    });
+  });
+
+  describe('#292 試行台帳のfix枠', () => {
+    const defect = { verdict: 'defect' as const, summary: 'Clock-dependent assertion fails' };
+    const external = { verdict: 'external' as const, summary: 'GitHub Actions runner outage confirmed by job log' };
+
+    function ledgerPath(): string {
+      return join(project, '.takt', 'runs', 'merge-workflow-report', 'ci-recovery-ledger', 'ledger.json');
+    }
+
+    function readLedger(): { consumedFixes?: number; operations?: Array<{ kind?: string; status?: string }> } | undefined {
+      return existsSync(ledgerPath())
+        ? JSON.parse(readFileSync(ledgerPath(), 'utf8')) as { consumedFixes?: number; operations?: Array<{ kind?: string }> }
+        : undefined;
+    }
+
+    it('編集可能なfix_ciの起動前にfix枠を消費し、レビュー却下でpushしなくても1を残す', async () => {
+      const h = harness('merge-prepare', { ciFailures: [defect], recoveryReviewRejects: true });
+
+      const state = await h.engine.run();
+
+      expect(state.status, h.failures.join('; ')).toBe('aborted');
+      expect(h.calls).toContain('agent:fix_ci');
+      expect(h.calls).toContain('agent:review_ci_fix');
+      // The preparation push happened before CI; the rejected fix must not add a second push.
+      expect(h.calls.filter((call) => call === 'commit_and_push')).toHaveLength(1);
+      const ledger = readLedger();
+      expect(ledger?.consumedFixes, JSON.stringify(ledger)).toBe(1);
+      expect(ledger?.operations?.filter(({ kind }) => kind === 'fix')).toHaveLength(1);
+    });
+
+    it('レビュー却下の既知終端はfix操作を終端結果として記録し、push受領を作らない', async () => {
+      const h = harness('merge-prepare', { ciFailures: [defect], recoveryReviewRejects: true });
+
+      const state = await h.engine.run();
+
+      expect(state.status, h.failures.join('; ')).toBe('aborted');
+      const ledger = readLedger();
+      expect(ledger?.operations).toMatchObject([{ kind: 'fix', status: 'failed' }]);
+      expect(ledger).not.toHaveProperty('pushReceipts');
+    });
+
+    it('修正2周後のpush済み予約を確認済みにし、外部要因の再実行を止めない', async () => {
+      const h = harness('merge-prepare', { ciFailures: [defect, defect, external] });
+      const rerunCiWait = nextStepStart(h.engine, 'wait_ci', 4);
+      const running = h.engine.run();
+      await rerunCiWait;
+      await vi.advanceTimersByTimeAsync(0);
+      expect(h.rerunPrCi).toHaveBeenCalledOnce();
+      for (const [attempt, status, conclusion] of [
+        [1, 'completed', 'failure'], [2, 'in_progress', 'success'], [2, 'completed', 'success'],
+      ] as const) {
+        h.setRerun(attempt, status, conclusion);
+        await vi.advanceTimersByTimeAsync(15_000);
+      }
+
+      expect((await running).status, h.failures.join('; ')).toBe('completed');
+      expect(h.rerunPrCi).toHaveBeenCalledOnce();
+      const ledger = readLedger();
+      expect(ledger?.operations?.filter(({ kind }) => kind === 'fix').map(({ status }) => status))
+        .toEqual(['confirmed', 'confirmed']);
+      expect(ledger?.operations?.filter(({ kind }) => kind === 'rerun').map(({ status }) => status))
+        .toEqual(['confirmed']);
     });
   });
 });

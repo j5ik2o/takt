@@ -89,6 +89,8 @@ interface WorkflowEngineSetupParams {
   getRunPaths: () => RunPaths;
   getMaxSteps: () => WorkflowMaxSteps;
   options: WorkflowEngineOptions & { structuredOutputNormalizers: StructuredOutputNormalizerRegistry };
+  /** The steps the engine runs, with the kind each one is executed as. */
+  getParameterizedWorkflowSteps: () => readonly WorkflowStep[];
   structuredCaller: StructuredCaller;
   sharedRuntime: WorkflowSharedRuntimeState;
   resumeStackPrefix: readonly WorkflowResumePointEntry[];
@@ -595,6 +597,13 @@ export function createWorkflowEngineServices(params: WorkflowEngineSetupParams):
 
   const systemStepExecutor = new SystemStepExecutor({
     persistState: () => params.workflowResults.save(),
+    runPaths: params.getRunPaths(),
+    getWorkflowSteps: params.getParameterizedWorkflowSteps,
+    ...(params.options.startStep === undefined && params.options.resumePoint === undefined
+      ? {}
+      : { ciRecoveryResume: { ...(params.options.startStep === undefined ? {} : { startStep: params.options.startStep }),
+        ...(params.options.resumePoint === undefined ? {} : { resumePoint: true }),
+        sourceWorkflow: params.config } }),
     abortSignal: params.options.abortSignal,
     task: params.task,
     projectCwd: params.projectCwd,

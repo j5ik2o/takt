@@ -696,7 +696,7 @@ describe('goal task retry through manager MCP and persistent task execution', ()
     const saved = readManagerEvents(cwd).map(({ event }) => event);
     expect(saved).toEqual([
       { kind: 'registered', goalId, createdAt: expect.any(String) },
-      { kind: 'completion', goalId, taskName, runSlug: completed.runSlug,
+      { kind: 'completion', goalId, taskName, runSlug: completed.runSlug, executionId: expect.any(String),
         result: completed.completion, createdAt: expect.any(String) },
     ]);
     expect(processed).toEqual([]);

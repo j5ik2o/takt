@@ -8,7 +8,7 @@
  *   imported_at: ISO 8601 timestamp
  */
 
-import { parse as parseYaml } from 'yaml';
+import { parseYaml } from '../../shared/utils/yaml.js';
 
 export interface PackageLock {
   source: string;
@@ -63,7 +63,9 @@ export function generateLockFile(params: GenerateLockFileParams): PackageLock {
  * Returns empty-valued lock when yaml is empty (lock file missing).
  */
 export function parseLockFile(yaml: string): PackageLock {
-  const rawOrNull = (yaml.trim() ? parseYaml(yaml) : null) as Record<string, unknown> | null;
+  const rawOrNull = (yaml.trim()
+    ? parseYaml(yaml, { errorPrefix: 'Failed to parse repertoire lock file' })
+    : null) as Record<string, unknown> | null;
   const raw = rawOrNull ?? {};
   return {
     source: String(raw['source'] ?? ''),

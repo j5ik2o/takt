@@ -121,6 +121,7 @@ export interface TaskState {
   goalWorkKey?: string;
   completion?: import('../goals/schema.js').GoalTaskResult;
   completionPublicationPending?: true;
+  pendingCompletionPublications?: readonly import('./goalCompletionContract.js').PendingCompletionPublication[];
   kind: 'pending' | 'running' | 'completed' | 'failed' | 'exceeded' | 'pr_failed';
   status: 'pending' | 'running' | 'completed' | 'failed' | 'exceeded' | 'pr_failed';
   name: string;
