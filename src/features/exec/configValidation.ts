@@ -15,17 +15,19 @@ export const EXEC_PROVIDERS: readonly ProviderType[] = [
   'pi',
   'deepseek-harness',
   'devin',
+  'agy',
   'mock',
 ];
 
 export const EXEC_EFFORTS: readonly ExecEffort[] = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
-const EXEC_OPTIONAL_MODEL_PROVIDERS: ReadonlySet<ProviderType> = new Set(['cursor', 'copilot', 'kiro', 'pi', 'deepseek-harness', 'devin']);
+const EXEC_OPTIONAL_MODEL_PROVIDERS: ReadonlySet<ProviderType> = new Set(['cursor', 'copilot', 'kiro', 'pi', 'deepseek-harness', 'devin', 'agy']);
 
 export const CLAUDE_TOOL_PROVIDERS: ReadonlySet<ProviderType> = new Set(['claude', 'claude-sdk', 'claude-headless', 'claude-terminal']);
 const EXEC_EFFORT_PROVIDERS: ReadonlySet<ProviderType> = new Set([
   ...CLAUDE_TOOL_PROVIDERS,
   'codex',
   'copilot',
+  'agy',
 ]);
 
 export function normalizeExecEffort(effort: ExecEffort): ExecEffort {
