@@ -93,10 +93,8 @@ interface AuthorizedSubject {
 async function resolveSubject(request: StandaloneInquiryAuthorizationRequest): Promise<AuthorizedSubject> {
   if (request.subject === 'manager') {
     if (request.managerOwner === undefined) throw new Error('Manager standalone inquiry authorization requires an assignment');
-    // 明示委任は全件。登録元は ask のときだけ、cwd の Git 根で確定する。
-    const repositoryDirectory = request.action === 'ask'
-      ? await resolveGitRepositoryDirectory(request.cwd)
-      : request.launchRoot;
+    // 明示委任は全件。登録元は ask のときだけ、委任解決済みの cwd を使う。
+    const repositoryDirectory = request.action === 'ask' ? request.cwd : request.launchRoot;
     return { owner: request.managerOwner, visibility: { kind: 'full' }, repositoryDirectory };
   }
   const repositoryDirectory = await resolveRepositoryInsideRoot(request.cwd, request.launchRoot);
