@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { RemoteAssignmentSchema, sameExecution, type RemoteProjectRequest, type RemoteProjectReply,
+import { RemoteAssignmentSchema, sameExecution, type RemoteClaimFailure, type RemoteProjectRequest, type RemoteProjectReply,
   type RemoteTaskRecord } from '../../core/worker-pool/remoteProtocol.js';
 import { withGoalExecutionLock } from '../goals/execution-lock.js';
 import { GoalStore } from '../goals/store.js';
@@ -23,8 +23,8 @@ import { TaskStoppedError } from './taskStop.js';
 import { publishAndClearPendingMark } from './goalCompletionPublication.js';
 import { clearCompletionPublicationPendingFromStore } from './taskLifecycleService.js';
 import { toTaskState } from './mapper.js';
-import { isRuntimeAssignmentSelectionErrorFor } from '../config/runtime-provider/loader.js';
 import { resumesLocalRun } from './taskRecordMutations.js';
+import { classifyRemotePreparationError } from '../../features/workerPool/remoteExecutionInput.js';
 import type { TaskState } from './types.js';
 import { warn } from '../../shared/ui/index.js';
 import { createLogger, getErrorMessage } from '../../shared/utils/index.js';
@@ -62,7 +62,7 @@ export class RemoteTaskLifecycle {
     return this.store.read().tasks.flatMap((task) => { const record = remoteRecord(task); return record === undefined ? [] : [record]; });
   }
 
-  async request(request: RemoteProjectRequest, concurrency: number): Promise<RemoteProjectReply | { kind: 'unreadable'; taskName: string } | { kind: 'setup_failed'; taskName: string }> {
+  async request(request: RemoteProjectRequest, concurrency: number): Promise<RemoteProjectReply | RemoteClaimFailure> {
     const startedAt = performance.now();
     if (request.kind === 'claim') return this.claim(request, concurrency);
     if (request.kind === 'execution') return this.execution(request);
@@ -145,11 +145,10 @@ export class RemoteTaskLifecycle {
           : receiptFailure ?? (prFailed ? request.prError ?? 'Failed to create pull request.' : request.reason) ?? 'Remote workflow execution failed';
         const reason = request.kind === 'finish'
           ? sanitizeRemoteFailureReason(assignment.workerName, detail, []) : sanitizeSensitiveText(detail);
-        const goal = task.goal_id === undefined ? undefined : new GoalStore(this.cwd).getSync(task.goal_id);
         const next = buildTerminalTaskRecord(task, {
           ...(task.goal_id === undefined ? {} : { completion_publication_pending: true }),
           remote_assignment: { ...assignment, workLocation: assignment.workLocation ?? assignment.executionId,
-            retryReservation: !success && goal?.executionStatus !== 'aborted' },
+            retryReservation: false, retryReady: false, retryWaitUntil: undefined },
           status: success ? 'completed' : prFailed ? 'pr_failed' : 'failed', completed_at: new Date().toISOString(), owner_pid: null,
           failure: success ? undefined : prFailed ? { error: `PR creation failed: ${reason}` }
             : { error: reason, retryable: !stopped && request.kind === 'finish' && request.retryable === true },
@@ -246,7 +245,7 @@ export class RemoteTaskLifecycle {
     return { kind: 'execution', response: { kind: 'record', acknowledgedSequence } };
   }
 
-  private async claim(request: Extract<RemoteProjectRequest, { kind: 'claim' }>, concurrency: number): Promise<RemoteProjectReply | { kind: 'unreadable'; taskName: string } | { kind: 'setup_failed'; taskName: string }> {
+  private async claim(request: Extract<RemoteProjectRequest, { kind: 'claim' }>, concurrency: number): Promise<RemoteProjectReply | RemoteClaimFailure> {
     const origin = await this.origin();
     if (origin === undefined) return { kind: 'claim', assignment: null };
     const record = this.store.read().tasks.find((task) => task.name === request.taskName);
@@ -258,15 +257,15 @@ export class RemoteTaskLifecycle {
     catch { return { kind: 'unreadable', taskName: request.taskName }; }
     const previous = record.remote_assignment;
     if (previous?.retryReservation && (previous.workerId !== request.workerId
-      || previous.registrationGeneration !== request.registrationGeneration)) return { kind: 'claim', assignment: null };
+      || previous.registrationGeneration !== request.registrationGeneration || previous.retryReady !== true)) return { kind: 'claim', assignment: null };
     const originalSha = previous?.originalSha ?? await resolveGoalBranchSha(this.cwd, record.base_branch ?? goal.branch, undefined);
     const executionId = randomUUID();
     try { this.prepareInput(record, executionId); }
     catch (error) {
-      if (isRuntimeAssignmentSelectionErrorFor(error, record.runtime_assignment)) {
-        return { kind: 'setup_failed', taskName: request.taskName };
-      }
-      throw error;
+      const reason = sanitizeSensitiveText(getErrorMessage(error));
+      return classifyRemotePreparationError(error) === 'transient_retry'
+        ? { kind: 'transient_retry', taskName: request.taskName, reason }
+        : { kind: 'setup_failed', taskName: request.taskName, reason };
     }
     if (previous === undefined) await runGoalGit(this.cwd, ['push', 'origin', `${originalSha}:${toLocalBranchRef(record.base_branch ?? goal.branch)}`], 16 * 1024, undefined);
     let unreadable = false;
@@ -274,6 +273,9 @@ export class RemoteTaskLifecycle {
       const task = current.tasks.find((task) => task.name === request.taskName);
       if (task?.status !== 'pending' || task.goal_id !== record.goal_id || task.deletion !== undefined || task.merge_task === true
         || current.tasks.filter((task) => task.status === 'running').length >= concurrency) return undefined;
+      const currentPrevious = task.remote_assignment;
+      if (currentPrevious?.retryReservation && (currentPrevious.workerId !== request.workerId
+        || currentPrevious.registrationGeneration !== request.registrationGeneration || currentPrevious.retryReady !== true)) return undefined;
       const currentGoal = new GoalStore(this.cwd).getSync(task.goal_id!);
       if (isGoalPaused(currentGoal) || currentGoal.executionStatus === 'aborted') return undefined;
       try { resolveTaskContent(this.cwd, task); }
@@ -281,10 +283,11 @@ export class RemoteTaskLifecycle {
       const assignment = RemoteAssignmentSchema.parse({ projectId: this.cwd, taskName: task.name,
         workerId: request.workerId, workerName: request.workerId, registrationGeneration: request.registrationGeneration,
         requestId: request.requestId, executionId, assignmentGeneration: (task.assignment_generation ?? 0) + 1,
-        originalSha, origin, branch: previous === undefined ? task.branch ?? `takt/remote-${executionId}` : `takt/remote-${executionId}`,
+        originalSha: currentPrevious?.originalSha ?? originalSha, origin,
+        branch: currentPrevious === undefined ? task.branch ?? `takt/remote-${executionId}` : `takt/remote-${executionId}`,
         leaseExpiresAt: request.leaseExpiresAt, lastAcknowledgedLogSequence: 0, controlSequence: 0,
-        workLocation: previous?.retryReservation ? previous.workLocation : null, retryReservation: false,
-        ...(previous?.restartReason === undefined ? {} : { restartReason: previous.restartReason }) });
+        workLocation: currentPrevious?.retryReservation ? currentPrevious.workLocation : null, retryReservation: false,
+        ...(currentPrevious?.restartReason === undefined ? {} : { restartReason: currentPrevious.restartReason }) });
       return { tasks: current.tasks.map((candidate) => candidate !== task ? candidate : {
         ...task, status: 'running', execution_id: executionId, worker_name: request.workerId, waiting_reason: undefined,
         assignment_generation: assignment.assignmentGeneration, remote_assignment: assignment,
