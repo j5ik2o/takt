@@ -25,6 +25,12 @@ export interface BoundedCommandResult {
   aborted: boolean;
   outputLimitExceeded: boolean;
   error?: Error;
+  /**
+   * The child process never started: `spawn` raised `error` before the child emitted `spawn`.
+   * A nonzero exit after a start, a timeout, an abort, or a failure to kill a started child is
+   * not a pre-start failure, so this flag alone says the hook did not begin.
+   */
+  startFailed?: true;
 }
 
 export function runBoundedCommand(options: {
@@ -35,8 +41,14 @@ export function runBoundedCommand(options: {
   timeoutMs: number;
   env: NodeJS.ProcessEnv;
   signal?: AbortSignal;
+  /**
+   * Report a synchronous `spawn` exception as `startFailed` instead of returning it through the
+   * promise. The finish hook sets this to tell a child that never started from any other failure;
+   * callers that do not set it keep the existing contract.
+   */
+  startFailureInResult?: boolean;
 }): Promise<BoundedCommandResult> {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const result: BoundedCommandResult = {
       exitCode: null, stdout: '', stderr: '', timedOut: false,
       aborted: options.signal?.aborted === true, outputLimitExceeded: false,
@@ -51,9 +63,24 @@ export function runBoundedCommand(options: {
       stdio: ['ignore', 'pipe', 'pipe'] as ['ignore', 'pipe', 'pipe'],
       env: options.env,
     };
-    const child = options.args === undefined
-      ? spawn(options.command, { ...spawnOptions, shell: true })
-      : spawn(options.command, [...options.args], { ...spawnOptions, shell: false });
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = options.args === undefined
+        ? spawn(options.command, { ...spawnOptions, shell: true })
+        : spawn(options.command, [...options.args], { ...spawnOptions, shell: false });
+    } catch (error) {
+      // The child never started, so only the finish hook may see this as its result.
+      if (options.startFailureInResult !== true) {
+        reject(error);
+        return;
+      }
+      result.error = error instanceof Error ? error : new Error(String(error));
+      result.stderr = result.error.message;
+      result.startFailed = true;
+      resolve(result);
+      return;
+    }
+    let started = false;
     let outputBytes = 0;
     let settled = false;
     let terminating = false;
@@ -105,7 +132,11 @@ export function runBoundedCommand(options: {
     }
 
     function kill(signal: NodeJS.Signals): boolean {
-      if (child.pid === undefined) return true;
+      if (child.pid === undefined) {
+        // A child that never started has nothing left to end.
+        if (!started) result.startFailed = true;
+        return true;
+      }
       try {
         process.kill(-child.pid, signal);
         return true;
@@ -149,10 +180,15 @@ export function runBoundedCommand(options: {
       result.timedOut = true;
       terminate();
     }, options.timeoutMs);
+    // Node emits `spawn` once the child really started and `error` before it when it could not.
+    child.once('spawn', () => { started = true; });
     child.once('error', (error) => {
       if (settled) return;
       result.error = error;
       result.stderr ||= error.message;
+      // Node reports `error` before `spawn` only when the child could not start; a timeout or abort
+      // that ends before any event still leaves the child without a pid, which `kill` also records.
+      result.startFailed = true;
       settle();
     });
     child.once('close', (code: number | null) => {

@@ -11,7 +11,7 @@
  * for an active task to complete.
  */
 
-import type { AutoRequeueResult, AutoRequeueSkipReason, TaskRunner, TaskInfo, TaskListItem } from '../../../infra/task/index.js';
+import type { AutoRequeueResult, AutoRequeueSkipReason, TaskRunner, TaskInfo, TaskListItem, TaskState } from '../../../infra/task/index.js';
 import { ActiveTaskTargetConflictError } from '../../../infra/task/activeTaskTarget.js';
 import { info, warn, blankLine } from '../../../shared/ui/index.js';
 import { TaskPrefixWriter } from '../../../shared/ui/TaskPrefixWriter.js';
@@ -24,8 +24,9 @@ import { ShutdownManager } from './shutdownManager.js';
 import { forceExitAfterOpenCodeCleanup } from './forceShutdown.js';
 import { isInputWaiting } from './inputWait.js';
 import type { TaskExecutionOptions } from './types.js';
+import { CLAIM_RETRY_INTERVAL_MS, claimTasksWithGoalCompletions, isClaimLockTimeoutFailure, publishTaskCompletion, showSetupFailureWarning, TaskClaimLockUnavailableError } from './claimTasks.js';
+import { PendingSetupFailures } from './pendingSetupFailures.js';
 import { runTaskFinishHooksForStates } from './taskFinishHook.js';
-import { CLAIM_RETRY_INTERVAL_MS, claimTasksWithGoalCompletions, isClaimLockTimeoutFailure, publishTaskCompletion, TaskClaimLockUnavailableError } from './claimTasks.js';
 import { checkQueuedTaskProviders, checkPendingTaskProviders } from './providerPreflight.js';
 
 const log = createLogger('worker-pool');
@@ -336,16 +337,27 @@ async function claimAvailableTasks(
   signal: AbortSignal,
   cwd: string,
   overrides: TaskExecutionOptions | undefined,
-): Promise<{ attempted: boolean; setupFailedTasks: import('../../../infra/task/index.js').TaskState[] }> {
+): Promise<{ attempted: boolean; setupFailedTasks: TaskState[] }> {
   if (signal.aborted || isInputWaiting()) return { attempted: false, setupFailedTasks: [] };
   const freeSlots = concurrency - activeCount - queue.length;
   if (freeSlots <= 0) return { attempted: false, setupFailedTasks: [] };
   await checkPendingTaskProviders(taskRunner, cwd, overrides ?? {}, undefined, [], signal);
   if (signal.aborted || isInputWaiting()) return { attempted: false, setupFailedTasks: [] };
-  const { tasks: newTasks, setupFailedTasks } = claimTasksWithGoalCompletions(
-    taskRunner, freeSlots, cwd, signal,
-  );
-  await runTaskFinishHooksForStates(cwd, setupFailedTasks);
+  // The save side records each failed manager notification before the claim; the finish hook of the
+  // same save receives the batch and turns the saves whose hook did not run into one warning each.
+  const pending = new PendingSetupFailures();
+  let newTasks: TaskInfo[] = [];
+  let setupFailedTasks: TaskState[] = [];
+  try {
+    ({ tasks: newTasks, setupFailedTasks } = claimTasksWithGoalCompletions(
+      taskRunner, freeSlots, cwd, signal, false, pending,
+    ));
+    await runTaskFinishHooksForStates(cwd, setupFailedTasks, undefined, pending);
+  } finally {
+    // The hook side answered what it received. What remains (a receipt before the hooks, no hook
+    // targets, another attempt, an unconfigured hook, a failed claim) keeps the usual warning here.
+    for (const failure of pending.releaseAll()) showSetupFailureWarning(failure);
+  }
   log.trace('poll_tick', { active: activeCount, queued: queue.length, freeSlots });
   if (newTasks.length > 0) {
     log.debug('poll_new_tasks', { count: newTasks.length });

@@ -73,6 +73,7 @@ import {
   runTaskFinishHooksForStates,
   withTaskFinishHook,
 } from '../features/tasks/execute/taskFinishHook.js';
+import { PendingSetupFailures } from '../features/tasks/execute/pendingSetupFailures.js';
 import { executeTaskAndCompleteWithDetails } from '../features/tasks/execute/taskExecution.js';
 import { goalId } from './helpers/goal-fixtures.js';
 
@@ -85,6 +86,15 @@ const okCommandResult = {
   timedOut: false,
   aborted: false,
   outputLimitExceeded: false,
+};
+
+/** The runner's result when the hook command never started: `spawn` reported the error first. */
+const notStartedCommandResult = {
+  ...okCommandResult,
+  exitCode: null,
+  stderr: 'spawn ENOENT',
+  error: new Error('spawn ENOENT'),
+  startFailed: true as const,
 };
 
 const tempDirs = new Set<string>();
@@ -657,5 +667,71 @@ describe('task finish hook notices (#171)', () => {
       expect(env.TAKT_FINISH_GOAL_ID).toBe(goalId);
     }
     expect(runner.listTaskStateItems().find((item) => item.name === unrelated.name)!.status).toBe('pending');
+  });
+
+  it('warns once when the named hook entry point cannot start the command', async () => {
+    const project = makeProject();
+    const { runner, task } = claimTask(project);
+    const now = new Date().toISOString();
+    runner.prFailTask({
+      task,
+      success: true,
+      response: 'PR creation failed',
+      executionLog: [],
+      startedAt: now,
+      completedAt: now,
+    }, 'gh: not authenticated');
+    runner.completePublishedTask(task.name, 'https://example.invalid/pull/1', 'b'.repeat(40));
+    bounded.run.mockResolvedValue(notStartedCommandResult);
+
+    await runTaskFinishHooks(project, runner, [task.name]);
+
+    expect(bounded.run).toHaveBeenCalledTimes(1);
+    const message = onlyWarnMessage();
+    expect(message).toContain(task.name);
+    expect(message).toMatch(/Task finish hook for|could not start/i);
+    expect(message).not.toContain('Initial manager notification failed');
+  });
+
+  it('warns once when the normal completion hook entry point cannot start the command', async () => {
+    const project = makeProject();
+    const completed = state('task-a', 'completed', { completedAt: '2026-01-02T00:00:00.000Z' });
+    const { runner } = fakeRunner([[state('task-a', 'running')], [completed]]);
+    bounded.run.mockResolvedValue(notStartedCommandResult);
+
+    await withTaskFinishHook(project, runner, 'task-a', async () => undefined);
+
+    expect(bounded.run).toHaveBeenCalledTimes(1);
+    const message = onlyWarnMessage();
+    expect(message).toContain('task-a');
+    expect(message).toMatch(/Task finish hook for|could not start/i);
+    expect(message).not.toContain('Initial manager notification failed');
+  });
+
+  it('excludes an aggregated save from the configuration-read notice and names the configuration failure', async () => {
+    const project = makeProject('invalid-yaml');
+    const pending = new PendingSetupFailures();
+    pending.add({
+      taskName: 'aggregated',
+      runSlug: 'setup-1',
+      reason: 'ENOSPC: no space left on device, write',
+      managerWarning: 'the manager warning for the aggregated save',
+    });
+
+    await runTaskFinishHooksForStates(project, [
+      state('aggregated', 'failed', { runSlug: 'setup-1' }),
+      state('standalone', 'failed', { runSlug: 'setup-2' }),
+    ], undefined, pending);
+
+    const messages = warnMessages();
+    expect(messages).toHaveLength(2);
+    const aggregatedLine = messages.find((message) => message.includes('aggregated'))!;
+    const standaloneLine = messages.find((message) => message.includes('standalone'))!;
+    expect(aggregatedLine).toContain('could not read project configuration');
+    expect(aggregatedLine).not.toContain('could not start');
+    expect(standaloneLine).toContain('.takt/config.yaml');
+    expect(standaloneLine).not.toContain('aggregated');
+    // The aggregated save was answered here, so its save side has nothing left to state.
+    expect(pending.releaseAll()).toEqual([]);
   });
 });

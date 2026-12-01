@@ -22,3 +22,19 @@ export function reportDaemonError(error: unknown): void {
     process.stderr.write(`Cannot write daemon diagnostic: ${sanitizeSensitiveText(getErrorMessage(failure))}\n`);
   });
 }
+
+/**
+ * Reports one already-finished diagnostic line (a self-initiated child warning, #188/#200) without the
+ * error wrapping and without a second sanitizing pass. Like `reportDaemonError`, this one call shows
+ * the line once on the daemon's stderr and leaves one error record to the installed daemon log; the
+ * record is written asynchronously, and a failed write follows the existing diagnostic path. Throws
+ * only when the stderr write itself throws, so the caller can catch that for its own branch.
+ */
+export function reportDaemonMessage(message: string): void {
+  process.stderr.write(`${message}\n`);
+  const writing = errorLog?.(message);
+  if (writing !== undefined) void writing.catch((failure: unknown) => {
+    // The line already reached the daemon's stderr once; a failed log write does not throw here.
+    void failure;
+  });
+}
