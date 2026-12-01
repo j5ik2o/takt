@@ -828,7 +828,7 @@ describe('QueryExecutor — structuredOutput 抽出', () => {
 describe('QueryExecutor abortSignal wiring', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    queryMock.mockImplementation(() => createInterruptibleQuery());
+    queryMock.mockReset().mockImplementation(() => createInterruptibleQuery());
   });
 
   it('中断対象のqueryだけを停止し同時実行中の別queryを最後まで実行する', async () => {
