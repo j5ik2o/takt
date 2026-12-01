@@ -21,6 +21,10 @@ export class InvalidGoalFileError extends Error {}
 
 export interface GoalProjectionCacheEntry<T> { stat: Stats; value: T }
 
+export interface GoalListOptions<T> {
+  cache?: Map<string, GoalProjectionCacheEntry<T>>;
+}
+
 function sameFileVersion(left: Stats, right: Stats): boolean {
   return hasMatchingIdentity(left, right) && left.size === right.size && left.mtimeMs === right.mtimeMs && left.ctimeMs === right.ctimeMs;
 }
@@ -70,28 +74,32 @@ export class GoalStore {
   async *iterateProjected<T>(cache: Map<string, GoalProjectionCacheEntry<T>>, project: (goal: Goal) => T): AsyncGenerator<T> {
     const seen = new Set<string>();
     for await (const { id, snapshot } of this.iterateIds()) {
-      const filePath = this.filePath(id);
-      const inspection = inspectPrivateArtifactPath(filePath, 'file');
-      const stat = inspection.expectedStat;
-      if (stat === undefined) { cache.delete(id); continue; }
-      const previous = cache.get(id);
-      let value: T;
-      if (previous !== undefined && sameFileVersion(previous.stat, stat)) value = previous.value;
-      else {
-        cache.delete(id);
-        const goal = this.read(id);
-        if (goal === undefined) throw new Error('Goal disappeared during projection');
-        value = project(goal);
-      }
-      assertAncestorIdentities(inspection.ancestorIdentities);
-      const current = lstatOrUndefined(filePath);
-      if (current === undefined || !sameFileVersion(stat, current)) throw new Error('Goal changed during projection');
-      cache.set(id, { stat: current, value });
+      const value = this.readProjectedEntry(id, cache, project, false);
+      if (value === undefined) continue;
       seen.add(id);
       assertPrivateDirectoryReadSnapshot(snapshot);
-      yield structuredClone(value);
+      yield value;
     }
     for (const id of cache.keys()) if (!seen.has(id)) cache.delete(id);
+  }
+
+  async getProjected<T>(
+    id: string,
+    cache: Map<string, GoalProjectionCacheEntry<T>>,
+    project: (goal: Goal) => T,
+  ): Promise<T> {
+    const filePath = this.filePath(id);
+    assertSafePath(filePath, false);
+    if (lstatOrUndefined(dirname(filePath)) === undefined) {
+      cache.delete(id);
+      throw new Error(`Goal does not exist: ${id}`);
+    }
+    const value = this.readProjectedEntry(id, cache, project, true);
+    if (value === undefined) {
+      cache.delete(id);
+      throw new Error(`Goal does not exist: ${id}`);
+    }
+    return value;
   }
 
   private async *iterateIds() {
@@ -146,28 +154,85 @@ export class GoalStore {
   }
 
   async list(): Promise<GoalListResult>;
-  async list<T>(project: (goal: Goal) => T | undefined): Promise<GoalListResult<T>>;
-  async list<T>(project?: (goal: Goal) => T | undefined): Promise<GoalListResult<Goal | T>> {
+  async list<T>(project: (goal: Goal) => T | undefined, options?: GoalListOptions<T>): Promise<GoalListResult<T>>;
+  async list<T>(project?: (goal: Goal) => T | undefined, options?: GoalListOptions<T>): Promise<GoalListResult<Goal | T>> {
     assertSafePath(this.root, true);
-    if (lstatOrUndefined(this.root) === undefined) return { goals: [], errors: [] };
+    if (lstatOrUndefined(this.root) === undefined) {
+      options?.cache?.clear();
+      return { goals: [], errors: [] };
+    }
     const snapshot = capturePrivateDirectoryReadSnapshot(this.root);
     const goals: (Goal | T)[] = [];
     const errors: GoalListResult['errors'] = [];
+    const cache = options?.cache;
+    const seen = cache === undefined ? undefined : new Set<string>();
     for (const entry of readdirSync(this.root, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
       const id = GoalIdSchema.parse(entry.name);
       try {
-        const goal = this.read(id);
-        if (goal !== undefined) {
-          const projected = project === undefined ? goal : project(goal);
-          if (projected !== undefined) goals.push(projected);
+        if (cache !== undefined && project !== undefined) {
+          const projected = this.readProjectedEntry(id, cache, project, false);
+          if (projected !== undefined) {
+            seen!.add(id);
+            goals.push(projected);
+          }
+        } else {
+          const goal = this.read(id);
+          if (goal !== undefined) {
+            const projected = project === undefined ? goal : project(goal);
+            if (projected !== undefined) goals.push(projected);
+          }
         }
       } catch (error) {
         if (!(error instanceof InvalidGoalFileError)) throw error;
+        cache?.delete(id);
         errors.push({ goalId: id, error });
       }
     }
     assertPrivateDirectoryReadSnapshot(snapshot);
+    if (cache !== undefined && seen !== undefined) {
+      for (const id of cache.keys()) if (!seen.has(id)) cache.delete(id);
+    }
     return { goals, errors };
+  }
+
+  private readProjectedEntry<T>(
+    id: string,
+    cache: Map<string, GoalProjectionCacheEntry<T>>,
+    project: (goal: Goal) => T | undefined,
+    requireExists: boolean,
+  ): T | undefined {
+    const filePath = this.filePath(id);
+    const inspection = inspectPrivateArtifactPath(filePath, 'file');
+    const stat = inspection.expectedStat;
+    if (stat === undefined) {
+      cache.delete(id);
+      return undefined;
+    }
+    const previous = cache.get(id);
+    let value: T | undefined;
+    if (previous !== undefined && sameFileVersion(previous.stat, stat)) {
+      value = previous.value;
+    } else {
+      cache.delete(id);
+      const goal = this.read(id);
+      if (goal === undefined) {
+        if (requireExists) return undefined;
+        throw new Error('Goal disappeared during projection');
+      }
+      value = project(goal);
+    }
+    assertAncestorIdentities(inspection.ancestorIdentities);
+    const current = lstatOrUndefined(filePath);
+    if (current === undefined || !sameFileVersion(stat, current)) {
+      cache.delete(id);
+      throw new Error('Goal changed during projection');
+    }
+    if (value === undefined) {
+      cache.delete(id);
+      return undefined;
+    }
+    cache.set(id, { stat: current, value });
+    return structuredClone(value);
   }
 
   private filePath(id: string): string {
