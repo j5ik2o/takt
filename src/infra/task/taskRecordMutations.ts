@@ -68,10 +68,16 @@ export function buildTerminalTaskRecord(
 ): TaskRecord {
   const nextTask = retryMetadata?.preserveExisting ? { ...task } : clearRetryMetadata(task);
   const nextRetryMetadata = retryMetadata?.preserveExisting ? undefined : retryMetadata;
+  // Every terminal transition of a remote assignment releases the worker slot while keeping the
+  // work location (#239): the clone stays reusable if the task is requeued later.
+  const nextRemoteAssignment = updates.remote_assignment ?? nextTask.remote_assignment;
 
   return {
     ...nextTask,
     ...updates,
+    ...(nextRemoteAssignment === undefined ? {} : {
+      remote_assignment: { ...nextRemoteAssignment, retryReservation: false, retryReady: false, retryWaitUntil: undefined },
+    }),
     waiting_reason: undefined,
     owner_start_time: null,
     ...(nextRetryMetadata?.startStep ? { start_step: nextRetryMetadata.startStep } : {}),
@@ -151,6 +157,7 @@ export function buildRetryTaskRecord(
     status,
     worker_name: task.remote_assignment?.workerName,
     remote_assignment: task.remote_assignment === undefined ? undefined : { ...task.remote_assignment,
+      retryReservation: status === 'pending' && task.remote_assignment.workLocation !== null,
       retryReady: false, retryWaitUntil: undefined },
     waiting_reason: undefined,
     execution_id: status === 'running' ? randomUUID() : undefined,

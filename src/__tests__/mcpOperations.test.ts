@@ -138,6 +138,35 @@ describe('MCP task goal integration', () => {
     })]);
   });
 
+  // #288 / #239 R12: listTaktTasks exposes retryReservation only for pending tasks, never terminal tasks.
+  it('includes retryReservation for pending remote retries and omits it for terminal tasks with legacy reservation', async () => {
+    const baseAssignment = RemoteAssignmentSchema.parse({
+      projectId: cwd, taskName: 'reserved-task', workerId: 'w1', workerName: 'w1',
+      registrationGeneration: randomUUID(), executionId: randomUUID(), assignmentGeneration: 1, requestId: 'r1',
+      originalSha: 'a'.repeat(40), origin: 'https://example.test/repo.git', branch: 'takt/reserved',
+      leaseExpiresAt: 60_000, lastAcknowledgedLogSequence: 0, controlSequence: 0,
+      workLocation: randomUUID(), retryReservation: true,
+    });
+    vi.mocked(TaskRunner.prototype.listTaskStateItems).mockReturnValue([
+      task({ name: 'pending-retry', kind: 'pending', status: 'pending', completion: undefined,
+        workerName: 'w1', remoteAssignment: { ...baseAssignment, taskName: 'pending-retry' } }),
+      task({ name: 'failed-legacy', kind: 'failed', status: 'failed', completion: undefined,
+        workerName: 'w1', remoteAssignment: { ...baseAssignment, taskName: 'failed-legacy' } }),
+      task({ name: 'pr-failed-legacy', kind: 'pr_failed', status: 'pr_failed', completion: undefined,
+        workerName: 'w1', remoteAssignment: { ...baseAssignment, taskName: 'pr-failed-legacy' } }),
+      task({ name: 'completed-legacy', kind: 'completed', status: 'completed',
+        workerName: 'w1', remoteAssignment: { ...baseAssignment, taskName: 'completed-legacy' } }),
+    ]);
+    const tasks = (await list()).tasks;
+    expect(tasks.find((entry) => entry.name === 'pending-retry')).toMatchObject({
+      status: 'pending',
+      retryReservation: { workerName: 'w1' },
+    });
+    for (const name of ['failed-legacy', 'pr-failed-legacy', 'completed-legacy']) {
+      expect(tasks.find((entry) => entry.name === name)).not.toHaveProperty('retryReservation');
+    }
+  });
+
   it('returns integrated for a completion commit reachable from the goal branch', async () => {
     const output = await list();
     expect(output.tasks[0]).toMatchObject({ status: 'completed', goalIntegration: 'integrated' });

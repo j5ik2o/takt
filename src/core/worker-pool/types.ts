@@ -40,7 +40,7 @@ export interface WorkerProject {
   inspect(): Promise<ProjectWork | ProjectClaimRetry>;
   setWaitingReasons(reasons: readonly PendingTaskReason[]): Promise<ProjectWaitingResult>;
   start(taskName: string, workerName: string): Promise<ProjectStartResult>;
-  remote?(request: import('./remoteProtocol.js').RemoteProjectRequest): Promise<import('./remoteProtocol.js').RemoteProjectReply>;
+  remote?(request: import('./remoteProtocol.js').RemoteProjectRequest): Promise<import('./remoteProtocol.js').RemoteProjectReply | import('./remoteProtocol.js').RemoteClaimFailure>;
   close(): Promise<void>;
 }
 
