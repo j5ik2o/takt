@@ -1,0 +1,536 @@
+import { EventEmitter } from 'node:events';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { PassThrough } from 'node:stream';
+import type { ChildProcess } from 'node:child_process';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+vi.mock('node:child_process', () => ({
+  spawn: vi.fn(),
+}));
+
+vi.mock('cross-spawn', () => ({
+  default: (...args: Parameters<typeof spawn>) => spawn(...args),
+}));
+
+import { spawn } from 'node:child_process';
+import { ProviderRegistry, getProvider } from '../infra/providers/index.js';
+import type { ProviderType } from '../shared/types/provider.js';
+
+const AGY_PROVIDER = 'agy' as ProviderType;
+const DEFAULT_TEST_MODEL = 'gemini-4-neon-medium';
+
+interface CapturedSpawn {
+  command: string;
+  args: string[];
+  env: NodeJS.ProcessEnv | undefined;
+  settingsPath: string | undefined;
+  settingsJson: Record<string, unknown> | undefined;
+  logFilePath: string | undefined;
+  stdinText: string;
+}
+
+interface SettingsPermissions {
+  allow?: string[];
+  ask?: string[];
+  deny?: string[];
+}
+
+interface ParsedAgySettings {
+  toolPermission?: string;
+  enableTerminalSandbox?: boolean;
+  allowNonWorkspaceAccess?: boolean;
+  permissions?: SettingsPermissions;
+}
+
+let nextFakePid = 2_110_000_000;
+
+function successNdjsonLines(conversationId = 'conv-test-001', response = 'OK'): string[] {
+  return [
+    `${JSON.stringify({
+      event: 'init',
+      conversation_id: conversationId,
+      init: {
+        model: DEFAULT_TEST_MODEL,
+        cwd: '/tmp',
+        tools: ['read_file', 'write_file', 'edit_file', 'run_command'],
+        permission_mode: 'request-review',
+      },
+    })}\n`,
+    `${JSON.stringify({
+      event: 'result',
+      result: {
+        conversation_id: conversationId,
+        status: 'SUCCESS',
+        response,
+        duration_seconds: 0.1,
+        num_turns: 1,
+      },
+    })}\n`,
+  ];
+}
+
+function getFlagValue(args: readonly string[], flag: string): string | undefined {
+  const index = args.indexOf(flag);
+  if (index < 0 || index + 1 >= args.length) {
+    return undefined;
+  }
+  return args[index + 1];
+}
+
+function getAllFlagValues(args: readonly string[], flag: string): string[] {
+  const values: string[] = [];
+  for (let i = 0; i < args.length; i += 1) {
+    if (args[i] === flag && i + 1 < args.length) {
+      values.push(args[i + 1]!);
+    }
+  }
+  return values;
+}
+
+describe('Agy CLI arguments, --settings policy, N1 paired deny, and env isolation (#315)', () => {
+  let tempRoot: string;
+  let workspaceDir: string;
+  let extraDir: string;
+  let isolatedTaktConfigDir: string;
+  let savedEnv: Record<string, string | undefined>;
+  let captured: CapturedSpawn | undefined;
+
+  beforeEach(() => {
+    vi.mocked(spawn).mockReset();
+    ProviderRegistry.resetInstance();
+
+    tempRoot = mkdtempSync(join(tmpdir(), 'takt-agy-sec-test-'));
+    workspaceDir = join(tempRoot, 'ws');
+    extraDir = join(tempRoot, 'extra');
+    isolatedTaktConfigDir = join(tempRoot, 'takt-config');
+    mkdirSync(workspaceDir, { recursive: true });
+    mkdirSync(extraDir, { recursive: true });
+    mkdirSync(isolatedTaktConfigDir, { recursive: true });
+
+    savedEnv = {
+      TAKT_CONFIG_DIR: process.env.TAKT_CONFIG_DIR,
+      TAKT_AGY_CLI_PATH: process.env.TAKT_AGY_CLI_PATH,
+      GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+      ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
+      OPENAI_API_KEY: process.env.OPENAI_API_KEY,
+      GITHUB_TOKEN: process.env.GITHUB_TOKEN,
+      COPILOT_GITHUB_TOKEN: process.env.COPILOT_GITHUB_TOKEN,
+      TAKT_CENTRAL_API_KEY: process.env.TAKT_CENTRAL_API_KEY,
+    };
+    process.env.TAKT_CONFIG_DIR = isolatedTaktConfigDir;
+    delete process.env.TAKT_AGY_CLI_PATH;
+    captured = undefined;
+  });
+
+  afterEach(() => {
+    for (const [key, value] of Object.entries(savedEnv)) {
+      if (value === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = value;
+      }
+    }
+    rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  function stubSuccessfulSpawn(options?: { exitCode?: number }): void {
+    vi.mocked(spawn).mockImplementation((command, args, spawnOptions) => {
+      const argList = [...(args as string[])];
+      const settingsPath = getFlagValue(argList, '--settings');
+      let settingsJson: Record<string, unknown> | undefined;
+      if (settingsPath && existsSync(settingsPath)) {
+        settingsJson = JSON.parse(readFileSync(settingsPath, 'utf-8')) as Record<string, unknown>;
+      }
+      const logFilePath = getFlagValue(argList, '--log-file');
+
+      const stdin = new PassThrough();
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      const stdinChunks: Buffer[] = [];
+      stdin.on('data', (chunk: Buffer | string) => {
+        stdinChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      });
+
+      const record: CapturedSpawn = {
+        command: String(command),
+        args: argList,
+        env: spawnOptions?.env as NodeJS.ProcessEnv | undefined,
+        settingsPath,
+        settingsJson,
+        logFilePath,
+        stdinText: '',
+      };
+      captured = record;
+
+      const proc = new EventEmitter() as EventEmitter & Partial<ChildProcess>;
+      proc.pid = nextFakePid++;
+      proc.stdin = stdin;
+      proc.stdout = stdout;
+      proc.stderr = stderr;
+      proc.kill = vi.fn(() => true) as unknown as ChildProcess['kill'];
+
+      stdin.on('finish', () => {
+        record.stdinText = Buffer.concat(stdinChunks).toString('utf-8');
+      });
+
+      queueMicrotask(() => {
+        for (const line of successNdjsonLines()) {
+          stdout.write(line);
+        }
+        stdout.end();
+        stderr.end();
+        proc.emit('close', options?.exitCode ?? 0, null);
+      });
+
+      return proc as ChildProcess;
+    });
+  }
+
+  describe('Headless NDJSON flags, stdin prompt delivery, and temp --settings lifecycle', () => {
+    it('builds stream-json headless args without -p or --mode and sends prompt + systemPrompt over stdin', async () => {
+      stubSuccessfulSpawn();
+      const agent = getProvider(AGY_PROVIDER).setup({
+        name: 'inspector',
+        systemPrompt: 'System guidance line.',
+      });
+
+      await agent.call('Inspect the asset.', {
+        cwd: workspaceDir,
+        model: DEFAULT_TEST_MODEL,
+        effort: 'medium',
+        permissionMode: 'readonly',
+      });
+
+      expect(captured).toBeDefined();
+      expect(captured!.args).toContain('--input-format');
+      expect(getFlagValue(captured!.args, '--input-format')).toBe('stream-json');
+      expect(captured!.args).toContain('--output-format');
+      expect(getFlagValue(captured!.args, '--output-format')).toBe('stream-json');
+      expect(captured!.args).toContain('--disable-slash-commands');
+      expect(getFlagValue(captured!.args, '--print-timeout')).toBe('0s');
+      expect(getFlagValue(captured!.args, '--model')).toBe(DEFAULT_TEST_MODEL);
+      expect(getFlagValue(captured!.args, '--effort')).toBe('medium');
+
+      // Trap 1 & Trap 2: never use -p/--print/--prompt or --mode
+      expect(captured!.args).not.toContain('-p');
+      expect(captured!.args).not.toContain('--print');
+      expect(captured!.args).not.toContain('--prompt');
+      expect(captured!.args).not.toContain('--mode');
+
+      // Prompt and systemPrompt are sent via stdin NDJSON, not argv
+      expect(captured!.args.join(' ')).not.toContain('System guidance line.');
+      expect(captured!.args.join(' ')).not.toContain('Inspect the asset.');
+      const stdinPayload = JSON.parse(captured!.stdinText.trim()) as {
+        event?: string;
+        message?: { content?: string };
+      };
+      expect(stdinPayload.event).toBe('user');
+      expect(stdinPayload.message?.content).toContain('System guidance line.');
+      expect(stdinPayload.message?.content).toContain('Inspect the asset.');
+    });
+
+    it('passes --settings as a temporary file outside workspace/.gemini and ~/.gemini and cleans it up after execution', async () => {
+      stubSuccessfulSpawn();
+      const agent = getProvider(AGY_PROVIDER).setup({ name: 'inspector' });
+
+      await agent.call('Check file.', {
+        cwd: workspaceDir,
+        model: DEFAULT_TEST_MODEL,
+        permissionMode: 'readonly',
+      });
+
+      expect(captured?.settingsPath).toBeDefined();
+      expect(captured?.settingsJson).toBeDefined();
+
+      const resolvedSettingsPath = resolve(captured!.settingsPath!);
+      const workspaceGeminiDir = resolve(workspaceDir, '.gemini');
+      const homeGeminiDir = resolve(homedir(), '.gemini');
+
+      expect(resolvedSettingsPath.startsWith(workspaceGeminiDir)).toBe(false);
+      expect(resolvedSettingsPath.startsWith(homeGeminiDir)).toBe(false);
+      expect(existsSync(join(workspaceDir, '.gemini', 'settings.json'))).toBe(false);
+
+      // Temp settings file (and temp log file if used) must be cleaned up after completion
+      expect(existsSync(captured!.settingsPath!)).toBe(false);
+      if (captured!.logFilePath) {
+        expect(existsSync(captured!.logFilePath)).toBe(false);
+      }
+    });
+
+    it('passes --print-timeout <N>ms when providerOptions.agy.printTimeoutMs is configured', async () => {
+      stubSuccessfulSpawn();
+      const agent = getProvider(AGY_PROVIDER).setup({ name: 'inspector' });
+
+      await agent.call('Bounded run.', {
+        cwd: workspaceDir,
+        model: DEFAULT_TEST_MODEL,
+        permissionMode: 'readonly',
+        providerOptions: {
+          agy: {
+            printTimeoutMs: 120_000,
+          },
+        } as never,
+      });
+
+      expect(getFlagValue(captured!.args, '--print-timeout')).toBe('120000ms');
+    });
+  });
+
+  describe('Permission mode mapping and N1 paired write_file/edit_file deny rules', () => {
+    it('enforces readonly deny set including paired write_file(*) and edit_file(*) plus command/unsandboxed/mcp', async () => {
+      stubSuccessfulSpawn();
+      const agent = getProvider(AGY_PROVIDER).setup({ name: 'reviewer' });
+
+      await agent.call('Read only.', {
+        cwd: workspaceDir,
+        model: DEFAULT_TEST_MODEL,
+        permissionMode: 'readonly',
+        providerOptions: {
+          agy: {
+            permissions: {
+              deny: ['command(rm -rf)'],
+            },
+          },
+        } as never,
+      });
+
+      const settings = captured?.settingsJson as ParsedAgySettings;
+      expect(settings.toolPermission).toBe('request-review');
+      expect(settings.allowNonWorkspaceAccess).toBe(false);
+      expect(settings.permissions?.deny).toEqual(
+        expect.arrayContaining([
+          'write_file(*)',
+          'edit_file(*)',
+          'command(*)',
+          'unsandboxed(*)',
+          'mcp(*)',
+          'command(rm -rf)',
+        ]),
+      );
+      expect(captured!.args).not.toContain('--sandbox');
+      expect(captured!.args).not.toContain('--dangerously-skip-permissions');
+    });
+
+    it('enforces strict-readonly deny set including read_url(*) and execute_url(*) via setupIsolatedStructured', async () => {
+      stubSuccessfulSpawn();
+      const provider = getProvider(AGY_PROVIDER);
+      const isolated = provider.setupIsolatedStructured!({ name: 'selector' });
+
+      const outputSchema = {
+        type: 'object',
+        properties: { verdict: { type: 'string' } },
+        required: ['verdict'],
+      };
+
+      await isolated.call('Classify.', {
+        cwd: workspaceDir,
+        model: DEFAULT_TEST_MODEL,
+        sessionId: 'should-be-cleared-in-isolated',
+        outputSchema,
+      });
+
+      const settings = captured?.settingsJson as ParsedAgySettings;
+      expect(settings.toolPermission).toBe('request-review');
+      expect(settings.allowNonWorkspaceAccess).toBe(false);
+      expect(settings.permissions?.deny).toEqual(
+        expect.arrayContaining([
+          'write_file(*)',
+          'edit_file(*)',
+          'command(*)',
+          'unsandboxed(*)',
+          'mcp(*)',
+          'read_url(*)',
+          'execute_url(*)',
+        ]),
+      );
+      expect(captured!.args).not.toContain('--conversation');
+      expect(captured!.args).toContain('--json-schema');
+    });
+
+    it('throws when setupIsolatedStructured is called without outputSchema', async () => {
+      stubSuccessfulSpawn();
+      const isolated = getProvider(AGY_PROVIDER).setupIsolatedStructured!({ name: 'selector' });
+
+      await expect(
+        isolated.call('Classify.', {
+          cwd: workspaceDir,
+          model: DEFAULT_TEST_MODEL,
+        }),
+      ).rejects.toThrow(/output schema/i);
+    });
+
+    it('defaults edit mode to sandbox: true with unsandboxed(*) deny and realpath workspace write_file allow (§7 裁定 2, no --mode accept-edits)', async () => {
+      stubSuccessfulSpawn();
+      const realWs = realpathSync(workspaceDir);
+      const agent = getProvider(AGY_PROVIDER).setup({ name: 'coder' });
+
+      await agent.call('Edit file.', {
+        cwd: workspaceDir,
+        model: DEFAULT_TEST_MODEL,
+        permissionMode: 'edit',
+      });
+
+      const settings = captured?.settingsJson as ParsedAgySettings;
+      expect(captured!.args).toContain('--sandbox');
+      expect(captured!.args).not.toContain('--mode');
+      expect(captured!.args).not.toContain('accept-edits');
+      expect(settings.toolPermission).toBe('proceed-in-sandbox');
+      expect(settings.enableTerminalSandbox).toBe(true);
+      expect(settings.allowNonWorkspaceAccess).toBe(false);
+      expect(settings.permissions?.allow).toContain(`write_file(${realWs})`);
+      expect(settings.permissions?.deny).toEqual(
+        expect.arrayContaining(['unsandboxed(*)', 'mcp(*)']),
+      );
+    });
+
+    it('guards edit mode with sandbox: false by asking on command(*) and unsandboxed(*) unless explicitly opted in (C1)', async () => {
+      stubSuccessfulSpawn();
+      const realWs = realpathSync(workspaceDir);
+      const agent = getProvider(AGY_PROVIDER).setup({ name: 'coder' });
+
+      await agent.call('Edit without shell.', {
+        cwd: workspaceDir,
+        model: DEFAULT_TEST_MODEL,
+        permissionMode: 'edit',
+        providerOptions: {
+          agy: {
+            sandbox: false,
+          },
+        } as never,
+      });
+
+      const settings = captured?.settingsJson as ParsedAgySettings;
+      expect(captured!.args).not.toContain('--sandbox');
+      expect(settings.toolPermission).toBe('request-review');
+      expect(settings.enableTerminalSandbox).toBe(false);
+      expect(settings.allowNonWorkspaceAccess).toBe(false);
+      expect(settings.permissions?.allow).toContain(`write_file(${realWs})`);
+      expect(settings.permissions?.allow).not.toContain('command(*)');
+      expect(settings.permissions?.allow).not.toContain('unsandboxed(*)');
+      expect(settings.permissions?.ask).toEqual(
+        expect.arrayContaining(['command(*)', 'unsandboxed(*)']),
+      );
+      expect(settings.permissions?.deny).toContain('mcp(*)');
+    });
+
+    it('allows command(*) and unsandboxed(*) in edit mode only when sandbox: false AND allowUnsandboxedCommands: true', async () => {
+      stubSuccessfulSpawn();
+      const realWs = realpathSync(workspaceDir);
+      const agent = getProvider(AGY_PROVIDER).setup({ name: 'coder' });
+
+      await agent.call('Run build.', {
+        cwd: workspaceDir,
+        model: DEFAULT_TEST_MODEL,
+        permissionMode: 'edit',
+        providerOptions: {
+          agy: {
+            sandbox: false,
+            allowUnsandboxedCommands: true,
+          },
+        } as never,
+      });
+
+      const settings = captured?.settingsJson as ParsedAgySettings;
+      expect(settings.toolPermission).toBe('request-review');
+      expect(settings.enableTerminalSandbox).toBe(false);
+      expect(settings.permissions?.allow).toEqual(
+        expect.arrayContaining([`write_file(${realWs})`, 'command(*)', 'unsandboxed(*)']),
+      );
+      expect(settings.permissions?.deny).toContain('mcp(*)');
+    });
+
+    it('adds paired write_file(<realExtra>) and edit_file(<realExtra>) denies for readonly --add-dir directories in edit mode (C5/N1)', async () => {
+      stubSuccessfulSpawn();
+      const imagePath = join(extraDir, 'sample.png');
+      writeFileSync(imagePath, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+      const realExtra = realpathSync(extraDir);
+
+      const agent = getProvider(AGY_PROVIDER).setup({ name: 'coder' });
+      await agent.call('Inspect [Image #1] and edit workspace.', {
+        cwd: workspaceDir,
+        model: DEFAULT_TEST_MODEL,
+        permissionMode: 'edit',
+        imageAttachments: [{ placeholder: '[Image #1]', path: imagePath }],
+      });
+
+      const addDirs = getAllFlagValues(captured!.args, '--add-dir').map((dir) => realpathSync(dir));
+      expect(addDirs).toContain(realExtra);
+
+      const settings = captured?.settingsJson as ParsedAgySettings;
+      expect(settings.permissions?.deny).toEqual(
+        expect.arrayContaining([
+          `write_file(${realExtra})`,
+          `edit_file(${realExtra})`,
+        ]),
+      );
+    });
+
+    it('preserves explicit permissions.deny rules even in full mode or with bypassPermissions', async () => {
+      stubSuccessfulSpawn();
+      const agent = getProvider(AGY_PROVIDER).setup({ name: 'full-agent' });
+
+      await agent.call('Run full.', {
+        cwd: workspaceDir,
+        model: DEFAULT_TEST_MODEL,
+        permissionMode: 'full',
+        bypassPermissions: true,
+        providerOptions: {
+          agy: {
+            permissions: {
+              deny: ['command(rm -rf /)', 'write_file(/etc/*)'],
+            },
+          },
+        } as never,
+      });
+
+      expect(captured!.args).toContain('--dangerously-skip-permissions');
+      expect(captured!.args).toContain('--disable-slash-commands');
+      const settings = captured?.settingsJson as ParsedAgySettings;
+      expect(settings.permissions?.deny).toEqual(
+        expect.arrayContaining(['command(rm -rf /)', 'write_file(/etc/*)']),
+      );
+    });
+  });
+
+  describe('Environment variable isolation (§7 裁定 3)', () => {
+    it('strips GEMINI_API_KEY and other provider/VCS/TAKT credentials from child process env', async () => {
+      stubSuccessfulSpawn();
+
+      // Build dummy tokens dynamically at runtime (no literal secrets in source).
+      process.env.GEMINI_API_KEY = ['AIza', 'Zq24Zq', '01234567890123456789012345'].join('');
+      process.env.ANTHROPIC_API_KEY = ['sk-ant-', 'Zq24Zq', '-dummy-token'].join('');
+      process.env.OPENAI_API_KEY = ['sk-', 'Zq24Zq', '-dummy-token'].join('');
+      process.env.GITHUB_TOKEN = ['ghp_', 'Zq24Zq', '012345678901234567890123456789'].join('');
+      process.env.COPILOT_GITHUB_TOKEN = ['ghu_', 'Zq24Zq', '012345678901234567890123456789'].join('');
+      process.env.TAKT_CENTRAL_API_KEY = ['takt_', 'Zq24Zq', '_central'].join('');
+
+      const agent = getProvider(AGY_PROVIDER).setup({ name: 'inspector' });
+      await agent.call('Check env.', {
+        cwd: workspaceDir,
+        model: DEFAULT_TEST_MODEL,
+        permissionMode: 'readonly',
+      });
+
+      expect(captured?.env).toBeDefined();
+      expect(captured!.env!.GEMINI_API_KEY).toBeUndefined();
+      expect(captured!.env!.ANTHROPIC_API_KEY).toBeUndefined();
+      expect(captured!.env!.OPENAI_API_KEY).toBeUndefined();
+      expect(captured!.env!.GITHUB_TOKEN).toBeUndefined();
+      expect(captured!.env!.COPILOT_GITHUB_TOKEN).toBeUndefined();
+      expect(captured!.env!.TAKT_CONFIG_DIR).toBeUndefined();
+      expect(captured!.env!.TAKT_CENTRAL_API_KEY).toBeUndefined();
+      // Basic runtime env must remain available for host agy OAuth execution
+      expect(captured!.env!.PATH).toBeDefined();
+    });
+  });
+});
