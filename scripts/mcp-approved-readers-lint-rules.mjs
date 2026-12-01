@@ -5,8 +5,8 @@ import ts from 'typescript';
 import { MCP_APPROVED_READER_ALLOWLIST } from './mcp-approved-readers-allowlist.mjs';
 
 // takt-mcp の許可範囲の関所を迂回する依存を落とす規則（docs/design/mcp-scope-family.md、PR-1 / PR-5）。
-// 台帳・ワークフロー・runtimeConfig・configSnapshot の生の reader への直接 import、
-// barrel・別名の再 export を経た呼出し（TypeChecker 優先 + 4 段静的フォールバック）、
+// 台帳・ワークフロー・runtimeConfig・configSnapshot・単独質問の生の reader への直接 import、
+// barrel・別名の再 export・名前空間再 export を経た呼出し（TypeChecker 優先 + 4 段静的フォールバック）、
 // 動的 import、fs の直接読取りを診断する。
 // 承認モジュールの外での Approved への型アサーションと、承認の発行関数の import も落とす。
 // 既存の呼出辺は、許可一覧（mcp-approved-readers-allowlist.mjs）の
@@ -103,6 +103,17 @@ const PROTECTED_READER_TARGETS = [
       dynamicImport: 'configDynamicImport',
     },
   },
+  {
+    // 単独質問の保存先。MCP 層からは scope/inquiryReaders.ts だけが触る。
+    id: 'standaloneInquiry',
+    modules: new Set(['src/infra/goals/standalone-inquiries.ts']),
+    symbols: new Set(['StandaloneInquiryStore']),
+    messages: {
+      import: 'standaloneImport',
+      call: 'standaloneCall',
+      dynamicImport: 'standaloneDynamicImport',
+    },
+  },
 ];
 
 const MODULE_TO_TARGET = new Map();
@@ -135,11 +146,15 @@ function isAllowed(context, callee, symbol) {
 }
 
 /** import の指定子を、リポジトリ相対の呼出先（.ts）と組み立て直す。相対でない指定子はそのまま返す。 */
-function resolveCallee(context, source) {
+function resolveCalleeFromFile(fromFile, source) {
   if (typeof source !== 'string') return undefined;
   if (!source.startsWith('.')) return FS_MODULES.get(source) ?? source;
-  const resolved = relative(repositoryRoot, resolve(dirname(context.filename), source)).replaceAll('\\', '/');
+  const resolved = relative(repositoryRoot, resolve(dirname(fromFile), source)).replaceAll('\\', '/');
   return resolved.replace(/\.js$/, '.ts');
+}
+
+function resolveCallee(context, source) {
+  return resolveCalleeFromFile(context.filename, source);
 }
 
 function readModuleText(filePath) {
@@ -212,7 +227,7 @@ function resolveViaStaticReexports(fromFile, source, importedName, depth = 0, vi
 
   // export { Original as importedName } from './...'
   const aliasPattern = new RegExp(
-    `export\\s*\\{[^}]*\\b([A-Za-z_$][A-Za-z0-9_$]*)\\s+as\\s+${escapedName}\\b[^}]*\\}\\s*from\\s*['"](\\.[^'"]+)['"]`,
+    `export\\s*\\{[^}]*\\b([A-Za-z_$][A-Za-z0-9_$]*)\\s+as\\s+${escapedName}(?![A-Za-z0-9_$])[^}]*\\}\\s*from\\s*['"](\\.[^'"]+)['"]`,
     'g',
   );
   for (const match of text.matchAll(aliasPattern)) {
@@ -222,7 +237,7 @@ function resolveViaStaticReexports(fromFile, source, importedName, depth = 0, vi
 
   // export { importedName } from './...'
   const samePattern = new RegExp(
-    `export\\s*\\{[^}]*\\b${escapedName}\\b(?!\\s+as\\s)[^}]*\\}\\s*from\\s*['"](\\.[^'"]+)['"]`,
+    `export\\s*\\{[^}]*(?<![A-Za-z0-9_$])${escapedName}(?![A-Za-z0-9_$])(?!\\s+as\\s)[^}]*\\}\\s*from\\s*['"](\\.[^'"]+)['"]`,
     'g',
   );
   for (const match of text.matchAll(samePattern)) {
@@ -234,6 +249,51 @@ function resolveViaStaticReexports(fromFile, source, importedName, depth = 0, vi
   const starPattern = /export\s*\*\s*from\s*['"](\.[^'"]+)['"]/g;
   for (const match of text.matchAll(starPattern)) {
     const found = resolveViaStaticReexports(nextFile, match[1], importedName, depth + 1, visited);
+    if (found !== undefined) return found;
+  }
+
+  return undefined;
+}
+
+/** `export * as ns from '...'` 形式の名前空間再 export の参照先をたどる。 */
+function reexportedNamespaceTarget(fromFile, source, importedName, depth = 0, visited = new Set()) {
+  if (depth > 4) return undefined;
+  const nextFile = resolveRelativeTsFile(fromFile, source);
+  if (nextFile === undefined) return undefined;
+  const visitKey = `${nextFile}\0${importedName}`;
+  if (visited.has(visitKey)) return undefined;
+  visited.add(visitKey);
+
+  const text = readModuleText(nextFile);
+  if (text === undefined) return undefined;
+
+  const escaped = escapeRegExp(importedName);
+  const nsExport = new RegExp(
+    `export\\s*\\*\\s*as\\s+${escaped}(?![A-Za-z0-9_$])\\s*from\\s*['"](\\.[^'"]+)['"]`,
+  );
+  const nsMatch = nsExport.exec(text);
+  if (nsMatch !== null) {
+    return { fromFile: nextFile, source: nsMatch[1] };
+  }
+
+  const relay = new RegExp(
+    `export\\s*\\{[^}]*\\b([A-Za-z_$][A-Za-z0-9_$]*)\\s+as\\s+${escaped}(?![A-Za-z0-9_$])[^}]*\\}\\s*from\\s*['"](\\.[^'"]+)['"]`,
+  );
+  const relayMatch = relay.exec(text);
+  if (relayMatch !== null) {
+    return reexportedNamespaceTarget(nextFile, relayMatch[2], relayMatch[1], depth + 1, visited);
+  }
+
+  const relaySame = new RegExp(
+    `export\\s*\\{[^}]*(?<![A-Za-z0-9_$])${escaped}(?![A-Za-z0-9_$])(?!\\s+as\\s)[^}]*\\}\\s*from\\s*['"](\\.[^'"]+)['"]`,
+  );
+  const relaySameMatch = relaySame.exec(text);
+  if (relaySameMatch !== null) {
+    return reexportedNamespaceTarget(nextFile, relaySameMatch[1], importedName, depth + 1, visited);
+  }
+
+  for (const match of text.matchAll(/export\s*\*\s*from\s*['"](\.[^'"]+)['"]/g)) {
+    const found = reexportedNamespaceTarget(nextFile, match[1], importedName, depth + 1, visited);
     if (found !== undefined) return found;
   }
 
@@ -267,6 +327,9 @@ const mcpApprovedReadersOnly = {
       configImport: 'Do not import raw config loaders directly. Read config snapshots through the approved scope reader (scope/readers.ts).',
       configCall: 'Do not call raw config loaders through a re-export alias. Read config snapshots through the approved scope reader (scope/readers.ts).',
       configDynamicImport: 'Do not dynamically import raw config modules. Read config snapshots through the approved scope reader (scope/readers.ts).',
+      standaloneImport: 'Do not import StandaloneInquiryStore from MCP code. Read standalone inquiries through the approved scope reader (scope/inquiryReaders.ts).',
+      standaloneCall: 'Do not call StandaloneInquiryStore through a re-export alias. Read standalone inquiries through the approved scope reader (scope/inquiryReaders.ts).',
+      standaloneDynamicImport: 'Do not dynamically import StandaloneInquiryStore. Read standalone inquiries through the approved scope reader (scope/inquiryReaders.ts).',
       fsRead: 'Do not read files directly with fs from MCP code. Read through the approved scope readers.',
       brandAssertion: 'Do not forge an Approved target with a type assertion outside the approval module (scope/approval.ts).',
       approvalImport: 'Do not import the approval issuance function outside the approval module and the registration adapters.',
@@ -276,6 +339,59 @@ const mcpApprovedReadersOnly = {
   create(context) {
     // 名前空間・既定の import の束縛（local 名 -> { callee, readers, messageId }）。
     const memberBindings = new Map();
+    // 再 export 元への名前空間 import・動的 import の束縛（local 名 -> { fromFile, source }）。
+    const reexportNamespaceBindings = new Map();
+
+    function registerReexportedNamespace(localName, targetFromFile, targetSource) {
+      const targetCallee = resolveCalleeFromFile(targetFromFile, targetSource);
+      const directTarget = targetCallee !== undefined ? MODULE_TO_TARGET.get(targetCallee) : undefined;
+      if (directTarget !== undefined) {
+        memberBindings.set(localName, {
+          callee: targetCallee,
+          readers: directTarget.symbols,
+          messageId: directTarget.messages.call,
+        });
+        return;
+      }
+      if (typeof targetSource === 'string' && targetSource.startsWith('.')) {
+        reexportNamespaceBindings.set(localName, { fromFile: targetFromFile, source: targetSource });
+      }
+    }
+
+    function bindDynamicImportTarget(pattern, source) {
+      if (pattern.type === 'Identifier') {
+        reexportNamespaceBindings.set(pattern.name, { fromFile: context.filename, source });
+        return;
+      }
+      if (pattern.type !== 'ObjectPattern') return;
+      const callee = resolveCallee(context, source);
+      for (const prop of pattern.properties) {
+        if (prop.type !== 'Property') continue;
+        const importedName = prop.computed
+          ? (prop.key.type === 'Literal' ? String(prop.key.value) : undefined)
+          : (prop.key.type === 'Identifier'
+            ? prop.key.name
+            : (prop.key.type === 'Literal' ? String(prop.key.value) : undefined));
+        if (importedName === undefined) continue;
+        const matched = (!prop.computed ? resolveViaTypeChecker(context, prop.key) : undefined)
+          ?? resolveViaStaticReexports(context.filename, source, importedName);
+        if (
+          matched !== undefined
+          && !isAllowed(context, matched.callee, matched.symbol)
+          && (callee === undefined || !isAllowed(context, callee, importedName))
+        ) {
+          context.report({ node: prop, messageId: matched.target.messages.call });
+          continue;
+        }
+        if (prop.value.type === 'Identifier') {
+          const nsTarget = reexportedNamespaceTarget(context.filename, source, importedName);
+          if (nsTarget !== undefined) {
+            registerReexportedNamespace(prop.value.name, nsTarget.fromFile, nsTarget.source);
+          }
+        }
+      }
+    }
+
     return {
       ImportDeclaration(node) {
         if (node.importKind === 'type') return;
@@ -327,6 +443,10 @@ const mcpApprovedReadersOnly = {
         }
         if (typeof source !== 'string' || !source.startsWith('.')) return;
         for (const specifier of node.specifiers) {
+          if (specifier.type === 'ImportNamespaceSpecifier') {
+            reexportNamespaceBindings.set(specifier.local.name, { fromFile: context.filename, source });
+            continue;
+          }
           if (specifier.type !== 'ImportSpecifier' || specifier.importKind === 'type') continue;
           const importedName = specifier.imported.name;
           const matched = resolveViaTypeChecker(context, specifier.local)
@@ -339,18 +459,45 @@ const mcpApprovedReadersOnly = {
             context.report({ node, messageId: matched.target.messages.call });
             return;
           }
+          const nsTarget = reexportedNamespaceTarget(context.filename, source, importedName);
+          if (nsTarget !== undefined) {
+            registerReexportedNamespace(specifier.local.name, nsTarget.fromFile, nsTarget.source);
+          }
         }
       },
       MemberExpression(node) {
-        if (node.object.type !== 'Identifier') return;
-        const binding = memberBindings.get(node.object.name);
-        if (binding === undefined) return;
         const property = node.computed
           ? (node.property.type === 'Literal' ? String(node.property.value) : undefined)
-          : node.property.name;
-        if (property === undefined || !binding.readers.has(property)) return;
-        if (!isAllowed(context, binding.callee, property)) {
-          context.report({ node, messageId: binding.messageId });
+          : (node.property.type === 'Identifier' ? node.property.name : undefined);
+        if (property === undefined) return;
+        if (node.object.type === 'Identifier') {
+          const binding = memberBindings.get(node.object.name);
+          if (binding !== undefined) {
+            if (binding.readers.has(property) && !isAllowed(context, binding.callee, property)) {
+              context.report({ node, messageId: binding.messageId });
+            }
+            return;
+          }
+          const reexportBinding = reexportNamespaceBindings.get(node.object.name);
+          if (reexportBinding === undefined) return;
+          const matched = (!node.computed ? resolveViaTypeChecker(context, node.property) : undefined)
+            ?? resolveViaStaticReexports(reexportBinding.fromFile, reexportBinding.source, property);
+          if (matched !== undefined && !isAllowed(context, matched.callee, matched.symbol)) {
+            context.report({ node, messageId: matched.target.messages.call });
+          }
+          return;
+        }
+        const awaitedImport = node.object.type === 'AwaitExpression' && node.object.argument.type === 'ImportExpression'
+          ? node.object.argument
+          : undefined;
+        if (awaitedImport !== undefined && awaitedImport.source.type === 'Literal' && typeof awaitedImport.source.value === 'string') {
+          const source = awaitedImport.source.value;
+          if (!source.startsWith('.')) return;
+          const matched = (!node.computed ? resolveViaTypeChecker(context, node.property) : undefined)
+            ?? resolveViaStaticReexports(context.filename, source, property);
+          if (matched !== undefined && !isAllowed(context, matched.callee, matched.symbol)) {
+            context.report({ node, messageId: matched.target.messages.call });
+          }
         }
       },
       TSAsExpression(node) {
@@ -366,16 +513,39 @@ const mcpApprovedReadersOnly = {
         }
       },
       ImportExpression(node) {
-        if (node.source.type !== 'Literal') return;
-        const callee = resolveCallee(context, node.source.value);
+        if (node.source.type !== 'Literal' || typeof node.source.value !== 'string') return;
+        const source = node.source.value;
+        const callee = resolveCallee(context, source);
         const directTarget = callee !== undefined ? MODULE_TO_TARGET.get(callee) : undefined;
         if (directTarget !== undefined && !isAllowed(context, callee, DYNAMIC_IMPORT_SYMBOL)) {
           context.report({ node, messageId: directTarget.messages.dynamicImport });
           return;
         }
-        const fsCallee = FS_MODULES.get(node.source.value);
+        const fsCallee = FS_MODULES.get(source);
         if (fsCallee !== undefined && !isAllowed(context, fsCallee, DYNAMIC_IMPORT_SYMBOL)) {
           context.report({ node, messageId: 'fsRead' });
+          return;
+        }
+        if (!source.startsWith('.')) return;
+        const valueNode = node.parent?.type === 'AwaitExpression' ? node.parent : node;
+        if (valueNode.parent?.type === 'VariableDeclarator' && valueNode.parent.init === valueNode) {
+          bindDynamicImportTarget(valueNode.parent.id, source);
+        } else if (valueNode.parent?.type === 'AssignmentExpression' && valueNode.parent.right === valueNode) {
+          bindDynamicImportTarget(valueNode.parent.left, source);
+        } else if (
+          node.parent?.type === 'MemberExpression'
+          && node.parent.object === node
+          && !node.parent.computed
+          && node.parent.property.type === 'Identifier'
+          && node.parent.property.name === 'then'
+          && node.parent.parent?.type === 'CallExpression'
+          && node.parent.parent.callee === node.parent
+        ) {
+          const callback = node.parent.parent.arguments[0];
+          if ((callback?.type === 'ArrowFunctionExpression' || callback?.type === 'FunctionExpression')
+            && callback.params[0] !== undefined) {
+            bindDynamicImportTarget(callback.params[0], source);
+          }
         }
       },
     };

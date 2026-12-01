@@ -1,23 +1,20 @@
 import * as path from 'node:path';
 import { realpath } from 'node:fs/promises';
-import { resolveGitRepositoryDirectory, resolveGitWorkTree } from '../../infra/task/gitRepositoryDirectory.js';
+import { resolveGitRepositoryDirectory } from '../../infra/task/gitRepositoryDirectory.js';
 import { readWorkspaceRegistry } from '../../infra/config/global/workspaceRegistry.js';
 import { getProjectConfigPath } from '../../infra/config/project/projectConfigPaths.js';
 import { hasCode } from '../../infra/daemon/privateFile.js';
-import type { ManagerAssignment } from '../manager/startupResolution.js';
-import type { GoalQuestion } from '../../infra/goals/schema.js';
+import type { InquiryOwner } from '../../infra/goals/standalone-inquiries.js';
+import {
+  APPROVAL_PURPOSE_LIST, APPROVAL_PURPOSE_MUTATE,
+  type ApprovalIssuer, type Approved, type StandaloneInquiryVisibility,
+} from './scope/approval.js';
 import {
   canonicalizePathWithExistingAncestor,
   isCanonicalPathInside,
   isSameCanonicalPath,
   type PathPlatform,
 } from '../../shared/utils/pathBoundary.js';
-
-export interface StandaloneInquiryScope {
-  readonly assignment: ManagerAssignment;
-  readonly repositoryDirectory: string;
-  readonly acceptsInquiry?: (question: GoalQuestion) => boolean;
-}
 
 type PathApi = Pick<typeof path, 'relative' | 'isAbsolute' | 'sep'>;
 
@@ -33,59 +30,124 @@ export function isInsideDirectory(target: string, root: string, paths: PathApi =
   return isCanonicalPathInside(target, root, platformOf(paths));
 }
 
-export async function resolveStandaloneInquiryScope(
-  cwd: string, allowedRoot: string, globalConfigDirectory: string,
-): Promise<StandaloneInquiryScope> {
-  const repositoryDirectory = await resolveGitRepositoryDirectory(cwd);
-  if (!isInsideDirectory(repositoryDirectory, allowedRoot)) {
-    throw new Error(`Git repository of cwd is outside the allowed project root; start takt-mcp at the repository root: ${repositoryDirectory}`);
+/**
+ * 単独質問の 3 操作（登録・一覧・取り下げ）の唯一の関所。
+ *
+ * 主体が明示委任された manager なら全件、通常サーバーなら「起動根の中にある
+ * 登録元リポジトリ」に限る。すべての検証が通った最後の 1 箇所でだけ承認を発行し、
+ * 束縛済みの対象を承認済み I/O 層へ渡す。
+ */
+export interface StandaloneInquiryAuthorizationRequest {
+  readonly subject: 'manager' | 'local';
+  readonly action: 'list' | 'ask' | 'withdraw';
+  readonly launchRoot: string;
+  readonly cwd: string;
+  readonly globalConfigDirectory: string;
+  /** 明示委任の manager の所属。subject が 'manager' のときだけ使う。 */
+  readonly managerOwner?: InquiryOwner;
+  /** 取り下げの対象。action が 'withdraw' のときだけ使う。 */
+  readonly questionId?: string;
+}
+
+export type AuthorizedStandaloneInquiry =
+  | {
+    readonly kind: 'questionStore';
+    readonly target: Approved<'questionStore'>;
+    readonly repositoryDirectory: string;
   }
-  const workspace = (await readWorkspaceRegistry(globalConfigDirectory))
+  | {
+    readonly kind: 'question';
+    readonly target: Approved<'question'>;
+    readonly repositoryDirectory: string;
+  };
+
+export async function authorizeStandaloneInquiry(
+  request: StandaloneInquiryAuthorizationRequest,
+  issuer: ApprovalIssuer,
+): Promise<AuthorizedStandaloneInquiry> {
+  const subject = await resolveSubject(request);
+  const repositoryDirectory = subject.repositoryDirectory;
+  if (request.action === 'list') {
+    const target = requireIssued(issuer.issue('questionStore', APPROVAL_PURPOSE_LIST, {
+      globalConfigDirectory: request.globalConfigDirectory,
+      owner: subject.owner,
+      visibility: subject.visibility,
+    }));
+    return { kind: 'questionStore', target, repositoryDirectory };
+  }
+  if (request.action === 'ask') {
+    if (request.subject === 'local') await assertProjectConfigInside(repositoryDirectory, request.launchRoot);
+    const target = requireIssued(issuer.issue('question', APPROVAL_PURPOSE_MUTATE, {
+      action: 'ask',
+      globalConfigDirectory: request.globalConfigDirectory,
+      owner: subject.owner,
+      originRepository: repositoryDirectory,
+      notificationConfigVerified: true,
+    }));
+    return { kind: 'question', target, repositoryDirectory };
+  }
+  if (request.questionId === undefined) throw new Error('Withdrawal requires a question id');
+  const target = requireIssued(issuer.issue('question', APPROVAL_PURPOSE_MUTATE, {
+    action: 'withdraw',
+    globalConfigDirectory: request.globalConfigDirectory,
+    owner: subject.owner,
+    questionId: request.questionId,
+    visibility: subject.visibility,
+  }));
+  return { kind: 'question', target, repositoryDirectory };
+}
+
+interface AuthorizedSubject {
+  readonly owner: InquiryOwner;
+  readonly visibility: StandaloneInquiryVisibility;
+  readonly repositoryDirectory: string;
+}
+
+async function resolveSubject(request: StandaloneInquiryAuthorizationRequest): Promise<AuthorizedSubject> {
+  if (request.subject === 'manager') {
+    if (request.managerOwner === undefined) throw new Error('Manager standalone inquiry authorization requires an assignment');
+    // 明示委任は全件。登録元は ask のときだけ、委任解決済みの cwd を使う。
+    const repositoryDirectory = request.action === 'ask' ? request.cwd : request.launchRoot;
+    return { owner: request.managerOwner, visibility: { kind: 'full' }, repositoryDirectory };
+  }
+  const repositoryDirectory = await resolveRepositoryInsideRoot(request.cwd, request.launchRoot);
+  const workspace = (await readWorkspaceRegistry(request.globalConfigDirectory))
     .find((candidate) => candidate.repositoryDirectories
       .some((directory) => isSameCanonicalPath(directory, repositoryDirectory)));
   if (workspace === undefined) {
-    return { assignment: { kind: 'repository', repositoryDirectory, repositoryDirectories: [repositoryDirectory] }, repositoryDirectory };
+    return {
+      owner: { kind: 'repository', repositoryDirectory },
+      visibility: { kind: 'scoped', allowedRoot: request.launchRoot, originRepositories: [repositoryDirectory] },
+      repositoryDirectory,
+    };
   }
-  const assignment: ManagerAssignment = { kind: 'workspace', workspaceId: workspace.id, name: workspace.name, repositoryDirectories: workspace.repositoryDirectories };
-  if (isSameCanonicalPath(repositoryDirectory, allowedRoot) && await isSameWorkTree(cwd, allowedRoot)) return { assignment, repositoryDirectory };
-  const members = workspace.repositoryDirectories.map(currentMemberDirectory);
-  if (!members.every((member) => isInsideDirectory(member, allowedRoot))) {
-    throw new Error(outsideMemberMessage(workspace.name, repositoryDirectory, isSameCanonicalPath(repositoryDirectory, allowedRoot)));
+  const members = workspace.repositoryDirectories.map(normalizeExisting);
+  const originRepositories = [...new Set(members.filter((member) => isInsideDirectory(member, request.launchRoot)))];
+  if (!originRepositories.some((origin) => isSameCanonicalPath(origin, repositoryDirectory))) {
+    throw new Error(`Git repository of cwd is outside the allowed project root; start takt-mcp at the repository root: ${repositoryDirectory}`);
   }
   return {
-    assignment, repositoryDirectory,
-    acceptsInquiry: (question) => question.operation !== undefined
-      && isInsideDirectory(
-        canonicalizePathWithExistingAncestor(question.operation.cwd) ?? question.operation.cwd,
-        allowedRoot,
-      ),
+    owner: { kind: 'workspace', workspaceId: workspace.id },
+    visibility: { kind: 'scoped', allowedRoot: request.launchRoot, originRepositories },
+    repositoryDirectory,
   };
 }
 
-function currentMemberDirectory(directory: string): string {
+async function resolveRepositoryInsideRoot(cwd: string, launchRoot: string): Promise<string> {
+  const repositoryDirectory = await resolveGitRepositoryDirectory(cwd);
+  if (!isInsideDirectory(repositoryDirectory, launchRoot)) {
+    throw new Error(`Git repository of cwd is outside the allowed project root; start takt-mcp at the repository root: ${repositoryDirectory}`);
+  }
+  return repositoryDirectory;
+}
+
+function normalizeExisting(directory: string): string {
   return canonicalizePathWithExistingAncestor(directory) ?? directory;
 }
 
-/**
- * cwd で起動した Git と許可範囲で起動した Git が、どちらも許可範囲を作業ツリーの根とし、同じ管理ディレクトリを見つけるか。
- * 照会が失敗したときと、値を確定できないときは、根の例外を使わない。
- */
-async function isSameWorkTree(cwd: string, allowedRoot: string): Promise<boolean> {
-  try {
-    const fromCwd = await resolveGitWorkTree(cwd);
-    const fromRoot = await resolveGitWorkTree(allowedRoot);
-    return fromCwd !== undefined && fromRoot !== undefined
-      && isSameCanonicalPath(fromCwd.root, allowedRoot)
-      && isSameCanonicalPath(fromRoot.root, allowedRoot)
-      && isSameCanonicalPath(fromCwd.gitDirectory, fromRoot.gitDirectory);
-  } catch { return false; }
-}
-
-function outsideMemberMessage(name: string, repositoryDirectory: string, startedAtRoot: boolean): string {
-  void repositoryDirectory;
-  return startedAtRoot
-    ? `Workspace of cwd has repositories outside the allowed project root: ${name}. The workspace registry lists a member outside the directory where takt-mcp was started. That directory is the root of the Git repository that contains cwd, but Git run there could not confirm the same work tree and Git directory as Git run in cwd, so this server does not handle the workspace. This happens when Git fails in that directory, when it finds another Git directory, or when the repository path contains a line break. Starting takt-mcp again at that root does not change this.`
-    : `Workspace of cwd has repositories outside the allowed project root: ${name}. The workspace registry lists a member outside the directory where takt-mcp was started, so this server handles the workspace only when that directory is the root of the Git repository that contains cwd, and Git run in that directory finds the same work tree and Git directory. To handle this workspace, start takt-mcp at the root of the Git repository that contains cwd.`;
+function requireIssued<K extends 'questionStore' | 'question'>(target: Approved<K> | undefined): Approved<K> {
+  if (target === undefined) throw new Error('Approval request is no longer active');
+  return target;
 }
 
 export async function assertProjectConfigInside(repositoryDirectory: string, allowedRoot: string): Promise<void> {

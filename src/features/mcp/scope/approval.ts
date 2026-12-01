@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
+import type { InquiryOwner } from '../../../infra/goals/standalone-inquiries.js';
 
 /**
  * takt-mcp の許可範囲の関所（docs/design/mcp-scope-family.md、PR-1）。
@@ -39,6 +40,8 @@ export function approvalPurposeForTool(name: string): ApprovalPurpose {
 
 /** 登録名から対象種別を決める。台帳そのものの承認は台帳を読む入口だけが発行する。 */
 export function approvalKindForTool(name: string): Kind {
+  if (name === 'takt_list_standalone_inquiries') return 'questionStore';
+  if (name === 'takt_ask_standalone_question' || name === 'takt_withdraw_standalone_inquiry') return 'question';
   if (name.includes('proposal')) return 'proposal';
   if (name.includes('workflow')) return 'workflow';
   if (name.includes('runtime_assignments')) return 'config';
@@ -79,20 +82,48 @@ export interface ConfigApprovalTarget {
   readonly globalConfigDirectory: string;
 }
 
+/**
+ * 単独質問の可視範囲。会話から明示委任された manager / director は全件、
+ * 通常の takt-mcp サーバーは起動根内の登録元リポジトリに限る。
+ */
+export type StandaloneInquiryVisibility =
+  | { readonly kind: 'full' }
+  | { readonly kind: 'scoped'; readonly allowedRoot: string; readonly originRepositories: readonly string[] };
+
+export interface QuestionStoreApprovalTarget {
+  readonly globalConfigDirectory: string;
+  readonly owner: InquiryOwner;
+  readonly visibility: StandaloneInquiryVisibility;
+}
+
+export type QuestionMutationApprovalTarget =
+  | {
+    readonly action: 'ask';
+    readonly globalConfigDirectory: string;
+    readonly owner: InquiryOwner;
+    readonly originRepository: string;
+    readonly notificationConfigVerified: boolean;
+  }
+  | {
+    readonly action: 'withdraw';
+    readonly globalConfigDirectory: string;
+    readonly owner: InquiryOwner;
+    readonly questionId: string;
+    readonly visibility: StandaloneInquiryVisibility;
+  };
+
+/** 種別ごとに束縛する対象。対象を持たない種別は undefined を渡す。 */
 export interface ApprovalTargetMap {
   readonly ledger: LedgerApprovalTarget;
   readonly workflow: WorkflowApprovalTarget;
   readonly config: ConfigApprovalTarget;
-  readonly question: undefined;
-  readonly questionStore: undefined;
+  readonly questionStore: QuestionStoreApprovalTarget;
+  readonly question: QuestionMutationApprovalTarget;
   readonly project: undefined;
   readonly proposal: undefined;
 }
 
-export type ApprovalTarget =
-  | LedgerApprovalTarget
-  | WorkflowApprovalTarget
-  | ConfigApprovalTarget;
+export type ApprovalTarget<K extends Kind = Kind> = ApprovalTargetMap[K];
 
 export function brandCheckedCwd(cwd: string): CheckedCwd {
   return cwd as CheckedCwd;
@@ -102,7 +133,11 @@ interface ApprovalEntry {
   readonly requestId: string;
   readonly kind: Kind;
   readonly purpose: string;
-  readonly target?: ApprovalTarget;
+  readonly ledger?: LedgerApprovalTarget;
+  readonly workflow?: WorkflowApprovalTarget;
+  readonly config?: ConfigApprovalTarget;
+  readonly questionStore?: QuestionStoreApprovalTarget;
+  readonly question?: QuestionMutationApprovalTarget;
   readonly context: RequestContext;
 }
 
@@ -121,8 +156,8 @@ const requestStorage = new AsyncLocalStorage<RequestContext>();
  * この型の関数そのものは承認モジュールの中でだけ作る。
  */
 export interface ApprovalIssuer {
-  issue<K extends Kind>(kind: K, purpose: string, target?: ApprovalTargetMap[K]): Approved<K> | undefined;
-  issueForTool<K extends Kind = Kind>(target?: ApprovalTargetMap[K]): Approved<K> | undefined;
+  issue<K extends Kind>(kind: K, purpose: string, target?: ApprovalTarget<K>): Approved<K> | undefined;
+  issueForTool<K extends Kind = Kind>(target?: ApprovalTarget<K>): Approved<K> | undefined;
 }
 
 export async function runApprovalRequest<T>(
@@ -133,7 +168,7 @@ export async function runApprovalRequest<T>(
   const context: RequestContext = { requestId: randomUUID(), tool, observer, active: true };
   const issuer: ApprovalIssuer = {
     issue: (kind, purpose, target) => issueApproval(context, kind, purpose, target),
-    issueForTool: <K extends Kind = Kind>(target?: ApprovalTargetMap[K]) =>
+    issueForTool: <K extends Kind = Kind>(target?: ApprovalTarget<K>) =>
       issueApproval(context, approvalKindForTool(tool) as K, approvalPurposeForTool(tool), target),
   };
   try {
@@ -152,19 +187,36 @@ function issueApproval<K extends Kind>(
   context: RequestContext,
   kind: K,
   purpose: string,
-  targetPayload?: ApprovalTargetMap[K],
+  bound?: ApprovalTarget<K>,
 ): Approved<K> | undefined {
   if (!context.active) return undefined;
   const target = Object.freeze({}) as unknown as Approved<K>;
-  approvalRegistry.set(target, {
-    requestId: context.requestId,
-    kind,
-    purpose,
-    target: targetPayload,
-    context,
-  });
+  approvalRegistry.set(target, { requestId: context.requestId, kind, purpose, ...boundTarget(kind, bound), context });
   context.observer?.({ requestId: context.requestId, tool: context.tool, kind, purpose, target });
   return target;
+}
+
+/** 種別と束縛対象を対応づける。別種別の対象を渡されても、その種別の欄には入れない。 */
+function boundTarget<K extends Kind>(
+  kind: K,
+  bound: ApprovalTarget<K> | undefined,
+): Pick<ApprovalEntry, 'ledger' | 'workflow' | 'config' | 'questionStore' | 'question'> {
+  if (bound === undefined) return {};
+  if (kind === 'ledger') return { ledger: bound as LedgerApprovalTarget };
+  if (kind === 'workflow') return { workflow: bound as WorkflowApprovalTarget };
+  if (kind === 'config') return { config: bound as ConfigApprovalTarget };
+  if (kind === 'questionStore') return { questionStore: bound as QuestionStoreApprovalTarget };
+  if (kind === 'question') return { question: bound as QuestionMutationApprovalTarget };
+  return {};
+}
+
+/**
+ * 承認の要求の文脈が有効か。MCP の道具の呼出しの中では常に有効であり、
+ * 承認済みの入口を通らない保存先アクセスをここで止める。
+ */
+export function hasActiveApprovalRequest(): boolean {
+  const context = requestStorage.getStore();
+  return context !== undefined && context.active;
 }
 
 /**
@@ -185,25 +237,27 @@ export function requireApproval<K extends Kind>(target: unknown, kind: K, purpos
   return entry;
 }
 
-function isLedgerTarget(target: ApprovalTarget | undefined): target is LedgerApprovalTarget {
-  return target !== undefined && 'workspaceId' in target;
-}
-
-function isScopePathTarget(target: ApprovalTarget | undefined): target is WorkflowApprovalTarget {
-  return target !== undefined && 'cwd' in target && 'allowedProjectRoot' in target;
-}
-
 export function ledgerTargetOf(entry: ApprovalEntry): LedgerApprovalTarget {
-  if (!isLedgerTarget(entry.target)) throw new Error('Approval has no ledger target');
-  return entry.target;
+  if (entry.ledger === undefined) throw new Error('Approval has no ledger target');
+  return entry.ledger;
 }
 
 export function workflowTargetOf(entry: ApprovalEntry): WorkflowApprovalTarget {
-  if (!isScopePathTarget(entry.target)) throw new Error('Approval has no workflow target');
-  return entry.target;
+  if (entry.workflow === undefined) throw new Error('Approval has no workflow target');
+  return entry.workflow;
 }
 
 export function configTargetOf(entry: ApprovalEntry): ConfigApprovalTarget {
-  if (!isScopePathTarget(entry.target)) throw new Error('Approval has no config target');
-  return entry.target;
+  if (entry.config === undefined) throw new Error('Approval has no config target');
+  return entry.config;
+}
+
+export function questionStoreTargetOf(entry: ApprovalEntry): QuestionStoreApprovalTarget {
+  if (entry.questionStore === undefined) throw new Error('Approval has no question store target');
+  return entry.questionStore;
+}
+
+export function questionTargetOf(entry: ApprovalEntry): QuestionMutationApprovalTarget {
+  if (entry.question === undefined) throw new Error('Approval has no question target');
+  return entry.question;
 }
