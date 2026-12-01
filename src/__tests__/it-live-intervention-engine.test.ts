@@ -2443,7 +2443,6 @@ describe('WorkflowEngine live intervention integration', () => {
   it('delivers a confirmed merge instruction to the next child agent step without a terminal warning', async () => {
     const runSlug = 'merge-delivery-run';
     const cloneCwd = join(projectCwd, '.takt', 'worktrees', 'merge');
-    mkdirSync(cloneCwd, { recursive: true });
     const childPath = join(projectCwd, '.takt', 'workflows', 'merge-child.yaml');
     mkdirSync(join(projectCwd, '.takt', 'workflows'), { recursive: true });
     writeFileSync(childPath, stringifyYaml({
@@ -2468,6 +2467,7 @@ describe('WorkflowEngine live intervention integration', () => {
       workflow: config.name, method: 'squash', worktreePath: cloneCwd,
       threatCheckMaxDiffBytes: 100_000,
     });
+    mkdirSync(cloneCwd, { recursive: true });
     runner.recordPrMergeClonePrepared(task.name);
     runner.updateRunningTaskExecution(task.name, { runSlug });
     const store = new LiveInterventionFileStore(projectCwd, runSlug);

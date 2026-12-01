@@ -430,7 +430,8 @@ describe('task finish hook', () => {
       return [];
     });
 
-    const claimed = claimTasksWithGoalCompletions(project.runner, 1, project.dir, new AbortController().signal);
+    const claimed = await Promise.resolve(claimTasksWithGoalCompletions(project.runner, 1, project.dir,
+      new AbortController().signal));
 
     // #169: the claim returns the saved states instead of the names; the names checked are the same.
     expect(claimed.tasks).toEqual([]);
@@ -451,7 +452,8 @@ describe('task finish hook', () => {
     // as failed and never hands it out for execution.
     const task = project.runner.addTask('Goal work', { workflow: 'default', goal_id: goalId, runtime_assignment: 'gone' });
 
-    const claimed = claimTasksWithGoalCompletions(project.runner, 1, project.dir, new AbortController().signal);
+    const claimed = await Promise.resolve(claimTasksWithGoalCompletions(project.runner, 1, project.dir,
+      new AbortController().signal));
 
     // #169: the claim returns the saved states instead of the names; the names checked are the same.
     expect(claimed.tasks).toEqual([]);
