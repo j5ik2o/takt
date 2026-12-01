@@ -125,6 +125,7 @@ export const MCP_APPROVED_READER_ALLOWLIST = [
   { caller: "src/infra/claude/readonly-artifact-access.ts", callee: "node:fs", symbol: "realpathSync" },
   { caller: "src/infra/claude/session-reader.ts", callee: "node:fs", symbol: "readFileSync" },
   { caller: "src/infra/claude/session-reader.ts", callee: "node:fs", symbol: "readdirSync" },
+  { caller: "src/infra/codex/compaction-interrupt.ts", callee: "node:fs", symbol: "createReadStream" },
   { caller: "src/infra/codex/compaction.ts", callee: "node:fs", symbol: "createReadStream" },
   { caller: "src/infra/codex/compaction.ts", callee: "node:fs", symbol: "readdirSync" },
   { caller: "src/infra/codex/model-context-window.ts", callee: "node:fs/promises", symbol: "readFile" },
