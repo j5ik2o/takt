@@ -173,6 +173,29 @@ export interface DevinProviderOptions {
   guards?: ProviderGuardOptions;
 }
 
+export type AgyEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+
+export interface AgyPermissionsOptions {
+  /** Additional `permissions.deny` rules passed to agy `--settings`. */
+  deny?: string[];
+}
+
+/**
+ * Antigravity CLI (`agy`) provider options. The edit-mode sandbox default is
+ * `true`; `allowUnsandboxedCommands` is an explicit opt-in for host shell
+ * execution when `sandbox: false` (Phase 1 security boundary).
+ */
+export interface AgyProviderOptions {
+  effort?: AgyEffort;
+  agent?: string;
+  sandbox?: boolean;
+  allowUnsandboxedCommands?: boolean;
+  printTimeoutMs?: number;
+  addDirs?: string[];
+  permissions?: AgyPermissionsOptions;
+  guards?: ProviderGuardOptions;
+}
+
 /** Configuration for the DeepSeek Harness TypeScript SDK. */
 export type DeepSeekReasoningEffort = 'off' | 'low' | 'high' | 'max';
 
@@ -237,6 +260,7 @@ export interface StepProviderOptions {
   pi?: PiProviderOptions;
   deepseekHarness?: DeepSeekHarnessProviderOptions;
   devin?: DevinProviderOptions;
+  agy?: AgyProviderOptions;
 }
 
 export type WorkflowStepKind = 'agent' | 'system' | 'workflow_call';

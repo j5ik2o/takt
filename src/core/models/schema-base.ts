@@ -186,6 +186,25 @@ const DevinProviderOptionsSchema = z.object({
   guards: ProviderGuardOptionsSchema.optional(),
 });
 
+const AgyEffortSchema = z.enum(['low', 'medium', 'high', 'xhigh', 'max'], {
+  error: (issue) => `Invalid agy effort ${JSON.stringify(issue.input)}; expected low, medium, high, xhigh, or max`,
+});
+
+const AgyPermissionsShape = {
+  deny: z.array(z.string().min(1)).optional(),
+};
+
+const AgyProviderOptionsSchema = z.object({
+  effort: AgyEffortSchema.optional(),
+  agent: z.string().min(1).optional(),
+  sandbox: z.boolean().optional(),
+  allow_unsandboxed_commands: z.boolean().optional(),
+  print_timeout_ms: z.number().int().positive().optional(),
+  add_dirs: z.array(z.string().min(1)).optional(),
+  permissions: z.object(AgyPermissionsShape).strict().optional(),
+  guards: ProviderGuardOptionsSchema.optional(),
+});
+
 const DeepSeekReasoningEffortSchema = z.enum(['off', 'low', 'high', 'max'], {
   error: (issue) => `Invalid DeepSeek reasoning_effort ${JSON.stringify(issue.input)}; expected off, low, high, or max`,
 });
@@ -252,6 +271,7 @@ export const StepProviderOptionsObjectSchema = z.object({
   pi: PiProviderOptionsSchema.optional(),
   deepseek_harness: DeepSeekHarnessProviderOptionsSchema.optional(),
   devin: DevinProviderOptionsSchema.optional(),
+  agy: AgyProviderOptionsSchema.optional(),
 });
 
 export const StepProviderOptionsSchema = StepProviderOptionsObjectSchema.optional();
@@ -267,6 +287,7 @@ const StrictStepProviderOptionsSchema = z.object({
   pi: PiProviderOptionsSchema.strict().optional(),
   deepseek_harness: DeepSeekHarnessProviderOptionsSchema.strict().optional(),
   devin: DevinProviderOptionsSchema.strict().optional(),
+  agy: AgyProviderOptionsSchema.strict().optional(),
 }).strict().optional();
 
 /** Provider key schema for profile maps */
@@ -466,6 +487,7 @@ export const ProviderPermissionProfilesSchema = z.object({
   pi: ProviderPermissionProfileSchema.optional(),
   'deepseek-harness': ProviderPermissionProfileSchema.optional(),
   devin: ProviderPermissionProfileSchema.optional(),
+  agy: ProviderPermissionProfileSchema.optional(),
   mock: ProviderPermissionProfileSchema.optional(),
 }).strict().optional();
 
@@ -746,6 +768,20 @@ const NormalizedStepProviderOptionsSchema = z.object({
     }).strict().optional(),
   }).strict().optional(),
   devin: z.object({
+    guards: z.object({
+      callTimeoutMs: z.number().int().min(60_000).max(86_400_000).optional(),
+    }).strict().optional(),
+  }).strict().optional(),
+  agy: z.object({
+    effort: AgyEffortSchema.optional(),
+    agent: z.string().min(1).optional(),
+    sandbox: z.boolean().optional(),
+    allowUnsandboxedCommands: z.boolean().optional(),
+    printTimeoutMs: z.number().int().positive().optional(),
+    addDirs: z.array(z.string().min(1)).optional(),
+    permissions: z.object({
+      deny: z.array(z.string().min(1)).optional(),
+    }).strict().optional(),
     guards: z.object({
       callTimeoutMs: z.number().int().min(60_000).max(86_400_000).optional(),
     }).strict().optional(),
