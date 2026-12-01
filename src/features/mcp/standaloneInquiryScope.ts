@@ -1,4 +1,3 @@
-import * as path from 'node:path';
 import { realpath } from 'node:fs/promises';
 import { resolveGitRepositoryDirectory, resolveGitWorkTree } from '../../infra/task/gitRepositoryDirectory.js';
 import { readWorkspaceRegistry } from '../../infra/config/global/workspaceRegistry.js';
@@ -6,18 +5,14 @@ import { getProjectConfigPath } from '../../infra/config/project/projectConfigPa
 import { hasCode } from '../../infra/daemon/privateFile.js';
 import type { ManagerAssignment } from '../manager/startupResolution.js';
 import type { GoalQuestion } from '../../infra/goals/schema.js';
+import { isInsideDirectory } from './mcpRoot.js';
+
+export { isInsideDirectory };
 
 export interface StandaloneInquiryScope {
   readonly assignment: ManagerAssignment;
   readonly repositoryDirectory: string;
   readonly acceptsInquiry?: (question: GoalQuestion) => boolean;
-}
-
-type PathApi = Pick<typeof path, 'relative' | 'isAbsolute' | 'sep'>;
-
-export function isInsideDirectory(target: string, root: string, paths: PathApi = path): boolean {
-  const relative = paths.relative(root, target);
-  return relative === '' || (relative !== '..' && !relative.startsWith(`..${paths.sep}`) && !paths.isAbsolute(relative));
 }
 
 export async function resolveStandaloneInquiryScope(

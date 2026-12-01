@@ -1,6 +1,18 @@
-import * as fs from 'node:fs';
-import * as path from 'node:path';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
+import {
+  assertCwdAllowedByMcpRoot,
+  freezeMcpRoot,
+  isPathAllowedByMcpRoot,
+  type AllowedMcpRoot,
+  type FrozenMcpRoot,
+} from './mcpRoot.js';
+export {
+  assertCwdAllowedByMcpRoot,
+  freezeMcpRoot,
+  isPathAllowedByMcpRoot,
+  type AllowedMcpRoot,
+  type FrozenMcpRoot,
+};
 import { GoalStore } from '../../infra/goals/store.js';
 import { isGoalFinished } from '../../infra/goals/activity.js';
 import { readRunMetaBySlug } from '../../core/workflow/run/run-meta.js';
@@ -54,7 +66,7 @@ export interface McpOperationDependencies {
   saveTaskFile?: SaveTaskFile;
   createIssueFromTaskResult?: CreateIssueFromTaskResult;
   readGoalPullRequestStatus?: ReadGoalPullRequestStatus;
-  allowedProjectRoot?: string;
+  allowedProjectRoot?: AllowedMcpRoot;
   /** Only the interactive read-only server emits internal conversation metadata. */
   includeReferenceMarkers?: boolean;
 }
@@ -258,21 +270,6 @@ export async function tellTaktRun(
     });
   } catch (error) {
     return errorResult('Run tell failed', error);
-  }
-}
-
-export function isPathAllowedByMcpRoot(target: string, allowedProjectRoot: string | undefined): boolean {
-  if (allowedProjectRoot === undefined) {
-    return true;
-  }
-
-  const relative = path.relative(fs.realpathSync(allowedProjectRoot), fs.realpathSync(target));
-  return relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
-}
-
-export function assertCwdAllowedByMcpRoot(cwd: string, allowedProjectRoot: string | undefined): void {
-  if (!isPathAllowedByMcpRoot(cwd, allowedProjectRoot)) {
-    throw new Error(`MCP cwd is outside the allowed project root: ${cwd}`);
   }
 }
 
