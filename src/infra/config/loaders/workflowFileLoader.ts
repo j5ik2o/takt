@@ -1,8 +1,8 @@
 import { dirname, relative, sep } from 'node:path';
 import { existsSync, realpathSync } from 'node:fs';
 import { readWorkflowFile } from './workflow-file-reader.js';
-import { parse as parseYaml } from 'yaml';
 import type { WorkflowCallArgValue, WorkflowConfig } from '../../../core/models/index.js';
+import { parseYaml } from '../../../shared/utils/yaml.js';
 import type { WorkflowSystemCommandsConfig } from '../../../core/models/config-types.js';
 import { isNormalOrTeamLeaderWorkflowStep } from '../../../core/models/types.js';
 import { getRepertoireDir, isPathSafe } from '../paths.js';
@@ -54,7 +54,7 @@ function loadWorkflowFromFileInternal(
 
   const canonicalFilePath = realpathSync(filePath);
   const content = readWorkflowFile(canonicalFilePath);
-  const raw = parseYaml(content);
+  const raw = parseYaml(content, { errorPrefix: `Failed to parse workflow ${canonicalFilePath}` });
   const projectConfig = loadProjectConfig(projectDir);
   const globalConfig = loadGlobalConfig();
   const trustInfo = options?.trustInfo ?? resolveWorkflowTrustInfo({

@@ -450,6 +450,7 @@ const goalWithQuestion = (questionId: string, body: string, answerText: string):
   questions: [{ id: questionId, recipient: 'human' as const, body, status: 'answered' as const, answer: savedGoalAnswer(answerText) }] });
 
 async function goalAnswerFixture(...goals: Goal[]) {
+  vi.spyOn(patrolModule, 'startManagerPatrols').mockReturnValue({ wake() {}, async drain() {}, async close() {} });
   vi.spyOn(watcherModule, 'startDaemonWatchers').mockImplementation(() => ({ changed() {}, async drain() {}, async close() {} }));
   vi.spyOn(workspaceRegistry, 'findWorkspaceForRepository').mockResolvedValue(undefined);
   vi.spyOn(autoRun, 'ensureManagerRun').mockResolvedValue(undefined);

@@ -236,6 +236,8 @@ export const auditedIntegrationBoundaryTestFiles = Object.freeze([
 // node:fs with a test double. File-level routing intentionally keeps mixed
 // files together so no filesystem case can leak back into the unit gate.
 export const fileSystemIntegrationTestFiles = Object.freeze([
+  'src/__tests__/agy-settings-and-security.test.ts',
+  'src/__tests__/agy-stream-and-client.test.ts',
   'src/__tests__/allow-git-commit.test.ts',
   'src/__tests__/analytics-metrics.test.ts',
   'src/__tests__/analytics-purge.test.ts',
@@ -343,9 +345,6 @@ export const fileSystemIntegrationTestFiles = Object.freeze([
   'src/__tests__/named-resource-resolver.test.ts',
   'src/__tests__/notification-sound.test.ts',
   'src/__tests__/observability-compose.test.ts',
-  'src/__tests__/opencode-coerce-tool-args.test.ts',
-  'src/__tests__/opencode-list-tool-shim.test.ts',
-  'src/__tests__/opencode-readonly-directory-guard.test.ts',
   'src/__tests__/opencode-types.test.ts',
   'src/__tests__/opencode-v2-transport.test.ts',
   'src/__tests__/orderReader.test.ts',
@@ -395,6 +394,7 @@ export const fileSystemIntegrationTestFiles = Object.freeze([
   'src/__tests__/runtime-provider-loader.test.ts',
   'src/__tests__/runtime-yaml-boundary-capabilities-resolution.test.ts',
   'src/__tests__/runtime-yaml-boundary-legacy-signal.test.ts',
+  'src/__tests__/same-save-dual-warning.test.ts',
   'src/__tests__/sdk-version-update.test.ts',
   'src/__tests__/selectAndExecute-skipTaskList.test.ts',
   'src/__tests__/selector-guidance-resolution.test.ts',

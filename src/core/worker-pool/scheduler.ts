@@ -21,7 +21,9 @@ export function workerPoolAvailability(task: PoolTask, project: PoolProject, wor
   const worker = eligible.find((entry) => entry.concurrency === undefined
     || assignments.filter((active) => active.workerName === entry.name
       && (active.registrationGeneration === undefined || entry.registrationGeneration === undefined || active.registrationGeneration === entry.registrationGeneration)
-      && !(active.retryReservation && active.projectId === task.projectId && active.taskName === task.taskName)).length < entry.concurrency);
+      // A retry only contends with work that is actually running: multiple pending retries for the
+      // same worker must not count each other's reservation and deadlock (#239).
+      && (!active.retryReservation || task.retryWorker !== entry.name)).length < entry.concurrency);
   return worker === undefined ? { reason: 'Waiting for an available worker slot' } : { worker };
 }
 

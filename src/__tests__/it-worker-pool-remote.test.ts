@@ -904,7 +904,9 @@ MockProvider.prototype.setup = config => ({ call: async (prompt, options) => {
   return { ...worker, calls,
     async wait(number: number, executionId?: string) {
       const matches = () => calls().some((call) => call.number === number && (executionId === undefined || call.executionId === executionId));
-      await vi.waitFor(() => expect(matches() || f.store.read().tasks.some((task) => task.status === 'failed') || worker.exit() !== undefined).toBe(true), { timeout: 20_000 });
+      const failed = () => f.store.read().tasks.some((task) => task.status === 'failed'
+        && (executionId === undefined || task.execution_id === executionId || task.remote_assignment?.executionId === executionId));
+      await vi.waitFor(() => expect(matches() || failed() || worker.exit() !== undefined).toBe(true), { timeout: 20_000 });
       expect(matches(), worker.output() + JSON.stringify(f.store.read().tasks.map((task) => ({ status: task.status, failure: task.failure })))).toBe(true);
       return calls().find((call) => call.number === number && (executionId === undefined || call.executionId === executionId))!;
     },
@@ -934,22 +936,47 @@ async function failDuringVerification(f: Awaited<ReturnType<typeof fixture>>, wo
   return { first, verification, assignment: f.store.read().tasks[0]!.remote_assignment! };
 }
 
-isolatedWorkerTest('reserves the failed worker without occupying the project slot for another worker', async () => {
+isolatedWorkerTest('frees the failed worker immediately and reserves it on requeue without occupying the project slot for another worker', async () => {
   const f = await fixture({ workerConcurrency: 1 });
   writeFileSync(join(f.project, '.takt/config.yaml'), 'provider: mock\nconcurrency: 1\n');
   const worker = controlledRealWorker(f);
   let other: ReturnType<typeof controlledRealWorker> | undefined;
   try {
-    await failDuringVerification(f, worker);
+    const failed = await failDuringVerification(f, worker);
+    expect(failed.assignment.workLocation).toBeTruthy();
+    expect(failed.assignment.retryReservation).toBe(false);
+    const listedAfterFail = JSON.parse(firstTextContent((await listTaktTasks({ cwd: f.project })).content));
+    const listedFailedTask = listedAfterFail.tasks.find((task: { name: string }) => task.name === f.task.name);
+    expect(listedFailedTask).toMatchObject({ workerName: 'w1' });
+    expect(listedFailedTask.retryReservation).toBeUndefined();
+
+    worker.recover();
+    const immediate = new TaskRunner(f.project).addTask('Immediate task on freed worker', { goal_id: goalRecord().id,
+      base_branch: goalRecord().branch, workflow: 'remote-fixture', worktree: false });
+    await vi.waitFor(() => expect(f.store.read().tasks.find((task) => task.name === immediate.name))
+      .toMatchObject({ status: 'running', worker_name: 'w1' }), { timeout: 20_000 });
+    worker.releaseAll();
+    await vi.waitFor(() => expect(f.store.read().tasks.find((task) => task.name === immediate.name)?.status)
+      .toBe('completed'), { timeout: 20_000 });
+
+    worker.child.kill('SIGTERM');
+    await worker.closed;
+    const requeued = await requeueTaktGoalTask(
+      { cwd: f.project, goalId: goalRecord().id, taskName: f.task.name },
+      {},
+      new AbortController().signal,
+    );
+    expect(requeued.isError, firstTextContent(requeued.content)).not.toBe(true);
+    expect(f.store.read().tasks[0]).toMatchObject({
+      status: 'pending',
+      remote_assignment: { workLocation: failed.assignment.workLocation, retryReservation: true },
+    });
+    const listedAfterRequeue = JSON.parse(firstTextContent((await listTaktTasks({ cwd: f.project })).content));
+    expect(listedAfterRequeue.tasks.find((task: { name: string }) => task.name === f.task.name))
+      .toMatchObject({ workerName: 'w1', retryReservation: { workerName: 'w1' } });
+
     const waiting = new TaskRunner(f.project).addTask('Waiting task', { goal_id: goalRecord().id,
       base_branch: goalRecord().branch, workflow: 'remote-fixture', worktree: false });
-    const heartbeats = f.responses.filter((response) => response.kind === 'heartbeat').length;
-    await vi.waitFor(() => expect(f.responses.filter((response) => response.kind === 'heartbeat').length)
-      .toBeGreaterThan(heartbeats), { timeout: 15_000 });
-    expect(f.store.read().tasks.find((task) => task.name === waiting.name)!.status).toBe('pending');
-    const listed = JSON.parse(firstTextContent((await listTaktTasks({ cwd: f.project })).content));
-    expect(listed.tasks.find((task: { name: string }) => task.name === f.task.name)).toMatchObject({ workerName: 'w1', retryReservation: { workerName: 'w1' } });
-    expect(f.store.read().tasks[0]!.remote_assignment?.retryReservation).toBe(true);
     const registered = await f.registry.add('w2', 1);
     other = controlledRealWorker(f, registered.token);
     await vi.waitFor(() => expect(other!.calls()).toHaveLength(1), { timeout: 20_000 });
@@ -1275,17 +1302,21 @@ isolatedWorkerTest('restarts from the original SHA when the connected worker wor
   } finally { await f.close(); }
 });
 
-isolatedWorkerTest('releases a failed reservation on goal abort and accepts work from another goal on the same worker', async () => {
+isolatedWorkerTest('keeps a failed task unreserved across goal abort and accepts work from another goal on the same worker', async () => {
   const f = await fixture({ workerConcurrency: 1 });
   const worker = controlledRealWorker(f);
   try {
     const failed = await failDuringVerification(f, worker);
-    expect(failed.assignment.retryReservation).toBe(true);
+    expect(failed.assignment.workLocation).toBeTruthy();
+    expect(failed.assignment.retryReservation).toBe(false);
     worker.recover();
     const result = await abortTaktGoal({ cwd: f.project, goalId: goalRecord().id,
       reason: 'Stop the failed goal' }, {}, new AbortController().signal);
     expect(result.isError, firstTextContent(result.content)).not.toBe(true);
-    expect(f.store.read().tasks[0]!.remote_assignment?.retryReservation).toBe(false);
+    expect(f.store.read().tasks[0]!.remote_assignment).toMatchObject({
+      workLocation: failed.assignment.workLocation,
+      retryReservation: false,
+    });
     expect(existsSync(failed.verification.cwd)).toBe(true);
     const goal = await new GoalStore(f.project).create({ ...goalRecord(), id: randomUUID(), branch: 'takt/after-abort' });
     expect(spawnSync('git', ['-C', f.project, 'branch', goal.branch, f.originalSha]).status).toBe(0);
@@ -1298,10 +1329,160 @@ isolatedWorkerTest('releases a failed reservation on goal abort and accepts work
   } finally { worker.releaseAll(); await f.close(); }
 });
 
+// #288 / #239 R10: after T1 fails on a concurrency=1 worker, w1 immediately accepts T2 while keeping T1's
+// workLocation; once T1 is requeued and T2 completes, w1 reuses T1's preserved clone to finish T1.
+isolatedWorkerTest('frees a concurrency=1 worker immediately after failure so T2 runs before requeued T1 reuses its clone', async () => {
+  const f = await fixture({ workerConcurrency: 1 });
+  writeFileSync(join(f.project, '.takt/config.yaml'), 'provider: mock\nconcurrency: 1\n');
+  const worker = controlledRealWorker(f);
+  try {
+    const failed = await failDuringVerification(f, worker);
+    expect(failed.assignment.workLocation).toBeTruthy();
+    expect(failed.assignment.retryReservation).toBe(false);
+    writeFileSync(join(failed.verification.cwd, 'preserved-marker'), 'Uncommitted work');
+    worker.recover();
+
+    const second = new TaskRunner(f.project).addTask('Second task on same worker', {
+      goal_id: goalRecord().id,
+      base_branch: goalRecord().branch,
+      workflow: 'remote-fixture',
+      worktree: false,
+    });
+    await vi.waitFor(() => expect(f.store.read().tasks.find((task) => task.name === second.name))
+      .toMatchObject({ status: 'running', worker_name: 'w1' }), { timeout: 20_000 });
+    const secondExecutionId = f.store.read().tasks.find((task) => task.name === second.name)!.execution_id!;
+    const secondFirstCall = await worker.wait(1, secondExecutionId);
+
+    // Requeue T1 while T2 is running: T1 regains retryReservation=true with its preserved workLocation.
+    const requeued = await requeueTaktGoalTask(
+      { cwd: f.project, goalId: goalRecord().id, taskName: f.task.name },
+      {},
+      new AbortController().signal,
+    );
+    expect(requeued.isError, firstTextContent(requeued.content)).not.toBe(true);
+    expect(f.store.read().tasks.find((task) => task.name === f.task.name)).toMatchObject({
+      status: 'pending',
+      remote_assignment: {
+        workLocation: failed.assignment.workLocation,
+        retryReservation: true,
+      },
+    });
+
+    // Let T2 finish completely, then verify T1 resumes in its preserved clone.
+    worker.release(secondFirstCall);
+    const secondVerifyCall = await worker.wait(2, secondExecutionId);
+    worker.release(secondVerifyCall);
+    await vi.waitFor(() => expect(f.store.read().tasks.find((task) => task.name === second.name)?.status)
+      .toBe('completed'), { timeout: 20_000 });
+
+    await vi.waitFor(() => expect(worker.calls().some(
+      (call) => call.executionId !== failed.assignment.executionId && call.executionId !== secondExecutionId,
+    )).toBe(true), { timeout: 20_000 });
+    const resumed = worker.calls().find(
+      (call) => call.executionId !== failed.assignment.executionId && call.executionId !== secondExecutionId,
+    )!;
+    expect(resumed).toMatchObject({ cwd: failed.verification.cwd, denied: 'EPERM' });
+    expect(readFileSync(join(resumed.cwd, 'preserved-marker'), 'utf8')).toBe('Uncommitted work');
+    expect(resumed.prompt).toContain('Verify the result');
+
+    worker.releaseAll();
+    await vi.waitFor(() => expect(f.store.read().tasks.find((task) => task.name === f.task.name)?.status)
+      .toBe('completed'), { timeout: 20_000 });
+  } finally { worker.releaseAll(); await f.close(); }
+});
+
+// #288 / #239 R11: removing an unreserved failed task (retryReservation=false, workLocation=<id>) still runs
+// deleteRemoteTask -> retireWorkerWorkspace (#271 non-destructive) and returns worktreeKept.remoteWorker=true.
+isolatedWorkerTest('retires an unreserved failed remote task workspace non-destructively on task removal', async () => {
+  const f = await fixture({ workerConcurrency: 1 });
+  const worker = controlledRealWorker(f);
+  try {
+    const failed = await failDuringVerification(f, worker);
+    expect(failed.assignment.workLocation).toBeTruthy();
+    expect(failed.assignment.retryReservation).toBe(false);
+    worker.recover();
+    const marker = join(failed.verification.cwd, 'keep-me.txt');
+    writeFileSync(marker, 'retain on remote worker');
+
+    const result = await removeTaktGoalTask(
+      { cwd: f.project, goalId: goalRecord().id, taskName: f.task.name, reason: 'Remove unreserved failed task', discardUnmerged: true },
+      {},
+      new AbortController().signal,
+    );
+    expect(result.isError, firstTextContent(result.content)).not.toBe(true);
+    expect(existsSync(failed.verification.cwd)).toBe(true);
+    expect(readFileSync(marker, 'utf8')).toBe('retain on remote worker');
+    expect(JSON.parse(firstTextContent(result.content)).worktreeKept).toEqual({ remoteWorker: true });
+    expect(f.requests).toContainEqual(expect.objectContaining({
+      kind: 'workspace', operation: 'remove', retirement: 'kept',
+    }));
+    expect(f.store.read().tasks.some((task) => task.name === f.task.name)).toBe(false);
+  } finally { worker.releaseAll(); await f.close(); }
+});
+
+// #288 / #239 review-r1 #4: aborting a goal releases retryReservation/retryReady/retryWaitUntil on a pending
+// remote retry task while preserving workLocation, and allows the same worker to accept work from another goal.
+isolatedWorkerTest('releases a pending remote retry reservation on goal abort while preserving workLocation', async () => {
+  const f = await fixture({ workerConcurrency: 1 });
+  const worker = controlledRealWorker(f);
+  let reconnected: ReturnType<typeof controlledRealWorker> | undefined;
+  try {
+    const failed = await failDuringVerification(f, worker);
+    worker.child.kill('SIGTERM');
+    await worker.closed;
+
+    const requeued = await requeueTaktGoalTask(
+      { cwd: f.project, goalId: goalRecord().id, taskName: f.task.name },
+      {},
+      new AbortController().signal,
+    );
+    expect(requeued.isError, firstTextContent(requeued.content)).not.toBe(true);
+    await vi.waitFor(() => expect(f.store.read().tasks[0]!.remote_assignment?.retryWaitUntil).toBeTypeOf('number'), { timeout: 10_000 });
+    expect(f.store.read().tasks[0]).toMatchObject({
+      status: 'pending',
+      remote_assignment: {
+        workLocation: failed.assignment.workLocation,
+        retryReservation: true,
+      },
+    });
+
+    const aborted = await abortTaktGoal(
+      { cwd: f.project, goalId: goalRecord().id, reason: 'Abort goal with pending remote retry' },
+      {},
+      new AbortController().signal,
+    );
+    expect(aborted.isError, firstTextContent(aborted.content)).not.toBe(true);
+    const afterAbort = f.store.read().tasks[0]!;
+    expect(afterAbort).toMatchObject({
+      status: 'failed',
+      remote_assignment: {
+        workLocation: failed.assignment.workLocation,
+        retryReservation: false,
+        retryReady: false,
+      },
+    });
+    expect(afterAbort.remote_assignment?.retryWaitUntil).toBeUndefined();
+    expect(existsSync(failed.verification.cwd)).toBe(true);
+
+    reconnected = controlledRealWorker(f, f.registered.token);
+    reconnected.recover();
+    const nextGoal = await new GoalStore(f.project).create({ ...goalRecord(), id: randomUUID(), branch: 'takt/after-pending-abort' });
+    expect(spawnSync('git', ['-C', f.project, 'branch', nextGoal.branch, f.originalSha]).status).toBe(0);
+    const otherTask = new TaskRunner(f.project).addTask('Work after pending retry abort', {
+      goal_id: nextGoal.id,
+      base_branch: nextGoal.branch,
+      workflow: 'remote-fixture',
+      worktree: false,
+    });
+    await vi.waitFor(() => expect(f.store.read().tasks.find((task) => task.name === otherTask.name))
+      .toMatchObject({ status: 'running', worker_name: 'w1' }), { timeout: 20_000 });
+  } finally { worker.releaseAll(); reconnected?.releaseAll(); await f.close(); }
+});
+
 async function configuredRealWorker(f: Awaited<ReturnType<typeof fixture>>, options: {
   project?: Record<string, unknown>; global?: Record<string, unknown>; workflow?: string;
   autoPr?: boolean; prMode?: string; clonePermission?: string;
-  openCode?: { workerPath: string; workerVersion: string; workerBin: string };
+  openCode?: { workerPath: string; workerBin: string };
   guard?: { workerLimit: string; eventCount: number };
 }) {
   writeFileSync(join(f.project, '.takt/config.yaml'), JSON.stringify({ provider: 'mock', concurrency: 2, ...options.project }));
@@ -1343,9 +1524,8 @@ if (process.argv.includes('worker')) {
   }
   if (${JSON.stringify(options.openCode !== undefined)}) {
     process.env.TAKT_OPENCODE_PATH = ${JSON.stringify(options.openCode?.workerPath)};
-    process.env.TAKT_OPENCODE_VERSION = ${JSON.stringify(options.openCode?.workerVersion)};
     process.env.PATH = ${JSON.stringify(options.openCode?.workerBin)} + ':' + process.env.PATH;
-    record({ kind: 'worker-selection', path: process.env.TAKT_OPENCODE_PATH, version: process.env.TAKT_OPENCODE_VERSION });
+    record({ kind: 'worker-selection', path: process.env.TAKT_OPENCODE_PATH });
   }
 }
 GitHubProvider.prototype.findExistingPr = function(branch, cwd) {
@@ -1459,12 +1639,10 @@ isolatedWorkerTest.each(['ja', 'en'] as const)('uses daemon %s instructions and 
 });
 
 isolatedWorkerTest.each([
-  { name: 'explicit baseline', daemonVersion: 'v2', workerPath: 'A', workerVersion: 'v2', pathCliVersion: '2.0.18', success: true },
-  { name: 'conflicting worker path', daemonVersion: 'v2', workerPath: 'B', workerVersion: 'v2', pathCliVersion: '2.0.18', success: true },
-  { name: 'conflicting worker generation', daemonVersion: 'v2', workerPath: 'A', workerVersion: 'v1', pathCliVersion: '2.0.18', success: true },
-  { name: 'incompatible daemon generation', daemonVersion: 'v1', workerPath: 'A', workerVersion: 'v2', pathCliVersion: '2.0.18', success: false },
-  { name: 'unspecified daemon selection', daemonVersion: undefined, workerPath: 'B', workerVersion: 'v1', pathCliVersion: '2.0.18', success: true },
-  { name: 'incompatible default CLI', daemonVersion: undefined, workerPath: 'B', workerVersion: 'v1', pathCliVersion: '1.18.2', success: false },
+  { name: 'explicit baseline', daemonPath: true, workerPath: 'A', pathCliVersion: '2.0.18', success: true },
+  { name: 'conflicting worker path', daemonPath: true, workerPath: 'B', pathCliVersion: '2.0.18', success: true },
+  { name: 'unspecified daemon selection', daemonPath: false, workerPath: 'B', pathCliVersion: '2.0.18', success: true },
+  { name: 'incompatible default CLI', daemonPath: false, workerPath: 'B', pathCliVersion: '1.18.2', success: false },
 ])('resolves transferred OpenCode selection in the task child: $name', async (entry) => {
   const cliDirectory = mkdtempSync(join(tmpdir(), 'takt-remote-opencode-'));
   const probesPath = join(cliDirectory, 'probes.jsonl');
@@ -1473,25 +1651,24 @@ isolatedWorkerTest.each([
     [join(cliDirectory, 'opencode'), 'PATH', entry.pathCliVersion]]) {
     writeFileSync(path!, `#!/usr/bin/env node\nrequire('node:fs').appendFileSync(${JSON.stringify(probesPath)}, JSON.stringify({ name: ${JSON.stringify(name)}, ppid: process.ppid, args: process.argv.slice(2) }) + '\\n');\nprocess.stdout.write(${JSON.stringify(version + '\n')});\n`, { mode: 0o755 });
   }
-  vi.stubEnv('TAKT_OPENCODE_PATH', entry.daemonVersion === undefined ? undefined : paths.A);
-  vi.stubEnv('TAKT_OPENCODE_VERSION', entry.daemonVersion);
+  vi.stubEnv('TAKT_OPENCODE_PATH', !entry.daemonPath ? undefined : paths.A);
   let f: Awaited<ReturnType<typeof fixture>> | undefined;
   try {
     f = await fixture();
     expect(existsSync(probesPath)).toBe(false);
     const result = await configuredRealWorker(f, {
       workflow: 'name: remote-fixture\nsteps:\n  - name: work\n    instruction: Work\n    rules:\n      - condition: when(true)\n        next: COMPLETE\n',
-      openCode: { workerPath: entry.workerPath === 'A' ? paths.A : paths.B, workerVersion: entry.workerVersion, workerBin: cliDirectory },
+      openCode: { workerPath: entry.workerPath === 'A' ? paths.A : paths.B, workerBin: cliDirectory },
     });
     expect(result.task.status, result.worker.output()).toBe(entry.success ? 'completed' : 'failed');
     expect(result.task.completion?.success).toBe(entry.success);
     expect(result.observed.find((value) => value.kind === 'worker-selection')).toMatchObject({
-      path: entry.workerPath === 'A' ? paths.A : paths.B, version: entry.workerVersion,
+      path: entry.workerPath === 'A' ? paths.A : paths.B,
     });
     const observations = result.observed.filter((value) => value.kind === 'opencode');
     expect(observations).toHaveLength(1);
     expect(observations[0]).toMatchObject({ selection: {
-      command: entry.daemonVersion === undefined ? 'opencode' : paths.A, generation: entry.daemonVersion ?? 'v2',
+      command: !entry.daemonPath ? 'opencode' : paths.A,
     }, auth: ['worker-mcp-auth', 'worker-provider-auth', '/worker-git-auth'] });
     if (entry.success) expect(observations[0]).not.toHaveProperty('error');
     else {
@@ -1499,7 +1676,7 @@ isolatedWorkerTest.each([
       expect(result.task.failure?.error).toEqual(expect.any(String));
     }
     const probes = readFileSync(probesPath, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
-    expect(probes).toEqual([{ name: entry.daemonVersion === undefined ? 'PATH' : 'A', ppid: observations[0]!.pid, args: ['--version'] }]);
+    expect(probes).toEqual([{ name: !entry.daemonPath ? 'PATH' : 'A', ppid: observations[0]!.pid, args: ['--version'] }]);
   } finally { await f?.close(); vi.unstubAllEnvs(); rmSync(cliDirectory, { recursive: true, force: true }); }
 });
 

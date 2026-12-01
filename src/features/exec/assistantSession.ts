@@ -20,7 +20,11 @@ import type {
   ResolvedExecSessionConfig,
 } from './types.js';
 import { resolveExecCodexSkillInheritance } from './runtimeConfig.js';
-import { assertExecProviderEffort, CLAUDE_TOOL_PROVIDERS } from './configValidation.js';
+import {
+  CLAUDE_TOOL_PROVIDERS,
+  isAgyExecEffort,
+  resolveExecProviderEffort,
+} from './configValidation.js';
 import type { ConfirmManagedProvider } from '../../infra/managed-providers/preflight.js';
 
 interface AskExecAssistantOptions {
@@ -48,18 +52,21 @@ export interface ExecSessionContext extends SessionContext {
 }
 
 function buildSessionProviderOptions(session: ResolvedExecSessionConfig): StepProviderOptions | undefined {
-  assertExecProviderEffort(session.provider, session.effort, 'exec.session.effort');
-  if (session.effort === undefined) {
+  const normalizedEffort = resolveExecProviderEffort(session.provider, session.effort, 'exec.session.effort');
+  if (normalizedEffort === undefined) {
     return undefined;
   }
   if (CLAUDE_TOOL_PROVIDERS.has(session.provider)) {
-    return { claude: { effort: session.effort } };
+    return { claude: { effort: normalizedEffort } };
   }
   if (session.provider === 'codex') {
-    return { codex: { reasoningEffort: session.effort } };
+    return { codex: { reasoningEffort: normalizedEffort } };
   }
   if (session.provider === 'copilot') {
-    return { copilot: { effort: session.effort } };
+    return { copilot: { effort: normalizedEffort } };
+  }
+  if (session.provider === 'agy' && isAgyExecEffort(normalizedEffort)) {
+    return { agy: { effort: normalizedEffort } };
   }
   throw new Error(`Unreachable: assertExecProviderEffort should have rejected provider "${session.provider}" with effort "${session.effort}"`);
 }

@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fetchPrStatus } from '../infra/github/pr-status.js';
+import { clearGoalPullRequestStatusCache, readGoalPullRequestStatus } from '../infra/goals/pull-request-status.js';
+import type { Goal } from '../infra/goals/schema.js';
 import { PrStatusTimeoutError } from '../core/workflow/system/pr-execution-context.js';
 import { GitHubProvider } from '../infra/github/GitHubProvider.js';
 import type { PrCiFailure } from '../core/workflow/system/pr-ci.js';
@@ -358,5 +360,118 @@ if (args[0] === 'pr') {
     expect(await rerun(provider, failure)).toMatchObject({ success: false });
     expect(calls().filter(({ args }) => args[0] === 'run' && args[1] === 'rerun')).toHaveLength(1);
     assertStopped();
+  });
+});
+
+describe.skipIf(process.platform === 'win32')('goal PR status cache process cancellation', () => {
+  let root: string;
+  let callsPath: string;
+  let modesPath: string;
+  const goal: Pick<Goal, 'pullRequest' | 'branch' | 'integrationBranch'> = {
+    branch: 'takt/goal-246',
+    integrationBranch: 'main',
+    pullRequest: { number: 246, url: 'https://github.com/example/project/pull/246' },
+  };
+
+  beforeEach(() => {
+    clearGoalPullRequestStatusCache();
+    root = mkdtempSync(join(tmpdir(), 'takt-goal-pr-cache-'));
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    callsPath = join(root, 'calls.json');
+    modesPath = join(root, 'modes.json');
+    writeFileSync(modesPath, JSON.stringify(['success']));
+    const payload = {
+      number: 246,
+      url: goal.pullRequest!.url,
+      headRefName: goal.branch,
+      baseRefName: goal.integrationBranch,
+      state: 'OPEN',
+      baseRefOid: 'a'.repeat(40),
+      mergeCommit: null,
+    };
+    writeFileSync(join(bin, 'gh'), `#!${process.execPath}
+const fs = require('node:fs');
+const callsPath = ${JSON.stringify(callsPath)};
+const calls = fs.existsSync(callsPath) ? JSON.parse(fs.readFileSync(callsPath, 'utf8')) : [];
+const modes = JSON.parse(fs.readFileSync(${JSON.stringify(modesPath)}, 'utf8'));
+const mode = modes[Math.min(calls.length, modes.length - 1)];
+calls.push({ pid: process.pid, args: process.argv.slice(2), cwd: process.cwd() });
+fs.writeFileSync(callsPath, JSON.stringify(calls));
+const payload = ${JSON.stringify(payload)};
+if (mode === 'delayed') setTimeout(() => process.stdout.write(JSON.stringify(payload)), 200);
+else if (mode === 'hang') { process.on('SIGTERM', () => {}); setInterval(() => {}, 1000); }
+else process.stdout.write(JSON.stringify(payload));
+`, { mode: 0o755 });
+    vi.stubEnv('PATH', bin + delimiter + process.env.PATH);
+  });
+
+  function calls(): Array<{ pid: number; args: string[]; cwd: string }> {
+    return existsSync(callsPath) ? JSON.parse(readFileSync(callsPath, 'utf8')) : [];
+  }
+  function modes(...values: string[]) {
+    writeFileSync(modesPath, JSON.stringify(values));
+  }
+  function assertStopped() {
+    for (const { pid } of calls()) {
+      expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: 'ESRCH' }));
+    }
+  }
+
+  afterEach(() => {
+    clearGoalPullRequestStatusCache();
+    for (const { pid } of calls()) {
+      try { process.kill(pid, 'SIGKILL'); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error; }
+    }
+    vi.unstubAllEnvs();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('共有読み取りで1つの呼び出し元が中断しても残る呼び出し元は子プロセスの結果を受け取る', async () => {
+    modes('delayed');
+    const first = new AbortController();
+    const second = new AbortController();
+    const firstRead = readGoalPullRequestStatus(root, goal, first.signal);
+    const secondRead = readGoalPullRequestStatus(root, goal, second.signal);
+    await vi.waitFor(() => expect(calls()).toHaveLength(1));
+    first.abort();
+    await expect(firstRead).rejects.toBe(first.signal.reason);
+    expect(await secondRead).toMatchObject({ status: 'available', pullRequest: { number: 246, state: 'OPEN' } });
+    expect(calls()).toHaveLength(1);
+    await vi.waitFor(() => assertStopped(), { timeout: 2000 });
+  });
+
+  it('単独呼び出し元の中断で共有キャッシュ経由のgh子プロセスを即終了する', async () => {
+    modes('hang');
+    const controller = new AbortController();
+    const running = readGoalPullRequestStatus(root, goal, controller.signal);
+    const rejected = running.catch((error: unknown) => error);
+    await vi.waitFor(() => expect(calls()).toHaveLength(1));
+    controller.abort();
+    expect(await rejected).toBe(controller.signal.reason);
+    await vi.waitFor(() => assertStopped(), { timeout: 2000 });
+  });
+
+  it('2呼び出し元の共有読み取りでは1つ目の中断で継続し2つ目の中断でgh子プロセスを終了する', async () => {
+    modes('hang');
+    const first = new AbortController();
+    const second = new AbortController();
+    const firstRead = readGoalPullRequestStatus(root, goal, first.signal);
+    const secondRead = readGoalPullRequestStatus(root, goal, second.signal);
+    const firstRejected = firstRead.catch((error: unknown) => error);
+    const secondRejected = secondRead.catch((error: unknown) => error);
+    await vi.waitFor(() => expect(calls()).toHaveLength(1));
+    const firstCall = calls()[0];
+    if (firstCall === undefined) throw new Error('Expected gh call to be recorded');
+    const { pid } = firstCall;
+    first.abort();
+    expect(await firstRejected).toBe(first.signal.reason);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(() => process.kill(pid, 0)).not.toThrow();
+    expect(calls()).toHaveLength(1);
+    second.abort();
+    expect(await secondRejected).toBe(second.signal.reason);
+    await vi.waitFor(() => assertStopped(), { timeout: 2000 });
   });
 });

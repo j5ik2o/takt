@@ -16,6 +16,9 @@ import { buildCommandEnv, runBoundedCommand } from '../../../shared/utils/bounde
 import { createLogger, getErrorMessage } from '../../../shared/utils/index.js';
 import { sanitizeSensitiveText } from '../../../shared/utils/sensitive-text.js';
 import { sanitizeTerminalText } from '../../../shared/utils/text.js';
+import {
+  formatDualWarning, HOOK_COULD_NOT_READ_CONFIG, HOOK_COULD_NOT_START, type PendingSetupFailures,
+} from './pendingSetupFailures.js';
 
 const log = createLogger('task-finish-hook');
 
@@ -31,6 +34,16 @@ const MAX_NOTICE_TASK_NAMES = 10;
 
 export interface TaskFinishHookOptions {
   emitStatusLog?: boolean;
+  /**
+   * Show the existing standalone notice of a hook that ran and failed. The worker pool turns the
+   * normal status log off for its silent run but keeps this failure visible in the child's stderr.
+   */
+  emitFailureNotice?: boolean;
+  /**
+   * Where an aggregated warning goes (#188/#200). A local run writes it to stderr; the worker pool
+   * child sends it once to the daemon's diagnostic so the line is not repeated in its own stderr.
+   */
+  onAggregatedWarning?: (message: string) => void;
 }
 
 /**
@@ -67,6 +80,20 @@ function formatTaskNames(taskNames: readonly string[]): string {
 function writeNoticeToStderr(message: string): void {
   const sanitized = sanitizeTerminalText(sanitizeSensitiveText(message));
   process.stderr.write(`${sanitized}\n`);
+}
+
+/** The existing standalone notice of one hook that ran and failed, or one that could not start. */
+function emitHookFailureNotice(
+  taskName: string, reason: string, options: TaskFinishHookOptions | undefined, allowed = true,
+): void {
+  // A silent worker pool still shows this failure; only an explicit opt-out hides it.
+  if (!allowed || options?.emitFailureNotice === false) return;
+  if (options?.emitStatusLog === false && options.emitFailureNotice !== true) return;
+  try {
+    writeNoticeToStderr(`Task finish hook for "${taskName}" ${reason}; the task state is unchanged`);
+  } catch {
+    // A failed notice must never reach the caller.
+  }
 }
 
 function emitNotice(message: string, taskNames: readonly string[], reason: unknown): void {
@@ -170,12 +197,22 @@ function buildHookEnv(projectCwd: string, state: TaskState & { status: TerminalS
   return env;
 }
 
+/**
+ * Whether the hook side of this save reported that the hook did not start. A runner rejection is
+ * the existing `hook-call` notice (config and read failures included), so a save with one keeps
+ * both notices as before; only the runner's explicit "not started" result becomes the fixed reason.
+ */
+type HookOutcome =
+  | { readonly kind: 'ran'; readonly succeeded: boolean }
+  /** The runner reports the child did not start; `detail` is the reason its standalone notice shows. */
+  | { readonly kind: 'not-started'; readonly detail?: string };
+
 async function callHook(
   projectCwd: string,
   hook: TaskFinishHookConfig,
   state: TaskState & { status: TerminalStatus },
   options: TaskFinishHookOptions | undefined,
-): Promise<boolean> {
+): Promise<HookOutcome> {
   const taskName = state.name;
   const [file, ...args] = hook.command;
   const result = await runBoundedCommand({
@@ -184,25 +221,29 @@ async function callHook(
     cwd: projectCwd,
     timeoutMs: hook.timeoutMs,
     env: buildHookEnv(projectCwd, state),
+    startFailureInResult: true,
   });
   if (result.exitCode === 0 && !result.timedOut && result.error === undefined) {
     log.debug('Task finish hook completed', { taskName, status: state.status });
-    return true;
+    return { kind: 'ran', succeeded: true };
   }
   const reason = result.timedOut ? `timed out after ${hook.timeoutMs} ms`
     : result.error !== undefined ? result.error.message
       : `exited with code ${String(result.exitCode)}`;
+  if (result.startFailed === true) {
+    // The executable never started. The runner's reason may name the executable or its arguments, so
+    // the aggregated warning uses the fixed reason. The existing standalone notice groups the left
+    // saves of this call with the first reason, as the hook-call notice does, and shows its detail.
+    log.error('Task finish hook could not start; the saved task state is unchanged', {
+      taskName, status: state.status, reason,
+    });
+    return { kind: 'not-started', detail: reason };
+  }
   log.error('Task finish hook failed; the saved task state is unchanged', {
     taskName, status: state.status, reason, stderr: result.stderr,
   });
-  if (options?.emitStatusLog !== false) {
-    try {
-      writeNoticeToStderr(`Task finish hook for "${taskName}" ${reason}; the task state is unchanged`);
-    } catch {
-      // A failed notice must never reach the caller.
-    }
-  }
-  return false;
+  emitHookFailureNotice(taskName, reason, options);
+  return { kind: 'ran', succeeded: false };
 }
 
 async function runHook(
@@ -239,8 +280,14 @@ async function runHook(
   if (hook === undefined) return 'not-configured';
   try {
     // callHook reports a failed hook itself and never throws; the outcome is taken from its result instead.
-    const ran = await callHook(projectCwd, hook, state, options);
-    if (!ran) return 'failed';
+    const outcome = await callHook(projectCwd, hook, state, options);
+    if (outcome.kind === 'not-started') {
+      // The normal completion path had its own notice before the aggregated warning split the
+      // runner's pre-start result out of `callHook`; restore it with the same options.
+      emitHookFailureNotice(taskName, outcome.detail ?? HOOK_COULD_NOT_START, options);
+      return 'failed';
+    }
+    if (!outcome.succeeded) return 'failed';
   } catch (error) {
     reportLostHook([taskName], error, 'hook-call');
     return 'unconfirmed';
@@ -280,10 +327,33 @@ export async function runTaskFinishHooks(
   }
   // Side by side: aborting a goal with many pending tasks waits for one timeout, not one per task.
   const results = await Promise.allSettled(states.map((state) => callHook(projectCwd, hook, state, options)));
+  reportResults(states, results);
+  reportNotStartedResults(states, results, options);
+}
+
+/** Restore the per-save pre-start notice of the named hook entry points (normal completion, PR publication). */
+function reportNotStartedResults(
+  states: readonly (TaskState & { status: TerminalStatus })[],
+  results: readonly PromiseSettledResult<HookOutcome>[],
+  options: TaskFinishHookOptions | undefined,
+): void {
+  results.forEach((result, index) => {
+    if (result.status !== 'fulfilled' || result.value.kind !== 'not-started') return;
+    emitHookFailureNotice(states[index]!.name, result.value.detail ?? HOOK_COULD_NOT_START, options);
+  });
+}
+
+/** Collects rejected hook calls and hooks that never started into the existing notices. */
+function reportResults(
+  states: readonly (TaskState & { status: TerminalStatus })[],
+  results: readonly PromiseSettledResult<HookOutcome>[],
+  /** Saves that become the aggregated line: they are not part of this standalone notice. */
+  answered: ReadonlySet<string> = new Set(),
+): void {
   const rejectedNames: string[] = [];
   let firstReason: unknown;
   results.forEach((result, index) => {
-    if (result.status === 'rejected') {
+    if (result.status === 'rejected' && !answered.has(states[index]!.name)) {
       rejectedNames.push(states[index]!.name);
       if (firstReason === undefined) firstReason = result.reason;
     }
@@ -293,11 +363,21 @@ export async function runTaskFinishHooks(
   }
 }
 
-/** Call the hook for saved terminal states handed over directly, without re-reading tasks.yaml. Never throws. */
+/**
+ * Call the hook for saved terminal states handed over directly, without re-reading tasks.yaml.
+ *
+ * A `PendingSetupFailures` batch names the failed manager notification of each save. A state it
+ * claims is saved as failed without an execution, so the hook side is the end of that save: a hook
+ * that did not start makes the two failures one warning, and every other outcome keeps both
+ * existing notices. What this side does not answer stays in the batch for the save side's
+ * `finally`. A local run writes the aggregated line to stderr; the worker pool child sends it to
+ * the daemon's diagnostic through `onAggregatedWarning`. Never throws.
+ */
 export async function runTaskFinishHooksForStates(
   projectCwd: string,
   states: readonly TaskState[],
   options?: TaskFinishHookOptions,
+  pending?: PendingSetupFailures,
 ): Promise<void> {
   if (states.length === 0) return;
   const terminal = states.filter(isTerminal);
@@ -306,21 +386,77 @@ export async function runTaskFinishHooksForStates(
   try {
     hook = loadProjectConfig(projectCwd).taskFinishHook;
   } catch (error) {
-    reportLostHook(terminal.map((state) => state.name), error, 'config-read');
+    // Determine the aggregated saves before the standalone notice: a save the hook side answers
+    // must not also be named by the ordinary configuration-read warning.
+    const answered = aggregatedAnswerNames(terminal, pending, undefined);
+    const separate = terminal.map((state) => state.name).filter((name) => !answered.has(name));
+    if (separate.length > 0) reportLostHook(separate, error, 'config-read');
+    // The configuration could not be read, so no hook ran; each held save becomes the aggregated line.
+    answerReceivedSaves(answered, pending, options, HOOK_COULD_NOT_READ_CONFIG);
     return;
   }
-  if (hook === undefined) return;
+  if (hook === undefined) {
+    // An unconfigured hook is not a lost hook: the save keeps the usual manager warning.
+    return;
+  }
   const results = await Promise.allSettled(terminal.map((state) => callHook(projectCwd, hook, state, options)));
-  const rejectedNames: string[] = [];
-  let firstReason: unknown;
+  const notStarted = new Map<string, unknown>();
   results.forEach((result, index) => {
-    if (result.status === 'rejected') {
-      rejectedNames.push(terminal[index]!.name);
-      if (firstReason === undefined) firstReason = result.reason;
-    }
+    if (result.status !== 'fulfilled' || result.value.kind !== 'not-started') return;
+    notStarted.set(terminal[index]!.name, result.value.detail);
   });
-  if (rejectedNames.length > 0) {
-    reportLostHook(rejectedNames, firstReason, 'hook-call');
+  const answered = aggregatedAnswerNames(terminal, pending, new Set(notStarted.keys()));
+  reportResults(terminal, results, answered);
+  // The saves this hook side does not answer keep the existing standalone notice, grouped per call
+  // with the first left save's reason and at most ten names.
+  const separate = [...notStarted.keys()].filter((name) => !answered.has(name));
+  if (separate.length > 0) {
+    reportLostHook(separate, notStarted.get(separate[0]!) ?? 'the hook command could not be started', 'hook-call');
+  }
+  answerReceivedSaves(answered, pending, options);
+}
+
+/**
+ * The saves of this hook side that become the aggregated line: the batch holds the save and the
+ * runner reports its hook as not started (or the configuration was unreadable). A runner rejection
+ * such as the synchronous spawn exception keeps its other existing notice instead.
+ */
+function aggregatedAnswerNames(
+  terminal: readonly (TaskState & { status: TerminalStatus })[],
+  pending: PendingSetupFailures | undefined,
+  hookNotStarted: ReadonlySet<string> | undefined,
+): ReadonlySet<string> {
+  const names = new Set<string>();
+  if (pending === undefined) return names;
+  for (const state of terminal) {
+    if (!pending.has(state.name) || pending.claim(state) === undefined) continue;
+    if (hookNotStarted === undefined || hookNotStarted.has(state.name)) names.add(state.name);
+  }
+  return names;
+}
+
+/** States the aggregated line of each save this hook side answers, and forgets those saves. Never throws. */
+function answerReceivedSaves(
+  answered: ReadonlySet<string>,
+  pending: PendingSetupFailures | undefined,
+  options: TaskFinishHookOptions | undefined,
+  hookReason: string = HOOK_COULD_NOT_START,
+): void {
+  if (pending === undefined) return;
+  for (const taskName of answered) pending.markAnswered(taskName);
+  for (const failure of pending.takeAnswered()) {
+    try {
+      const line = formatDualWarning(failure.taskName, failure.reason, hookReason);
+      if (options?.onAggregatedWarning === undefined) process.stderr.write(`${line}\n`);
+      else options.onAggregatedWarning(line);
+    } catch {
+      // A failed notice must never reach the caller.
+    }
+    try {
+      log.error('Task setup failed and its finish hook was not run', { taskName: failure.taskName });
+    } catch {
+      // Logging must not lose the notice above.
+    }
   }
 }
 

@@ -11,7 +11,7 @@
 
 set -u
 
-root="$HOME/local/takt-custom"
+root="${HOME:-}/local/takt-custom"
 keys=""
 repo=""
 contains=""
@@ -111,5 +111,23 @@ else
     fi
   fi
 fi
+
+# 4. The daemon matching --root answers in the effective config directory.
+# The helper owns its inspection child and observation helper, applies one
+# deadline and prints one safe line. It does not create or change the config.
+script_dir=$(CDPATH= cd "$(dirname "$0")" && pwd -P) || script_dir=""
+fourth=$(node "$script_dir/check-takt-runtime-daemon.mjs" --root "$root_real" 2>/dev/null)
+fourth_status=$?
+case "$fourth" in
+  'ok: absent'|'ok: stale'|'ok: ready '*|'NG: '*) ;;
+  *) fourth='NG: cannot check the daemon'; fourth_status=1 ;;
+esac
+case "$fourth" in
+  *'
+'*) fourth='NG: invalid-output'; fourth_status=1 ;;
+esac
+printf '%s\n' "$fourth"
+case "$fourth" in NG:*) failed=1 ;; esac
+[ "$fourth_status" -eq 0 ] || failed=1
 
 exit $failed

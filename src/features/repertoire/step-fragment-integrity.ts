@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { parse as parseYaml } from 'yaml';
+import { parseYaml } from '../../shared/utils/yaml.js';
 import { collectStepFragmentUses, getOwnValue, isRecord } from '../../infra/config/loaders/workflowStepFragmentReader.js';
 import { sanitizeTerminalText } from '../../shared/utils/text.js';
 import { STEP_FRAGMENT_EXTENSIONS } from './file-filter.js';
@@ -36,7 +36,10 @@ function assertSourceReferencesAreCopied(source: FragmentSource, options: StepFr
       collectStepFragmentUses(parsed, refs);
     }
   } catch (error) {
-    throw new Error(`Configuration error in repertoire source ${sanitizeTerminalText(source.path)}: failed to inspect step fragment references`, { cause: error });
+    throw new Error(
+      `Configuration error in repertoire source ${sanitizeTerminalText(source.path)}: failed to inspect step fragment references`,
+      { cause: error },
+    );
   }
   for (const ref of refs) {
     const selfScopedPrefix = `@${options.owner}/${options.repo}/`;
@@ -112,7 +115,10 @@ function assertFacetPoolReferencesAreCopied(source: FragmentSource, options: Fac
     parsed = parseYaml(source.content);
     collectFacetPoolUses(parsed, refs);
   } catch (error) {
-    throw new Error(`Configuration error in repertoire source ${sanitizeTerminalText(source.path)}: failed to inspect facet pool references`, { cause: error });
+    throw new Error(
+      `Configuration error in repertoire source ${sanitizeTerminalText(source.path)}: failed to inspect facet pool references`,
+      { cause: error },
+    );
   }
   // Build alias resolution maps: pool-file's own sections + (for workflow sources) inline pool sections.
   const poolOwnSections = extractSectionMaps(parsed);

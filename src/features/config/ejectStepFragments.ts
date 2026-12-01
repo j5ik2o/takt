@@ -13,7 +13,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
-import { parse as parseYaml } from 'yaml';
+import { parseYaml } from '../../shared/utils/yaml.js';
 import {
   getBuiltinLanguageStepsDir,
   getGlobalStepsDir,
@@ -216,7 +216,7 @@ function validateEjectStepFragmentPlan(
     const stagingWorkflowPath = join(stagingProjectDir, '.takt', 'workflows', 'ejected.yaml');
     mkdirSync(dirname(stagingWorkflowPath), { recursive: true });
     writeFileSync(stagingWorkflowPath, workflowContent, 'utf-8');
-    resolveWorkflowStepFragments(parseYaml(workflowContent), {
+    resolveWorkflowStepFragments(parseYaml(workflowContent, { warningPolicy: 'suppress' }), {
       workflowPath: stagingWorkflowPath,
       candidateDirs: [stagingStepsDir, getGlobalStepsDir(), getBuiltinLanguageStepsDir(lang)],
       context: {

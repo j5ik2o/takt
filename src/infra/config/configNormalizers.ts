@@ -940,6 +940,37 @@ export function denormalizeProviderOptions(
       },
     };
   }
+  if (providerOptions.agy !== undefined) {
+    const agy = {
+      ...(providerOptions.agy.effort !== undefined ? { effort: providerOptions.agy.effort } : {}),
+      ...(providerOptions.agy.agent !== undefined ? { agent: providerOptions.agy.agent } : {}),
+      ...(providerOptions.agy.sandbox !== undefined ? { sandbox: providerOptions.agy.sandbox } : {}),
+      ...(providerOptions.agy.allowUnsandboxedCommands !== undefined
+        ? { allow_unsandboxed_commands: providerOptions.agy.allowUnsandboxedCommands }
+        : {}),
+      ...(providerOptions.agy.printTimeoutMs !== undefined
+        ? { print_timeout_ms: providerOptions.agy.printTimeoutMs }
+        : {}),
+      ...(providerOptions.agy.addDirs !== undefined
+        ? { add_dirs: [...providerOptions.agy.addDirs] }
+        : {}),
+      ...(providerOptions.agy.permissions !== undefined
+        ? {
+            permissions: {
+              ...(providerOptions.agy.permissions.deny !== undefined
+                ? { deny: [...providerOptions.agy.permissions.deny] }
+                : {}),
+            },
+          }
+        : {}),
+      ...(providerOptions.agy.guards?.callTimeoutMs !== undefined
+        ? { guards: { call_timeout_ms: providerOptions.agy.guards.callTimeoutMs } }
+        : {}),
+    };
+    if (Object.keys(agy).length > 0) {
+      raw.agy = agy;
+    }
+  }
   if (providerOptions.deepseekHarness !== undefined) {
     const deepseekHarness = {
       ...(providerOptions.deepseekHarness.baseUrl !== undefined

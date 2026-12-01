@@ -13,6 +13,7 @@ export const PROVIDER_TYPES = [
   'pi',
   'deepseek-harness',
   'devin',
+  'agy',
   'mock',
 ] as const;
 
@@ -55,6 +56,8 @@ export interface StreamToolResultEventData {
   completedToolIds?: readonly string[];
   content: string;
   isError: boolean;
+  /** The provider confirmed that a native file change completed. */
+  fileChangeApplied?: true;
 }
 
 export interface StreamToolOutputEventData {

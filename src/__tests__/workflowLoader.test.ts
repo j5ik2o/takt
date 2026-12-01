@@ -1711,9 +1711,21 @@ steps:
     instruction: "{task}"
 `);
 
-    expect(() => loadWorkflowByIdentifier(conflictPath, tempDir)).toThrow(
-      /Map keys must be unique|duplicated mapping key/i,
-    );
+    let thrown: unknown;
+    try {
+      loadWorkflowByIdentifier(conflictPath, tempDir);
+    } catch (error) {
+      thrown = error;
+    }
+
+    expect(thrown).toBeInstanceOf(Error);
+    const error = thrown as Error;
+    expect(error.message).toContain('DUPLICATE_KEY');
+    expect(error.message).toContain('line 10, column 1');
+    expect(error.message).not.toContain('steps:');
+    expect(error.message).not.toContain('implement');
+    expect(error.message).not.toContain('conflicting aliases');
+    expect(error.cause).toBeUndefined();
   });
 
   it('should return validated selection entries for repertoire workflows without collapsing repo names', () => {

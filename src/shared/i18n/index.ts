@@ -11,9 +11,9 @@
 import { readFile } from 'node:fs/promises';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parse as parseYaml } from 'yaml';
 import type { Language } from '../../core/models/types.js';
 import { DEFAULT_LANGUAGE } from '../constants.js';
+import { parseYaml } from '../utils/yaml.js';
 
 /** Cached YAML data per language */
 const labelCache = new Map<Language, Record<string, unknown>>(await Promise.all(

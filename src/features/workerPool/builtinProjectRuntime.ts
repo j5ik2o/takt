@@ -10,6 +10,7 @@ import { acquireProjectExecutionLock, getProjectExecutionOwner, ProjectExecution
 import { executeRunTaskAndCompleteWithDetails } from '../tasks/execute/runTaskExecution.js';
 import { CLAIM_RETRY_INTERVAL_MS, failInterruptedTasksWithGoalEvents, publishSetupFailure, publishTaskCompletion } from '../tasks/execute/claimTasks.js';
 import { runTaskFinishHooksForStates } from '../tasks/execute/taskFinishHook.js';
+import { PendingSetupFailures, type ReleasedSetupFailure } from '../tasks/execute/pendingSetupFailures.js';
 import { checkQueuedTaskProviders } from '../tasks/execute/providerPreflight.js';
 import type { PendingTaskReason, ProjectClaimRetry, ProjectStartResult, ProjectWaitingResult, ProjectWork, WorkerProject } from '../../core/worker-pool/types.js';
 import type { TaskInfo, TaskState } from '../../infra/task/types.js';
@@ -27,7 +28,7 @@ import { warn } from '../../shared/ui/index.js';
 import { sanitizeTerminalText } from '../../shared/utils/text.js';
 import { BUILTIN_RESUME_WAITING_REASON } from '../../core/worker-pool/scheduler.js';
 import type { RemoteProjectRequest, RemoteProjectReply } from '../../core/worker-pool/remoteProtocol.js';
-import { prepareRemoteExecutionInput } from './remoteExecutionInput.js';
+import { prepareRemoteExecutionInput, recheckRemoteSetupFailure } from './remoteExecutionInput.js';
 import { runtimeAssignmentUnavailableReason } from '../tasks/execute/runtimeAssignmentGuard.js';
 import { isRuntimeAssignmentSelectionErrorFor } from '../../infra/config/runtime-provider/loader.js';
 
@@ -45,13 +46,15 @@ export class BuiltinProjectRuntime implements WorkerProject {
   private preparationFailure: unknown;
   private preparationStopRequested = false;
   private claimRetryAt: number | undefined;
+  private remoteClaimRetryAt: number | undefined;
   private readonly remoteTasks: RemoteTaskLifecycle;
   private readonly pendingHooks = new Map<Promise<void>, string>();
   private readonly builtinResumeWarned = new Set<string>();
 
   constructor(private readonly cwd: string, private readonly finished: (taskName: string) => void,
     private readonly failed: (error: unknown) => void, private readonly remoteEnabled = false,
-    private readonly onFinishHooksChanged?: (taskNames: readonly string[]) => void) {
+    private readonly onFinishHooksChanged?: (taskNames: readonly string[]) => void,
+    private readonly sendWarning?: (message: string) => void) {
     const onAcquisitionError = (error: unknown): never => {
       if (error instanceof Error && 'code' in error && error.code === 'ENOSPC') {
         throw new TaskClaimLockAcquisitionError(error.message, 'ENOSPC', { cause: error });
@@ -153,6 +156,7 @@ export class BuiltinProjectRuntime implements WorkerProject {
     if (!this.remoteEnabled || this.controller.signal.aborted) throw new Error('Remote worker project is unavailable');
     if (request.kind === 'claim') {
       if (!resolveManagerConfig(this.cwd).autoRun) return { kind: 'claim', assignment: null };
+      if (this.remoteClaimRetryAt !== undefined && Date.now() < this.remoteClaimRetryAt) return { kind: 'claim', assignment: null };
     }
     if (request.kind !== 'fail') {
       if (this.lock === undefined) {
@@ -172,7 +176,12 @@ export class BuiltinProjectRuntime implements WorkerProject {
         return { kind: 'claim', assignment: null };
       }
       if (result.kind === 'setup_failed') {
-        this.saveCompletion(this.runner.failGoalTaskSetup(result.taskName, (task) => runtimeAssignmentUnavailableReason(this.cwd, task)));
+        this.saveCompletion(this.runner.failGoalTaskSetup(result.taskName, (task) => recheckRemoteSetupFailure(this.cwd, task)));
+        return { kind: 'claim', assignment: null };
+      }
+      if (result.kind === 'transient_retry') {
+        this.remoteClaimRetryAt = Date.now() + CLAIM_RETRY_INTERVAL_MS;
+        log.warn('Remote task preparation hit a transient host error; keeping task pending', { taskName: result.taskName, error: result.reason });
         return { kind: 'claim', assignment: null };
       }
       return result;
@@ -195,23 +204,52 @@ export class BuiltinProjectRuntime implements WorkerProject {
 
   private saveCompletion(task: TaskState | undefined): void {
     if (task === undefined) return;
-    publishSetupFailure(this.runner, this.cwd, task);
-    this.scheduleFinishHook(task);
+    // The failed manager notification belongs to the finish hook of this save: the batch is filled
+    // before the hook task starts, so its receiving side matches this save.
+    const pending = new PendingSetupFailures();
+    const failure = publishSetupFailure(this.runner, this.cwd, task, pending);
+    if (failure !== undefined) pending.add(failure);
+    this.scheduleFinishHook(task, pending);
+  }
+
+  /** Starts the task finish hook after the reply, with the pending failures of the same save. */
+  private scheduleFinishHook(task: TaskState, pending: PendingSetupFailures = new PendingSetupFailures()): void {
+    const settle = (): void => {
+      this.pendingHooks.delete(hookPromise);
+      // close() waited for the hook, so no other report remains for this save; this keeps a failure
+      // the hook side could not decide on from staying silent.
+      for (const released of pending.releaseAll()) this.showManagerWarning(released);
+      this.onFinishHooksChanged?.([...this.pendingHooks.values()]);
+    };
+    // The aggregated warning goes once to the daemon's diagnostic through IPC, never to this child's
+    // own stdout or stderr; a lost hook keeps its existing child stderr notice.
+    const hookPromise: Promise<void> = runTaskFinishHooksForStates(this.cwd, [task],
+      { emitStatusLog: false, emitFailureNotice: true, onAggregatedWarning: (message) => this.emitWarning(message) }, pending)
+      .then(settle, settle);
+    this.pendingHooks.set(hookPromise, task.name);
+    this.onFinishHooksChanged?.([...this.pendingHooks.values()]);
   }
 
   /**
-   * Starts the task finish hook after the reply (#195-#197): the hook never delays the reply,
-   * and close() waits for the hooks still running. runTaskFinishHooksForStates never throws;
-   * a lost hook is reported with the task name by the hook runner itself.
+   * Where the hook side shows an aggregated warning: the child sends it once to the daemon's
+   * diagnostic, and the line is not repeated on this process's output (#188/#200).
    */
-  private scheduleFinishHook(task: TaskState): void {
-    const settle = (): void => {
-      this.pendingHooks.delete(hookPromise);
-      this.onFinishHooksChanged?.([...this.pendingHooks.values()]);
-    };
-    const hookPromise: Promise<void> = runTaskFinishHooksForStates(this.cwd, [task]).then(settle, settle);
-    this.pendingHooks.set(hookPromise, task.name);
-    this.onFinishHooksChanged?.([...this.pendingHooks.values()]);
+  private emitWarning(message: string): void {
+    try {
+      this.sendWarning?.(message);
+    } catch {
+      // A failed send is handled where the warning is sent; it must not reach the finish hook.
+    }
+  }
+
+  /** The worker pool's usual manager warning outlet, used only for a failure nothing else reported. */
+  private showManagerWarning(failure: ReleasedSetupFailure): void {
+    if (failure.claimed) return;
+    try {
+      warn(failure.managerWarning);
+    } catch {
+      // A failed notice must never reach the hook side.
+    }
   }
 
   private async startTask(taskName: string, workerName: string): Promise<ProjectStartResult> {
