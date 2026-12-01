@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
   GlobalConfigSchema,
+  ProjectConfigSchema,
   WorkflowStepRawSchema,
 } from '../core/models/index.js';
 import {
@@ -123,7 +124,7 @@ describe('AgyProvider registration, capabilities, schema, and wiring contracts (
       expect(parsed.agy_cli_path).toBe('/custom/bin/agy');
     });
 
-    it('accepts agy in ProviderPermissionProfilesSchema and WorkflowStepRawSchema', () => {
+    it('accepts agy in ProviderPermissionProfilesSchema and ProjectConfigSchema, and rejects provider in WorkflowStepRawSchema', () => {
       const profiles = ProviderPermissionProfilesSchema.parse({
         agy: {
           default_permission_mode: 'readonly',
@@ -132,15 +133,22 @@ describe('AgyProvider registration, capabilities, schema, and wiring contracts (
 
       expect(profiles?.agy?.default_permission_mode).toBe('readonly');
 
-      const step = WorkflowStepRawSchema.parse({
-        name: 'visual-check',
+      const project = ProjectConfigSchema.parse({
         provider: 'agy',
         model: DEFAULT_TEST_MODEL,
-        instruction: 'Inspect the generated asset.',
       });
 
-      expect(step.provider).toBe('agy');
-      expect(step.model).toBe(DEFAULT_TEST_MODEL);
+      expect(project.provider).toBe('agy');
+      expect(project.model).toBe(DEFAULT_TEST_MODEL);
+
+      expect(() =>
+        WorkflowStepRawSchema.parse({
+          name: 'visual-check',
+          provider: 'agy',
+          model: DEFAULT_TEST_MODEL,
+          instruction: 'Inspect the generated asset.',
+        }),
+      ).toThrow(/workflow YAML no longer accepts provider execution settings.*runtime\.yaml/i);
     });
 
     it('validates provider_options.agy fields and rejects unsupported effort values', () => {
