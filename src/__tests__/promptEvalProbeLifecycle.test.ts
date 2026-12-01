@@ -127,6 +127,53 @@ async function expectCleanupFailureAfterWarningFlush(
   expect(warning.writes.join('')).toMatch(expectedWarning);
 }
 
+interface WindowsProcessTreeTestOptions {
+  readonly now?: () => number;
+  readonly sleep?: (ms: number) => Promise<void>;
+  readonly isProcessAlive?: (pid: number) => boolean;
+}
+
+type TerminateWindowsProcessTreeWithOptions = (
+  pid: number,
+  executeFile: (file: string, args: readonly string[], options: { timeout: number }) => Promise<unknown>,
+  options?: WindowsProcessTreeTestOptions,
+) => Promise<void>;
+
+const terminateWindowsProcessTreeWithOptions =
+  terminateWindowsProcessTree as unknown as TerminateWindowsProcessTreeWithOptions;
+
+function createVirtualClock(initialMs = 0) {
+  let clock = initialMs;
+  return {
+    now: () => clock,
+    sleep: async (ms: number) => {
+      clock += ms;
+    },
+  };
+}
+
+function captureStderrWrites() {
+  const writes: string[] = [];
+  const spy = vi.spyOn(process.stderr, 'write').mockImplementation((
+    ((
+      chunk: string | Uint8Array,
+      encodingOrCallback?: BufferEncoding | ((error?: Error | null) => void),
+      callback?: (error?: Error | null) => void,
+    ) => {
+      const written = typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8');
+      writes.push(written);
+      const pending = typeof encodingOrCallback === 'function' ? encodingOrCallback : callback;
+      pending?.();
+      return true;
+    }) as typeof process.stderr.write
+  ));
+  return {
+    writes,
+    output: () => writes.join(''),
+    restore: () => spy.mockRestore(),
+  };
+}
+
 // Windows CI boots node children slowly enough that a 500ms phase budget can
 // expire before the probe finishes starting (it then never spawns its
 // grandchild or prints its PIDs), so give each phase extra headroom there.
@@ -445,30 +492,463 @@ describe('prompt eval probe lifecycle', () => {
     }
   });
 
+  it('should fall back to taskkill /T /F when the initial WMI snapshot times out', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    let alive = true;
+    const executeFile = vi.fn(async (file: string) => {
+      if (file === 'powershell.exe') {
+        return new Promise(() => {});
+      }
+      alive = false;
+      return { stdout: 'SUCCESS: The process with PID 4321 has been terminated.\n' };
+    });
+    const stderr = captureStderrWrites();
+
+    try {
+      const cleanup = terminateWindowsProcessTreeWithOptions(4321, executeFile, {
+        isProcessAlive: (pid) => pid === 4321 && alive,
+      });
+      const expectation = expect(cleanup).resolves.toBeUndefined();
+      expectation.catch(() => {});
+      await vi.advanceTimersByTimeAsync(5_000);
+      await expectation;
+    } finally {
+      stderr.restore();
+      vi.useRealTimers();
+    }
+
+    const taskkillCalls = executeFile.mock.calls.filter(([file]) => file === 'taskkill');
+    expect(taskkillCalls).toEqual([
+      ['taskkill', ['/PID', '4321', '/T', '/F'], { timeout: 5_000 }],
+    ]);
+    expect(stderr.output()).not.toMatch(/Warning:.*cleanup/i);
+    expectWindowsCommandTimeoutsWithinGrace(executeFile);
+  });
+
   it.each([
     ['PowerShell fails', () => { throw new Error('PowerShell failed'); }],
     ['PowerShell returns malformed JSON', () => ({ stdout: '{invalid' })],
     ['PowerShell returns an unformatted date', () => ({ stdout: JSON.stringify({
       ProcessId: 4321, ParentProcessId: 1000, CreationDate: '/Date(1793278800000)/',
     }) })],
-  ])('should warn without taskkilling an unverified PID when %s during the initial snapshot', async (_scenario, query) => {
-    const executeFile = vi.fn(async (file: string) => (
-      file === 'powershell.exe' ? query() : undefined
-    ));
-    const warning = captureCleanupWarning(/Warning: Process tree cleanup warning: .*WMI process snapshot unavailable/);
+  ])('should fall back to taskkill /T /F when %s during the initial snapshot', async (_scenario, query) => {
+    let alive = true;
+    const clock = createVirtualClock(0);
+    const executeFile = vi.fn(async (file: string) => {
+      if (file === 'powershell.exe') {
+        return query();
+      }
+      alive = false;
+      return { stdout: 'SUCCESS: The process with PID 4321 has been terminated.\n' };
+    });
+    const stderr = captureStderrWrites();
 
     try {
-      await expectCleanupFailureAfterWarningFlush(
-        terminateWindowsProcessTree(4321, executeFile),
-        warning,
-        /WMI process snapshot unavailable/,
-        /Warning: Process tree cleanup warning: .*WMI process snapshot unavailable/,
-      );
+      await expect(terminateWindowsProcessTreeWithOptions(4321, executeFile, {
+        ...clock,
+        isProcessAlive: (pid) => pid === 4321 && alive,
+      })).resolves.toBeUndefined();
     } finally {
-      warning.restore();
+      stderr.restore();
     }
 
-    expect(executeFile.mock.calls.filter(([file]) => file === 'taskkill')).toHaveLength(0);
+    const taskkillCalls = executeFile.mock.calls.filter(([file]) => file === 'taskkill');
+    expect(taskkillCalls).toHaveLength(1);
+    expect(taskkillCalls[0]?.[1]).toEqual(['/PID', '4321', '/T', '/F']);
+    expect(stderr.output()).not.toMatch(/Warning:.*cleanup/i);
+    expectWindowsCommandTimeoutsWithinGrace(executeFile);
+  });
+
+  it.each([
+    [
+      'English not found error',
+      () => Object.assign(new Error('ERROR: The process "4321" not found.'), { code: 128 }),
+    ],
+    [
+      'English no running instance error',
+      () => Object.assign(new Error('taskkill failed'), {
+        stderr: 'ERROR: There is no running instance of the task.',
+        code: 128,
+      }),
+    ],
+    [
+      'non-English error with exit code 128',
+      () => Object.assign(new Error('エラー: プロセス "4321" が見つかりませんでした。'), {
+        stderr: 'エラー: プロセス "4321" が見つかりませんでした。',
+        code: 128,
+      }),
+    ],
+  ])('should treat fallback taskkill %s as already exited after WMI timeout without retrying', async (_scenario, createError) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const executeFile = vi.fn(async (file: string) => {
+      if (file === 'powershell.exe') {
+        return new Promise(() => {});
+      }
+      throw createError();
+    });
+    const stderr = captureStderrWrites();
+
+    try {
+      const cleanup = terminateWindowsProcessTreeWithOptions(4321, executeFile, {
+        isProcessAlive: () => false,
+      });
+      const expectation = expect(cleanup).resolves.toBeUndefined();
+      expectation.catch(() => {});
+      await vi.advanceTimersByTimeAsync(5_000);
+      await expectation;
+    } finally {
+      stderr.restore();
+      vi.useRealTimers();
+    }
+
+    const taskkillCalls = executeFile.mock.calls.filter(([file]) => file === 'taskkill');
+    expect(taskkillCalls).toHaveLength(1);
+    expect(taskkillCalls[0]?.[1]).toEqual(['/PID', '4321', '/T', '/F']);
+    expect(stderr.output()).not.toMatch(/Warning:.*cleanup/i);
+    expectWindowsCommandTimeoutsWithinGrace(executeFile);
+  });
+
+  it('should retry fallback taskkill once after a command timeout and succeed on the second attempt', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    let alive = true;
+    let taskkillAttempt = 0;
+    const executeFile = vi.fn(async (file: string) => {
+      if (file === 'powershell.exe') {
+        return new Promise(() => {});
+      }
+      taskkillAttempt += 1;
+      if (taskkillAttempt === 1) {
+        return new Promise(() => {});
+      }
+      alive = false;
+      return { stdout: 'SUCCESS: The process with PID 4321 has been terminated.\n' };
+    });
+    const stderr = captureStderrWrites();
+
+    try {
+      const cleanup = terminateWindowsProcessTreeWithOptions(4321, executeFile, {
+        isProcessAlive: (pid) => pid === 4321 && alive,
+      });
+      const expectation = expect(cleanup).resolves.toBeUndefined();
+      expectation.catch(() => {});
+      await vi.advanceTimersByTimeAsync(5_000);
+      await vi.advanceTimersByTimeAsync(5_000);
+      await vi.advanceTimersByTimeAsync(200);
+      await expectation;
+    } finally {
+      stderr.restore();
+      vi.useRealTimers();
+    }
+
+    const taskkillCalls = executeFile.mock.calls.filter(([file]) => file === 'taskkill');
+    expect(taskkillCalls).toEqual([
+      ['taskkill', ['/PID', '4321', '/T', '/F'], { timeout: 5_000 }],
+      ['taskkill', ['/PID', '4321', '/T', '/F'], { timeout: 4_800 }],
+    ]);
+    expect(stderr.output()).not.toMatch(/Warning:.*cleanup/i);
+    expectWindowsCommandTimeoutsWithinGrace(executeFile);
+  });
+
+  it('should handle idempotent second taskkill when the timed-out first taskkill already terminated the tree', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    let taskkillAttempt = 0;
+    let rejectFirstTaskkill: ((error: Error) => void) | undefined;
+    const executeFile = vi.fn(async (file: string) => {
+      if (file === 'powershell.exe') {
+        return new Promise(() => {});
+      }
+      taskkillAttempt += 1;
+      if (taskkillAttempt === 1) {
+        return new Promise((_resolve, reject) => {
+          rejectFirstTaskkill = reject;
+        });
+      }
+      throw Object.assign(new Error('エラー: プロセス "4321" が見つかりませんでした。'), {
+        stderr: 'エラー: プロセス "4321" が見つかりませんでした。',
+        code: 128,
+      });
+    });
+    const stderr = captureStderrWrites();
+
+    try {
+      const cleanup = terminateWindowsProcessTreeWithOptions(4321, executeFile, {
+        isProcessAlive: () => false,
+      });
+      const expectation = expect(cleanup).resolves.toBeUndefined();
+      expectation.catch(() => {});
+      await vi.advanceTimersByTimeAsync(5_000);
+      await vi.advanceTimersByTimeAsync(5_000);
+      await vi.advanceTimersByTimeAsync(200);
+      await expectation;
+      rejectFirstTaskkill?.(new Error('late first taskkill failure after race'));
+      await Promise.resolve();
+    } finally {
+      stderr.restore();
+      vi.useRealTimers();
+    }
+
+    const taskkillCalls = executeFile.mock.calls.filter(([file]) => file === 'taskkill');
+    expect(taskkillCalls).toEqual([
+      ['taskkill', ['/PID', '4321', '/T', '/F'], { timeout: 5_000 }],
+      ['taskkill', ['/PID', '4321', '/T', '/F'], { timeout: 4_800 }],
+    ]);
+    expect(stderr.output()).not.toMatch(/Warning:.*cleanup/i);
+    expectWindowsCommandTimeoutsWithinGrace(executeFile);
+  });
+
+  it('should reserve dedicated fallback budget from WINDOWS_CLEANUP_GRACE_MS even when the 15s WMI budget is exhausted', async () => {
+    let nowCalls = 0;
+    let clock = 0;
+    const now = () => {
+      nowCalls += 1;
+      if (nowCalls === 1) {
+        return 0;
+      }
+      if (clock < 15_000) {
+        clock = 15_000;
+      }
+      return clock;
+    };
+    const sleep = async (ms: number) => {
+      clock += ms;
+    };
+    let alive = true;
+    const executeFile = vi.fn(async (file: string) => {
+      if (file === 'powershell.exe') {
+        throw new Error('powershell.exe should not start after WMI budget is exhausted');
+      }
+      alive = false;
+      return { stdout: 'SUCCESS: The process with PID 4321 has been terminated.\n' };
+    });
+    const stderr = captureStderrWrites();
+
+    try {
+      await expect(terminateWindowsProcessTreeWithOptions(4321, executeFile, {
+        now,
+        sleep,
+        isProcessAlive: (pid) => pid === 4321 && alive,
+      })).resolves.toBeUndefined();
+    } finally {
+      stderr.restore();
+    }
+
+    expect(executeFile.mock.calls.filter(([file]) => file === 'powershell.exe')).toHaveLength(0);
+    expect(executeFile.mock.calls.filter(([file]) => file === 'taskkill')).toEqual([
+      ['taskkill', ['/PID', '4321', '/T', '/F'], { timeout: 5_000 }],
+    ]);
+    expect(stderr.output()).not.toMatch(/Warning:.*cleanup/i);
+    expectWindowsCommandTimeoutsWithinGrace(executeFile);
+  });
+
+  it.each([
+    [
+      'Access is denied',
+      () => Object.assign(new Error('ERROR: Access is denied.'), {
+        stderr: 'ERROR: Access is denied.',
+        code: 1,
+      }),
+      /Access is denied/i,
+    ],
+    [
+      'ENOENT',
+      () => Object.assign(new Error('spawn taskkill ENOENT'), { code: 'ENOENT' }),
+      /ENOENT/,
+    ],
+  ])('should fail immediately without retrying when fallback taskkill fails permanently with %s', async (_scenario, createError, expectedTaskkillError) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const executeFile = vi.fn(async (file: string) => {
+      if (file === 'powershell.exe') {
+        return new Promise(() => {});
+      }
+      throw createError();
+    });
+    const warning = captureCleanupWarning(/Warning: Process tree cleanup warning:/);
+
+    try {
+      const cleanup = terminateWindowsProcessTreeWithOptions(4321, executeFile, {
+        isProcessAlive: () => true,
+      });
+      const failureExpectation = expectCleanupFailureAfterWarningFlush(
+        cleanup,
+        warning,
+        new RegExp(`WMI process snapshot deadline exceeded.*${expectedTaskkillError.source}`, 'i'),
+        new RegExp(`Warning: Process tree cleanup warning: .*WMI process snapshot deadline exceeded.*${expectedTaskkillError.source}`, 'i'),
+      );
+      failureExpectation.catch(() => {});
+      await vi.advanceTimersByTimeAsync(5_000);
+      await failureExpectation;
+    } finally {
+      warning.restore();
+      vi.useRealTimers();
+    }
+
+    expect(executeFile.mock.calls.filter(([file]) => file === 'taskkill')).toHaveLength(1);
+    expectWindowsCommandTimeoutsWithinGrace(executeFile);
+  });
+
+  it('should warn and reject with retained PID when process remains alive after fallback taskkill until fallbackDeadline', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const executeFile = vi.fn(async (file: string) => {
+      if (file === 'powershell.exe') {
+        return new Promise(() => {});
+      }
+      return { stdout: 'SUCCESS: The process with PID 4321 has been terminated.\n' };
+    });
+    const warning = captureCleanupWarning(/Warning: Process tree cleanup warning:/);
+
+    try {
+      const cleanup = terminateWindowsProcessTreeWithOptions(4321, executeFile, {
+        isProcessAlive: () => true,
+      });
+      const failureExpectation = expectCleanupFailureAfterWarningFlush(
+        cleanup,
+        warning,
+        /retained processes: 4321.*WMI process snapshot deadline exceeded/,
+        /Warning: Process tree cleanup warning: .*retained processes: 4321.*WMI process snapshot deadline exceeded/,
+      );
+      failureExpectation.catch(() => {});
+      await vi.advanceTimersByTimeAsync(5_000);
+      await vi.advanceTimersByTimeAsync(10_000);
+      await failureExpectation;
+    } finally {
+      warning.restore();
+      vi.useRealTimers();
+    }
+
+    expect(executeFile.mock.calls.filter(([file]) => file === 'taskkill')).toHaveLength(1);
+    expectWindowsCommandTimeoutsWithinGrace(executeFile);
+  });
+
+  it('should treat EPERM from default process.kill(pid, 0) probe as alive until fallbackDeadline rather than throwing immediately', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const killSpy = vi.spyOn(process, 'kill').mockImplementation((targetPid: number, signal?: string | number) => {
+      if (targetPid === 4321 && signal === 0) {
+        throw Object.assign(new Error('operation not permitted'), { code: 'EPERM' });
+      }
+      return true;
+    });
+    const executeFile = vi.fn(async (file: string) => {
+      if (file === 'powershell.exe') {
+        return new Promise(() => {});
+      }
+      return { stdout: 'SUCCESS: The process with PID 4321 has been terminated.\n' };
+    });
+    const warning = captureCleanupWarning(/Warning: Process tree cleanup warning:/);
+
+    try {
+      let settled = false;
+      const cleanup = terminateWindowsProcessTreeWithOptions(4321, executeFile).finally(() => {
+        settled = true;
+      });
+      const failureExpectation = expectCleanupFailureAfterWarningFlush(
+        cleanup,
+        warning,
+        /retained processes: 4321.*WMI process snapshot deadline exceeded/,
+        /Warning: Process tree cleanup warning: .*retained processes: 4321.*WMI process snapshot deadline exceeded/,
+      );
+      failureExpectation.catch(() => {});
+      await vi.advanceTimersByTimeAsync(5_000);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(9_500);
+      await failureExpectation;
+    } finally {
+      warning.restore();
+      killSpy.mockRestore();
+      vi.useRealTimers();
+    }
+
+    const probeCalls = killSpy.mock.calls.filter(([pid, signal]) => pid === 4321 && signal === 0);
+    expect(probeCalls.length).toBeGreaterThan(1);
+    expectWindowsCommandTimeoutsWithinGrace(executeFile);
+  });
+
+  it('should catch unexpected errors thrown by isProcessAlive and reject after warning flush', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const executeFile = vi.fn(async (file: string) => {
+      if (file === 'powershell.exe') {
+        return new Promise(() => {});
+      }
+      return { stdout: 'SUCCESS: The process with PID 4321 has been terminated.\n' };
+    });
+    const warning = captureCleanupWarning(/Warning: Process tree cleanup warning:/);
+
+    try {
+      const cleanup = terminateWindowsProcessTreeWithOptions(4321, executeFile, {
+        isProcessAlive: () => {
+          throw new Error('probe failed unexpectedly');
+        },
+      });
+      const failureExpectation = expectCleanupFailureAfterWarningFlush(
+        cleanup,
+        warning,
+        /WMI process snapshot deadline exceeded.*probe failed unexpectedly/,
+        /Warning: Process tree cleanup warning: .*WMI process snapshot deadline exceeded.*probe failed unexpectedly/,
+      );
+      failureExpectation.catch(() => {});
+      await vi.advanceTimersByTimeAsync(5_000);
+      await failureExpectation;
+    } finally {
+      warning.restore();
+      vi.useRealTimers();
+    }
+
+    expect(executeFile.mock.calls.filter(([file]) => file === 'taskkill')).toHaveLength(1);
+    expectWindowsCommandTimeoutsWithinGrace(executeFile);
+  });
+
+  it('should wait across multiple polls for descendant PIDs extracted from fallback taskkill stdout to exit', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const executeFile = vi.fn(async (file: string) => {
+      if (file === 'powershell.exe') {
+        return new Promise(() => {});
+      }
+      return {
+        stdout: [
+          'SUCCESS: The process with PID 5001 (child process of PID 4321) has been terminated.',
+          'SUCCESS: The process with PID 4321 (child process of PID 1000) has been terminated.',
+          '',
+        ].join('\n'),
+      };
+    });
+    let childPolls = 0;
+    const isProcessAlive = vi.fn((pid: number) => (pid === 4321 ? false : ++childPolls < 2));
+    const stderr = captureStderrWrites();
+
+    try {
+      let settled = false;
+      const cleanup = terminateWindowsProcessTreeWithOptions(4321, executeFile, { isProcessAlive });
+      const cleanupResult = cleanup.then(
+        () => {
+          settled = true;
+          return { status: 'resolved' as const };
+        },
+        (error: unknown) => {
+          settled = true;
+          return { status: 'rejected' as const, error };
+        },
+      );
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(settled).toBe(false);
+      expect(childPolls).toBe(1);
+      await vi.advanceTimersByTimeAsync(100);
+      await expect(cleanupResult).resolves.toEqual({ status: 'resolved' });
+    } finally {
+      stderr.restore();
+      vi.useRealTimers();
+    }
+
+    expect(childPolls).toBe(2);
+    expect(stderr.output()).not.toMatch(/Warning:.*cleanup/i);
     expectWindowsCommandTimeoutsWithinGrace(executeFile);
   });
 
