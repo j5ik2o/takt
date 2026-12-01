@@ -28,7 +28,7 @@ function hasControlCharacter(value: string): boolean {
 }
 
 function defaultPlatform(): PathPlatform {
-  return process.platform === 'win32' ? 'win32' : 'posix';
+  return process.platform === 'win32' || path.sep === '\\' ? 'win32' : 'posix';
 }
 
 /** OS の実体解決（Windows では GetFinalPathNameByHandleW）を行う唯一の入口。 */
