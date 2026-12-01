@@ -859,14 +859,14 @@ describe('prompt eval probe lifecycle', () => {
       expect(settled).toBe(false);
       await vi.advanceTimersByTimeAsync(9_500);
       await failureExpectation;
+      const probeCalls = killSpy.mock.calls.filter(([pid, signal]) => pid === 4321 && signal === 0);
+      expect(probeCalls.length).toBeGreaterThan(1);
     } finally {
       warning.restore();
       killSpy.mockRestore();
       vi.useRealTimers();
     }
 
-    const probeCalls = killSpy.mock.calls.filter(([pid, signal]) => pid === 4321 && signal === 0);
-    expect(probeCalls.length).toBeGreaterThan(1);
     expectWindowsCommandTimeoutsWithinGrace(executeFile);
   });
 
