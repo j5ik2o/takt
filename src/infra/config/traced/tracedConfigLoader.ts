@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
-import { parse as parseYaml, YAMLParseError } from 'yaml';
 import type { SchemaShape, TracedValue } from 'traced-config';
+import { parseYaml } from '../../../shared/utils/yaml.js';
 import { setNestedConfigValue } from '../env/config-env-overrides.js';
 import {
   getGlobalTracedSchema,
@@ -49,26 +49,12 @@ function getNestedConfigValue(
   }, value);
 }
 
-function describeYamlParseError(error: unknown): string {
-  if (error instanceof YAMLParseError) {
-    const position = error.linePos?.[0];
-    return position === undefined ? error.code : `${error.code} at line ${position.line}, column ${position.col}`;
-  }
-  return error instanceof Error ? error.name : 'unknown error';
-}
-
 function createYamlParser(options: LoadConfigTraceOptions): (content: string) => unknown {
   return (content: string): unknown => {
-    let parsed: unknown;
-    try {
-      parsed = parseYaml(content);
-    } catch (error) {
-      const message = describeYamlParseError(error);
-      if (options.parseErrorPrefix) {
-        throw new Error(`${options.parseErrorPrefix}: ${message}`);
-      }
-      throw new Error(message);
-    }
+    const parsed: unknown = parseYaml(
+      content,
+      options.parseErrorPrefix === undefined ? undefined : { errorPrefix: options.parseErrorPrefix },
+    );
 
     const sanitized = options.sanitize ? options.sanitize(parsed) : parsed;
     if (sanitized != null && !isRecord(sanitized)) {

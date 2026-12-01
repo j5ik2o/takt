@@ -5,6 +5,7 @@ import type {
   CodexReasoningEffort,
   CopilotEffort,
   KiroEffort,
+  AgyEffort,
   DeepSeekReasoningEffort,
   DeepSeekHarnessProviderOptions,
   OpenCodeGuardProfile,
@@ -97,6 +98,18 @@ type RawProviderOptions = {
     guards?: RawProviderGuardOptions;
   };
   devin?: {
+    guards?: RawProviderGuardOptions;
+  };
+  agy?: {
+    effort?: AgyEffort;
+    agent?: string;
+    sandbox?: boolean;
+    allow_unsandboxed_commands?: boolean;
+    print_timeout_ms?: number;
+    add_dirs?: string[];
+    permissions?: {
+      deny?: string[];
+    };
     guards?: RawProviderGuardOptions;
   };
   deepseek_harness?: {
@@ -477,6 +490,35 @@ export function normalizeProviderOptions(
         : {}),
     };
   }
+  if (options.agy !== undefined) {
+    const agy = {
+      ...(options.agy.effort !== undefined ? { effort: options.agy.effort } : {}),
+      ...(options.agy.agent !== undefined ? { agent: options.agy.agent } : {}),
+      ...(options.agy.sandbox !== undefined ? { sandbox: options.agy.sandbox } : {}),
+      ...(options.agy.allow_unsandboxed_commands !== undefined
+        ? { allowUnsandboxedCommands: options.agy.allow_unsandboxed_commands }
+        : {}),
+      ...(options.agy.print_timeout_ms !== undefined
+        ? { printTimeoutMs: options.agy.print_timeout_ms }
+        : {}),
+      ...(options.agy.add_dirs !== undefined ? { addDirs: options.agy.add_dirs } : {}),
+      ...(options.agy.permissions !== undefined
+        ? {
+            permissions: {
+              ...(options.agy.permissions.deny !== undefined
+                ? { deny: options.agy.permissions.deny }
+                : {}),
+            },
+          }
+        : {}),
+      ...(options.agy.guards?.call_timeout_ms !== undefined
+        ? { guards: { callTimeoutMs: options.agy.guards.call_timeout_ms } }
+        : {}),
+    };
+    if (Object.keys(agy).length > 0) {
+      result.agy = agy;
+    }
+  }
   if (options.deepseek_harness !== undefined) {
     const deepseekOptionsPath = `${normalizationOptions.pathPrefix ?? 'provider_options'}.deepseek_harness`;
     const deepseekBaseUrlPath = `${deepseekOptionsPath}.base_url`;
@@ -733,6 +775,34 @@ export function mergeProviderOptions(
         ...result.devin,
         ...(layer.devin.guards !== undefined
           ? { guards: { ...result.devin?.guards, ...layer.devin.guards } }
+          : {}),
+      };
+    }
+    if (layer.agy) {
+      result.agy = {
+        ...result.agy,
+        ...(layer.agy.effort !== undefined ? { effort: layer.agy.effort } : {}),
+        ...(layer.agy.agent !== undefined ? { agent: layer.agy.agent } : {}),
+        ...(layer.agy.sandbox !== undefined ? { sandbox: layer.agy.sandbox } : {}),
+        ...(layer.agy.allowUnsandboxedCommands !== undefined
+          ? { allowUnsandboxedCommands: layer.agy.allowUnsandboxedCommands }
+          : {}),
+        ...(layer.agy.printTimeoutMs !== undefined
+          ? { printTimeoutMs: layer.agy.printTimeoutMs }
+          : {}),
+        ...(layer.agy.addDirs !== undefined ? { addDirs: [...layer.agy.addDirs] } : {}),
+        ...(layer.agy.permissions !== undefined
+          ? {
+              permissions: {
+                ...result.agy?.permissions,
+                ...(layer.agy.permissions.deny !== undefined
+                  ? { deny: [...layer.agy.permissions.deny] }
+                  : {}),
+              },
+            }
+          : {}),
+        ...(layer.agy.guards !== undefined
+          ? { guards: { ...result.agy?.guards, ...layer.agy.guards } }
           : {}),
       };
     }
@@ -1349,6 +1419,54 @@ export function resolveEffectiveProviderOptions(
     stepOptions?.devin?.guards?.callTimeoutMs,
     resolveProviderOptionOrigin(originResolver, 'devin.guards.callTimeoutMs', source),
   );
+  const agyEffort = selectProviderValue(
+    resolvedConfigOptions.agy?.effort,
+    personaOptions?.agy?.effort,
+    stepOptions?.agy?.effort,
+    resolveProviderOptionOrigin(originResolver, 'agy.effort', source),
+  );
+  const agyAgent = selectProviderValue(
+    resolvedConfigOptions.agy?.agent,
+    personaOptions?.agy?.agent,
+    stepOptions?.agy?.agent,
+    resolveProviderOptionOrigin(originResolver, 'agy.agent', source),
+  );
+  const agySandbox = selectProviderValue(
+    resolvedConfigOptions.agy?.sandbox,
+    personaOptions?.agy?.sandbox,
+    stepOptions?.agy?.sandbox,
+    resolveProviderOptionOrigin(originResolver, 'agy.sandbox', source),
+  );
+  const agyAllowUnsandboxedCommands = selectProviderValue(
+    resolvedConfigOptions.agy?.allowUnsandboxedCommands,
+    personaOptions?.agy?.allowUnsandboxedCommands,
+    stepOptions?.agy?.allowUnsandboxedCommands,
+    resolveProviderOptionOrigin(originResolver, 'agy.allowUnsandboxedCommands', source),
+  );
+  const agyPrintTimeoutMs = selectProviderValue(
+    resolvedConfigOptions.agy?.printTimeoutMs,
+    personaOptions?.agy?.printTimeoutMs,
+    stepOptions?.agy?.printTimeoutMs,
+    resolveProviderOptionOrigin(originResolver, 'agy.printTimeoutMs', source),
+  );
+  const agyAddDirs = selectProviderValue(
+    resolvedConfigOptions.agy?.addDirs,
+    personaOptions?.agy?.addDirs,
+    stepOptions?.agy?.addDirs,
+    resolveProviderOptionOrigin(originResolver, 'agy.addDirs', source),
+  );
+  const agyDenyRules = selectProviderValue(
+    resolvedConfigOptions.agy?.permissions?.deny,
+    personaOptions?.agy?.permissions?.deny,
+    stepOptions?.agy?.permissions?.deny,
+    resolveProviderOptionOrigin(originResolver, 'agy.permissions.deny', source),
+  );
+  const agyCallTimeoutMs = selectProviderValue(
+    resolvedConfigOptions.agy?.guards?.callTimeoutMs,
+    personaOptions?.agy?.guards?.callTimeoutMs,
+    stepOptions?.agy?.guards?.callTimeoutMs,
+    resolveProviderOptionOrigin(originResolver, 'agy.guards.callTimeoutMs', source),
+  );
   const claudeTerminalBackend = selectProviderValue(
     resolvedConfigOptions.claudeTerminal?.backend,
     personaOptions?.claudeTerminal?.backend,
@@ -1515,6 +1633,33 @@ export function resolveEffectiveProviderOptions(
     ...(devinCallTimeoutMs !== undefined
       ? { devin: { guards: { callTimeoutMs: devinCallTimeoutMs } } }
       : {}),
+    ...(agyEffort !== undefined
+      || agyAgent !== undefined
+      || agySandbox !== undefined
+      || agyAllowUnsandboxedCommands !== undefined
+      || agyPrintTimeoutMs !== undefined
+      || agyAddDirs !== undefined
+      || agyDenyRules !== undefined
+      || agyCallTimeoutMs !== undefined
+      ? {
+          agy: {
+            ...(agyEffort !== undefined ? { effort: agyEffort } : {}),
+            ...(agyAgent !== undefined ? { agent: agyAgent } : {}),
+            ...(agySandbox !== undefined ? { sandbox: agySandbox } : {}),
+            ...(agyAllowUnsandboxedCommands !== undefined
+              ? { allowUnsandboxedCommands: agyAllowUnsandboxedCommands }
+              : {}),
+            ...(agyPrintTimeoutMs !== undefined ? { printTimeoutMs: agyPrintTimeoutMs } : {}),
+            ...(agyAddDirs !== undefined ? { addDirs: [...agyAddDirs] } : {}),
+            ...(agyDenyRules !== undefined
+              ? { permissions: { deny: [...agyDenyRules] } }
+              : {}),
+            ...(agyCallTimeoutMs !== undefined
+              ? { guards: { callTimeoutMs: agyCallTimeoutMs } }
+              : {}),
+          },
+        }
+      : {}),
     ...(deepseekHarnessBaseUrl !== undefined
       || deepseekHarnessMaxTokens !== undefined
       || deepseekHarnessRequestTimeoutMs !== undefined
@@ -1651,6 +1796,22 @@ function stripClaudeAllowedTools(
     ...(providerOptions.devin !== undefined
       ? { devin: { ...providerOptions.devin } }
       : {}),
+    ...(providerOptions.agy !== undefined
+      ? {
+          agy: {
+            ...providerOptions.agy,
+            ...(providerOptions.agy.addDirs !== undefined
+              ? { addDirs: [...providerOptions.agy.addDirs] }
+              : {}),
+            ...(providerOptions.agy.permissions !== undefined
+              ? { permissions: { ...providerOptions.agy.permissions } }
+              : {}),
+            ...(providerOptions.agy.guards !== undefined
+              ? { guards: { ...providerOptions.agy.guards } }
+              : {}),
+          },
+        }
+      : {}),
     ...(providerOptions.deepseekHarness !== undefined
       ? { deepseekHarness: {
           ...providerOptions.deepseekHarness,
@@ -1769,6 +1930,14 @@ export const PROVIDER_OPTION_PATHS = [
   'kiro.guards.callTimeoutMs',
   'cursor.guards.callTimeoutMs',
   'devin.guards.callTimeoutMs',
+  'agy.effort',
+  'agy.agent',
+  'agy.sandbox',
+  'agy.allowUnsandboxedCommands',
+  'agy.printTimeoutMs',
+  'agy.addDirs',
+  'agy.permissions.deny',
+  'agy.guards.callTimeoutMs',
   'deepseekHarness.baseUrl',
   'deepseekHarness.maxTokens',
   'deepseekHarness.requestTimeoutMs',

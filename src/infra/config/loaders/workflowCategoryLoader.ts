@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { parse as parseYaml } from 'yaml';
 import { getWorkflowCategoriesPath } from '../global/workflowCategories.js';
+import { parseYaml } from '../../../shared/utils/yaml.js';
 import { getBuiltinWorkflowsDir } from '../paths.js';
 import { getLanguageResourcesDir } from '../../resources/index.js';
 import { resolveWorkflowConfigValues } from '../resolveWorkflowConfigValue.js';
@@ -23,7 +23,12 @@ function loadCategoryConfigFromPath(path: string, sourceLabel: string): Workflow
   if (!existsSync(path)) {
     return null;
   }
-  return parseWorkflowCategoryOverlay(parseYaml(readFileSync(path, 'utf-8')), sourceLabel);
+  return parseWorkflowCategoryOverlay(
+    parseYaml(readFileSync(path, 'utf-8'), {
+      errorPrefix: `Failed to parse workflow categories ${sourceLabel}`,
+    }),
+    sourceLabel,
+  );
 }
 
 export function getDefaultCategoriesPath(cwd: string): string {
@@ -36,7 +41,12 @@ export function loadDefaultCategories(cwd: string): CategoryConfig | null {
   if (!existsSync(filePath)) {
     return null;
   }
-  return parseWorkflowCategoryConfig(parseYaml(readFileSync(filePath, 'utf-8')), filePath);
+  return parseWorkflowCategoryConfig(
+    parseYaml(readFileSync(filePath, 'utf-8'), {
+      errorPrefix: `Failed to parse workflow categories ${filePath}`,
+    }),
+    filePath,
+  );
 }
 
 export function getWorkflowCategories(cwd: string): CategoryConfig | null {

@@ -5,7 +5,7 @@ import { synchronizeGoalBranch } from '../infra/goals/branch-sync.js';
 import { projectManagerDisplayEvents } from '../features/manager/savedEvents.js';
 import { GoalPullRequestUnavailableError, prepareGoalPullRequest } from '../infra/goals/pull-request.js';
 import { afterEach,beforeEach,describe,expect,it,vi } from 'vitest';
-import { clearGoalPullRequestStatusCache } from '../infra/goals/pull-request-status.js';
+import { clearGoalPullRequestStatusCache, readGoalPullRequestStatus } from '../infra/goals/pull-request-status.js';
 import { checkGoalCompletion,completeGoal,integrateGoalTask as integrateReviewedTask,reopenGoal,updateGoalBranches } from '../infra/goals/integration.js';
 import type { GoalIntegrationWithLegacyFlag } from './helpers/goal-fixtures.js';
 const integrateGoalTask: GoalIntegrationWithLegacyFlag = integrateReviewedTask;
@@ -173,6 +173,41 @@ describe('completion from the saved merged PR', () => {
     expect(await checkGoalCompletion('/project', goal.id, undefined, policy))
       .toMatchObject({ included: true, targetSha, goal: { status: 'completed' } });
     expect(github.command).toHaveBeenCalledTimes(2);
+  });
+
+  it('re-reads a merged PR on completion check even during the 60s failure backoff for a created goal', async () => {
+    goal = { ...goal, status: 'created' };
+    github.command
+      .mockRejectedValueOnce(new Error('GraphQL: API rate limit exceeded'))
+      .mockResolvedValueOnce(prResponse({ state: 'MERGED' }));
+
+    expect(await readGoalPullRequestStatus('/project', goal, undefined)).toEqual({ status: 'unavailable' });
+    expect(github.command).toHaveBeenCalledTimes(1);
+
+    vi.setSystemTime(new Date(Date.now() + 10_000));
+    expect(await checkGoalCompletion('/project', goal.id, undefined, policy))
+      .toMatchObject({ included: true, targetSha, goal: { status: 'completed' } });
+    expect(github.command).toHaveBeenCalledTimes(2);
+  });
+
+  it('re-reads a closed PR on completion check during the 60s failure backoff instead of falling back to content inclusion', async () => {
+    goal = { ...goal, status: 'awaiting_merge', questions: completionInquiries() };
+    doubles.contentIncluded.mockResolvedValue(true);
+    github.command
+      .mockRejectedValueOnce(new Error('GraphQL: API rate limit exceeded'))
+      .mockResolvedValueOnce(prResponse({ state: 'CLOSED' }));
+
+    expect(await readGoalPullRequestStatus('/project', goal, undefined)).toEqual({ status: 'unavailable' });
+    expect(github.command).toHaveBeenCalledTimes(1);
+
+    const before = structuredClone(goal);
+    vi.setSystemTime(new Date(Date.now() + 10_000));
+    expect(await checkGoalCompletion('/project', goal.id, undefined, policy)).toEqual({ included: false, goal: before });
+    expect(github.command).toHaveBeenCalledTimes(2);
+    expect(goal).toEqual(before);
+    expect(doubles.update).not.toHaveBeenCalled();
+    expect(goal.questions?.filter((question) => question.status === 'pending')).toHaveLength(3);
+    expect(goal.notifications?.filter((notification) => notification.kind === 'completed')).toEqual([]);
   });
 
   it('accepts a merged PR whose head SHA differs from the approved SHA', async () => {

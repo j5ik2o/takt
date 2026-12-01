@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { parse as parseYaml } from 'yaml';
+import { parseYaml } from '../../../shared/utils/yaml.js';
 import { z } from 'zod/v4';
 import type { FacetResolutionContext } from './resource-resolver.js';
 import { ExternalFacetPoolFileRawSchema, type ExternalFacetPoolFileRaw } from './facetPoolSchema.js';
@@ -32,7 +32,9 @@ export function loadExternalFacetPoolFile(
     );
   }
   const content = readFileSync(resolved.path, 'utf-8');
-  const parsed: unknown = parseYaml(content);
+  const parsed: unknown = parseYaml(content, {
+    errorPrefix: `Configuration error: failed to parse facet pool "${resolved.path}"`,
+  });
   let pool: ExternalFacetPoolFileRaw;
   try {
     pool = ExternalFacetPoolFileRawSchema.parse(parsed);

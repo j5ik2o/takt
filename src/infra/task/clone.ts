@@ -1,7 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { parse as parseYaml } from 'yaml';
+import { parseYaml } from '../../shared/utils/yaml.js';
 import { createTimestampedTaktBranchName } from '../../shared/utils/takt-branch-name.js';
 import { createLogger } from '../../shared/utils/index.js';
 import { resolveConfigValue } from '../config/index.js';
@@ -116,7 +116,7 @@ export function retireClone(request: CloneRetirementRequest): CloneRetirement {
     if (fs.existsSync(tasksFile)) {
       let parsed: unknown;
       try {
-        parsed = parseYaml(fs.readFileSync(tasksFile, 'utf-8'));
+        parsed = parseYaml(fs.readFileSync(tasksFile, 'utf-8'), { warningPolicy: 'suppress' });
       } catch {
         return { outcome: 'kept-ownership-unknown' };
       }

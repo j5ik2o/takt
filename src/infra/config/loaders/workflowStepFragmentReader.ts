@@ -1,5 +1,5 @@
 import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
-import { parse as parseYaml } from 'yaml';
+import { YamlDiagnosticError, parseYaml } from '../../../shared/utils/yaml.js';
 import { enumerateRawParallelSubSteps } from './workflowParallelTraversal.js';
 
 export type RawRecord = Record<string, unknown>;
@@ -124,7 +124,7 @@ export function readStepFragment(path: string, workflowPath: string, ref: string
     const message = failure instanceof Error ? failure.message : String(failure);
     throw new StepFragmentConfigurationError(
       `Configuration error in workflow ${workflowPath}: failed to parse step fragment "${ref}" at ${path}: ${message}`,
-      { cause: failure },
+      failure instanceof YamlDiagnosticError ? undefined : { cause: failure },
     );
   }
   if (!isPlainObject(parsed)) {

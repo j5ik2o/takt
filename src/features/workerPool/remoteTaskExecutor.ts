@@ -25,7 +25,7 @@ const deliverySchema = RemoteInterventionDeliverySchema.extend({ kind: z.literal
 
 export function createRemoteTaskExecutor(environment: NodeJS.ProcessEnv): RemoteTaskExecutor {
   const childEnvironment = { ...environment };
-  for (const provider of ['codex', 'claude', 'cursor', 'copilot', 'kiro', 'devin']) {
+  for (const provider of ['codex', 'claude', 'cursor', 'copilot', 'kiro', 'devin', 'agy']) {
     delete childEnvironment[envVarNameFromPath(`${provider}_cli_path`)];
   }
   const workspace = (id: string): string => join(getGlobalConfigDir(), 'worker-executions', z.string().uuid().parse(id));
