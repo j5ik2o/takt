@@ -220,8 +220,8 @@ describe('the save marks a normal goal completion when the notifying caller asks
     expect(await pending(dir)).toEqual([{ name: task.name, runSlug: RUN_SLUG }]);
   });
 
-  // R2: the mark follows the caller's condition (a run slug), not the schema's (a run slug or an execution id).
-  it('does not mark a goal completion saved without a run slug', async () => {
+  // R2: an execution id alone carries the attempt identity, so the save marks it like a run slug (#222).
+  it('marks a goal completion saved with only an execution id', async () => {
     const dir = project();
     const runner = new TaskRunner(dir);
     const task = running(dir, runner, { runSlug: false });
@@ -233,8 +233,11 @@ describe('the save marks a normal goal completion when the notifying caller asks
     expect(saved).toMatchObject({ status: 'failed', goal_id: goalId, completion: completion(false) });
     expect(saved.run_slug).toBeUndefined();
     expect(saved.execution_id).toBeDefined();
-    expect(saved.completion_publication_pending).toBeUndefined();
-    expect(await pending(dir)).toEqual([]);
+    expect(saved.completion_publication_pending).toBe(true);
+    expect(saved.pending_completion_publications).toEqual([
+      expect.objectContaining({ goal_id: goalId, status: 'failed', execution_id: saved.execution_id }),
+    ]);
+    expect(await pending(dir)).toEqual([{ name: task.name, runSlug: undefined }]);
   });
 
   // R3
@@ -402,21 +405,26 @@ describe('the read back stays on the attempt that notifies', () => {
 
     const result = await runWithWorkerPool(runner, [], 1, dir, undefined, undefined, 60_000, 'run');
 
-    // Premise: the next attempt's record is a marked goal completion of another execution, so a read
-    // back that ignores the execution id would find it and publish it.
+    // Premise: the next attempt's record is a marked goal completion of another execution, while the
+    // durable outbox preserves both attempts (#227), so a read back that ignores the attempt identity
+    // would publish or clear the wrong one.
     expect(seen.firstExecutionId).toEqual(expect.any(String));
     expect(seen.nextExecutionId).toEqual(expect.any(String));
     expect(seen.nextExecutionId).not.toBe(seen.firstExecutionId);
     expect(seen.nextRecord).toMatchObject({
       status: 'completed', goal_id: goalId, execution_id: seen.nextExecutionId, run_slug: NEXT_RUN,
       completion: nextCompletion, completion_publication_pending: true,
+      pending_completion_publications: [
+        expect.objectContaining({ goal_id: goalId, status: 'failed', run_slug: FIRST_RUN, execution_id: seen.firstExecutionId }),
+        expect.objectContaining({ goal_id: goalId, status: 'completed', run_slug: NEXT_RUN, execution_id: seen.nextExecutionId }),
+      ],
     });
     expect(result).toEqual({ success: 0, fail: 1, executedTaskNames: [added.name] });
-    // A: the caller notifies its own attempt, from its result.
+    // A: the caller notifies its own attempt, from its preserved outbox entry.
     expect(save).toHaveBeenCalledExactlyOnceWith(dir, {
-      kind: 'completion', goalId, taskName: added.name, runSlug: FIRST_RUN, result: firstCompletion,
+      kind: 'completion', goalId, taskName: added.name, runSlug: FIRST_RUN, executionId: seen.firstExecutionId, result: firstCompletion,
     });
-    // B: the next attempt keeps its mark for the daemon.
+    // B: the next attempt keeps its mark for the daemon, while the first attempt's outbox entry is cleared.
     expect(rawRecord(dir, added.name)).toMatchObject({
       execution_id: seen.nextExecutionId, run_slug: NEXT_RUN, completion_publication_pending: true,
     });
@@ -425,8 +433,10 @@ describe('the read back stays on the attempt that notifies', () => {
     expect(invalid).toEqual([]);
     expect(completions.map((item) => ({ name: item.name, runSlug: item.runSlug, executionId: item.executionId })))
       .toEqual([{ name: added.name, runSlug: NEXT_RUN, executionId: seen.nextExecutionId }]);
-    // C: nothing clears a mark on behalf of the first attempt.
-    expect(clear).not.toHaveBeenCalled();
+    // C: the caller clears only the first attempt's own outbox entry, never the next attempt's.
+    expect(clear).toHaveBeenCalledExactlyOnceWith(added.name, {
+      goalId, status: 'failed', runSlug: FIRST_RUN,
+    });
   });
 });
 
@@ -520,17 +530,19 @@ function executeWithDaemonFirst(dir: string, shape: AttemptShape): DaemonFirst {
   ) => {
     const requested = parallel?.publishesGoalCompletion === true;
     const success = shape === 'normal';
-    let runSlug: string;
     let result: TaskResult & Requested;
+    let returned: { success: boolean; runSlug?: string; executionId?: string; completion?: GoalTaskResult };
     if (shape === 'normal') {
-      runSlug = RUN_SLUG;
-      result = taskResult(runner.updateRunningTaskExecution(task.name, { runSlug }), true, requested);
+      result = taskResult(runner.updateRunningTaskExecution(task.name, { runSlug: RUN_SLUG }), true, requested);
       runner.completeTask(result);
+      returned = { success, runSlug: RUN_SLUG, completion: result.completion };
     } else {
-      runSlug = SETUP_RUN_SLUG;
-      const started = runner.updateRunningTaskExecution(task.name, { runSlug });
+      const started = runner.updateRunningTaskExecution(task.name, { runSlug: SETUP_RUN_SLUG });
       result = taskResult({ ...started, runSlug: undefined }, false, requested);
       runner.failTask(result);
+      // #222: a pre-workflow pause drops the run slug from both the save and the result, leaving only
+      // the execution id so the save, the caller's notice, and the daemon resend share one attempt.
+      returned = { success, executionId: started.executionId, completion: result.completion };
     }
     seen.savedRecord = rawRecord(dir, task.name);
     const reports: PendingCompletionReports = { invalid: (_key, error) => { seen.errors.push(error); }, valid: () => {} };
@@ -541,7 +553,7 @@ function executeWithDaemonFirst(dir: string, shape: AttemptShape): DaemonFirst {
       async (repositoryDirectory, id) => new GoalStore(repositoryDirectory).getSync(id),
       (error) => { seen.errors.push(error); });
     seen.copiesBeforeNotice = (await inboxFiles(dir)).length;
-    return { success, runSlug, completion: result.completion };
+    return returned;
   });
   return seen;
 }
@@ -575,19 +587,21 @@ describe('the caller and the daemon send one attempt under one inbox event id', 
     } else {
       expect(seen.savedRecord).toMatchObject({ status: 'failed', execution_id: expect.any(String) });
       expect(seen.savedRecord!.run_slug).toBeUndefined();
-      // The paused attempt is not marked (P1), so only the caller's notice reaches the inbox.
-      expect(seen.resent).toEqual([]);
-      expect(seen.copiesBeforeNotice).toBe(0);
+      // The paused attempt is marked by its execution id (P1, #222), so the daemon resends it before
+      // the caller's notice, under the same execution-keyed event id.
+      expect(seen.resent).toEqual([{ name: added.name, runSlug: undefined, executionId: expect.any(String) }]);
+      expect(seen.copiesBeforeNotice).toBe(1);
     }
     const copies = await inboxFiles(dir);
-    expect(copies).toHaveLength(normal ? 2 : 1);
+    expect(copies).toHaveLength(2);
 
     const eventIds: string[] = [];
     await consumeInbox(dir, async (input) => { eventIds.push(input.eventId); });
 
     expect(eventIds).toHaveLength(copies.length);
     const inboxDirectory = await new DaemonPersistedFiles(getGlobalConfigDir()).inboxDirectory(dir);
-    expect([...new Set(eventIds)]).toEqual([completionEventId(inboxDirectory, added.name, 'run', normal ? RUN_SLUG : SETUP_RUN_SLUG)]);
+    const attemptId = normal ? RUN_SLUG : seen.resent[0]!.executionId!;
+    expect([...new Set(eventIds)]).toEqual([completionEventId(inboxDirectory, added.name, normal ? 'run' : 'execution', attemptId)]);
     expect(await inboxFiles(dir)).toEqual([]);
     expect(await pending(dir)).toEqual([]);
   });
