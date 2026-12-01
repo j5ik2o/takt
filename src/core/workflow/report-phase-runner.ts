@@ -512,13 +512,15 @@ async function runSingleReportAttempt(
     const responseSessionId = result.sessionId ?? options.sessionId;
     const compactionMatchesResponse = compactionSessionId === undefined
       || compactionSessionId === responseSessionId;
-    if (result.status === 'done' && compactionDetected && compactionMatchesResponse) {
+    const outputFailure = classifyRetryableFailure(step, result, validateReportContent);
+    if (result.status === 'done' && compactionDetected && compactionMatchesResponse
+      && (validateReportContent === undefined || outputFailure !== undefined)) {
       return {
         failureReason: 'context_compacted',
         errorMessage: buildRetryableFailureEventError('context_compacted'),
       };
     }
-    return classifyRetryableFailure(step, result, validateReportContent);
+    return outputFailure;
   };
   const callOptions: RunAgentOptions = {
     ...options,

@@ -1,8 +1,12 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import * as fs from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { BuiltinProjectRuntime } from '../features/workerPool/builtinProjectRuntime.js';
+import { RemoteWorkerRuntime } from '../features/workerPool/remoteWorkerRuntime.js';
+import { WorkerRegistry } from '../infra/worker-pool/workerRegistry.js';
+import { CLAIM_RETRY_INTERVAL_MS } from '../features/tasks/execute/claimTasks.js';
+import { RemoteAssignmentSchema, WORKER_PROTOCOL_VERSION, type WorkerResponse } from '../core/worker-pool/remoteProtocol.js';
 import { GoalStore } from '../infra/goals/store.js';
 import { TaskRunner } from '../infra/task/runner.js';
 import { TaskStore } from '../infra/task/store.js';
@@ -45,7 +49,13 @@ vi.mock('../features/tasks/execute/runTaskExecution.js', () => ({ executeRunTask
 vi.mock('../features/tasks/execute/providerPreflight.js', () => ({ checkQueuedTaskProviders: doubles.preflight }));
 vi.mock('node:fs', async (original) => {
   const actual = await original<typeof import('node:fs')>();
-  return { ...actual, openSync: vi.fn(actual.openSync), writeFileSync: vi.fn(actual.writeFileSync), closeSync: vi.fn(actual.closeSync) };
+  return {
+    ...actual,
+    openSync: vi.fn(actual.openSync),
+    readFileSync: vi.fn(actual.readFileSync),
+    writeFileSync: vi.fn(actual.writeFileSync),
+    closeSync: vi.fn(actual.closeSync),
+  };
 });
 vi.mock('../shared/utils/spawn.js', async (original) => ({
   ...await original<typeof import('../shared/utils/spawn.js')>(), terminateManagedProcesses: doubles.terminate,
@@ -910,3 +920,362 @@ it('leaves a builtin goal task pending when its runtime assignment returns befor
   await new Promise<void>((resolve) => setImmediate(resolve));
   expect(fatal).not.toHaveBeenCalled();
 });
+
+// #288 / #238 & #239: deterministic prepareInput failures (setup_failed), transient host I/O (transient_retry),
+// lock-side recheck, worker connection preservation, and retry reservation release on setup failure.
+function remoteExecutionEntries(): string[] {
+  const dir = join(cwd, '.takt', 'remote-executions');
+  return existsSync(dir) ? readdirSync(dir) : [];
+}
+
+const RUNTIME_UNKNOWN_DEFAULT_ASSIGNMENT = stringifyYaml({
+  version: 1,
+  companion: { enabled: false },
+  provider: {
+    defaults: { assignment: 'missing-default' },
+    profiles: { base: { provider: 'mock', model: 'base-model' } },
+    targets: { internal_agents: { selector: { profile: 'base' } } },
+    assignments: { keep: { defaults: { profile: 'base' } } },
+  },
+});
+
+const RUNTIME_FIXED_MCP_SECRET = stringifyYaml({
+  version: 1,
+  companion: { enabled: false },
+  provider: {
+    defaults: { profile: 'base' },
+    profiles: { base: { provider: 'mock', model: 'base-model' } },
+    targets: { internal_agents: { selector: { profile: 'base' } } },
+    assignments: { keep: { defaults: { profile: 'base' } } },
+  },
+  mcp: {
+    servers: {
+      test: {
+        type: 'http',
+        url: 'https://example.test/mcp',
+        headers: { Authorization: 'Bearer literal-fixed-secret' },
+      },
+    },
+  },
+});
+
+const BROKEN_BUNDLE_WORKFLOW = [
+  'name: broken-bundle',
+  'steps:',
+  '  - name: call-missing',
+  '    kind: workflow_call',
+  '    call: missing-sub-workflow',
+  '    rules:',
+  '      - condition: COMPLETE',
+  '        next: COMPLETE',
+  '',
+].join('\n');
+
+// Normal control: healthy remote task claims, stages input-manifest.json, and exposes running remoteRecords.
+it('claims a healthy remote goal task and stages its execution input manifest', async () => {
+  const claim = await enableRemote();
+  writeFileSync(runtimeFile(), ORIGINAL_RUNTIME);
+  const task = runner.addTask('healthy remote work', {
+    goal_id: goalRecord().id,
+    workflow: 'remote-test',
+    runtime_assignment: 'keep',
+  });
+  await runtime.inspect();
+  const reply = await claim(task.name);
+  expect(reply).toMatchObject({ kind: 'claim', assignment: { taskName: task.name, workerName: 'w1' } });
+  if (reply.kind !== 'claim' || reply.assignment === null) throw new Error('Expected assignment');
+  expect(existsSync(join(cwd, '.takt', 'remote-executions', reply.assignment.executionId, 'input-manifest.json'))).toBe(true);
+  expect(savedTask(task.name)?.status).toBe('running');
+  const snapshot = await runtime.inspect();
+  expect('kind' in snapshot).toBe(false);
+  if (!('kind' in snapshot)) {
+    expect(snapshot.remoteRecords).toContainEqual(expect.objectContaining({
+      status: 'running',
+      assignment: expect.objectContaining({ taskName: task.name, executionId: reply.assignment.executionId }),
+    }));
+  }
+});
+
+// R1: Class A deterministic prepareInput failures save as setup_failed without rejecting, leave no staged dir,
+// notify the manager once (clearing completion_publication_pending), and allow healthy tasks to claim.
+it.each([
+  'missing workflow',
+  'invalid workflow bundle',
+  'unknown provider.defaults.assignment',
+  'fixed MCP secret',
+] as const)('saves deterministic remote prepareInput failure as setup_failed without rejecting: %s', async (condition) => {
+  const claim = await enableRemote();
+  if (condition === 'invalid workflow bundle') {
+    writeFileSync(join(cwd, '.takt/workflows/broken-bundle.yaml'), BROKEN_BUNDLE_WORKFLOW);
+  } else if (condition === 'unknown provider.defaults.assignment') {
+    writeFileSync(runtimeFile(), RUNTIME_UNKNOWN_DEFAULT_ASSIGNMENT);
+  } else if (condition === 'fixed MCP secret') {
+    writeFileSync(runtimeFile(), RUNTIME_FIXED_MCP_SECRET);
+  }
+
+  const workflow = condition === 'missing workflow'
+    ? undefined
+    : condition === 'invalid workflow bundle' ? 'broken-bundle' : 'remote-test';
+  const task = runner.addTask(`deterministic fail: ${condition}`, {
+    goal_id: goalRecord().id,
+    ...(workflow === undefined ? {} : { workflow }),
+  });
+  const next = runner.addTask('healthy follow-up work', { goal_id: goalRecord().id, workflow: 'remote-test' });
+
+  await runtime.inspect();
+  expect(await claim(task.name)).toEqual({ kind: 'claim', assignment: null });
+
+  const failed = savedTask(task.name)!;
+  expect(failed).toMatchObject({
+    status: 'failed',
+    failure: { error: expect.any(String) },
+    run_slug: expect.stringMatching(/^setup-/),
+    completion: { success: false, workflowResult: 'error' },
+  });
+  expect(failed.completion_publication_pending).toBeUndefined();
+  expect(completionEvents(task.name)).toMatchObject([{
+    event: { runSlug: failed.run_slug, result: failed.completion },
+  }]);
+  expect(remoteExecutionEntries()).toEqual([]);
+
+  // Project-wide config fixtures must be restored before claiming the next healthy task.
+  if (condition === 'unknown provider.defaults.assignment' || condition === 'fixed MCP secret') {
+    writeFileSync(runtimeFile(), ORIGINAL_RUNTIME);
+  }
+  expect(await claim(next.name)).toMatchObject({ kind: 'claim', assignment: { taskName: next.name } });
+  expect(completionEvents(task.name)).toHaveLength(1);
+});
+
+// R2: repairing a missing workflow or unknown provider.defaults.assignment before the lock-side recheck keeps the task pending.
+it.each(['missing workflow', 'unknown provider.defaults.assignment'] as const)(
+  'skips remote setup failure when %s is repaired before lock-side recheck and claims on the next attempt',
+  async (condition) => {
+    const claim = await enableRemote();
+    const lateWorkflowPath = join(cwd, '.takt/workflows/late-remote.yaml');
+    if (condition === 'unknown provider.defaults.assignment') {
+      writeFileSync(runtimeFile(), RUNTIME_UNKNOWN_DEFAULT_ASSIGNMENT);
+    }
+    const task = runner.addTask(`repaired ${condition}`, {
+      goal_id: goalRecord().id,
+      workflow: condition === 'missing workflow' ? 'late-remote' : 'remote-test',
+    });
+
+    const recheck = beforeGoalTaskSetupFailure(() => {
+      if (condition === 'missing workflow') {
+        writeFileSync(
+          lateWorkflowPath,
+          'name: late-remote\nsteps:\n  - name: work\n    instruction: Complete the task\n    rules:\n      - condition: when(true)\n        next: COMPLETE\n',
+        );
+      } else {
+        writeFileSync(runtimeFile(), ORIGINAL_RUNTIME);
+      }
+    });
+
+    expect(await claim(task.name)).toEqual({ kind: 'claim', assignment: null });
+    expect(recheck).toHaveBeenCalledOnce();
+    expect(savedTask(task.name)?.status).toBe('pending');
+    expect(readManagerEvents(cwd)).toEqual([]);
+
+    expect(await claim(task.name)).toMatchObject({ kind: 'claim', assignment: { taskName: task.name } });
+    expect(recheck).toHaveBeenCalledOnce();
+  },
+);
+
+// R3 (+ review-r1 #3): Class B transient host I/O failures (Phase 2 write ENOSPC and Phase 1 read EIO)
+// keep the task pending, emit no manager event, preserve inspect() ProjectWork, enforce 5s cooldown, and recover cleanly.
+it.each(['phase2-write-ENOSPC', 'phase1-read-EIO'] as const)(
+  'keeps task pending with 5s cooldown and healthy inspect snapshot on transient %s during remote prepareInput',
+  async (scenario) => {
+    const actualFs = await vi.importActual<typeof import('node:fs')>('node:fs');
+    const claim = await enableRemote();
+    const task = runner.addTask(`transient ${scenario}`, { goal_id: goalRecord().id, workflow: 'remote-test' });
+    let transientActive = true;
+    const baseNow = Date.now();
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(baseNow);
+
+    if (scenario === 'phase2-write-ENOSPC') {
+      vi.mocked(fs.writeFileSync).mockImplementation((file, data, options) => {
+        if (transientActive && typeof file === 'string' && file.includes('remote-executions')) {
+          throw Object.assign(new Error('No space left on device'), { code: 'ENOSPC' });
+        }
+        return actualFs.writeFileSync(file, data, options);
+      });
+    } else {
+      vi.mocked(fs.readFileSync).mockImplementation(((file: fs.PathOrFileDescriptor, options?: unknown) => {
+        if (transientActive && typeof file === 'string' && file.endsWith('remote-test.yaml')) {
+          throw Object.assign(new Error('Input/output error'), { code: 'EIO' });
+        }
+        return actualFs.readFileSync(file, options as never);
+      }) as typeof fs.readFileSync);
+    }
+
+    try {
+      expect(await claim(task.name)).toEqual({ kind: 'claim', assignment: null });
+      expect(savedTask(task.name)?.status).toBe('pending');
+      expect(readManagerEvents(cwd)).toEqual([]);
+      expect(remoteExecutionEntries()).toEqual([]);
+
+      // inspect() must still return ProjectWork so RemoteWorkerRuntime.hasCompleteSnapshot() stays intact.
+      const snapshot = await runtime.inspect();
+      expect('kind' in snapshot).toBe(false);
+      if (!('kind' in snapshot)) {
+        expect(snapshot.tasks).toContainEqual(expect.objectContaining({ taskName: task.name }));
+      }
+
+      // Even after the host I/O error clears, immediate retry during the 5s cooldown returns null.
+      transientActive = false;
+      nowSpy.mockReturnValue(baseNow + CLAIM_RETRY_INTERVAL_MS - 1);
+      expect(await claim(task.name)).toEqual({ kind: 'claim', assignment: null });
+      expect(savedTask(task.name)?.status).toBe('pending');
+
+      // After the 5s cooldown expires, claim succeeds normally.
+      nowSpy.mockReturnValue(baseNow + CLAIM_RETRY_INTERVAL_MS + 1);
+      expect(await claim(task.name)).toMatchObject({ kind: 'claim', assignment: { taskName: task.name } });
+      expect(savedTask(task.name)?.status).toBe('running');
+    } finally {
+      vi.mocked(fs.writeFileSync).mockImplementation(actualFs.writeFileSync);
+      vi.mocked(fs.readFileSync).mockImplementation(actualFs.readFileSync);
+    }
+  },
+);
+
+// R4 (integrated): RemoteWorkerRuntime + BuiltinProjectRuntime keeps the worker connection open (no sink.fail/close)
+// on both deterministic setup failure and transient ENOSPC during prepareInput.
+it.each(['setup_failed', 'transient_retry'] as const)(
+  'does not disconnect the remote worker when BuiltinProjectRuntime hits %s during prepareInput',
+  async (failureKind) => {
+    const actualFs = await vi.importActual<typeof import('node:fs')>('node:fs');
+    await enableRemote();
+    const task = runner.addTask(`worker-stay-connected-${failureKind}`, {
+      goal_id: goalRecord().id,
+      ...(failureKind === 'setup_failed' ? {} : { workflow: 'remote-test' }),
+    });
+    const registryDir = join(cwd, '.takt', 'worker-registry-r4');
+    mkdirSync(registryDir, { recursive: true });
+    const registry = new WorkerRegistry(registryDir);
+    const registered = await registry.add('w1', 1);
+
+    const pool = new TaskDispatcher({
+      workers: [],
+      projects: async () => [cwd],
+      wake: vi.fn(),
+      onError: vi.fn(),
+      factory: { create: () => runtime },
+    });
+    const workerRuntime = new RemoteWorkerRuntime({
+      directory: registryDir,
+      dispatcher: pool,
+      version: '1.0',
+      now: () => Date.now(),
+    });
+    const messages: WorkerResponse[] = [];
+    const sink = {
+      send: vi.fn((response: WorkerResponse) => { messages.push(response); }),
+      close: vi.fn(),
+      fail: vi.fn(),
+    };
+    const envelope = <T extends object>(body: T) => ({
+      protocolVersion: WORKER_PROTOCOL_VERSION as typeof WORKER_PROTOCOL_VERSION,
+      requestId: randomUUID(),
+      workerId: registered.registration.name,
+      registrationGeneration: registered.registration.registrationGeneration,
+      ...body,
+    });
+
+    if (failureKind === 'transient_retry') {
+      vi.mocked(fs.writeFileSync).mockImplementation((file, data, options) => {
+        if (typeof file === 'string' && file.includes('remote-executions')) {
+          throw Object.assign(new Error('No space left on device'), { code: 'ENOSPC' });
+        }
+        return actualFs.writeFileSync(file, data, options);
+      });
+    }
+
+    try {
+      await workerRuntime.restore();
+      await workerRuntime.receive(registered.token, envelope({ kind: 'connect' as const, version: '1.0', canExecute: true, active: [] }), sink);
+      await workerRuntime.receive(registered.token, envelope({ kind: 'pull' as const }), sink);
+      await workerRuntime.check();
+
+      expect(sink.fail).not.toHaveBeenCalled();
+      expect(sink.close).not.toHaveBeenCalled();
+      expect(workerRuntime.connectionCount).toBe(1);
+      expect(messages).toContainEqual(expect.objectContaining({ kind: 'assignment', assignment: null }));
+      expect(savedTask(task.name)?.status).toBe(failureKind === 'setup_failed' ? 'failed' : 'pending');
+    } finally {
+      vi.mocked(fs.writeFileSync).mockImplementation(actualFs.writeFileSync);
+      await workerRuntime.close();
+      await pool.close();
+    }
+  },
+);
+
+// R7: a pending remote retry task holding retryReservation=true and workLocation=<id> that hits a setup failure
+// transitions to failed while preserving workLocation and releasing retryReservation/retryReady/retryWaitUntil.
+it.each(['missing workflow', 'unavailable runtime assignment'] as const)(
+  'preserves workLocation and releases retryReservation when a pending remote retry fails setup: %s',
+  async (condition) => {
+    const claim = await enableRemote();
+    const registrationGeneration = randomUUID();
+    const workLocation = randomUUID();
+    if (condition === 'unavailable runtime assignment') {
+      writeFileSync(runtimeFile(), RUNTIME_WITHOUT_VANISHED);
+    }
+    const task = runner.addTask(`retry setup fail: ${condition}`, {
+      goal_id: goalRecord().id,
+      ...(condition === 'missing workflow' ? {} : { workflow: 'remote-test', runtime_assignment: 'vanished' }),
+    });
+    const reservedAssignment = RemoteAssignmentSchema.parse({
+      projectId: cwd, taskName: task.name, workerId: 'w1', workerName: 'w1',
+      registrationGeneration, executionId: workLocation, assignmentGeneration: 1, requestId: 'prev-req',
+      originalSha: 'a'.repeat(40), origin: join(cwd, '.takt', 'origin.git'), branch: `takt/remote-${workLocation}`,
+      leaseExpiresAt: Date.now() + 60_000, lastAcknowledgedLogSequence: 0, controlSequence: 0,
+      workLocation, retryReservation: true, retryReady: true, retryWaitUntil: Date.now() + 120_000,
+    });
+    new TaskStore(cwd).update((current) => ({
+      tasks: current.tasks.map((entry) => entry.name !== task.name ? entry : {
+        ...entry,
+        worker_name: 'w1',
+        assignment_generation: 1,
+        remote_assignment: reservedAssignment,
+      }),
+    }));
+
+    const reply = await runtime.remote({
+      kind: 'claim',
+      taskName: task.name,
+      workerId: 'w1',
+      registrationGeneration,
+      requestId: randomUUID(),
+      leaseExpiresAt: Date.now() + 60_000,
+    });
+    expect(reply).toEqual({ kind: 'claim', assignment: null });
+
+    const failed = savedTask(task.name)!;
+    expect(failed).toMatchObject({
+      status: 'failed',
+      run_slug: expect.stringMatching(/^setup-/),
+      remote_assignment: {
+        workLocation,
+        retryReservation: false,
+        retryReady: false,
+      },
+    });
+    expect(failed.remote_assignment?.retryWaitUntil).toBeUndefined();
+    expect(completionEvents(task.name)).toHaveLength(1);
+
+    const snapshot = await runtime.inspect();
+    expect('kind' in snapshot).toBe(false);
+    if (!('kind' in snapshot)) {
+      expect(snapshot.remoteRecords).toContainEqual(expect.objectContaining({
+        status: 'failed',
+        assignment: expect.objectContaining({
+          taskName: task.name,
+          workLocation,
+          retryReservation: false,
+        }),
+      }));
+    }
+    expect(claim).toBeTypeOf('function');
+  },
+);

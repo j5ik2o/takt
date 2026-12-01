@@ -98,9 +98,11 @@ function resolveConfiguredWorkflowStepCallTimeoutMs(
               ? providerOptions?.kiro?.guards?.callTimeoutMs
               : provider === 'devin'
                 ? providerOptions?.devin?.guards?.callTimeoutMs
-                : provider === 'pi'
-                  ? providerOptions?.pi?.guards?.callTimeoutMs
-                  : undefined;
+                : provider === 'agy'
+                  ? providerOptions?.agy?.guards?.callTimeoutMs
+                  : provider === 'pi'
+                    ? providerOptions?.pi?.guards?.callTimeoutMs
+                    : undefined;
 }
 
 export function resolveWorkflowStepCallTimeoutMs(

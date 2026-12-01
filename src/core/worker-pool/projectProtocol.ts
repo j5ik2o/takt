@@ -33,6 +33,8 @@ export const ProjectReplySchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('error'), id: z.string(), message: z.string() }).strict(),
   z.object({ kind: z.literal('finished'), taskName: z.string() }).strict(),
   z.object({ kind: z.literal('hooks'), taskNames: z.array(z.string()) }).strict(),
+  // A self-initiated diagnostic the child sends once: one warning that needs no reply (#188/#200).
+  z.object({ kind: z.literal('warning'), message: z.string() }).strict(),
 ]);
 
 export type ProjectRequest = z.infer<typeof ProjectRequestSchema>;

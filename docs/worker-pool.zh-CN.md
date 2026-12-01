@@ -10,7 +10,7 @@ worker pool 将 daemon 自动执行的 manager 目标任务分配给 daemon 所�
 
 daemon 确定任务的原始 SHA 并将其 push 到 origin。worker 从 origin 获取该 SHA 的代码，从 daemon 接收任务指示、附件、workflow、facet 和解析后的配置。无需在各 worker 上手动放置仓库专用的 TAKT 配置或 workflow。
 
-worker 将成果 push 到 origin，并把 run 日志和报告发送给 daemon。daemon 接收记录、fetch 成果并核对 SHA 后才保存完成状态。连接成功本身不代表任务成功。如果保存的目标任务结果向 manager 发送通知失败，保存的记录会保留完成发布标记，daemon 会依据该标记重新发送通知。这适用于内置 worker 和远程 worker 的结果，也包括 setup 失败。例外是由内置 worker 执行（PR 合并任务除外）、且在其 workflow 开始前因目标暂停而停止的任务：它保存时没有该标记，因此通知失败时只会输出警告，不会重新发送。
+worker 将成果 push 到 origin，并把 run 日志和报告发送给 daemon。daemon 接收记录、fetch 成果并核对 SHA 后才保存完成状态。连接成功本身不代表任务成功。
 
 ## 准备 daemon 机器
 
@@ -82,9 +82,7 @@ exec takt worker --url "$WORKER_DAEMON_URL"
 
 ## 验证与运行限制
 
-在 worker 启动输出中确认 `Worker cloud-1 connected`。随后在 daemon 机器的 manager 中提交目标任务，检查任务列表中的 worker 名称、执行结果，以及汇集到 daemon 的 run 日志和报告。任务也可能由 `builtin` 执行。如果为了单独验证远程执行而临时将内置上限设为0，验证后应恢复并重启 daemon。在此期间，PR 合并任务、没有 origin 的任务，以及在内置 worker 上失败后、从 daemon 机器上保存的原 run 恢复的重试无法推进。等待期间，任务列表中会显示该重试的等待原因 `Waiting for the builtin worker: this retry resumes a run saved on the daemon machine, and the builtin worker concurrency is 0`，daemon 也会针对该任务输出一次警告。
-
-daemon 停止时，会请求内置 worker 进程退出，如果该进程在 5 秒内没有退出就停止它。与内置 worker 进程的通信失败时（例如连接断开，或请求在 30 秒内没有回复）也是如此。届时如果为 setup 失败、无法读取的任务或远程 worker 的结果而启动的结束 hook 仍在运行，会有一行警告写明这些 hook 所属的任务。这些 hook 不算作已运行，其结果也不会被记录，但 hook 进程本身可能继续运行。由内置 worker 自己执行的任务的结束 hook 不会出现在该警告中。届时尚未开始的结束 hook 不会运行，也不会发出警告。
+在 worker 启动输出中确认 `Worker cloud-1 connected`。随后在 daemon 机器的 manager 中提交目标任务，检查任务列表中的 worker 名称、执行结果，以及汇集到 daemon 的 run 日志和报告。任务也可能由 `builtin` 执行。如果为了单独验证远程执行而临时将内置上限设为0，验证后应恢复并重启 daemon。在此期间，PR 合并任务和没有 origin 的任务无法推进。
 
 断开连接的执行可在60秒 lease 期限内在同一 worker 上继续。过期任务被记录为失败，已接收的记录保留。失败任务会在原 worker 上预留一个槽位。requeue/retry 时，如果原 worker 的工作目录仍在，可以恢复执行。注册被删除或重试时持续断连60秒，则使用其他 worker 的空闲容量，从保存的原始 SHA 重新开始。工作目录丢失时，也会在新目录中从原始 SHA 开始。不会把执行中途的状态转移到其他 worker。
 
@@ -96,4 +94,4 @@ takt worker remove cloud-1
 
 删除注册会使连接令牌失效，但不会撤销已经分发的 Git 令牌。必要时还需在 GitHub 上撤销。gh 和 provider 的认证也应在其签发方管理。分发的认证会传给任务子进程，因此只应注册可信的 worker 机器。注册和认证分发不提供按仓库隔离权限的能力。
 
-PR 合并任务、没有 origin 的任务，以及从 daemon 机器上保存的原 run 恢复的重试，仅由内置 worker 执行。不支持按标签或 provider 分配任务，不通过云 API 或 SSH 创建、启动、删除机器，也不通过 manager 对话注册、删除 worker 或签发令牌。执行环境的准备和启动由用户的云端配置负责。
+PR 合并任务和没有 origin 的任务仅由内置 worker 执行。不支持按标签或 provider 分配任务，不通过云 API 或 SSH 创建、启动、删除机器，也不通过 manager 对话注册、删除 worker 或签发令牌。执行环境的准备和启动由用户的云端配置负责。

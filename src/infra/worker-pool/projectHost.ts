@@ -3,11 +3,23 @@ import { fileURLToPath } from 'node:url';
 import { spawnManagedProcess } from '../../shared/utils/spawn.js';
 import { ProjectReplySchema, type ProjectReply, type ProjectRequest } from '../../core/worker-pool/projectProtocol.js';
 import type { PendingTaskReason, ProjectClaimRetry, ProjectStartResult, ProjectWaitingResult, ProjectWork, WorkerProject } from '../../core/worker-pool/types.js';
-import { reportDaemonError } from '../daemon/diagnostics.js';
+import { reportDaemonError, reportDaemonMessage } from '../daemon/diagnostics.js';
 import { warn } from '../../shared/ui/LogManager.js';
 import { sanitizeSensitiveText } from '../../shared/utils/sensitiveText.js';
 import { sanitizeTerminalText } from '../../shared/utils/text.js';
+import { truncateUtf8 } from '../../shared/utils/utf8.js';
+import { MAX_DUAL_WARNING_BYTES } from '../../features/tasks/execute/pendingSetupFailures.js';
 import type { RemoteProjectRequest, RemoteProjectReply } from '../../core/worker-pool/remoteProtocol.js';
+
+/**
+ * The child bounds the line already. The host checks the final `message` and, only when it somehow
+ * exceeds the limit, cuts it from the end in place of the child's reduction; it never sanitizes the
+ * finished line again, so a second pass cannot shift its size.
+ */
+function limitDualWarning(message: string): string {
+  if (Buffer.byteLength(message, 'utf8') <= MAX_DUAL_WARNING_BYTES) return message;
+  return truncateUtf8(message, MAX_DUAL_WARNING_BYTES).value;
+}
 
 export class BuiltinProjectHost implements WorkerProject {
   private readonly managed;
@@ -43,8 +55,17 @@ export class BuiltinProjectHost implements WorkerProject {
     });
     void this.exited.catch((error: unknown) => this.report(error));
     this.managed.child.on('message', (value: unknown) => {
+      let reply: ProjectReply;
       try {
-        const reply = ProjectReplySchema.parse(value);
+        reply = ProjectReplySchema.parse(value);
+      } catch (error) { this.report(error); void this.close().catch((failure: unknown) => this.report(failure)); return; }
+      // A self-initiated warning needs no reply and answers no request (#188/#200). Its own failure,
+      // written or sent, stays in this branch: it never closes the host nor fails the next inspect.
+      if (reply.kind === 'warning') {
+        this.reportWarning(reply.message);
+        return;
+      }
+      try {
         if (reply.kind === 'finished') { this.finished(reply.taskName); return; }
         if (reply.kind === 'hooks') { this.hookTaskNames = reply.taskNames; return; }
         const request = this.pending.get(reply.id);
@@ -59,6 +80,20 @@ export class BuiltinProjectHost implements WorkerProject {
 
   private report(error: unknown): void {
     reportDaemonError(error);
+  }
+
+  /**
+   * Shows one aggregated child warning on the daemon's existing diagnostic outlet. The line is
+   * bounded here as well as in the child, so a hand-written or older child cannot exceed the log.
+   * A failed output is not retried, not repeated on the child's stderr, and does not stop the host;
+   * a diagnostic that cannot be shown is dropped rather than logged again.
+   */
+  private reportWarning(message: string): void {
+    try {
+      reportDaemonMessage(limitDualWarning(message));
+    } catch {
+      // The warning was received once; its output failure stays out of the response handling.
+    }
   }
 
   private end(error: unknown = new Error('Builtin worker process exited')): void {

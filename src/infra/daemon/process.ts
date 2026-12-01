@@ -1,5 +1,5 @@
 import { once } from 'node:events';
-import type { CommandRequest, IoOptions, LaunchedProcess, ProcessObservation, ProcessOwner, ProcessPort } from '../../core/daemon/io.js';
+import type { CommandPort, CommandRequest, IoOptions, LaunchedProcess, ProcessObservation, ProcessOwner, ProcessPort } from '../../core/daemon/io.js';
 import { spawnManagedProcess } from '../../shared/utils/spawn.js';
 import { resolveWindowsPowerShellExecutablePathAsync } from '../../shared/utils/executable-path-async.js';
 import { AsyncCommand, validateCommand } from './command.js';
@@ -10,15 +10,16 @@ const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', '
 const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const PS_START = /^(Sun|Mon|Tue|Wed|Thu|Fri|Sat) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) +([1-9]|[12]\d|3[01]) ([01]\d|2[0-3]):([0-5]\d):([0-5]\d) ([1-9]\d{3})$/;
 
-async function psStart(pid: number, options: IoOptions): Promise<string | undefined> {
-  const result = await new AsyncCommand().run({ executable: '/bin/ps', args: ['-p', String(pid), '-o', 'lstart='],
+async function psStart(pid: number, options: IoOptions, command: CommandPort = new AsyncCommand()): Promise<string | undefined> {
+  const result = await command.run({ executable: '/bin/ps', args: ['-p', String(pid), '-o', 'lstart='],
     cwd: '/', env: { ...process.env, LC_ALL: 'C', LANG: 'C', TZ: 'UTC0' }, maxOutputBytes: 4096 }, options);
   if (result.code !== 0 || result.truncated) return undefined;
   const text = Buffer.from(result.stdout).toString('utf8').trim();
   return PS_START.test(text) ? text : undefined;
 }
 
-export async function readProcessOwner(pid: number, options: IoOptions): Promise<(ProcessOwner & { startTime: string }) | undefined> {
+/** `command` lets a checker own the observation process; the daemon keeps AsyncCommand. */
+export async function readProcessOwner(pid: number, options: IoOptions, command: CommandPort = new AsyncCommand()): Promise<(ProcessOwner & { startTime: string }) | undefined> {
   options.signal.throwIfAborted();
   if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error('Invalid process PID');
   if (process.platform === 'linux') {
@@ -33,7 +34,7 @@ export async function readProcessOwner(pid: number, options: IoOptions): Promise
     return { pid, startTime: `linux-start-v3:${boot}:${ticks}` };
   }
   if (process.platform === 'darwin') {
-    const value = await psStart(pid, options);
+    const value = await psStart(pid, options, command);
     if (value === undefined) return undefined;
     const match = PS_START.exec(value)!;
     const date = new Date(Date.UTC(Number(match[7]), MONTHS.indexOf(match[2]!), Number(match[3]), Number(match[4]), Number(match[5]), Number(match[6])));
@@ -42,7 +43,7 @@ export async function readProcessOwner(pid: number, options: IoOptions): Promise
   }
   if (process.platform === 'win32') {
     const executable = await resolveWindowsPowerShellExecutablePathAsync();
-    const result = await new AsyncCommand().run({ executable,
+    const result = await command.run({ executable,
       args: ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().ToString('O')`],
       cwd: process.cwd(), env: { ...process.env }, maxOutputBytes: 4096 }, options);
     const value = Buffer.from(result.stdout).toString('utf8').trim();
@@ -56,7 +57,7 @@ function isMissing(pid: number): boolean {
   try { process.kill(pid, 0); return false; } catch (error) { if (hasCode(error, 'ESRCH')) return true; throw error; }
 }
 
-export async function observeProcess(owner: ProcessOwner, options: IoOptions): Promise<ProcessObservation> {
+export async function observeProcess(owner: ProcessOwner, options: IoOptions, command: CommandPort = new AsyncCommand()): Promise<ProcessObservation> {
   const scope = ioScope(options);
   try {
     if (!Number.isSafeInteger(owner.pid) || owner.pid <= 0 || owner.startTime === '') throw new Error('Invalid process owner');
@@ -66,9 +67,9 @@ export async function observeProcess(owner: ProcessOwner, options: IoOptions): P
     let current: Awaited<ReturnType<typeof readProcessOwner>>;
     // tasks.yaml の既存 run は ps の表示形式を保存している。
     if (PS_START.test(owner.startTime) && (process.platform === 'darwin' || process.platform === 'linux')) {
-      const startTime = await psStart(owner.pid, bounded);
+      const startTime = await psStart(owner.pid, bounded, command);
       if (startTime !== undefined) current = { pid: owner.pid, startTime };
-    } else current = await readProcessOwner(owner.pid, bounded);
+    } else current = await readProcessOwner(owner.pid, bounded, command);
     scope.signal.throwIfAborted();
     if (current === undefined) return isMissing(owner.pid) ? { kind: 'dead' } : { kind: 'unknown', reason: 'Process identity unavailable' };
     if (current.startTime === owner.startTime) return { kind: 'alive', owner: current };

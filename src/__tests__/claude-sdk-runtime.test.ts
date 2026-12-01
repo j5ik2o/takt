@@ -69,7 +69,7 @@ describe('Claude SDK runtime preflight', () => {
     expect(doubles.execFile).not.toHaveBeenCalled();
   });
 
-  it('does not run a modified managed CLI before the integrity check rejects it', async () => {
+  it('does not launch the managed CLI when the integrity check fails', async () => {
     const cause = new Error('Managed SDK integrity check failed.');
     doubles.inspect.mockResolvedValue({ state: 'missing', cause });
     await expect(assertClaudeSdkRuntime({ tools: ['Read'] })).rejects.toMatchObject({

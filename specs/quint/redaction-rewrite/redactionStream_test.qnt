@@ -45,6 +45,23 @@ module designWide {
   import redactionStream(HOLD_UNION = true, EMIT_UNION = true, RESUME = true, RESUME_PREV = true, PREVIEW_UNION = true,
     ESCAPE_PARITY = true, PREV_CLOSERS = true, FROM_LAST_SCAN = true, SKIP_NEW_ONLY = true, PV_SMALL = 1, PV_HIDE_ALL = true, NEXT_WORD = true, HOLD_NEXT_WORD = true, RESUME_AT_END = true, SECRET_ON = true, RECHECK_HELD = true, HELD_ALIVE_CHECK = true, RECHECK_VALUES = true, ESC_CARRY = true, CAP = 16).* from "./redactionStream"
 
+  /// P denotes a FAKE word. The first newline is inside a complete
+  /// occurrence. The second is held only by the overlapping suffix.
+  /// The third write (`[N]`) is the held write of READ-6: it must skip its attempt. `scanned` keeps where the last
+  /// attempt stopped reading (`redactionStream.qnt`, `attempt`), so a held write leaves it as the previous write left
+  /// it (`2`, after `[P,P]`), and an attempt would move it to `5` (no cut: `t.length()`) or `0` (a cut: `scanned: 0`).
+  /// That pins the scan amount directly, so a version that re-reads the whole window with the same output is red.
+  /// The last write is pinned to what that write itself produced: the reference commits all five symbols
+  /// (`P⏎PPN`) and the `V` stays pending, and the skipping stream matches it. A cumulative `emitted.length()`
+  /// alone would pass even when earlier writes, not this one, supplied the count.
+  run overlappingCompletionTest =
+    init.then(write([P, N])).then(write([P, P]))
+      .expect(skip.scanned == 2)
+      .then(write([N])).expect(skip.heldSkipped and skip.pending.length() == 5 and skip.emitted.length() == 0
+        and skip.pending[0] == P and skip.pending[4] == N and skip.scanned == 2 and safety)
+      .then(write([V])).expect(ref.emitted.length() == 5 and ref.pending.length() == 1 and ref.pending[0] == V
+        and skip.emitted.length() == 5 and skip.pending.length() == 1 and skip.pending[0] == V and safety)
+
   /// M1 (#213): `password='a\⏎--password=''a'⏎<S>'⏎`. The new reading closes the first quote on
   /// line 2 and shows the V on line 3; the previous reading hides it. The union stream holds line 2
   /// until the previous reading's quote closes, so the V is hidden.
@@ -321,7 +338,7 @@ module valuesDropSkipped {
   run droppedSecretSkippedTest =
     init
       .then(write([P, N])).then(write([P, P])).then(writeDropping([V]))
-      .expect(not(skip.held) and ref.emitted.length() == 2 and not(skipSound))
+      .expect(ref.emitted.length() == 2 and not(skipSound))
 }
 
 module escapeNoCarry {
@@ -355,4 +372,23 @@ module heldNoAliveCheck {
     init
       .then(write([P, N])).then(write([P])).then(write([V]))
       .expect(ref.emitted.length() == 2 and not(skipSound))
+}
+
+module releaseCoveredCut {
+  import redactionStream(HOLD_UNION = true, EMIT_UNION = true, RESUME = true, RESUME_PREV = true, PREVIEW_UNION = true,
+    ESCAPE_PARITY = true, PREV_CLOSERS = true, FROM_LAST_SCAN = true, SKIP_NEW_ONLY = true, PV_SMALL = 1, PV_HIDE_ALL = true, NEXT_WORD = true, HOLD_NEXT_WORD = true, RESUME_AT_END = true, SECRET_ON = true, RECHECK_HELD = true, HELD_ALIVE_CHECK = true, RECHECK_VALUES = true, ESC_CARRY = true, CAP = 16).* from "./redactionStream"
+
+  /// Mutate just the candidate's proved-empty return into an ordinary commit
+  /// with the value hold omitted. The reference still sees the live value.
+  action release = all {
+    not(done), secretLive, skip.held,
+    allCutsHeld(skip.pending.append(P), true),
+    written' = written.append(P),
+    ref' = writeRef(ref, [P], true),
+    skip' = withPreview(attempt({ ...skip, pending: skip.pending.append(P) }, false)),
+    done' = done, secretLive' = secretLive,
+  }
+  run prematureCommitTest =
+    init.then(write([P, N])).then(write([P])).then(release)
+      .expect(not(skipSound))
 }

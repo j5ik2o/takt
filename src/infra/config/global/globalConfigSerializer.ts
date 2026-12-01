@@ -142,6 +142,9 @@ export function serializeGlobalConfig(config: GlobalConfig): Record<string, unkn
   if (config.devinCliPath) {
     raw.devin_cli_path = config.devinCliPath;
   }
+  if (config.agyCliPath) {
+    raw.agy_cli_path = config.agyCliPath;
+  }
   if (config.copilotGithubToken) {
     raw.copilot_github_token = config.copilotGithubToken;
   }

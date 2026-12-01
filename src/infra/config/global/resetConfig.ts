@@ -1,8 +1,8 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { parse as parseYaml } from 'yaml';
 import type { Language } from '../../../core/models/index.js';
 import { DEFAULT_LANGUAGE } from '../../../shared/constants.js';
+import { parseYaml } from '../../../shared/utils/yaml.js';
 import { getLanguageResourcesDir } from '../../resources/index.js';
 import { getGlobalConfigPath } from '../paths.js';
 import { invalidateGlobalConfigCache } from './globalConfig.js';
@@ -16,7 +16,9 @@ export interface ResetGlobalConfigResult {
 function detectConfigLanguage(configPath: string): Language {
   if (!existsSync(configPath)) return DEFAULT_LANGUAGE;
   const raw = readFileSync(configPath, 'utf-8');
-  const parsed = parseYaml(raw) as { language?: unknown } | null;
+  const parsed = parseYaml(raw, {
+    errorPrefix: `Configuration error: failed to parse ${configPath}`,
+  }) as { language?: unknown } | null;
   if (parsed && typeof parsed !== 'object') {
     throw new Error(`Invalid config format: ${configPath} must be a YAML object.`);
   }

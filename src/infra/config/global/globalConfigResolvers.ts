@@ -112,6 +112,19 @@ export function resolveDevinCliPath(): string | undefined {
   return validateCliPath(config.devinCliPath, 'devin_cli_path');
 }
 
+export function resolveAgyCliPath(): string | undefined {
+  const envPath = process.env[envVarNameFromPath('agy_cli_path')];
+  if (envPath !== undefined) {
+    return validateCliPath(envPath, 'TAKT_AGY_CLI_PATH');
+  }
+
+  const config: GlobalConfig = loadGlobalConfig();
+  if (config.agyCliPath === undefined) {
+    return undefined;
+  }
+  return validateCliPath(config.agyCliPath, 'agy_cli_path');
+}
+
 export function resolveCopilotGithubToken(): string | undefined {
   const envKey = process.env[envVarNameFromPath('copilot_github_token')];
   if (envKey) return envKey;

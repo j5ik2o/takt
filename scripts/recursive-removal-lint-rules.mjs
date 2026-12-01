@@ -35,6 +35,7 @@ export const recursiveRemovalAllowlist = [
   { file: 'src/features/repertoire/atomic-update.ts', function: 'cleanupResiduals', count: 2, reason: 'provider・設定・パッケージ・画像・一時ファイルの置き場。クローンに届かない' },
   { file: 'src/features/tasks/githubImages.ts', function: 'cleanup', count: 1, reason: 'provider・設定・パッケージ・画像・一時ファイルの置き場。クローンに届かない' },
   { file: 'src/features/tasks/execute/workflowExecutionBundle.ts', function: 'publishWorkflowExecutionBundle', count: 1, reason: 'provider・設定・パッケージ・画像・一時ファイルの置き場。クローンに届かない' },
+  { file: 'src/features/workerPool/remoteExecutionInput.ts', function: 'prepareRemoteExecutionInput', count: 1, reason: '同じ処理で作ったばかりの remote 実行入力の置き場。作業クローンには触れない' },
   { file: 'src/features/workflowAuthoring/attachExecutionBundle.ts', function: 'validateFullResumeStack', count: 1, reason: 'provider・設定・パッケージ・画像・一時ファイルの置き場。クローンに届かない' },
   { file: 'src/infra/claude/mcp-config.ts', function: 'cleanup', count: 1, reason: 'provider・設定・パッケージ・画像・一時ファイルの置き場。クローンに届かない' },
   { file: 'src/infra/claude/mcp-config.ts', function: 'prepareClaudeMcpConfig', count: 1, reason: 'provider・設定・パッケージ・画像・一時ファイルの置き場。クローンに届かない' },

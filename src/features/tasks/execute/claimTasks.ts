@@ -19,6 +19,7 @@ import {
 } from './prMergeCloneClaimGate.js';
 import { logGateHeld, tryAcquireCloneGateFile } from '../../merge/clone-swap-gate.js';
 import { isQuietManagedClonePath } from './prMergeCloneQuietCheck.js';
+import { PendingSetupFailures, type PendingSetupFailure, type ReleasedSetupFailure } from './pendingSetupFailures.js';
 
 const log = createLogger('claim-tasks');
 
@@ -38,13 +39,20 @@ export class TaskClaimLockUnavailableError extends Error {
 }
 
 /**
+ * Claims up to `count` pending tasks and reports the goal tasks this write set up as failed.
+ *
  * #294: the claim is synchronous when no saved PR merge task is pending, and its promise otherwise.
  * The only clone gate it must take is on a pending PR merge task, so callers that predate the gate
  * keep their refusal-before-write behaviour; a caller of a merge task awaits the claim.
+ *
+ * `pendingSetupFailures`, when given, receives a failed manager notification for the finish hook of
+ * the same save: `publishSetupFailure` reports it through this batch instead of the usual warning,
+ * and the caller owns the batch until it hands it to that hook side or releases it in its `finally`.
  */
 export function claimTasksWithGoalCompletions(
   taskRunner: TaskRunner, count: number, cwd: string, signal: AbortSignal,
   goalTasksOnly = false,
+  pendingSetupFailures?: PendingSetupFailures,
 ): { tasks: TaskInfo[]; setupFailedTasks: TaskState[] }
   | Promise<{ tasks: TaskInfo[]; setupFailedTasks: TaskState[] }> {
   if (count <= 0 || signal.aborted) return { tasks: [], setupFailedTasks: [] };
@@ -61,13 +69,14 @@ export function claimTasksWithGoalCompletions(
   const hasGatedMerge = taskStates.some((task) => task.status === 'pending'
     && (!goalTasksOnly || task.goalId !== undefined) && isSavedPrMergeTaskState(task)
     && isQuietManagedClonePath(cwd, task.worktreePath!));
-  if (!hasGatedMerge) return claimTasksWithoutMergeClones(taskRunner, count, cwd, hasPending);
-  return claimTasksUnderCloneGates(taskRunner, count, cwd, hasPending, goalTasksOnly);
+  if (!hasGatedMerge) return claimTasksWithoutMergeClones(taskRunner, count, cwd, hasPending, pendingSetupFailures);
+  return claimTasksUnderCloneGates(taskRunner, count, cwd, hasPending, goalTasksOnly, pendingSetupFailures);
 }
 
 /** The claim exactly as it was for a batch without a saved PR merge task. */
 function claimTasksWithoutMergeClones(
   taskRunner: TaskRunner, count: number, cwd: string, hasPending: boolean,
+  pendingSetupFailures?: PendingSetupFailures,
 ): { tasks: TaskInfo[]; setupFailedTasks: TaskState[] } {
   try {
     const setupFailedTasks: TaskState[] = [];
@@ -76,7 +85,8 @@ function claimTasksWithoutMergeClones(
       createRuntimeAssignmentSetupGuard(cwd),
       (task) => {
         setupFailedTasks.push(task);
-        publishSetupFailure(taskRunner, cwd, task);
+        const pending = publishSetupFailure(taskRunner, cwd, task, pendingSetupFailures);
+        if (pending !== undefined) pendingSetupFailures?.add(pending);
       },
     );
     return { tasks, setupFailedTasks };
@@ -88,6 +98,7 @@ function claimTasksWithoutMergeClones(
 
 async function claimTasksUnderCloneGates(
   taskRunner: TaskRunner, count: number, cwd: string, hasPending: boolean, goalTasksOnly: boolean,
+  pendingSetupFailures?: PendingSetupFailures,
 ): Promise<{ tasks: TaskInfo[]; setupFailedTasks: TaskState[] }> {
   try {
     // Goal tasks saved as failed while being claimed never reach an execution; the caller runs their
@@ -97,18 +108,17 @@ async function claimTasksUnderCloneGates(
     // failure save. A competing candidate stays pending; the claim never moves on to another task.
     const ownedGates = takeSavedCloneGates(taskRunner, cwd, goalTasksOnly);
     try {
+      const reportSetupFailure = (task: TaskState): void => {
+        setupFailedTasks.push(task);
+        const pending = publishSetupFailure(taskRunner, cwd, task, pendingSetupFailures);
+        if (pending !== undefined) pendingSetupFailures?.add(pending);
+      };
       const tasks = ownedGates.length === 0
-        ? taskRunner.claimNextTasks(count, createRuntimeAssignmentSetupGuard(cwd), (task) => {
-          setupFailedTasks.push(task);
-          publishSetupFailure(taskRunner, cwd, task);
-        })
+        ? taskRunner.claimNextTasks(count, createRuntimeAssignmentSetupGuard(cwd), reportSetupFailure)
         : taskRunner.claimTasksForClaimedClones(
           ownedGates.map((gate) => ({ taskName: gate.taskName, clonePath: gate.clonePath, lease: gate })),
           createRuntimeAssignmentSetupGuard(cwd),
-          (task) => {
-            setupFailedTasks.push(task);
-            publishSetupFailure(taskRunner, cwd, task);
-          },
+          reportSetupFailure,
         ).claimed;
       return { tasks, setupFailedTasks };
     } finally {
@@ -277,14 +287,41 @@ export function publishTaskCompletion(
 /**
  * The setup failure is already saved in tasks.yaml, so a failed manager notification must not lose
  * the claim. It is shown on the terminal: a manager auto run writes it to its run log only.
+ *
+ * Returns the failed notification for the finish hook of the same save when `report` is given; the
+ * caller then shows it, alone or together with the lost hook. Without `report`, the usual manager
+ * warning is shown here. Never throws: the claim is saved before this runs.
  */
-export function publishSetupFailure(taskRunner: TaskRunner, cwd: string, task: TaskState): void {
+export function publishSetupFailure(
+  taskRunner: TaskRunner, cwd: string, task: TaskState, report?: PendingSetupFailures,
+): PendingSetupFailure | undefined {
   try {
     publishAndClearPendingMark((taskName, identity) => taskRunner.clearCompletionPublicationPending(taskName, identity), cwd, task);
+    return undefined;
   } catch (error) {
     const detail = sanitizeSensitiveText(getErrorMessage(error));
-    warn(`Goal task ${sanitizeTerminalText(task.name)} (goal ${task.goalId ?? 'unknown'}) failed during setup and is saved as failed in .takt/tasks.yaml, but the manager was not notified: ${detail}`);
+    const managerWarning = `Goal task ${sanitizeTerminalText(task.name)} (goal ${task.goalId ?? 'unknown'}) failed during setup and is saved as failed in .takt/tasks.yaml, but the manager was not notified: ${detail}`;
+    // Without a batch the warning is shown here. With one, the save's owner shows it if no hook side
+    // speaks for the save, so it is not shown twice.
+    if (report === undefined) {
+      try {
+        warn(managerWarning);
+      } catch {
+        // A failed notice must never lose the saved claim.
+      }
+    }
     log.error('Goal task setup failure notification failed', { taskName: task.name, goalId: task.goalId, error: detail });
+    return { taskName: task.name, runSlug: task.runSlug, reason: detail, managerWarning };
+  }
+}
+
+/** The usual manager warning of one failed notification that no hook side turned into the aggregated one. */
+export function showSetupFailureWarning(failure: ReleasedSetupFailure): void {
+  if (failure.claimed) return;
+  try {
+    warn(failure.managerWarning);
+  } catch {
+    // A failed notice must never lose the saved claim.
   }
 }
 

@@ -168,4 +168,47 @@ describe('worker pool scheduling', () => {
       pendingTasks: tasks, activeAssignments: [],
     })).toEqual([{ projectId: 'R1', taskName: 'R1-0', workerName: 'builtin' }]);
   });
+
+  // #288 / #239 R9: two ready retry tasks on the same concurrency=1 worker must not deadlock each other,
+  // must respect worker concurrency, and must keep blocking an ordinary pending task from stealing the slot.
+  it('avoids mutual deadlock between multiple ready retries on one worker while keeping concurrency=1 and blocking ordinary tasks', () => {
+    const workers = [{ name: 'w1', kind: 'remote' as const, concurrency: 1, registrationGeneration: 'gen-1' }];
+    const projects = [{ projectId: 'R1', concurrency: 2 }];
+    const origin = 'https://example.test/repo.git';
+    const retry1 = { projectId: 'R1', taskName: 'retry-1', mergeTask: false, origin, remoteOnly: true, retryWorker: 'w1', retryReady: true };
+    const retry2 = { projectId: 'R1', taskName: 'retry-2', mergeTask: false, origin, remoteOnly: true, retryWorker: 'w1', retryReady: true };
+    const ordinary = { projectId: 'R1', taskName: 'ordinary', mergeTask: false, origin };
+    const reservations = [
+      { projectId: 'R1', taskName: 'retry-1', workerName: 'w1', retryReservation: true, registrationGeneration: 'gen-1' },
+      { projectId: 'R1', taskName: 'retry-2', workerName: 'w1', retryReservation: true, registrationGeneration: 'gen-1' },
+    ];
+
+    const first = scheduleWorkerPool({
+      workers, projects, pendingTasks: [ordinary, retry1, retry2], activeAssignments: reservations, requestedWorker: 'w1',
+    });
+    expect(first).toHaveLength(1);
+    expect(['retry-1', 'retry-2']).toContain(first[0]!.taskName);
+    expect(first[0]!.workerName).toBe('w1');
+
+    // While the chosen retry is actively running, the second retry cannot exceed concurrency=1.
+    const chosen = first[0]!.taskName;
+    const activeWithRunning = [
+      { projectId: 'R1', taskName: chosen, workerName: 'w1', retryReservation: false, registrationGeneration: 'gen-1' },
+      ...reservations.filter((entry) => entry.taskName !== chosen),
+    ];
+    expect(scheduleWorkerPool({
+      workers, projects,
+      pendingTasks: [ordinary, retry1, retry2].filter((task) => task.taskName !== chosen),
+      activeAssignments: activeWithRunning,
+      requestedWorker: 'w1',
+    })).toEqual([]);
+
+    // While neither retry is ready, the ordinary pending task still cannot steal the reserved worker slot.
+    expect(scheduleWorkerPool({
+      workers, projects,
+      pendingTasks: [ordinary, { ...retry1, retryReady: false }, { ...retry2, retryReady: false }],
+      activeAssignments: reservations,
+      requestedWorker: 'w1',
+    })).toEqual([]);
+  });
 });

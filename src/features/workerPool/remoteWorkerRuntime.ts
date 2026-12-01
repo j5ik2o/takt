@@ -57,7 +57,11 @@ export class RemoteWorkerRuntime {
   private async project(projectId: string, request: RemoteProjectRequest): Promise<RemoteProjectReply> {
     const project = this.input.dispatcher.project(projectId);
     if (project?.remote === undefined) throw new Error('Remote worker project is unavailable');
-    return project.remote(request);
+    const result = await project.remote(request);
+    if (result.kind === 'unreadable' || result.kind === 'setup_failed' || result.kind === 'transient_retry') {
+      throw new Error(`Remote project returned a claim failure it must handle itself: ${result.kind}`);
+    }
+    return result;
   }
 
   private updateRecord(record: RemoteTaskRecord): void {
@@ -211,7 +215,12 @@ export class RemoteWorkerRuntime {
             ? { kind: 'cleanup', assignment: request.assignment, cleanupId: request.cleanupId ?? '', retained: request.retirement === 'kept' }
             : { kind: 'retry-state', assignment: request.assignment, ...(request.exists ? { ready: true }
               : { restartReason: `Worker ${request.workerId} workspace was lost` }) });
-          if (result.kind === 'updated' && result.record !== null) this.updateRecord(result.record);
+          if (result.kind === 'updated' && result.record !== null) {
+            this.updateRecord(result.record);
+            // A lost workspace or an acknowledged removal releases the reservation now instead of
+            // waiting for the next periodic tick (#239).
+            if (request.operation === 'remove' || !request.exists) this.input.dispatcher.release({ ...request.assignment, workerName: request.workerId });
+          }
         } else if (request.kind === 'execution') {
           if (request.assignment.workerId !== request.workerId || request.assignment.registrationGeneration !== request.registrationGeneration) {
             throw new WorkerRejectedError('Execution assignment does not belong to this worker');
