@@ -13,17 +13,22 @@ import { z } from 'zod/v4';
 const helloResponse = z.object({ protocolVersion: z.literal(1), type: z.literal('response'), requestId: z.literal('readiness'),
   result: z.object({ owner: DaemonIpcStateSchema.shape.owner }).strict() }).strict();
 
-export async function isConversationIpcReady(configDirectory: string, owner: DaemonOwner): Promise<boolean> {
-  const socket = await connectConversationIpc(configDirectory, owner);
+/**
+ * `configDirectory` は endpoint を導く canonical 名、`readDirectory` は記録を開く場所。
+ * 既定では同じ値を使う。起動元の検査は、先に固定した cwd から記録を読みつつ、
+ * endpoint は canonical 名から導くために両者を分ける。
+ */
+export async function isConversationIpcReady(configDirectory: string, owner: DaemonOwner, readDirectory: string = configDirectory): Promise<boolean> {
+  const socket = await connectConversationIpc(configDirectory, owner, readDirectory);
   if (socket === undefined) return false;
   socket.destroy();
   return true;
 }
 
 /** 認証済みの接続を一時停止して返す。呼出し元が受信処理の登録と解放を所有する。 */
-export async function connectConversationIpc(configDirectory: string, owner: DaemonOwner): Promise<Socket | undefined> {
+export async function connectConversationIpc(configDirectory: string, owner: DaemonOwner, readDirectory: string = configDirectory): Promise<Socket | undefined> {
   let state: DaemonIpcState | undefined;
-  try { state = await readDaemonIpcState(configDirectory); }
+  try { state = await readDaemonIpcState(readDirectory); }
   catch { return undefined; }
   if (state === undefined || !ipcStateMatchesOwner(state, owner)
     || state.endpoint !== conversationIpcEndpoint(configDirectory, process.platform, process.getuid?.() ?? 0)) return undefined;
