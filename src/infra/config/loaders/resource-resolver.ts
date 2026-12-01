@@ -479,6 +479,9 @@ function resolveFacetFromCandidateDirs(
   excludeSourcePath?: string,
   selectorInstruction = false,
 ): ResolvedFacetContent | undefined {
+  if (/[\r\n\t]/.test(name)) {
+    return undefined;
+  }
   const readPort = getWorkflowReadPort();
   for (const dir of candidateDirs) {
     const filePath = join(dir, `${name}.md`);

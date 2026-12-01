@@ -334,6 +334,7 @@ export const fileSystemIntegrationTestFiles = Object.freeze([
   'src/__tests__/manager-refresh-interval.test.ts',
   'src/__tests__/manager-workspace-access-realpath.test.ts',
   'src/__tests__/mcp-entrypoint.test.ts',
+  'src/__tests__/mcp-workflow.test.ts',
   'src/__tests__/mock-scenario.test.ts',
   'src/__tests__/monitorJsonMetricExporter.test.ts',
   'src/__tests__/named-resource-resolver.test.ts',
