@@ -3,6 +3,7 @@ import { unlinkSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import {
   ensurePrivateDirectory,
+  isPublishedPrivateArtifactError,
   PrivateArtifactContentWriteFailedError,
   PrivateArtifactPublicationConflictError,
   readPrivateFileState,
@@ -142,6 +143,9 @@ function tryAcquirePrivateFileLock(lockPath: string): TryAcquireResult {
       writeNewPrivateFileWithMode(lockPath, content, LOCK_MODE);
     } catch (error) {
       // Only a failed unpublished temporary artifact is safe to retry.
+      if (isPublishedPrivateArtifactError(error)) {
+        throw error;
+      }
       if (((error as NodeJS.ErrnoException).code === 'ENOSPC')
         || error instanceof PrivateArtifactContentWriteFailedError) {
         throw new PrivateFileLockAcquisitionError(error instanceof Error ? error.message : String(error), 'ENOSPC', (error as NodeJS.ErrnoException).errno, { cause: error });
@@ -157,6 +161,9 @@ function tryAcquirePrivateFileLock(lockPath: string): TryAcquireResult {
     orphanedLocks.delete(resolve(lockPath));
     return { acquired: { state: acquired.state, content } };
   } catch (error) {
+    if (isPublishedPrivateArtifactError(error)) {
+      throw error;
+    }
     if (!(error instanceof PrivateArtifactPublicationConflictError)
       && !String(error).includes('already exists')) {
       throw error;

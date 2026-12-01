@@ -16,6 +16,7 @@ import type { PendingTaskReason, ProjectClaimRetry, ProjectStartResult, ProjectW
 import type { TaskInfo, TaskState } from '../../infra/task/types.js';
 import { TaskClaimLockAcquisitionError, type TaskClaimResult } from '../../infra/task/taskLifecycleService.js';
 import { PrivateFileLockAcquisitionError } from '../../shared/utils/private-file-lock.js';
+import { isPublishedPrivateArtifactError } from '../../shared/utils/private-file.js';
 import { createLogger } from '../../shared/utils/debug.js';
 import { getErrorMessage } from '../../shared/utils/error.js';
 import { sanitizeSensitiveText } from '../../shared/utils/sensitiveText.js';
@@ -54,6 +55,9 @@ export class BuiltinProjectRuntime implements WorkerProject {
     private readonly failed: (error: unknown) => void, private readonly remoteEnabled = false,
     private readonly onFinishHooksChanged?: (taskNames: readonly string[]) => void) {
     const onAcquisitionError = (error: unknown): never => {
+      if (isPublishedPrivateArtifactError(error)) {
+        throw error;
+      }
       if (error instanceof Error && 'code' in error && error.code === 'ENOSPC') {
         throw new TaskClaimLockAcquisitionError(error.message, 'ENOSPC', { cause: error });
       }
@@ -75,6 +79,7 @@ export class BuiltinProjectRuntime implements WorkerProject {
   }
 
   private isAcquisitionFailure(error: unknown): boolean {
+    if (isPublishedPrivateArtifactError(error)) return false;
     return error instanceof TaskClaimLockAcquisitionError
       || error instanceof PrivateFileLockAcquisitionError && error.code === 'ENOSPC';
   }

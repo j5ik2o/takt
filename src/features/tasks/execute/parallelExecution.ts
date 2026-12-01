@@ -26,6 +26,7 @@ import { isInputWaiting } from './inputWait.js';
 import type { TaskExecutionOptions } from './types.js';
 import { runTaskFinishHooksForStates } from './taskFinishHook.js';
 import { CLAIM_RETRY_INTERVAL_MS, claimTasksWithGoalCompletions, isClaimLockTimeoutFailure, publishTaskCompletion, TaskClaimLockUnavailableError } from './claimTasks.js';
+import { isPublishedPrivateArtifactError } from '../../../shared/utils/private-file.js';
 import { checkQueuedTaskProviders, checkPendingTaskProviders } from './providerPreflight.js';
 import { acquireSavedPrMergeCloneGate } from './prMergeCloneClaimGate.js';
 
@@ -186,6 +187,10 @@ export async function runWithWorkerPool(
       }
     } catch (error) {
       if (schedulingSignal.aborted && error === schedulingSignal.reason) return;
+      if (isPublishedPrivateArtifactError(error)) {
+        reportPreparationFailure(error);
+        return;
+      }
       const code = error instanceof TaskClaimLockUnavailableError
         ? error.code : isClaimLockTimeoutFailure(error) ? 'TIMEOUT' : undefined;
       const lock = error instanceof TaskClaimLockUnavailableError ? error.lock : 'tasks.yaml';

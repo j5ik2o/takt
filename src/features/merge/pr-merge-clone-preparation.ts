@@ -8,7 +8,7 @@ import { saveCloneMeta } from '../../infra/task/clone-meta.js';
 import { acquireCloneGateForPath, type CloneGateLease } from './clone-swap-gate.js';
 import {
   evidenceArguments, findOpenJournal, swapUnpreparedPrMergeClone, unfinishedSwapReport,
-  type CloneSwapEvidence, type PrCloneGit,
+  type CloneSwapEvidence,
 } from './pr-merge-clone-swap.js';
 
 export interface CloneSwapPreparationInput {
@@ -50,7 +50,7 @@ export interface CloneSwapPreparationInput {
 }
 
 export type CloneSwapPreparationOutcome =
-  | { readonly outcome: 'replaced'; readonly git: PrCloneGit; readonly evidence: CloneSwapEvidence }
+  | { readonly outcome: 'replaced'; readonly evidence: CloneSwapEvidence }
   | { readonly outcome: 'held'; readonly reason: string }
   | { readonly outcome: 'unfinished'; readonly report: string };
 
@@ -222,5 +222,5 @@ async function prepareReplacementUnderGate(
     },
   });
   return result.outcome === 'held' ? { outcome: 'held', reason: result.reason }
-    : { outcome: 'replaced', git: result.git, evidence: result.evidence };
+    : { outcome: 'replaced', evidence: result.evidence };
 }

@@ -492,7 +492,7 @@ async function runPrMergeWorkflow(
   const cwd = task.worktreePath!;
   const isRetry = data.merge_clone_prepared === true;
   const baseUrl = await resolvePrMergeBaseRepositoryUrl(request.projectCwd, request.abortSignal, request.pullRequest);
-  let swap: { readonly git: Awaited<ReturnType<typeof createPrCloneGitOperations>> } | undefined;
+  let replaced = false;
   if (isRetry) {
     assertReusableWorktreePath(request.projectCwd, cwd);
   } else if (existsSync(cwd)) {
@@ -549,9 +549,9 @@ async function runPrMergeWorkflow(
       log.info('PR merge clone kept without replacement', { prNumber: request.prNumber, reason: prepared.reason });
       throw new Error(prepared.reason);
     }
-    swap = { git: prepared.git };
+    replaced = true;
   }
-  if (swap === undefined && !isRetry) {
+  if (!replaced && !isRetry) {
     mkdirSync(dirname(cwd), { recursive: true });
     await cloneAndIsolateAbortable(request.projectCwd, cwd, undefined, request.abortSignal);
   }
@@ -561,7 +561,7 @@ async function runPrMergeWorkflow(
     allowGitHooks: gitSafety, allowGitFilters: false,
   });
   const git = (args: string[]) => runGitCommandAbortable(cwd, args, request.abortSignal, env);
-  const cloneGit = swap?.git ?? await createPrCloneGitOperations({
+  const cloneGit = await createPrCloneGitOperations({
     cwd,
     headRepositoryUrl: details.headRepositoryUrl, headRepositoryPushUrls: details.headRepositoryPushUrls,
     baseRepositoryUrl: baseUrl, allowGitHooks: gitSafety,
@@ -570,7 +570,7 @@ async function runPrMergeWorkflow(
   const headRef = toLocalBranchRef(details.headBranch);
   if (!isRetry) {
     // A replaced clone already carries the remotes, fetch and checkout of its verified candidate.
-    if (swap === undefined) {
+    if (!replaced) {
       await git(['remote', 'add', 'origin', cloneGit.headRepositoryUrl]);
       for (const url of cloneGit.headRepositoryPushUrls) {
         await git(['remote', 'set-url', '--add', '--push', 'origin', url]);
@@ -599,7 +599,7 @@ async function runPrMergeWorkflow(
     })
     : (await git(['rev-parse', 'HEAD'])).stdout.trim();
   if (!isRetry && headSha !== details.headSha) throw new Error('PR head changed since clone preparation');
-  if (!isRetry && swap === undefined) {
+  if (!isRetry && !replaced) {
     // #294: the first clone is prepared only after the fetch and checkout it depends on, recorded
     // against this running attempt under the gate this entry holds.
     if (gateLease === undefined) throw new Error('PR merge clone preparation needs a clone gate');

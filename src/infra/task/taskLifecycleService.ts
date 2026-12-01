@@ -31,6 +31,7 @@ import { GoalStore } from '../goals/store.js';
 import { isGoalPaused } from '../goals/state.js';
 import { withGoalExecutionLock } from '../goals/execution-lock.js';
 import { PrivateFileLockTimeoutError } from '../../shared/utils/private-file-lock.js';
+import { isPublishedPrivateArtifactError } from '../../shared/utils/private-file.js';
 import type { GoalTaskSetupGuard } from './goalTaskSetupGuard.js';
 import type { MergeMethod } from '../../core/models/config-types.js';
 import type { PrExecutionContext } from '../../core/workflow/system/pr-execution-context.js';
@@ -709,6 +710,9 @@ export class TaskLifecycleService {
       }, {
         onWritten: () => { written = true; },
         onAcquisitionError: (error) => {
+          if (isPublishedPrivateArtifactError(error)) {
+            throw error;
+          }
           if (error instanceof Error && 'code' in error && error.code === 'ENOSPC') {
             throw new TaskClaimLockAcquisitionError(error.message, 'ENOSPC', { cause: error });
           }

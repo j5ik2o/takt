@@ -85,16 +85,6 @@ export type CloneSwapRecovery =
   | { readonly outcome: 'unfinished'; readonly operation: CloneSwapOperation; readonly stage: CloneSwapStage }
   | { readonly outcome: 'unknown'; readonly reason: string };
 
-export interface PrCloneGit {
-  readonly headRepositoryUrl: string;
-  readonly headRepositoryPushUrls: string[];
-  readonly baseRepositoryUrl: string;
-  readonly operations: {
-    fetch(remote: 'origin' | 'base', refspec: string): Promise<void>;
-    push(refspec: string): Promise<void>;
-  };
-}
-
 export type CloneSwapRequest = {
   readonly projectDir: string;
   readonly cwd: string;
@@ -143,7 +133,7 @@ export interface CloneSwapHooks {
   /** Evidence of a clone; `checkedOutBranch` is the branch its HEAD refers to. */
   evidence(cwd: string, checkedOutBranch: string): Promise<CloneSwapEvidence>;
   /** Prepare the candidate exactly as the old clone is prepared, then return its evidence. */
-  prepareCandidate(candidatePath: string, git: PrCloneGit, operationId: string): Promise<void>;
+  prepareCandidate(candidatePath: string, operationId: string): Promise<void>;
 }
 
 const OPERATION_ID_PATTERN = /^[0-9a-f]{32}$/u;
@@ -411,7 +401,7 @@ export function logHeld(reason: string, operation?: CloneSwapOperation): void {
 }
 
 export type CloneSwapOutcome =
-  | { readonly outcome: 'replaced'; readonly evidence: CloneSwapEvidence; readonly git: PrCloneGit }
+  | { readonly outcome: 'replaced'; readonly evidence: CloneSwapEvidence }
   | { readonly outcome: 'held'; readonly reason: string; readonly operation?: CloneSwapOperation;
     readonly stage?: CloneSwapStage; /** #294: the held clone has an unfinished swap journal. */
     readonly unfinished?: true };
@@ -536,16 +526,7 @@ export async function swapUnpreparedPrMergeClone(
     await hooks.gated();
     mkdirSync(candidatePath, { recursive: false });
     candidateReady = true;
-    const preparedGit: PrCloneGit = {
-      headRepositoryUrl: request.headRepositoryUrl,
-      headRepositoryPushUrls: request.headRepositoryPushUrls,
-      baseRepositoryUrl: request.baseRepositoryUrl,
-      operations: {
-        fetch: async () => { throw new Error('Candidate fetch is provided by the preparation hook'); },
-        push: async () => { throw new Error('Candidate push is provided by the preparation hook'); },
-      },
-    };
-    await hooks.prepareCandidate(candidatePath, preparedGit, operationId);
+    await hooks.prepareCandidate(candidatePath, operationId);
     const candidateEvidence = await hooks.evidence(candidatePath, request.headBranch);
     const operation: CloneSwapOperation = {
       operationId, projectDir: request.projectDir, taskName: request.taskName, prNumber: request.prNumber,
@@ -637,7 +618,7 @@ export async function swapUnpreparedPrMergeClone(
     // an unfinished one by the same operation ID; only the journal is removed to close the swap.
     journal.append({ type: 'stage', operationId, stage: 'done' });
     journal.close();
-    return { outcome: 'replaced', evidence: installed, git: preparedGit };
+    return { outcome: 'replaced', evidence: installed };
   } catch (error) {
     if (candidateReady) {
       const interrupted = findOpenJournal(request.projectDir, cloneBaseDir, request.cwd);

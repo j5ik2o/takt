@@ -1,5 +1,6 @@
 import type { TaskRunner, TaskInfo, TaskState } from '../../../infra/task/index.js';
 import { PrivateFileLockAcquisitionError } from '../../../shared/utils/private-file-lock.js';
+import { isPublishedPrivateArtifactError } from '../../../shared/utils/private-file.js';
 import {
   TaskClaimLockAcquisitionError,
   type TaskClaimLock,
@@ -199,6 +200,9 @@ export async function withStaleSwapCloneGates<Result>(
 }
 
 function classifyClaimLockFailure(error: unknown): unknown {
+  if (isPublishedPrivateArtifactError(error)) {
+    return error;
+  }
   if (error instanceof TaskClaimLockAcquisitionError) {
     return new TaskClaimLockUnavailableError(error.message, error.code, { cause: error, lock: error.lock });
   }
