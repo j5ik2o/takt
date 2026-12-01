@@ -884,18 +884,313 @@ describe('QueryExecutor abortSignal wiring', () => {
     expect(result.interrupted).toBe(true);
   });
 
-  it('開始前に中断済みの signal でも query.interrupt() を呼ぶ', async () => {
+  // #258: 事前中断で query() 呼び出し後に interrupt() していた旧仕様を強化し、
+  // CLI 子プロセスを起動する query() や loadManagedSdk() に到達する前に即座に中断結果を返すことを固定する。
+  it('開始前に中断済みの signal では pathToClaudeCodeExecutable 未指定でも loadManagedSdk や query() を呼ばず中断結果を返す', async () => {
     const controller = new AbortController();
-    controller.abort();
+    controller.abort(new Error('turn cancelled'));
+    const loadSpy = vi.spyOn(managedLoader, 'loadManagedSdk');
+    const addEventListenerSpy = vi.spyOn(controller.signal, 'addEventListener');
+    const onActivity = vi.fn();
+    const onStream = vi.fn();
+    const activeBefore = getActiveQueryCount();
 
-    const executor = new QueryExecutor();
-    const result = await executor.execute('test', {
+    try {
+      const result = await new QueryExecutor().execute('test', {
+        cwd: '/tmp/project',
+        abortSignal: controller.signal,
+        onActivity,
+        onStream,
+      });
+
+      expect(result).toEqual({
+        success: false,
+        content: '',
+        error: 'Query interrupted',
+        interrupted: true,
+      });
+      expect(loadSpy).not.toHaveBeenCalled();
+      expect(queryMock).not.toHaveBeenCalled();
+      expect(interruptMock).not.toHaveBeenCalled();
+      expect(onActivity).not.toHaveBeenCalled();
+      expect(onStream).not.toHaveBeenCalled();
+      expect(addEventListenerSpy).not.toHaveBeenCalled();
+      expect(getActiveQueryCount()).toBe(activeBefore);
+    } finally {
+      loadSpy.mockRestore();
+      addEventListenerSpy.mockRestore();
+    }
+  });
+
+  it('開始前に中断済みの signal では pathToClaudeCodeExecutable を明示指定しても loadManagedSdk や query() を呼ばず中断結果を返す', async () => {
+    const controller = new AbortController();
+    controller.abort(new Error('turn cancelled'));
+    const loadSpy = vi.spyOn(managedLoader, 'loadManagedSdk');
+    const addEventListenerSpy = vi.spyOn(controller.signal, 'addEventListener');
+    const onActivity = vi.fn();
+    const onStream = vi.fn();
+    const activeBefore = getActiveQueryCount();
+
+    try {
+      const result = await new QueryExecutor().execute('test', {
+        cwd: '/tmp/project',
+        abortSignal: controller.signal,
+        pathToClaudeCodeExecutable: '/configured/claude',
+        onActivity,
+        onStream,
+      });
+
+      expect(result).toEqual({
+        success: false,
+        content: '',
+        error: 'Query interrupted',
+        interrupted: true,
+      });
+      expect(loadSpy).not.toHaveBeenCalled();
+      expect(queryMock).not.toHaveBeenCalled();
+      expect(interruptMock).not.toHaveBeenCalled();
+      expect(onActivity).not.toHaveBeenCalled();
+      expect(onStream).not.toHaveBeenCalled();
+      expect(addEventListenerSpy).not.toHaveBeenCalled();
+      expect(getActiveQueryCount()).toBe(activeBefore);
+    } finally {
+      loadSpy.mockRestore();
+      addEventListenerSpy.mockRestore();
+    }
+  });
+
+  it('loadManagedSdk 待機中に中断して resolve した場合は onActivity や query() を呼ばず中断結果を返す', async () => {
+    const loaded = await managedLoader.loadManagedSdk('claude-sdk');
+    let resolveLoad!: (value: typeof loaded) => void;
+    const loadGate = new Promise<typeof loaded>((resolve) => {
+      resolveLoad = resolve;
+    });
+    const loadSpy = vi.spyOn(managedLoader, 'loadManagedSdk')
+      .mockReturnValueOnce(loadGate as ReturnType<typeof managedLoader.loadManagedSdk>);
+    const controller = new AbortController();
+    const addEventListenerSpy = vi.spyOn(controller.signal, 'addEventListener');
+    const onActivity = vi.fn();
+    const onStream = vi.fn();
+    const activeBefore = getActiveQueryCount();
+
+    try {
+      const execution = new QueryExecutor().execute('test', {
+        cwd: '/tmp/project',
+        abortSignal: controller.signal,
+        onActivity,
+        onStream,
+      });
+
+      expect(loadSpy).toHaveBeenCalledExactlyOnceWith('claude-sdk');
+      controller.abort(new Error('turn cancelled during load'));
+      resolveLoad({ ...loaded, cliPath: '/managed/claude' } as typeof loaded);
+
+      const result = await execution;
+      expect(result).toEqual({
+        success: false,
+        content: '',
+        error: 'Query interrupted',
+        interrupted: true,
+      });
+      expect(queryMock).not.toHaveBeenCalled();
+      expect(interruptMock).not.toHaveBeenCalled();
+      expect(onActivity).not.toHaveBeenCalled();
+      expect(onStream).not.toHaveBeenCalled();
+      expect(addEventListenerSpy).not.toHaveBeenCalled();
+      expect(getActiveQueryCount()).toBe(activeBefore);
+    } finally {
+      loadSpy.mockRestore();
+      addEventListenerSpy.mockRestore();
+    }
+  });
+
+  it('loadManagedSdk 待機中に中断して reject した場合は読込エラーではなく中断結果を返す', async () => {
+    let rejectLoad!: (error: unknown) => void;
+    const loadGate = new Promise<never>((_resolve, reject) => {
+      rejectLoad = reject;
+    });
+    const loadSpy = vi.spyOn(managedLoader, 'loadManagedSdk').mockReturnValueOnce(loadGate);
+    const controller = new AbortController();
+    const onActivity = vi.fn();
+    const onStream = vi.fn();
+    const activeBefore = getActiveQueryCount();
+
+    try {
+      const execution = new QueryExecutor().execute('test', {
+        cwd: '/tmp/project',
+        abortSignal: controller.signal,
+        onActivity,
+        onStream,
+      });
+
+      expect(loadSpy).toHaveBeenCalledExactlyOnceWith('claude-sdk');
+      controller.abort(new Error('turn cancelled during load'));
+      rejectLoad(new Error('not installed'));
+
+      const result = await execution;
+      expect(result).toEqual({
+        success: false,
+        content: '',
+        error: 'Query interrupted',
+        interrupted: true,
+      });
+      expect(queryMock).not.toHaveBeenCalled();
+      expect(interruptMock).not.toHaveBeenCalled();
+      expect(onActivity).not.toHaveBeenCalled();
+      expect(onStream).not.toHaveBeenCalled();
+      expect(getActiveQueryCount()).toBe(activeBefore);
+    } finally {
+      loadSpy.mockRestore();
+    }
+  });
+
+  it('onActivity 内で同期的に中断された場合は query() を呼ばず中断結果を返す', async () => {
+    const controller = new AbortController();
+    const addEventListenerSpy = vi.spyOn(controller.signal, 'addEventListener');
+    const onActivity = vi.fn(() => {
+      controller.abort(new Error('turn cancelled in onActivity'));
+    });
+    const onStream = vi.fn();
+    const activeBefore = getActiveQueryCount();
+
+    try {
+      const result = await new QueryExecutor().execute('test', {
+        cwd: '/tmp/project',
+        abortSignal: controller.signal,
+        bypassPermissions: true,
+        onActivity,
+        onStream,
+      });
+
+      expect(result).toEqual({
+        success: false,
+        content: '',
+        error: 'Query interrupted',
+        interrupted: true,
+      });
+      expect(onActivity).toHaveBeenCalledExactlyOnceWith({ kind: 'attempt_started' });
+      expect(queryMock).not.toHaveBeenCalled();
+      expect(interruptMock).not.toHaveBeenCalled();
+      expect(onStream).not.toHaveBeenCalled();
+      expect(addEventListenerSpy).not.toHaveBeenCalled();
+      expect(getActiveQueryCount()).toBe(activeBefore);
+    } finally {
+      addEventListenerSpy.mockRestore();
+    }
+  });
+
+  it('session resume フォールバック再試行前に中断された場合は 2 回目の executeOnce で query() を呼ばない', async () => {
+    const controller = new AbortController();
+    const onActivity = vi.fn();
+    const firstAttemptIterator: AsyncIterator<Record<string, unknown>> = {
+      next: vi.fn(async () => {
+        throw new Error(EXIT_CODE_MESSAGE);
+      }),
+      return: vi.fn(async (): Promise<IteratorResult<Record<string, unknown>>> => {
+        controller.abort(new Error('turn cancelled before resume fallback'));
+        return { done: true, value: undefined };
+      }),
+    };
+    const firstAttemptQuery = {
+      interrupt: vi.fn(async () => {}),
+      [Symbol.asyncIterator]: () => firstAttemptIterator,
+    };
+    queryMock
+      .mockReturnValueOnce(firstAttemptQuery)
+      .mockReturnValueOnce(createMockQuery([createResultMessage({ result: 'unexpected retry' })]));
+    const activeBefore = getActiveQueryCount();
+
+    const result = await new QueryExecutor().execute('test', {
       cwd: '/tmp/project',
+      sessionId: 'resume-session-1',
       abortSignal: controller.signal,
+      onActivity,
     });
 
-    expect(interruptMock).toHaveBeenCalledTimes(1);
-    expect(result.interrupted).toBe(true);
+    expect(result).toEqual({
+      success: false,
+      content: '',
+      error: 'Query interrupted',
+      interrupted: true,
+    });
+    expect(queryMock).toHaveBeenCalledTimes(1);
+    expect((queryMock.mock.calls[0]?.[0] as { options?: { resume?: string } }).options?.resume).toBe('resume-session-1');
+    expect(onActivity).toHaveBeenCalledExactlyOnceWith({ kind: 'attempt_started' });
+    expect(getActiveQueryCount()).toBe(activeBefore);
+  });
+
+  it('429 リトライ待機タイマー解決直後に中断された場合は再試行の query() を呼ばない', async () => {
+    vi.useFakeTimers();
+    try {
+      const controller = new AbortController();
+      const onActivity = vi.fn();
+      queryMock
+        .mockReturnValueOnce(createMockQuery([], new Error('HTTP 429: Too Many Requests')))
+        .mockReturnValueOnce(createMockQuery([createResultMessage({ result: 'unexpected retry' })]));
+      const activeBefore = getActiveQueryCount();
+
+      const pending = new QueryExecutor().execute('test', {
+        cwd: '/tmp/project',
+        abortSignal: controller.signal,
+        onActivity,
+      });
+
+      await vi.advanceTimersByTimeAsync(500);
+      expect(queryMock).toHaveBeenCalledTimes(1);
+
+      setTimeout(() => {
+        controller.abort(new Error('turn cancelled after retry delay'));
+      }, 500);
+      vi.advanceTimersByTime(500);
+
+      const result = await pending;
+      expect(result).toEqual({
+        success: false,
+        content: '',
+        error: 'Query interrupted',
+        interrupted: true,
+      });
+      expect(queryMock).toHaveBeenCalledTimes(1);
+      expect(onActivity).toHaveBeenCalledExactlyOnceWith({ kind: 'attempt_started' });
+      expect(getActiveQueryCount()).toBe(activeBefore);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    { label: '未指定', configured: undefined, expectedCliPath: '/managed/claude' },
+    { label: '明示指定', configured: '/configured/claude', expectedCliPath: '/configured/claude' },
+  ])('非中断の正常対照では query() を実行して完了後に abort リスナーを解除する (pathToClaudeCodeExecutable: $label)', async ({ configured, expectedCliPath }) => {
+    const loaded = await managedLoader.loadManagedSdk('claude-sdk');
+    const loadSpy = vi.spyOn(managedLoader, 'loadManagedSdk')
+      .mockResolvedValueOnce({ ...loaded, cliPath: '/managed/claude' } as typeof loaded);
+    const mockQuery = createMockQuery([createResultMessage({ result: 'done' })]);
+    queryMock.mockReturnValueOnce(mockQuery);
+    const controller = new AbortController();
+    const onActivity = vi.fn();
+    const activeBefore = getActiveQueryCount();
+
+    try {
+      const result = await new QueryExecutor().execute('test', {
+        cwd: '/tmp/project',
+        abortSignal: controller.signal,
+        pathToClaudeCodeExecutable: configured,
+        onActivity,
+      });
+
+      expect(loadSpy).toHaveBeenCalledExactlyOnceWith('claude-sdk');
+      expect(onActivity).toHaveBeenCalledExactlyOnceWith({ kind: 'attempt_started' });
+      expect(queryMock).toHaveBeenCalledTimes(1);
+      expect((queryMock.mock.calls[0]?.[0] as { options: Options }).options.pathToClaudeCodeExecutable).toBe(expectedCliPath);
+      expect(result).toMatchObject({ success: true, content: 'done' });
+      expect(getActiveQueryCount()).toBe(activeBefore);
+
+      controller.abort(new Error('abort after completion'));
+      expect(mockQuery.interrupt).not.toHaveBeenCalled();
+    } finally {
+      loadSpy.mockRestore();
+    }
   });
 
   it('abort後はinterruptとiteratorの終了完了までquery registryから外さない', async () => {
