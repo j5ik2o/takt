@@ -9,7 +9,7 @@ import { runGoalGit, resolveGoalBranchSha, goalGitText } from '../goals/git-comm
 import { TaskStore } from './store.js';
 import type { TaskRecord } from './schema.js';
 import { resolveTaskContent } from './mapper.js';
-import { buildTerminalTaskRecord } from './taskRecordMutations.js';
+import { appendPendingCompletionPublication, buildTerminalTaskRecord } from './taskRecordMutations.js';
 import { sanitizeSensitiveText } from '../../shared/utils/sensitiveText.js';
 import { sanitizeRemoteFailureReason } from '../../core/worker-pool/remoteFailure.js';
 import { RemoteExecutionStore } from './remoteExecutionStore.js';
@@ -145,8 +145,7 @@ export class RemoteTaskLifecycle {
           : receiptFailure ?? (prFailed ? request.prError ?? 'Failed to create pull request.' : request.reason) ?? 'Remote workflow execution failed';
         const reason = request.kind === 'finish'
           ? sanitizeRemoteFailureReason(assignment.workerName, detail, []) : sanitizeSensitiveText(detail);
-        const next = buildTerminalTaskRecord(task, {
-          ...(task.goal_id === undefined ? {} : { completion_publication_pending: true }),
+        const next = appendPendingCompletionPublication(buildTerminalTaskRecord(task, {
           remote_assignment: { ...assignment, workLocation: assignment.workLocation ?? assignment.executionId,
             retryReservation: false, retryReady: false, retryWaitUntil: undefined },
           status: success ? 'completed' : prFailed ? 'pr_failed' : 'failed', completed_at: new Date().toISOString(), owner_pid: null,
@@ -159,7 +158,7 @@ export class RemoteTaskLifecycle {
             workflowResult: stopped ? 'aborted' : request.kind === 'finish' && receiptFailure === undefined ? request.workflowResult ?? (success ? 'completed' : 'error') : 'error',
             ...(success ? {} : { failureReason: reason }),
             ...(received === undefined ? { shaUnavailableReason: reason } : { branch: received.branch, sha: received.sha }) },
-        });
+        }), task.goal_id !== undefined);
         updated = remoteRecord(next)!;
         return next;
       });
@@ -177,7 +176,7 @@ export class RemoteTaskLifecycle {
           log.error('Recording the remote terminal state for live interventions failed', { taskName: task.name, goalId: task.goal_id, error: detail });
         }
       }
-      if (task.goal_id !== undefined && task.completion !== undefined && task.run_slug !== undefined) {
+      if (task.goal_id !== undefined && task.completion !== undefined) {
         const state = toTaskState(this.store.getTasksFilePath(), task);
         try {
           publishAndClearPendingMark(

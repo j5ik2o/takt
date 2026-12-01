@@ -12,7 +12,13 @@ import { sanitizeSensitiveText } from '../../../shared/utils/sensitiveText.js';
 import { sanitizeTerminalText } from '../../../shared/utils/text.js';
 import { createRuntimeAssignmentSetupGuard } from './runtimeAssignmentGuard.js';
 import { publishAndClearPendingMark } from '../../../infra/task/goalCompletionPublication.js';
-import { saveManagerEvent } from '../../../infra/goals/events.js';
+import {
+  findRecordPendingCompletionPublication,
+  pendingCompletionRecordFromTaskState,
+  publishAndClearPendingCompletion,
+  resolveCompletionAttemptRef,
+  type GoalCompletionPublicationResult,
+} from '../../../infra/task/goalCompletionContract.js';
 import { PendingSetupFailures, type PendingSetupFailure, type ReleasedSetupFailure } from './pendingSetupFailures.js';
 
 const log = createLogger('claim-tasks');
@@ -91,8 +97,6 @@ export function isClaimLockTimeoutFailure(error: unknown): boolean {
   return classified instanceof TaskClaimLockUnavailableError && classified.code === 'TIMEOUT';
 }
 
-const TERMINAL_TASK_STATUSES: ReadonlySet<string> = new Set(['completed', 'failed', 'exceeded', 'pr_failed']);
-
 /**
  * Notifies the manager of one finished goal task through its saved record (#216). The record of
  * the same attempt (name, goal id and execution id) is read back; when it carries the pending
@@ -104,45 +108,81 @@ const TERMINAL_TASK_STATUSES: ReadonlySet<string> = new Set(['completed', 'faile
 export function publishTaskCompletion(
   taskRunner: TaskRunner, cwd: string,
   task: { name: string; goalId: string; executionId?: string },
-  result: { runSlug?: string; completion?: import('../../../infra/goals/schema.js').GoalTaskResult },
-): void {
+  result: {
+    runSlug?: string;
+    executionId?: string;
+    completion?: import('../../../infra/goals/schema.js').GoalTaskResult;
+  },
+): GoalCompletionPublicationResult {
+  const clear = (taskName: string, identity: {
+    goalId?: string; status: TaskState['status']; runSlug?: string; executionId?: string;
+  }) => taskRunner.clearCompletionPublicationPending(taskName, identity);
+
   let saved: TaskState | undefined;
   let readError: unknown;
   let readFailed = false;
   try {
-    saved = taskRunner.listTaskStateItems().find((item) => item.name === task.name
-      && item.goalId === task.goalId
-      && item.executionId === task.executionId
-      && item.completionPublicationPending === true
-      && TERMINAL_TASK_STATUSES.has(item.status));
+    saved = taskRunner.listTaskStateItems().find((item) => item.name === task.name && item.goalId === task.goalId);
   } catch (error) {
     readFailed = true;
     readError = error;
   }
-  if (saved !== undefined) {
-    try {
-      publishAndClearPendingMark((taskName, identity) => taskRunner.clearCompletionPublicationPending(taskName, identity), cwd, saved);
-    } catch (error) {
-      const detail = sanitizeSensitiveText(getErrorMessage(error));
-      warn(`Goal task ${sanitizeTerminalText(task.name)} (goal ${task.goalId}, run ${saved.runSlug ?? result.runSlug ?? 'unknown'}) finished and is saved in .takt/tasks.yaml, but the manager was not notified: ${detail}; the daemon will resend it from its completion mark`);
-      log.error('Goal task completion notification failed', { taskName: task.name, goalId: task.goalId, error: detail });
-    }
-    return;
+
+  const attempt = resolveCompletionAttemptRef({
+    ...(result.runSlug === undefined ? {} : { runSlug: result.runSlug }),
+    executionId: task.executionId ?? result.executionId,
+  });
+  const entry = saved === undefined || attempt === undefined ? undefined
+    : findRecordPendingCompletionPublication(pendingCompletionRecordFromTaskState(saved), {
+      goalId: task.goalId,
+      ...(attempt.kind === 'run' ? { runSlug: attempt.runSlug } : { executionId: attempt.executionId }),
+    });
+  if (entry !== undefined) {
+    const outcome = publishAndClearPendingCompletion(clear, cwd, {
+      taskName: task.name,
+      goalId: entry.goal_id,
+      status: entry.status,
+      ...(entry.run_slug === undefined ? {} : { runSlug: entry.run_slug }),
+      ...(entry.execution_id === undefined ? {} : { executionId: entry.execution_id }),
+      completion: entry.completion,
+      durable: true,
+    });
+    warnUnreadableRecord(task, result, readFailed, readError, outcome);
+    return outcome;
   }
-  if (result.completion === undefined || result.runSlug === undefined) return;
-  try {
-    saveManagerEvent(cwd, { kind: 'completion', goalId: task.goalId, taskName: task.name, runSlug: result.runSlug, result: result.completion });
-  } catch (error) {
-    const detail = sanitizeSensitiveText(getErrorMessage(error));
-    warn(`Goal task ${sanitizeTerminalText(task.name)} (goal ${task.goalId}, run ${result.runSlug}) finished and is saved in .takt/tasks.yaml, but the manager was not notified: ${detail}`);
-    log.error('Goal task completion notification failed', { taskName: task.name, goalId: task.goalId, error: detail });
-    return;
+
+  if (result.completion === undefined || attempt === undefined) {
+    const reason = result.completion === undefined ? 'missing_completion' : 'missing_attempt_identity';
+    const outcome: GoalCompletionPublicationResult = { kind: 'not_applicable', reason, pendingCleared: false };
+    warnUnreadableRecord(task, result, readFailed, readError, outcome);
+    return outcome;
   }
-  if (readFailed) {
-    const detail = sanitizeSensitiveText(getErrorMessage(readError));
-    warn(`Goal task ${sanitizeTerminalText(task.name)} (goal ${task.goalId}, run ${result.runSlug}) finished and the manager was notified, but its saved record could not be read back to clear its completion publication mark; the daemon resends it if the record is marked: ${detail}`);
-    log.error('Reading the saved goal task record back failed', { taskName: task.name, goalId: task.goalId, error: detail });
-  }
+
+  // Without a read-back there is no saved attempt to clear; the daemon will resend the saved
+  // entry and deduplicate it by its deterministic eventId in the meantime.
+  const outcome = publishAndClearPendingCompletion(saved === undefined ? undefined : clear, cwd, {
+    taskName: task.name,
+    goalId: task.goalId,
+    status: saved?.status ?? 'failed',
+    ...(attempt.kind === 'run' ? { runSlug: attempt.runSlug } : { executionId: attempt.executionId }),
+    completion: result.completion,
+    durable: saved?.completionPublicationPending === true,
+  });
+  warnUnreadableRecord(task, result, readFailed, readError, outcome);
+  return outcome;
+}
+
+function warnUnreadableRecord(
+  task: { name: string; goalId: string },
+  result: { runSlug?: string },
+  readFailed: boolean,
+  readError: unknown,
+  outcome: GoalCompletionPublicationResult,
+): void {
+  if (!readFailed || outcome.kind !== 'published') return;
+  const detail = sanitizeSensitiveText(getErrorMessage(readError));
+  warn(`Goal task ${sanitizeTerminalText(task.name)} (goal ${task.goalId}, run ${result.runSlug ?? 'unknown'}) finished and the manager was notified, but its saved record could not be read back to clear its completion publication record; the daemon resends it if the record still holds the attempt: ${detail}`);
+  log.error('Reading the saved goal task record back failed', { taskName: task.name, goalId: task.goalId, error: detail });
 }
 
 /**
@@ -156,24 +196,22 @@ export function publishTaskCompletion(
 export function publishSetupFailure(
   taskRunner: TaskRunner, cwd: string, task: TaskState, report?: PendingSetupFailures,
 ): PendingSetupFailure | undefined {
-  try {
-    publishAndClearPendingMark((taskName, identity) => taskRunner.clearCompletionPublicationPending(taskName, identity), cwd, task);
-    return undefined;
-  } catch (error) {
-    const detail = sanitizeSensitiveText(getErrorMessage(error));
-    const managerWarning = `Goal task ${sanitizeTerminalText(task.name)} (goal ${task.goalId ?? 'unknown'}) failed during setup and is saved as failed in .takt/tasks.yaml, but the manager was not notified: ${detail}`;
-    // Without a batch the warning is shown here. With one, the save's owner shows it if no hook side
-    // speaks for the save, so it is not shown twice.
-    if (report === undefined) {
-      try {
-        warn(managerWarning);
-      } catch {
-        // A failed notice must never lose the saved claim.
-      }
+  const outcome = publishAndClearPendingMark(
+    (taskName, identity) => taskRunner.clearCompletionPublicationPending(taskName, identity), cwd, task, { quiet: true });
+  if (outcome.kind !== 'retry_needed') return undefined;
+  const detail = outcome.error;
+  const managerWarning = `Goal task ${sanitizeTerminalText(task.name)} (goal ${task.goalId ?? 'unknown'}) failed during setup and is saved as failed in .takt/tasks.yaml, but the manager was not notified: ${detail}`;
+  // Without a batch the warning is shown here. With one, the save's owner shows it if no hook side
+  // speaks for the save, so it is not shown twice.
+  if (report === undefined) {
+    try {
+      warn(managerWarning);
+    } catch {
+      // A failed notice must never lose the saved claim.
     }
-    log.error('Goal task setup failure notification failed', { taskName: task.name, goalId: task.goalId, error: detail });
-    return { taskName: task.name, runSlug: task.runSlug, reason: detail, managerWarning };
   }
+  log.error('Goal task setup failure notification failed', { taskName: task.name, goalId: task.goalId, error: detail });
+  return { taskName: task.name, runSlug: task.runSlug, reason: detail, managerWarning };
 }
 
 /** The usual manager warning of one failed notification that no hook side turned into the aggregated one. */
@@ -188,12 +226,10 @@ export function showSetupFailureWarning(failure: ReleasedSetupFailure): void {
 
 export function failInterruptedTasksWithGoalEvents(taskRunner: TaskRunner, cwd: string): number {
   return taskRunner.failInterruptedRunningTasks(undefined, (task) => {
-    try {
-      publishAndClearPendingMark((taskName, identity) => taskRunner.clearCompletionPublicationPending(taskName, identity), cwd, task);
-    } catch (error) {
-      const detail = sanitizeSensitiveText(getErrorMessage(error));
-      warn(`Goal task ${sanitizeTerminalText(task.name)} (goal ${task.goalId ?? 'unknown'}) was recovered as failed in .takt/tasks.yaml, but the manager was not notified: ${detail}`);
-      log.error('Recovered goal task completion notification failed', { taskName: task.name, goalId: task.goalId, error: detail });
-    }
+    const outcome = publishAndClearPendingMark(
+      (taskName, identity) => taskRunner.clearCompletionPublicationPending(taskName, identity), cwd, task);
+    if (outcome.kind !== 'retry_needed') return;
+    warn(`Goal task ${sanitizeTerminalText(task.name)} (goal ${task.goalId ?? 'unknown'}) was recovered as failed in .takt/tasks.yaml, but the manager was not notified: ${outcome.error}`);
+    log.error('Recovered goal task completion notification failed', { taskName: task.name, goalId: task.goalId, error: outcome.error });
   });
 }

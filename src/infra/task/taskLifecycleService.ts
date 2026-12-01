@@ -13,8 +13,9 @@ import {
   type ResolvedTaskRetryMetadata,
   buildTerminalTaskRecord,
   generateTaskName,
-  markNormalCompletionPublicationPending,
+  appendPendingCompletionPublication,
 } from './taskRecordMutations.js';
+import { resolveCompletionAttemptRef, sameCompletionAttemptRef } from './goalCompletionContract.js';
 import { findActiveTaskTargetConflict } from './activeTaskTarget.js';
 import { TASK_RESTART_POINT_KEY } from './taskExecutionSchemas.js';
 import { randomUUID } from 'node:crypto';
@@ -85,23 +86,47 @@ export function clearCompletionPublicationPendingFromStore(
   store.update((current) => {
     let changed = false;
     const tasks = current.tasks.map((task) => {
-      if (task.name === taskName
-        && task.goal_id === identity.goalId
-        && task.status === identity.status
-        && task.run_slug === identity.runSlug
-        && task.execution_id === identity.executionId
-        && task.completion_publication_pending === true
-        && task.deletion === undefined) {
-        changed = true;
-        const clearedRecord: TaskRecord = { ...task, completion_publication_pending: undefined };
-        cleared = clearedRecord;
-        return clearedRecord;
-      }
-      return task;
+      if (task.name !== taskName || task.deletion !== undefined) return task;
+      const next = removeMatchingPendingCompletion(task, identity);
+      if (next === undefined) return task;
+      changed = true;
+      cleared = next;
+      return next;
     });
     return changed ? { tasks } : undefined;
   });
   return cleared;
+}
+
+/**
+ * Removes exactly the outbox entry of one attempt, and the legacy mark when it names the same
+ * attempt. The task status is deliberately not compared: a late clear must still find its own
+ * entry after a requeue moved the task back to `pending` (#227).
+ */
+function removeMatchingPendingCompletion(
+  task: TaskRecord,
+  identity: { goalId?: string; status: TaskRecord['status']; runSlug?: string; executionId?: string },
+): TaskRecord | undefined {
+  const outbox = task.pending_completion_publications ?? [];
+  const identityAttempt = resolveCompletionAttemptRef({ runSlug: identity.runSlug, executionId: identity.executionId });
+  const retained = outbox.filter((entry) => {
+    if (entry.goal_id !== identity.goalId || entry.status !== identity.status) return true;
+    const entryAttempt = resolveCompletionAttemptRef({ runSlug: entry.run_slug, executionId: entry.execution_id });
+    if (entryAttempt === undefined || identityAttempt === undefined) return true;
+    return !sameCompletionAttemptRef(entryAttempt, identityAttempt);
+  });
+  const legacyAttempt = resolveCompletionAttemptRef({ runSlug: task.run_slug, executionId: task.execution_id });
+  const legacyClears = task.completion_publication_pending === true
+    && task.goal_id === identity.goalId
+    && legacyAttempt !== undefined
+    && identityAttempt !== undefined
+    && sameCompletionAttemptRef(legacyAttempt, identityAttempt);
+  if (retained.length === outbox.length && !legacyClears) return undefined;
+  return {
+    ...task,
+    completion_publication_pending: legacyClears ? undefined : task.completion_publication_pending,
+    pending_completion_publications: retained.length === 0 ? undefined : retained,
+  };
 }
 
 export class TaskLifecycleService {
@@ -366,13 +391,12 @@ export class TaskLifecycleService {
   }
 
   private buildGoalTaskSetupFailure(task: TaskRecord, reason: string, record = task): TaskRecord {
-    return buildTerminalTaskRecord(record, {
+    return appendPendingCompletionPublication(buildTerminalTaskRecord(record, {
       status: 'failed', started_at: record.started_at ?? nowIso(), completed_at: nowIso(), owner_pid: null,
       failure: { error: reason }, run_slug: `setup-${randomUUID()}`,
-      completion_publication_pending: true,
       completion: { success: false, interrupted: false, workflowResult: 'error', branch: task.branch,
         failureReason: reason, shaUnavailableReason: 'Workflow execution did not start' },
-    }, this.readTerminalRetryMetadata(task));
+    }, this.readTerminalRetryMetadata(task)), true);
   }
 
   setPendingWaitingReason(taskNames: readonly string[], reason: string | undefined): void {
@@ -527,17 +551,16 @@ export class TaskLifecycleService {
   }
 
   private buildSetupFailedTaskRecord(task: TaskRecord, next: TaskRecord, reason: string): TaskRecord {
-    return buildTerminalTaskRecord(next, {
+    return appendPendingCompletionPublication(buildTerminalTaskRecord(next, {
       status: 'failed', completed_at: nowIso(), owner_pid: null,
       failure: { error: reason },
       run_slug: `setup-${randomUUID()}`,
-      completion_publication_pending: true,
       completion: {
         success: false, interrupted: false, workflowResult: 'error',
         branch: task.branch, failureReason: reason,
         shaUnavailableReason: 'Workflow execution did not start',
       },
-    }, this.readTerminalRetryMetadata(task));
+    }, this.readTerminalRetryMetadata(task)), true);
   }
 
   invalidatePendingGoalTasks(goalId: string, onInvalidated?: (task: TaskState) => void): void {
@@ -607,7 +630,7 @@ export class TaskLifecycleService {
           retryMetadata = { preserveExisting: true };
           this.onWarning?.(sanitizeSensitiveText(`Cannot read retry metadata for interrupted task ${task.name}: ${getErrorMessage(error)}`));
         }
-        const completed = buildTerminalTaskRecord(task, {
+        const completed = appendPendingCompletionPublication(buildTerminalTaskRecord(task, {
           status: 'failed',
           completed_at: nowIso(),
           owner_pid: null,
@@ -616,14 +639,13 @@ export class TaskLifecycleService {
           },
           ...(task.goal_id === undefined ? {} : {
             run_slug: task.run_slug ?? `setup-${randomUUID()}`,
-            completion_publication_pending: true as const,
             completion: {
               success: false, interrupted: true, workflowResult: 'error',
               branch: task.branch, failureReason: reason,
               shaUnavailableReason: 'Execution process stopped before saving its result',
             },
           }),
-        }, retryMetadata);
+        }, retryMetadata), task.goal_id !== undefined);
         recovered.push(completed);
         return completed;
       });
@@ -734,7 +756,7 @@ export class TaskLifecycleService {
 
       const target = current.tasks[index]!;
       assertTaskStopHandled(target, result.completion);
-      const updated = markNormalCompletionPublicationPending(buildTerminalTaskRecord(target, {
+      const updated = appendPendingCompletionPublication(buildTerminalTaskRecord(target, {
         status: 'completed',
         started_at: result.startedAt,
         completed_at: result.completedAt,
@@ -768,7 +790,7 @@ export class TaskLifecycleService {
 
       const target = current.tasks[index]!;
       assertTaskStopHandled(target, result.completion);
-      const updated = markNormalCompletionPublicationPending(buildTerminalTaskRecord(target, {
+      const updated = appendPendingCompletionPublication(buildTerminalTaskRecord(target, {
         status: 'failed',
         started_at: result.startedAt,
         completed_at: result.completedAt,
@@ -872,7 +894,7 @@ export class TaskLifecycleService {
 
       const target = current.tasks[index]!;
       assertTaskStopHandled(target, result.completion);
-      const updated = markNormalCompletionPublicationPending(buildTerminalTaskRecord(target, {
+      const updated = appendPendingCompletionPublication(buildTerminalTaskRecord(target, {
         status: 'pr_failed',
         started_at: result.startedAt,
         completed_at: result.completedAt,

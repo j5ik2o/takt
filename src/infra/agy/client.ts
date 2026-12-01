@@ -320,6 +320,7 @@ export async function callAgy(
       options,
       buildAgyStdin(prompt, options.systemPrompt),
       (line) => accumulator.pushLine(line),
+      invocation.sandboxEnabled,
     );
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
