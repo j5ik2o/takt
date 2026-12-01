@@ -1,10 +1,10 @@
 import { lstat, realpath, stat } from 'node:fs/promises';
 import { join } from 'node:path';
-import { parseDocument } from 'yaml';
 import { z } from 'zod/v4';
 import { hasCode, readPrivateFile } from '../../infra/daemon/privateFile.js';
 import { DaemonConfigSchema } from '../../core/models/daemon-config-schema.js';
 import { getErrorMessage } from '../../shared/utils/error.js';
+import { parseYaml } from '../../shared/utils/yaml.js';
 
 const maxConfigBytes = 256 * 1024;
 const slack = z.object({ channel_id: z.string().trim().min(1), allowed_user_ids: z.array(z.string().trim().min(1)) }).strict();
@@ -64,9 +64,10 @@ export async function readDaemonConfiguration(path: string) {
     await throwIfBrokenDaemonConfigurationSymlink(path, entry.isSymbolicLink());
     return config.parse({});
   }
-  const document = parseDocument(bytes.toString('utf8'));
-  if (document.errors.length > 0) throw document.errors[0];
-  return config.parse(document.toJS() as unknown);
+  const parsed = parseYaml(bytes.toString('utf8'), {
+    errorPrefix: `Configuration error: failed to parse ${path}`,
+  });
+  return config.parse(parsed as unknown);
 }
 
 export function globalDaemonConfiguration(directory: string) {

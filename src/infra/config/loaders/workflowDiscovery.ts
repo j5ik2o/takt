@@ -1,8 +1,8 @@
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { readWorkflowFile } from './workflow-file-reader.js';
 import { join } from 'node:path';
-import { parse as parseYaml } from 'yaml';
 import { createLogger, getErrorMessage } from '../../../shared/utils/index.js';
+import { parseYaml } from '../../../shared/utils/yaml.js';
 import { getRepertoireDir } from '../paths.js';
 import { formatWorkflowLoadWarning } from './workflowLoadWarning.js';
 import { isMissingWorkflowCallArgError } from './workflowCallableArgResolver.js';
@@ -59,7 +59,7 @@ function isHiddenInternalWorkflow(config: Pick<WorkflowConfig, 'subworkflow'>): 
 
 function isHiddenInternalCallableWorkflowMetadata(filePath: string): boolean {
   try {
-    const raw = parseYaml(readWorkflowFile(filePath));
+    const raw = parseYaml(readWorkflowFile(filePath), { warningPolicy: 'suppress' });
     if (typeof raw !== 'object' || raw === null) {
       return false;
     }
