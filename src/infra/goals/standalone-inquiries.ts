@@ -1,4 +1,4 @@
-import { access, mkdir, opendir, readFile, readdir, realpath } from 'node:fs/promises';
+import { access, mkdir, opendir, readFile, readdir, realpath, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { z } from 'zod/v4';
 import { writeFileAtomic } from '../../shared/utils/atomic-file.js';
@@ -52,7 +52,16 @@ export class StandaloneInquiryStore {
       await this.assertUnusedId(path);
       await mkdir(directory, { recursive: true, mode: 0o700 });
       this.write(path, question);
-      if (originRepository !== undefined) await this.recordOrigin(originRepository, question.id);
+      if (originRepository !== undefined) {
+        try {
+          await this.recordOrigin(originRepository, question.id);
+        } catch (error) {
+          await unlink(path).catch((cleanupError) => {
+            if (!isMissing(cleanupError)) log.warn(`Failed to roll back inquiry body ${path}: ${String(cleanupError)}`);
+          });
+          throw error;
+        }
+      }
       return question;
     });
   }
@@ -152,14 +161,20 @@ export class StandaloneInquiryStore {
     if (origins.size === 0) return { inquiries: [], totalCount: 0 };
     const index = await this.readOriginIndex();
     const directory = await this.directory();
-    const pending: GoalQuestion[] = [];
-    for (const [id, entry] of Object.entries(index.entries)) {
-      if (!origins.has(entry.originRepository)) continue;
+    const candidateIds = Object.entries(index.entries)
+      .filter(([, entry]) => origins.has(entry.originRepository))
+      .map(([id]) => id)
+      .sort((left, right) => left.localeCompare(right));
+    const inquiries: GoalQuestion[] = [];
+    let totalCount = 0;
+    const pageEnd = offset + limit;
+    for (const id of candidateIds) {
       const question = await this.readIndexed(directory, id);
-      if (question?.status === 'pending') pending.push(question);
+      if (question?.status !== 'pending') continue;
+      if (totalCount >= offset && totalCount < pageEnd) inquiries.push(question);
+      totalCount++;
     }
-    pending.sort((left, right) => left.id.localeCompare(right.id));
-    return { inquiries: pending.slice(offset, offset + limit), totalCount: pending.length };
+    return { inquiries, totalCount };
   }
 
   /**
@@ -252,9 +267,19 @@ export class StandaloneInquiryStore {
     }
   }
 
+  /** 書き込み用の索引読取り。索引が無いときだけ空にし、破損時は既存索引を上書きせずエラーにする。 */
+  private async readOriginIndexForWrite(path: string): Promise<OriginIndex> {
+    try {
+      return OriginIndexSchema.parse(JSON.parse(await readFile(path, 'utf8')));
+    } catch (error) {
+      if (isMissing(error)) return { version: 1, entries: {} };
+      throw error;
+    }
+  }
+
   private async recordOrigin(originRepository: string, questionId: string): Promise<void> {
     const path = await this.originIndexPath();
-    const current = await this.readOriginIndex();
+    const current = await this.readOriginIndexForWrite(path);
     const index = OriginIndexSchema.parse({
       version: 1,
       entries: {

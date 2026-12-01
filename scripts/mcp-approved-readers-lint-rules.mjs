@@ -202,6 +202,8 @@ const mcpApprovedReadersOnly = {
   create(context) {
     // 名前空間・既定の import の束縛（local 名 -> { callee, readers, messageId }）。
     const memberBindings = new Map();
+    // 再 export 元への名前空間 import の束縛（local 名 -> { source, checks }）。
+    const reexportNamespaceBindings = new Map();
     return {
       ImportDeclaration(node) {
         const source = node.source.value;
@@ -258,41 +260,67 @@ const mcpApprovedReadersOnly = {
           }
           return;
         }
+        const checks = [];
         if (targetMentionsLedger(context, source)) {
-          for (const specifier of node.specifiers) {
-            if (specifier.type !== 'ImportSpecifier') continue;
-            const importedName = specifier.imported.name;
-            const original = aliasedLedgerSymbol(context, specifier.local)
-              ?? reexportedLedgerName(context, source, importedName);
-            if (original !== undefined && !isAllowed(context, LEDGER_MODULE, original)) {
-              context.report({ node, messageId: 'ledgerCall' });
-              return;
-            }
-          }
-          return;
+          checks.push({
+            callee: LEDGER_MODULE,
+            messageId: 'ledgerCall',
+            aliased: aliasedLedgerSymbol,
+            reexported: reexportedLedgerName,
+          });
         }
-        if (!targetMentionsStandaloneInquiry(context, source)) return;
-        for (const specifier of node.specifiers) {
-          if (specifier.type !== 'ImportSpecifier') continue;
-          const importedName = specifier.imported.name;
-          const original = aliasedStandaloneInquirySymbol(context, specifier.local)
-            ?? reexportedStandaloneInquiryName(context, source, importedName);
-          if (original !== undefined && !isAllowed(context, STANDALONE_INQUIRY_MODULE, original)) {
-            context.report({ node, messageId: 'standaloneCall' });
-            return;
+        if (targetMentionsStandaloneInquiry(context, source)) {
+          checks.push({
+            callee: STANDALONE_INQUIRY_MODULE,
+            messageId: 'standaloneCall',
+            aliased: aliasedStandaloneInquirySymbol,
+            reexported: reexportedStandaloneInquiryName,
+          });
+        }
+        if (checks.length === 0) return;
+        for (const check of checks) {
+          for (const specifier of node.specifiers) {
+            if (specifier.type === 'ImportSpecifier') {
+              const importedName = specifier.imported.name;
+              const original = check.aliased(context, specifier.local)
+                ?? check.reexported(context, source, importedName);
+              if (original !== undefined && !isAllowed(context, check.callee, original)) {
+                context.report({ node, messageId: check.messageId });
+                break;
+              }
+            } else if (specifier.type === 'ImportNamespaceSpecifier') {
+              const existing = reexportNamespaceBindings.get(specifier.local.name);
+              if (existing === undefined) {
+                reexportNamespaceBindings.set(specifier.local.name, { source, checks: [check] });
+              } else if (!existing.checks.includes(check)) {
+                existing.checks.push(check);
+              }
+            }
           }
         }
       },
       MemberExpression(node) {
         if (node.object.type !== 'Identifier') return;
-        const binding = memberBindings.get(node.object.name);
-        if (binding === undefined) return;
         const property = node.computed
           ? (node.property.type === 'Literal' ? String(node.property.value) : undefined)
           : node.property.name;
-        if (property === undefined || !binding.readers.has(property)) return;
-        if (!isAllowed(context, binding.callee, property)) {
-          context.report({ node, messageId: binding.messageId });
+        if (property === undefined) return;
+        const binding = memberBindings.get(node.object.name);
+        if (binding !== undefined) {
+          if (binding.readers.has(property) && !isAllowed(context, binding.callee, property)) {
+            context.report({ node, messageId: binding.messageId });
+          }
+          return;
+        }
+        const reexportBinding = reexportNamespaceBindings.get(node.object.name);
+        if (reexportBinding === undefined) return;
+        for (const check of reexportBinding.checks) {
+          const original = (!node.computed ? check.aliased(context, node.property) : undefined)
+            ?? check.reexported(context, reexportBinding.source, property);
+          if (original !== undefined && !isAllowed(context, check.callee, original)) {
+            context.report({ node, messageId: check.messageId });
+            return;
+          }
         }
       },
       TSAsExpression(node) {

@@ -123,6 +123,8 @@ describe('Issue #260: StandaloneInquiryStore の直接利用を ESLint で拒む
   it.each([
     ['StandaloneInquiryStore の直接 import', 'direct-standalone-inquiry-import.ts'],
     ['別名の再 export を経た StandaloneInquiryStore 呼出し', 'reexport-standalone-inquiry-call.ts'],
+    ['台帳と混在する再 export を経た StandaloneInquiryStore 呼出し', 'reexport-mixed-standalone-inquiry-call.ts'],
+    ['別名の再 export への名前空間 import を経た StandaloneInquiryStore 呼出し', 'reexport-namespace-standalone-inquiry-call.ts'],
     ['StandaloneInquiryStore の動的 import', 'dynamic-import-standalone-inquiry.ts'],
   ])('%s を takt/mcp-approved-readers-only が診断する', async (_name, file) => {
     const outcome = await applyLintRule(file);
