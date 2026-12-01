@@ -45,7 +45,7 @@ const RETRY_SENTENCE = '). A notification retry mark was recorded at save time.'
 const HOOK_MIDDLE = 'Task finish hook was not run (';
 const HOOK_TRAILER = '). The hook will not be retried.';
 
-/** Room left under the limit for the small growth of the final sanitizing pass. */
+/** Room left under the limit when a retry has to reduce the parts again. */
 const OVERFLOW_MARGIN_BYTES = 8;
 
 /** The fixed sentences the reduced task name and reason must not cut away. */
@@ -56,8 +56,18 @@ function fixedBytes(hookReason: string): number {
 }
 
 /**
+ * Hides secrets first, then escapes controls for a single terminal line. The order matters: escaping
+ * first can split a value the redaction matches, and the escaped bytes are what the size limit must
+ * measure because a newline becomes `\n` (two bytes) and another control becomes `\xNN` (four bytes).
+ */
+function displayText(value: string): string {
+  return sanitizeTerminalText(sanitizeSensitiveText(value));
+}
+
+/**
  * Shortens `name` and `reason` from the end so the whole line stays within `limitBytes` UTF-8 bytes.
- * The fixed sentences stay intact. The reason keeps at least half of the budget unless the name is short.
+ * Both are already escaped by `displayText`, so the measured size is the shown size. The fixed
+ * sentences stay intact. The reason keeps at least half of the budget unless the name is short.
  */
 function truncateParts(
   name: string, reason: string, limitBytes: number, hookReason: string,
@@ -83,15 +93,26 @@ export function formatDualWarning(
   hookReason: string = HOOK_COULD_NOT_START,
   limitBytes = MAX_DUAL_WARNING_BYTES,
 ): string {
-  const name = sanitizeTerminalText(sanitizeSensitiveText(taskName));
-  // The manager's reason is already sanitized by its own warning; the whole line is sanitized once at
-  // the end, and that pass can grow it slightly, so an oversized result is reduced once more.
-  const shown = truncateParts(name, reason, limitBytes, hookReason);
-  const line = sanitizeTerminalText(sanitizeSensitiveText(assemble(shown.name, shown.reason, hookReason)));
-  const over = Buffer.byteLength(line, 'utf8') - limitBytes;
-  if (over <= 0) return line;
-  const smaller = truncateParts(name, reason, limitBytes - over - OVERFLOW_MARGIN_BYTES, hookReason);
-  return sanitizeTerminalText(sanitizeSensitiveText(assemble(smaller.name, smaller.reason, hookReason)));
+  const name = displayText(taskName);
+  // The manager's reason is hidden and escaped before it is measured, so the escapes the terminal
+  // pass adds cannot push the line over the bound. The final pass over the whole line is a no-op on
+  // already escaped parts; it stays as the single place the notice is sanitized.
+  const shownReason = displayText(reason);
+  let limit = limitBytes;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const shown = truncateParts(name, shownReason, limit, hookReason);
+    const line = displayText(assemble(shown.name, shown.reason, hookReason));
+    const over = Buffer.byteLength(line, 'utf8') - limitBytes;
+    if (over <= 0) return line;
+    // Only a limit smaller than the fixed sentences needs this reduction; it is bounded so a fixed
+    // sentence that alone exceeds the limit cannot loop.
+    limit -= over + OVERFLOW_MARGIN_BYTES;
+    if (limit <= 0) break;
+  }
+  // The fixed sentences alone exceed `limitBytes`: keep the bound and the single-line shape.
+  return truncateUtf8(
+    displayText(assemble(name, shownReason, hookReason)), limitBytes,
+  ).value;
 }
 
 /**
