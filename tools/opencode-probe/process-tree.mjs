@@ -7,13 +7,45 @@ const PROCESS_TERMINATION_GRACE_MS = 500;
 // command budget for each phase instead of letting discovery starve taskkill.
 const WINDOWS_COMMAND_TIMEOUT_MS = 5_000;
 const WINDOWS_DISCOVERY_AND_CLEANUP_MS = 3 * WINDOWS_COMMAND_TIMEOUT_MS;
+const WINDOWS_FALLBACK_TASKKILL_BUDGET_MS = WINDOWS_COMMAND_TIMEOUT_MS;
+const WINDOWS_CLEANUP_GRACE_MS =
+  WINDOWS_DISCOVERY_AND_CLEANUP_MS + WINDOWS_FALLBACK_TASKKILL_BUDGET_MS;
+const WINDOWS_FALLBACK_RETRY_DELAY_MS = 200;
+const WINDOWS_FALLBACK_TASKKILL_MAX_ATTEMPTS = 2;
+// The Windows cleanup budget is platform independent so tests that run on
+// macOS or Linux still reserve a fallback slot for taskkill.
 export const PROCESS_TREE_CLEANUP_GRACE_MS = process.platform === 'win32'
-  ? WINDOWS_DISCOVERY_AND_CLEANUP_MS + WINDOWS_COMMAND_TIMEOUT_MS
+  ? WINDOWS_CLEANUP_GRACE_MS
   : 5_000;
 const PROCESS_EXIT_POLL_MS = 10;
 const WINDOWS_PROCESS_EXIT_POLL_MS = 100;
 const WINDOWS_PROCESS_FIELDS = 'ProcessId,ParentProcessId,CreationDate';
 const WINDOWS_PROCESS_PROJECTION = "ProcessId,ParentProcessId,@{Name='CreationDate';Expression={$_.CreationDate.ToUniversalTime().ToString('o')}}";
+
+function defaultIsWindowsProcessAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if (error?.code === 'ESRCH') return false;
+    if (error?.code === 'EPERM') return true;
+    throw error;
+  }
+}
+
+const defaultWindowsProcessTreeDependencies = {
+  now: () => Date.now(),
+  sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  isProcessAlive: defaultIsWindowsProcessAlive,
+};
+
+function resolveWindowsProcessTreeDependencies(options) {
+  return {
+    now: options?.now ?? defaultWindowsProcessTreeDependencies.now,
+    sleep: options?.sleep ?? defaultWindowsProcessTreeDependencies.sleep,
+    isProcessAlive: options?.isProcessAlive ?? defaultWindowsProcessTreeDependencies.isProcessAlive,
+  };
+}
 
 export function startProcessTreeCleanup(pid) {
   return terminateProcessTree(pid);
@@ -41,7 +73,11 @@ export async function terminateProcessTree(pid) {
       throw new Error('Child process did not expose a PID');
     }
     if (process.platform === 'win32') {
-      await terminateWindowsProcessTreeInternal(pid, execFileAsync);
+      await terminateWindowsProcessTreeInternal(
+        pid,
+        execFileAsync,
+        resolveWindowsProcessTreeDependencies(undefined),
+      );
       return;
     }
     await terminatePosixProcessTree(pid);
@@ -85,58 +121,77 @@ async function terminatePosixProcessTree(pid) {
   }
 }
 
-export async function terminateWindowsProcessTree(pid, executeFile) {
+export async function terminateWindowsProcessTree(pid, executeFile, options) {
+  const dependencies = resolveWindowsProcessTreeDependencies(options);
   try {
-    await terminateWindowsProcessTreeInternal(pid, executeFile);
+    await terminateWindowsProcessTreeInternal(pid, executeFile, dependencies);
   } catch (error) {
     await reportCleanupFailure(error);
   }
 }
 
-async function terminateWindowsProcessTreeInternal(pid, executeFile) {
-  const deadline = Date.now() + WINDOWS_DISCOVERY_AND_CLEANUP_MS;
+async function terminateWindowsProcessTreeInternal(pid, executeFile, dependencies) {
+  const startedAt = dependencies.now();
+  const wmiDeadline = startedAt + WINDOWS_DISCOVERY_AND_CLEANUP_MS;
+  const totalDeadline = startedAt + WINDOWS_CLEANUP_GRACE_MS;
   const failures = [];
-  const snapshot = await listWindowsProcesses(executeFile, deadline);
-  if (snapshot.status === 'deadline') {
-    recordFailure(failures, 'WMI process snapshot deadline exceeded');
-    throw createWindowsProcessTreeError(pid, [], true, failures);
-  }
-  if (snapshot.status === 'unavailable') {
+  const snapshot = await listWindowsProcesses(executeFile, wmiDeadline, dependencies);
+  if (snapshot.status === 'ambiguous') {
     recordFailure(failures, formatUnavailable('WMI process snapshot', snapshot.error));
     throw createWindowsProcessTreeError(pid, [], false, failures);
   }
+  if (snapshot.status === 'deadline' || snapshot.status === 'unavailable') {
+    await fallbackTaskkillRootTree(
+      pid,
+      executeFile,
+      snapshot.status === 'deadline'
+        ? 'WMI process snapshot deadline exceeded'
+        : formatUnavailable('WMI process snapshot', snapshot.error),
+      wmiDeadline,
+      totalDeadline,
+      dependencies,
+    );
+    return;
+  }
 
+  const deadline = wmiDeadline;
   const { processes: processTree, unsafeEdges } = collectWindowsProcessTree(pid, snapshot.processes);
   if (processTree.length === 0) return;
 
   const root = processTree.find((processInfo) => processInfo.pid === pid);
   if (root !== undefined) {
-    const identity = await matchingWindowsProcesses([root], executeFile, deadline);
+    const identity = await matchingWindowsProcesses([root], executeFile, deadline, dependencies);
     if (identity.status !== 'available') {
       recordFailure(failures, identity.status === 'deadline'
         ? 'WMI root identity query deadline exceeded'
         : formatUnavailable('WMI root identity query', identity.error));
     } else if (identity.processes.length > 0) {
-      const taskkill = await taskkillBestEffort([pid], executeFile, deadline, !unsafeEdges);
+      const taskkill = await taskkillBestEffort([pid], executeFile, deadline, !unsafeEdges, dependencies);
       recordCommandFailure(failures, 'taskkill root', taskkill);
     }
   }
 
   const descendants = processTree.filter((processInfo) => processInfo.pid !== pid).reverse();
   if (descendants.length > 0) {
-    const identities = await matchingWindowsProcesses(descendants, executeFile, deadline);
+    const identities = await matchingWindowsProcesses(descendants, executeFile, deadline, dependencies);
     if (identities.status !== 'available') {
       recordFailure(failures, identities.status === 'deadline'
         ? 'WMI descendant identity query deadline exceeded'
         : formatUnavailable('WMI descendant identity query', identities.error));
     } else if (identities.processes.length > 0) {
       const descendantIds = identities.processes.map(({ pid: processId }) => processId);
-      const taskkill = await taskkillBestEffort(descendantIds, executeFile, deadline, !unsafeEdges);
+      const taskkill = await taskkillBestEffort(
+        descendantIds,
+        executeFile,
+        deadline,
+        !unsafeEdges,
+        dependencies,
+      );
       recordCommandFailure(failures, `taskkill descendants ${descendantIds.join(', ')}`, taskkill);
     }
   }
 
-  const remaining = await waitForWindowsProcessTreeExit(processTree, executeFile, deadline);
+  const remaining = await waitForWindowsProcessTreeExit(processTree, executeFile, deadline, dependencies);
   if (remaining.status === 'unavailable') {
     recordFailure(failures, formatUnavailable('WMI final process query', remaining.error));
   } else if (remaining.status === 'deadline') {
@@ -156,6 +211,106 @@ async function terminateWindowsProcessTreeInternal(pid, executeFile) {
   }
 }
 
+async function fallbackTaskkillRootTree(
+  pid,
+  executeFile,
+  snapshotFailure,
+  wmiDeadline,
+  totalDeadline,
+  dependencies,
+) {
+  const failures = [];
+  recordFailure(failures, snapshotFailure);
+  const fallbackDeadline = Math.min(
+    totalDeadline,
+    Math.max(wmiDeadline, dependencies.now() + WINDOWS_FALLBACK_TASKKILL_BUDGET_MS),
+  );
+  if (fallbackDeadline - dependencies.now() <= 0) {
+    recordFailure(failures, 'WMI fallback taskkill deadline exceeded');
+    throw createWindowsProcessTreeError(pid, [], true, failures);
+  }
+  const taskkill = await fallbackTaskkillRoot(pid, executeFile, fallbackDeadline, failures, dependencies);
+  const targetPids = taskkill.processIds;
+  await waitForWindowsProcessesExitLightweight(targetPids, fallbackDeadline, failures, dependencies);
+}
+
+async function fallbackTaskkillRoot(pid, executeFile, fallbackDeadline, failures, dependencies) {
+  for (let attempt = 1; ; attempt += 1) {
+    const result = await executeWindowsCommand(
+      executeFile,
+      'taskkill',
+      ['/PID', String(pid), '/T', '/F'],
+      fallbackDeadline,
+      dependencies,
+    );
+    if (result.status === 'completed') {
+      return { processIds: extractTaskkilledProcessIds(result.value, pid) };
+    }
+    if (result.status === 'failed' && isWindowsProcessNotFoundError(result.error)) {
+      return { processIds: [] };
+    }
+    if (result.status === 'failed' && isPermanentWindowsTaskkillFailure(result.error)) {
+      recordFailure(failures, `taskkill fallback failed: ${formatError(result.error)}`);
+      throw createWindowsProcessTreeError(pid, [], false, failures);
+    }
+    const remaining = fallbackDeadline - dependencies.now();
+    if (attempt >= WINDOWS_FALLBACK_TASKKILL_MAX_ATTEMPTS || remaining <= 0) {
+      recordFailure(
+        failures,
+        result.status === 'deadline'
+          ? 'taskkill fallback deadline exceeded'
+          : `taskkill fallback failed: ${formatError(result.error)}`,
+      );
+      throw createWindowsProcessTreeError(pid, [], result.status === 'deadline', failures);
+    }
+    await dependencies.sleep(
+      Math.min(WINDOWS_FALLBACK_RETRY_DELAY_MS, Math.max(0, fallbackDeadline - dependencies.now())),
+    );
+  }
+}
+
+async function waitForWindowsProcessesExitLightweight(
+  targetPids,
+  fallbackDeadline,
+  failures,
+  dependencies,
+) {
+  const pid = targetPids[0];
+  while (true) {
+    let remaining;
+    try {
+      remaining = targetPids.filter((targetPid) => dependencies.isProcessAlive(targetPid));
+    } catch (error) {
+      recordFailure(failures, `process liveness probe failed: ${formatError(error)}`);
+      throw createWindowsProcessTreeError(pid, [], false, failures);
+    }
+    if (remaining.length === 0) return;
+    if (dependencies.now() >= fallbackDeadline) {
+      throw createWindowsProcessTreeError(
+        pid,
+        remaining.map((remainingPid) => ({ pid: remainingPid })),
+        true,
+        failures,
+      );
+    }
+    await dependencies.sleep(
+      Math.min(WINDOWS_PROCESS_EXIT_POLL_MS, Math.max(1, fallbackDeadline - dependencies.now())),
+    );
+  }
+}
+
+function extractTaskkilledProcessIds(result, rootPid) {
+  const stdout = typeof result?.stdout === 'string' ? result.stdout : '';
+  const processIds = new Set([rootPid]);
+  for (const line of stdout.split(/\r?\n/)) {
+    const match = /\bPID\s+(\d+)/i.exec(line);
+    if (match === null) continue;
+    const processId = Number(match[1]);
+    if (Number.isInteger(processId) && processId > 0) processIds.add(processId);
+  }
+  return [...processIds];
+}
+
 async function reportCleanupFailure(error) {
   const detail = error instanceof Error ? error.message : String(error);
   try {
@@ -169,20 +324,30 @@ async function reportCleanupFailure(error) {
   throw error;
 }
 
-async function taskkillBestEffort(processIds, executeFile, deadline, includeTree) {
+async function taskkillBestEffort(processIds, executeFile, deadline, includeTree, dependencies) {
   return executeWindowsCommand(
     executeFile,
     'taskkill',
     [...processIds.flatMap((pid) => ['/PID', String(pid)]), ...(includeTree ? ['/T'] : []), '/F'],
     deadline,
+    dependencies,
   );
 }
 
-async function listWindowsProcesses(executeFile, deadline) {
-  return queryWindowsProcesses(executeFile, windowsProcessQuery([]), deadline);
+async function listWindowsProcesses(executeFile, deadline, dependencies) {
+  const result = await queryWindowsProcesses(
+    executeFile,
+    windowsProcessQuery([]),
+    deadline,
+    dependencies,
+  );
+  if (result.status === 'unavailable' && isDuplicateWindowsProcessIdError(result.error)) {
+    return { status: 'ambiguous', error: result.error };
+  }
+  return result;
 }
 
-async function waitForWindowsProcessTreeExit(processTree, executeFile, deadline) {
+async function waitForWindowsProcessTreeExit(processTree, executeFile, deadline, dependencies) {
   if (processTree.length === 0) {
     return { status: 'complete', processes: [] };
   }
@@ -191,6 +356,7 @@ async function waitForWindowsProcessTreeExit(processTree, executeFile, deadline)
       executeFile,
       windowsProcessQuery(processTree.map(({ pid }) => pid)),
       deadline,
+      dependencies,
     );
     if (currentProcesses.status === 'deadline') {
       return { status: 'deadline', processes: processTree };
@@ -207,13 +373,12 @@ async function waitForWindowsProcessTreeExit(processTree, executeFile, deadline)
     if (remaining.length === 0) {
       return { status: 'complete', processes: [] };
     }
-    if (Date.now() >= deadline) {
+    if (dependencies.now() >= deadline) {
       return { status: 'deadline', processes: remaining };
     }
-    await new Promise((resolve) => setTimeout(
-      resolve,
-      Math.min(WINDOWS_PROCESS_EXIT_POLL_MS, Math.max(1, deadline - Date.now())),
-    ));
+    await dependencies.sleep(
+      Math.min(WINDOWS_PROCESS_EXIT_POLL_MS, Math.max(1, deadline - dependencies.now())),
+    );
   }
 }
 
@@ -224,11 +389,12 @@ function windowsProcessQuery(processIds) {
   return `Get-CimInstance -Query "SELECT ${WINDOWS_PROCESS_FIELDS} FROM Win32_Process${filter}" -ErrorAction Stop | Select-Object ${WINDOWS_PROCESS_PROJECTION} | ConvertTo-Json -Compress`;
 }
 
-async function matchingWindowsProcesses(originals, executeFile, deadline) {
+async function matchingWindowsProcesses(originals, executeFile, deadline, dependencies) {
   const current = await queryWindowsProcesses(
     executeFile,
     windowsProcessQuery(originals.map(({ pid }) => pid)),
     deadline,
+    dependencies,
   );
   if (current.status !== 'available') return current;
   return { status: 'available', processes: originals.filter((original) => current.processes.some(
@@ -236,7 +402,7 @@ async function matchingWindowsProcesses(originals, executeFile, deadline) {
   )) };
 }
 
-async function queryWindowsProcesses(executeFile, command, deadline) {
+async function queryWindowsProcesses(executeFile, command, deadline, dependencies) {
   const result = await executeWindowsCommand(
     executeFile,
     'powershell.exe',
@@ -247,6 +413,7 @@ async function queryWindowsProcesses(executeFile, command, deadline) {
       command,
     ],
     deadline,
+    dependencies,
   );
   if (result.status === 'deadline') {
     return { status: 'deadline' };
@@ -261,8 +428,8 @@ async function queryWindowsProcesses(executeFile, command, deadline) {
   }
 }
 
-async function executeWindowsCommand(executeFile, file, args, deadline) {
-  const remaining = deadline - Date.now();
+async function executeWindowsCommand(executeFile, file, args, deadline, dependencies) {
+  const remaining = deadline - dependencies.now();
   if (remaining <= 0) {
     return { status: 'deadline' };
   }
@@ -303,11 +470,33 @@ function recordFailure(failures, detail, ignoreWhenProcessAbsent = false) {
 }
 
 function isWindowsProcessNotFoundError(error) {
+  if (error?.code === 128) return true;
   const details = [
     formatError(error),
     typeof error?.stderr === 'string' ? error.stderr : '',
   ].join('\n');
   return /\bnot found\b/i.test(details) || /\bno running instance\b/i.test(details);
+}
+
+function isPermanentWindowsTaskkillFailure(error) {
+  if (error?.code === 'ENOENT' || error?.code === 'EACCES' || error?.code === 'EPERM') {
+    return true;
+  }
+  const details = [
+    formatError(error),
+    typeof error?.stderr === 'string' ? error.stderr : '',
+  ].join('\n');
+  return /\baccess is denied\b/i.test(details);
+}
+
+function createDuplicateWindowsProcessIdError(pid) {
+  return Object.assign(new Error(`Duplicate WMI process ID ${pid}`), {
+    code: 'EDUPLICATEPID',
+  });
+}
+
+function isDuplicateWindowsProcessIdError(error) {
+  return error?.code === 'EDUPLICATEPID';
 }
 
 function formatUnavailable(label, error) {
@@ -352,7 +541,7 @@ function parseWindowsProcesses(result) {
       throw new Error('Invalid WMI process identity');
     }
     if (seenPids.has(pid)) {
-      throw new Error(`Duplicate WMI process ID ${pid}`);
+      throw createDuplicateWindowsProcessIdError(pid);
     }
     seenPids.add(pid);
     return { pid, parentProcessId, creationDate };
