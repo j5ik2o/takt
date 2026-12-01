@@ -36,6 +36,36 @@ export interface PendingCompletionRecord {
   readonly pending_completion_publications?: readonly PendingCompletionPublication[];
 }
 
+/** The camelCase completion fields of one saved task state (`TaskState`). */
+export interface TaskStateCompletionFields {
+  readonly goalId?: string;
+  readonly status: string;
+  readonly runSlug?: string;
+  readonly executionId?: string;
+  readonly completion?: GoalTaskResult;
+  readonly completionPublicationPending?: true;
+  readonly pendingCompletionPublications?: readonly PendingCompletionPublication[];
+}
+
+/**
+ * The snake_case look of the same record, so the record helpers below can read a camelCase
+ * `TaskState` (#287). Reading a task state without this mapping misses every field, which makes
+ * the outbox and the legacy mark look absent.
+ */
+export function pendingCompletionRecordFromTaskState(task: TaskStateCompletionFields): PendingCompletionRecord {
+  return {
+    ...(task.goalId === undefined ? {} : { goal_id: task.goalId }),
+    status: task.status,
+    ...(task.runSlug === undefined ? {} : { run_slug: task.runSlug }),
+    ...(task.executionId === undefined ? {} : { execution_id: task.executionId }),
+    ...(task.completion === undefined ? {} : { completion: task.completion }),
+    ...(task.completionPublicationPending === undefined
+      ? {} : { completion_publication_pending: task.completionPublicationPending }),
+    ...(task.pendingCompletionPublications === undefined
+      ? {} : { pending_completion_publications: task.pendingCompletionPublications }),
+  };
+}
+
 export interface CompletionAttemptIds {
   readonly runSlug?: string;
   readonly executionId?: string;

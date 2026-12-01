@@ -14,6 +14,7 @@ import { createRuntimeAssignmentSetupGuard } from './runtimeAssignmentGuard.js';
 import { publishAndClearPendingMark } from '../../../infra/task/goalCompletionPublication.js';
 import {
   findRecordPendingCompletionPublication,
+  pendingCompletionRecordFromTaskState,
   publishAndClearPendingCompletion,
   resolveCompletionAttemptRef,
   type GoalCompletionPublicationResult,
@@ -132,7 +133,7 @@ export function publishTaskCompletion(
     executionId: task.executionId ?? result.executionId,
   });
   const entry = saved === undefined || attempt === undefined ? undefined
-    : findRecordPendingCompletionPublication(saved, {
+    : findRecordPendingCompletionPublication(pendingCompletionRecordFromTaskState(saved), {
       goalId: task.goalId,
       ...(attempt.kind === 'run' ? { runSlug: attempt.runSlug } : { executionId: attempt.executionId }),
     });

@@ -1,6 +1,7 @@
 import type { TaskState } from './types.js';
 import {
   findRecordPendingCompletionPublication,
+  pendingCompletionRecordFromTaskState,
   publishAndClearPendingCompletion,
   type ClearPendingCompletion,
   type CompletionPublicationEntry,
@@ -15,7 +16,7 @@ function savedEntry(task: TaskState) {
     : entries.find((entry) => entry.goal_id === task.goalId && entry.run_slug === task.runSlug);
   const byExecution = task.executionId === undefined ? undefined
     : entries.find((entry) => entry.goal_id === task.goalId && entry.execution_id === task.executionId);
-  return byRun ?? byExecution ?? findRecordPendingCompletionPublication(task, {
+  return byRun ?? byExecution ?? findRecordPendingCompletionPublication(pendingCompletionRecordFromTaskState(task), {
     ...(task.goalId === undefined ? {} : { goalId: task.goalId }),
     ...(task.runSlug === undefined ? {} : { runSlug: task.runSlug }),
     ...(task.executionId === undefined ? {} : { executionId: task.executionId }),
