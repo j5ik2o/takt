@@ -212,6 +212,9 @@ export function toTaskState(tasksFile: string, task: TaskRecord): TaskState {
     ...(task.goal_work_key === undefined ? {} : { goalWorkKey: task.goal_work_key }),
     ...(task.completion === undefined ? {} : { completion: task.completion }),
     ...(task.completion_publication_pending === undefined ? {} : { completionPublicationPending: task.completion_publication_pending }),
+    ...(task.pending_completion_publications === undefined
+      ? {}
+      : { pendingCompletionPublications: task.pending_completion_publications }),
     kind: task.status,
     status: task.status,
     name: task.name,
