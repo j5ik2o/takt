@@ -37,7 +37,7 @@ daemon を必要とするコマンドは、起動中の daemon を次のよう�
 
 実行中の作業がない短い時間帯に行います。`<新>` は新しい版の短縮SHA、`<旧>` は切替前の版の短縮SHAです。設定ディレクトリを `TAKT_CONFIG_DIR` で変えている場合は、以下の `~/.takt` をその場所に読み替えます。
 
-1. **実行中の作業がないことを確認する。** 実行中のゴールやタスクがあれば、終わるのを待ちます。現在の daemon は次で確認し、PID・`version`・`cliPath` を控えます。
+1. **実行中の作業がないことを確認する。** 実行中のゴールやタスクがあれば、終わるのを待ちます。現在の daemon は次で確認し、PID・`version`・`cliPath` を控えます。`daemon.json` が存在せず daemon 未起動（`absent`）を確認できた場合は、リンク先のみ控えます。
 
    ```sh
    jq '{pid,version,cliPath}' "${TAKT_CONFIG_DIR:-$HOME/.takt}/daemon.json"
@@ -52,7 +52,7 @@ daemon を必要とするコマンドは、起動中の daemon を次のよう�
 
    この検索は、コマンドラインに `takt` と `manager` を含むだけの無関係なプロセス（takt のチェックアウトで開いたエディタなど）も拾います。表示された PID を起動元の管理画面と照合します。残っている PID を識別できない場合は切替を止めます。
 
-3. **古い daemon の停止を確認する。** 古い版で `takt daemon stop` を実行し、終了コードが 0 であることを確認します。手順 1 で控えた PID のプロセスが終了したことをプロセス一覧で確かめます。
+3. **古い daemon の停止を確認する。** 古い版で `takt daemon stop` を実行し、終了コードが 0 であることを確認します。手順 1 で控えた PID のプロセスが終了したことをプロセス一覧で確かめます。なお、手順 1 で `daemon.json` が存在せず daemon 未起動（`absent`）を確認できていた場合は、控えた PID の終了確認は求めずそのまま切替を進めます。
 
    手順 2 で確認した起動元と、TAKT の記録に書き込むプロセスがすべて停止し、自動再起動も無効になっていることを確かめます。どれか一つでも確認できない場合は、ここで切替を中止します。`daemon.json` が消えたことは補助確認に使います。
 
@@ -78,7 +78,7 @@ daemon を必要とするコマンドは、起動中の daemon を次のよう�
 
 ## 戻し方
 
-2026-11-29 の上流取り込みより前の版へ戻す場合は、先に下の #252 の手順で記録を復元します。それ以外は次の手順で戻します。
+切替時に 2026-11-29 の上流取り込み（#252）を含む版へ移り、そこから 2026-11-29 より前の版へ戻す場合は、先に下の #252 の手順で記録を復元します。新旧両方が 2026-11-29 より前で #252 を経由しない切替や、それ以外の切替では次の手順で戻します。
 
 1. 手順 2 と同じ方法で常駐するコマンドをすべて終了し、`takt daemon stop` で daemon を止めます。
 2. 手順 1 で控えた向き先へリンクを戻します。
@@ -125,7 +125,7 @@ daemon を必要とするコマンドは、起動中の daemon を次のよう�
 
 1. 手順 1〜3 で利用者の作業を止めます。manager、director、MCP クライアント、HTTP の MCP サーバーと daemon の終了を起動元で確認し、自動再起動や外部からの書き込みも止めます。
 2. 手順 4 の配備前に、以下の一覧と控えを作ります。すべてそろうまで新しい版を起動しません。
-3. 戻すときも新しい版の書き手をすべて止めます。切替後の記録と Git ref を保全し、復元の照合が済んでからリンクを戻します。
+3. 戻すときも新しい版の書き手をすべて止めます。記録の照合・移動を始める前に、手順 1・3 と同じ方法で新しい版の `daemon.json` の PID を控え、`takt daemon stop` の終了コード 0 とその PID のプロセス終了をプロセス一覧で確認します（`daemon.json` が存在せず未起動を確認できた場合を除く）。そのうえで切替後の記録と Git ref を保全し、復元の照合が済んでからリンクを戻します。
 
 ### 配備前と復元前に対象を確定する
 
@@ -156,7 +156,7 @@ require(op in ("before", "after", "check", "restore"))
 require(all(p.is_absolute() and p == p.resolve() for p in (live, box)))
 require(live.parent == box.parent and live != box and live != Path("/"))
 home = Path.home().resolve()
-config = Path(os.environ.get("TAKT_CONFIG_DIR") or home / ".takt")
+config = Path(os.environ.get("TAKT_CONFIG_DIR") or home / ".takt").resolve()
 require(live == config or live.name == ".takt")
 require(not any(p == home or p in home.parents for p in (live, box)))
 require(live.parent.is_dir())
