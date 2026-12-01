@@ -93,6 +93,38 @@ describe('formatTaskStatusLabel', () => {
     const task = makeTask({ kind: 'pending', name: 'my-task' });
     expect(formatTaskStatusLabel(task)).toBe('[pending] my-task');
   });
+
+  // #288 / #239 R12: only pending tasks with retryReservation=true show the worker reservation label.
+  it('shows the worker reservation label for a pending retry and omits it when released', () => {
+    const id = '11111111-1111-4111-8111-111111111111';
+    const remoteAssignment = RemoteAssignmentSchema.parse({
+      projectId: '/project', taskName: 'retry', workerId: 'w1', workerName: 'w1',
+      registrationGeneration: id, executionId: id, assignmentGeneration: 1, requestId: 'request',
+      originalSha: 'a'.repeat(40), origin: 'https://example.test/repo.git', branch: 'task',
+      leaseExpiresAt: 1, lastAcknowledgedLogSequence: 0, controlSequence: 0,
+      workLocation: id, retryReservation: true,
+    });
+    const task = makeTask({ kind: 'pending', name: 'retry', remoteAssignment });
+    expect(formatTaskStatusLabel(task)).toBe('[pending] retry (worker w1 reserved)');
+    remoteAssignment.retryReservation = false;
+    expect(formatTaskStatusLabel(task)).toBe('[pending] retry');
+  });
+
+  it.each(['failed', 'pr_failed', 'completed', 'running'] as const)(
+    'omits the worker reservation label on %s tasks even when legacy retryReservation=true is present',
+    (kind) => {
+      const id = '11111111-1111-4111-8111-111111111111';
+      const remoteAssignment = RemoteAssignmentSchema.parse({
+        projectId: '/project', taskName: 'legacy', workerId: 'w1', workerName: 'w1',
+        registrationGeneration: id, executionId: id, assignmentGeneration: 1, requestId: 'request',
+        originalSha: 'a'.repeat(40), origin: 'https://example.test/repo.git', branch: 'task',
+        leaseExpiresAt: 1, lastAcknowledgedLogSequence: 0, controlSequence: 0,
+        workLocation: id, retryReservation: true,
+      });
+      const prefix = kind === 'pr_failed' ? 'pr-failed' : kind;
+      expect(formatTaskStatusLabel(makeTask({ kind, name: 'legacy', remoteAssignment }))).toBe(`[${prefix}] legacy`);
+    },
+  );
 });
 
 describe('formatShortDate', () => {

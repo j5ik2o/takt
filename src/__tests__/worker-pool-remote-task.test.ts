@@ -478,3 +478,220 @@ it('declines work when origin is absent or the goal was paused before the claim'
   expect(await f.lifecycle.request(f.claim, 1)).toEqual({ kind: 'claim', assignment: null });
   expect(f.state().tasks[0]!.status).toBe('pending');
 });
+
+// #288 / #239 R5 (normal control): completed remote task preserves workLocation with retryReservation=false.
+it('preserves workLocation with retryReservation=false on normal remote completion', async () => {
+  const f = fixture();
+  const claimed = await f.lifecycle.request(f.claim, 1);
+  if (claimed.kind !== 'claim' || claimed.assignment === null) throw new Error('Expected claim');
+  const identity = executionIdentity(claimed.assignment);
+  const artifacts = {
+    branch: claimed.assignment.branch, sha: 'b'.repeat(40),
+    runSlug: `remote-${identity.executionId}`, finalLogSequence: 2,
+  };
+  doubles.git.mockResolvedValue({ code: 1, output: Buffer.alloc(0), truncated: false });
+  doubles.text.mockImplementation(async (_cwd: string, args: string[]) => (args[0] === 'rev-parse' ? artifacts.sha : ''));
+  await f.lifecycle.request({
+    kind: 'finish', assignment: identity, success: true, workflowResult: 'completed',
+    prUrl: 'https://example.test/pr/1', artifacts, now: 1,
+  }, 1);
+  expect(f.state().tasks[0]).toMatchObject({
+    status: 'completed',
+    remote_assignment: {
+      executionId: identity.executionId,
+      workLocation: identity.executionId,
+      retryReservation: false,
+    },
+  });
+  expect(f.state().tasks[0]!.remote_assignment?.retryReady).not.toBe(true);
+  expect(f.state().tasks[0]!.remote_assignment?.retryWaitUntil).toBeUndefined();
+});
+
+// #288 / #239 R5: every failure terminal transition preserves workLocation while releasing retryReservation.
+it.each(['fail', 'finish-failed', 'finish-pr-failed'] as const)(
+  'preserves workLocation and releases retryReservation on %s and across pr_failed -> completed',
+  async (terminalKind) => {
+    const f = fixture();
+    const claimed = await f.lifecycle.request(f.claim, 1);
+    if (claimed.kind !== 'claim' || claimed.assignment === null) throw new Error('Expected claim');
+    const identity = executionIdentity(claimed.assignment);
+    const artifacts = {
+      branch: claimed.assignment.branch, sha: 'b'.repeat(40),
+      runSlug: `remote-${identity.executionId}`, finalLogSequence: 2,
+    };
+    doubles.git.mockResolvedValue({ code: 1, output: Buffer.alloc(0), truncated: false });
+    doubles.text.mockImplementation(async (_cwd: string, args: string[]) => (args[0] === 'rev-parse' ? artifacts.sha : ''));
+
+    if (terminalKind === 'fail') {
+      await f.lifecycle.request({ kind: 'fail', assignment: identity, reason: 'Connection lost' }, 1);
+    } else if (terminalKind === 'finish-failed') {
+      await f.lifecycle.request({ kind: 'finish', assignment: identity, success: false, reason: 'Provider failed', now: 1 }, 1);
+    } else {
+      await f.lifecycle.request({
+        kind: 'finish', assignment: identity, success: true, workflowResult: 'completed',
+        prFailed: true, prError: 'PR creation failed', artifacts, now: 1,
+      }, 1);
+    }
+
+    const expectedStatus = terminalKind === 'finish-pr-failed' ? 'pr_failed' : 'failed';
+    expect(f.state().tasks[0]).toMatchObject({
+      status: expectedStatus,
+      remote_assignment: {
+        executionId: identity.executionId,
+        workLocation: identity.executionId,
+        retryReservation: false,
+        retryReady: false,
+      },
+    });
+    expect(f.state().tasks[0]!.remote_assignment?.retryWaitUntil).toBeUndefined();
+
+    if (terminalKind === 'finish-pr-failed') {
+      new TaskLifecycleService('/project', '/project/.takt/tasks.yaml', f.store)
+        .completePublishedTask('T', 'https://example.test/pr/99', artifacts.sha);
+      expect(f.state().tasks[0]).toMatchObject({
+        status: 'completed',
+        pr_url: 'https://example.test/pr/99',
+        remote_assignment: {
+          workLocation: identity.executionId,
+          retryReservation: false,
+          retryReady: false,
+        },
+      });
+    }
+  },
+);
+
+// #288 / #239 R5 (legacy pr_failed): completePublishedTask clears legacy retryReservation=true while keeping workLocation.
+it('clears legacy retryReservation when completePublishedTask transitions pr_failed to completed', async () => {
+  const f = fixture();
+  const claimed = await f.lifecycle.request(f.claim, 1);
+  if (claimed.kind !== 'claim' || claimed.assignment === null) throw new Error('Expected claim');
+  const identity = executionIdentity(claimed.assignment);
+  const artifacts = {
+    branch: claimed.assignment.branch, sha: 'b'.repeat(40),
+    runSlug: `remote-${identity.executionId}`, finalLogSequence: 2,
+  };
+  doubles.git.mockResolvedValue({ code: 1, output: Buffer.alloc(0), truncated: false });
+  doubles.text.mockImplementation(async (_cwd: string, args: string[]) => (args[0] === 'rev-parse' ? artifacts.sha : ''));
+  await f.lifecycle.request({
+    kind: 'finish', assignment: identity, success: true, workflowResult: 'completed',
+    prFailed: true, prError: 'PR create failed', artifacts, now: 1,
+  }, 1);
+  f.store.update((current) => ({
+    tasks: current.tasks.map((task) => ({
+      ...task,
+      remote_assignment: { ...task.remote_assignment!, retryReservation: true, retryReady: true, retryWaitUntil: 99_000 },
+    })),
+  }));
+
+  new TaskLifecycleService('/project', '/project/.takt/tasks.yaml', f.store)
+    .completePublishedTask('T', 'https://example.test/pr/42', artifacts.sha);
+  expect(f.state().tasks[0]).toMatchObject({
+    status: 'completed',
+    pr_url: 'https://example.test/pr/42',
+    remote_assignment: {
+      workLocation: identity.executionId,
+      retryReservation: false,
+      retryReady: false,
+    },
+  });
+  expect(f.state().tasks[0]!.remote_assignment?.retryWaitUntil).toBeUndefined();
+});
+
+// #288 / #238 P2: RemoteTaskLifecycle.claim classifies deterministic setup failures vs transient I/O failures.
+it('classifies deterministic prepareInput errors as setup_failed and transient host I/O errors as transient_retry', async () => {
+  const f = fixture();
+  const setupError = new Error('Remote task workflow is missing');
+  const deterministicLifecycle = new RemoteTaskLifecycle('/project', f.store, () => { throw setupError; });
+  expect(await deterministicLifecycle.request(f.claim, 1)).toEqual({
+    kind: 'setup_failed',
+    taskName: 'T',
+    reason: expect.stringContaining('Remote task workflow is missing'),
+  });
+  expect(f.state().tasks[0]!.status).toBe('pending');
+
+  for (const code of ['ENOSPC', 'EIO'] as const) {
+    const ioError = Object.assign(new Error(`Host storage ${code}`), { code });
+    const transientLifecycle = new RemoteTaskLifecycle('/project', f.store, () => { throw ioError; });
+    expect(await transientLifecycle.request(f.claim, 1)).toEqual({
+      kind: 'transient_retry',
+      taskName: 'T',
+      reason: expect.stringContaining(`Host storage ${code}`),
+    });
+    expect(f.state().tasks[0]!.status).toBe('pending');
+  }
+});
+
+// #288 / #239 P2 (lock-time recheck): claim refuses an unready retry reservation and re-reads currentPrevious inside the lock.
+it('refuses a pending retry claim until retryReady is true and honors retry-state changes inside the lock', async () => {
+  const f = fixture();
+  const first = await f.lifecycle.request(f.claim, 1);
+  if (first.kind !== 'claim' || first.assignment === null) throw new Error('Expected first claim');
+  const firstIdentity = executionIdentity(first.assignment);
+  await f.lifecycle.request({ kind: 'fail', assignment: firstIdentity, reason: 'Provider failed' }, 1);
+  new TaskRetryService('/project', '/project/.takt/tasks.yaml', f.store).requeueFailedTask('T');
+  f.store.update((current) => ({
+    tasks: current.tasks.map((task) => ({
+      ...task,
+      remote_assignment: { ...task.remote_assignment!, retryReservation: true, retryReady: false },
+    })),
+  }));
+
+  // Before retry-state confirms retryReady=true, claim must be declined.
+  expect(await f.lifecycle.request({ ...f.claim, requestId: 'too-early' }, 1)).toEqual({ kind: 'claim', assignment: null });
+  expect(f.state().tasks[0]!.status).toBe('pending');
+
+  // Once retryReady=true, if retry-state switches to restartReason during prepareInput, claim uses the latest in-lock assignment.
+  await f.lifecycle.request({ kind: 'retry-state', assignment: firstIdentity, ready: true }, 1);
+  const racingLifecycle = new RemoteTaskLifecycle('/project', f.store, () => {
+    f.store.update((current) => ({
+      tasks: current.tasks.map((task) => ({
+        ...task,
+        remote_assignment: {
+          ...task.remote_assignment!,
+          retryReservation: false,
+          retryReady: false,
+          workLocation: null,
+          restartReason: 'Worker w1 workspace was lost',
+        },
+      })),
+    }));
+  });
+  const second = await racingLifecycle.request({ ...f.claim, requestId: 'after-fallback' }, 1);
+  expect(second).toMatchObject({
+    kind: 'claim',
+    assignment: {
+      workLocation: null,
+      restartReason: 'Worker w1 workspace was lost',
+      retryReservation: false,
+    },
+  });
+});
+
+// #288 / #239 review-r1 #4: aborting a goal with a pending retry reservation releases reservation/ready/waitUntil while preserving workLocation.
+it('releases pending retry reservation metadata while preserving workLocation when invalidatePendingGoalTasks aborts a goal', async () => {
+  const f = fixture();
+  const first = await f.lifecycle.request(f.claim, 1);
+  if (first.kind !== 'claim' || first.assignment === null) throw new Error('Expected first claim');
+  const firstIdentity = executionIdentity(first.assignment);
+  await f.lifecycle.request({ kind: 'fail', assignment: firstIdentity, reason: 'Provider failed' }, 1);
+  new TaskRetryService('/project', '/project/.takt/tasks.yaml', f.store).requeueFailedTask('T');
+  f.store.update((current) => ({
+    tasks: current.tasks.map((task) => ({
+      ...task,
+      remote_assignment: { ...task.remote_assignment!, retryReservation: true, retryReady: true, retryWaitUntil: 120_000 },
+    })),
+  }));
+
+  new TaskLifecycleService('/project', '/project/.takt/tasks.yaml', f.store)
+    .invalidatePendingGoalTasks(goalRecord().id);
+  expect(f.state().tasks[0]).toMatchObject({
+    status: 'failed',
+    remote_assignment: {
+      workLocation: firstIdentity.executionId,
+      retryReservation: false,
+      retryReady: false,
+    },
+  });
+  expect(f.state().tasks[0]!.remote_assignment?.retryWaitUntil).toBeUndefined();
+});

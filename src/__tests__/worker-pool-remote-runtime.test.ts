@@ -566,3 +566,73 @@ it('fails the running assignment and disconnects the same connection when its re
     expect(f.records[0]!.status).toBe('failed');
   } finally { await runtime.close(); await f.pool.close(); }
 });
+
+// #288 / #238 R4 (control): when project.remote returns { kind: 'claim', assignment: null }
+// (as produced by setup_failed / transient_retry), RemoteWorkerRuntime keeps the worker connected.
+it('keeps the worker connected without calling sink.fail or sink.close when claim returns null assignment', async () => {
+  const f = fixture();
+  const runtime = f.makeRuntime();
+  try {
+    f.pending.splice(0);
+    await runtime.restore();
+    await f.connect(runtime);
+    const firstPull = f.message({ kind: 'pull' as const });
+    await f.send(runtime, firstPull);
+    f.pending.push('a', 'b');
+    f.remote.mockResolvedValueOnce({ kind: 'claim', assignment: null });
+    await runtime.check();
+    expect(f.sink.fail).not.toHaveBeenCalled();
+    expect(f.sink.close).not.toHaveBeenCalled();
+    expect(runtime.connectionCount).toBe(1);
+    expect(f.pool.decline).toHaveBeenCalledOnce();
+    expect(f.messages.at(-1)).toMatchObject({ kind: 'assignment', requestId: firstPull.requestId, assignment: null });
+
+    const secondPull = f.message({ kind: 'pull' as const });
+    await f.send(runtime, secondPull);
+    expect(f.messages.at(-1)).toMatchObject({ kind: 'assignment', requestId: secondPull.requestId, assignment: { taskName: 'a' } });
+  } finally { await runtime.close(); }
+});
+
+// #288 / #239 P7: workspace inspect (exists=false -> restartReason) and workspace remove (cleanup ACK)
+// release the dispatcher reservation immediately instead of waiting for the next periodic tick.
+it.each(['inspect-lost', 'remove-kept'] as const)(
+  'releases the dispatcher slot immediately after receiving workspace %s response',
+  async (scenario) => {
+    const f = fixture();
+    const runtime = f.makeRuntime();
+    try {
+      await runtime.restore();
+      await f.connect(runtime);
+      const generation = f.message({ kind: 'pull' }).registrationGeneration;
+      const assignment = RemoteAssignmentSchema.parse({
+        projectId: '/project', taskName: 'retry-task', workerId: 'w1', workerName: 'w1',
+        registrationGeneration: generation, executionId: randomUUID(), assignmentGeneration: 1, requestId: 'r0',
+        originalSha: 'a'.repeat(40), origin: 'https://example.test/repo.git', branch: 'result',
+        leaseExpiresAt: 60_000, lastAcknowledgedLogSequence: 0, controlSequence: 0,
+        workLocation: randomUUID(), retryReservation: true,
+      });
+      const cleanupId = randomUUID();
+      f.records.push(scenario === 'remove-kept'
+        ? { status: 'failed', assignment, cleanupId, cleanupAcknowledged: false }
+        : { status: 'pending', assignment });
+      f.pending.splice(0);
+      await runtime.check();
+      f.pool.release.mockClear();
+
+      const updatedRecord: RemoteTaskRecord = scenario === 'remove-kept'
+        ? { status: 'failed', assignment: { ...assignment, retryReservation: false }, cleanupId, cleanupAcknowledged: true }
+        : { status: 'pending', assignment: { ...assignment, retryReservation: false, retryReady: false, workLocation: null, restartReason: 'Worker w1 workspace was lost' } };
+      f.remote.mockResolvedValueOnce({ kind: 'updated', record: updatedRecord });
+
+      await f.send(runtime, scenario === 'remove-kept'
+        ? f.message({ kind: 'workspace' as const, operation: 'remove' as const, assignment: executionIdentity(assignment), cleanupId, exists: false, retirement: 'kept' as const })
+        : f.message({ kind: 'workspace' as const, operation: 'inspect' as const, assignment: executionIdentity(assignment), exists: false }));
+
+      expect(f.pool.release).toHaveBeenCalledWith(expect.objectContaining({
+        projectId: '/project',
+        taskName: 'retry-task',
+        executionId: assignment.executionId,
+      }));
+    } finally { await runtime.close(); }
+  },
+);
