@@ -18,6 +18,7 @@ import type { RunAllTasksOptions, TaskExecutionOptions } from './types.js';
 import { attemptAutoRequeueTask, isAutoRequeueCandidate, runWithWorkerPool } from './parallelExecution.js';
 import { toSlackTaskDetail } from './slackSummaryAdapter.js';
 import { failInterruptedTasksWithGoalEvents, isClaimLockTimeoutFailure } from './claimTasks.js';
+import { prMergeCloneHoldReason } from './prMergeCloneClaimGate.js';
 import { checkQueuedTaskProviders, checkPendingTaskProviders, runtimeAssignmentUnavailableReason, terminalProviderConfirmation } from './providerPreflight.js';
 
 export async function runAllTasks(
@@ -61,14 +62,19 @@ export async function runAllTasks(
     const schedulingSignal = shutdownSignals.schedulingSignal;
     const retryLockTimeout = <T>(operation: () => T | Promise<T>) =>
       retryStartupLockTimeout(operation, globalConfig.taskPollIntervalMs, schedulingSignal);
+    // #294: a failed attempt is written under the same project execution lock this run holds, so
+    // the clone gates it takes before the write are taken after the project lock.
     const failedInterrupted = await retryLockTimeout(() => failInterruptedTasksWithGoalEvents(taskRunner, cwd)) ?? 0;
     if (failedInterrupted > 0) {
       info(`Marked ${failedInterrupted} interrupted running task(s) as failed.`);
     }
     const confirmation = terminalProviderConfirmation();
-    const pendingTasks = await retryLockTimeout(
+    // #294: a pending saved PR merge clone whose swap cannot be checked, or whose gate another
+    // execution holds, is not offered to the provider preflight; it stays pending for a later run.
+    const pendingTasks = (await retryLockTimeout(
       () => taskRunner.listTasksForProviderPreflight(),
-    ) ?? [];
+    ) ?? []).filter((task) => task.data?.merge_task !== true || task.worktreePath === undefined
+      || prMergeCloneHoldReason(cwd, task.worktreePath) === undefined);
     const maxAttempts = runOptions.autoRequeueMaxAttempts;
     const failedTasks = maxAttempts > 0
       ? (await retryLockTimeout(() => taskRunner.listFailedTasks())) ?? [] : [];

@@ -50,6 +50,11 @@ interface RetryTaskRecordOptions {
   resumeSource?: RunResumeSource;
   restartPoint?: WorkflowRestartPoint;
   sourceResumePoint?: WorkflowResumePoint;
+  /**
+   * #294: the clone gate already held when a retry is written. The entry that re-queues takes it
+   * before this write; the value is not part of the saved retry record.
+   */
+  cloneGate?: unknown;
 }
 
 export function buildClaimedTaskRecord(task: TaskRecord): TaskRecord {

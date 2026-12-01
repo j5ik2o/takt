@@ -27,7 +27,9 @@ import type { TaskExecutionOptions } from './types.js';
 import { CLAIM_RETRY_INTERVAL_MS, claimTasksWithGoalCompletions, isClaimLockTimeoutFailure, publishTaskCompletion, showSetupFailureWarning, TaskClaimLockUnavailableError } from './claimTasks.js';
 import { PendingSetupFailures } from './pendingSetupFailures.js';
 import { runTaskFinishHooksForStates } from './taskFinishHook.js';
+import { isPublishedPrivateArtifactError } from '../../../shared/utils/private-file.js';
 import { checkQueuedTaskProviders, checkPendingTaskProviders } from './providerPreflight.js';
+import { acquireSavedPrMergeCloneGate } from './prMergeCloneClaimGate.js';
 import { resolveCompletionAttemptRef } from '../../../infra/task/goalCompletionContract.js';
 
 const log = createLogger('worker-pool');
@@ -187,6 +189,10 @@ export async function runWithWorkerPool(
       }
     } catch (error) {
       if (schedulingSignal.aborted && error === schedulingSignal.reason) return;
+      if (isPublishedPrivateArtifactError(error)) {
+        reportPreparationFailure(error);
+        return;
+      }
       const code = error instanceof TaskClaimLockUnavailableError
         ? error.code : isClaimLockTimeoutFailure(error) ? 'TIMEOUT' : undefined;
       const lock = error instanceof TaskClaimLockUnavailableError ? error.lock : 'tasks.yaml';
@@ -295,7 +301,7 @@ export async function runWithWorkerPool(
           }
           const failed = !settled.result
             && (schedulingSignal.aborted || preparationFailure !== undefined
-              || !tryAutoRequeueFailedTask(taskRunner, cwd, task, runOptions));
+              || !await tryAutoRequeueFailedTask(taskRunner, cwd, task, runOptions));
           if (mode === 'run') {
             executedTaskNames.push(task.name);
             if (settled.result) successCount++;
@@ -350,7 +356,7 @@ async function claimAvailableTasks(
   let newTasks: TaskInfo[] = [];
   let setupFailedTasks: TaskState[] = [];
   try {
-    ({ tasks: newTasks, setupFailedTasks } = claimTasksWithGoalCompletions(
+    ({ tasks: newTasks, setupFailedTasks } = await claimTasksWithGoalCompletions(
       taskRunner, freeSlots, cwd, signal, false, pending,
     ));
     await runTaskFinishHooksForStates(cwd, setupFailedTasks, undefined, pending);
@@ -400,6 +406,7 @@ export function attemptAutoRequeueTask(
   cwd: string,
   taskName: string,
   maxAttempts: number,
+  cloneGate?: unknown,
 ): boolean {
   if (maxAttempts <= 0) {
     return false;
@@ -409,6 +416,7 @@ export function attemptAutoRequeueTask(
     result = taskRunner.autoRequeueFailedTask(taskName, {
       maxAttempts,
       restartOnlyAborts: createAutoRequeueRestartCheck(cwd),
+      ...(cloneGate === undefined ? {} : { cloneGate }),
     });
   } catch (error) {
     if (error instanceof ActiveTaskTargetConflictError) return false;
@@ -426,17 +434,33 @@ export function attemptAutoRequeueTask(
   return false;
 }
 
-function tryAutoRequeueFailedTask(
+async function tryAutoRequeueFailedTask(
   taskRunner: TaskRunner,
   cwd: string,
   task: TaskInfo,
   runOptions: RunWorkerOptions | undefined,
-): boolean {
+): Promise<boolean> {
   const maxAttempts = runOptions?.autoRequeueMaxAttempts;
   if (maxAttempts === undefined) {
     return false;
   }
-  return attemptAutoRequeueTask(taskRunner, cwd, task.name, maxAttempts);
+  // #294: a saved PR merge clone's gate is taken before the retry is written, and the retry keeps
+  // it in the same store update; a competing holder leaves the task failed for the next attempt.
+  const gate = task.data?.merge_task === true && task.worktreePath !== undefined
+    ? await acquireSavedPrMergeCloneGate(cwd, {
+      merge_task: true, worktree_path: task.worktreePath,
+      ...(task.data.merge_clone_prepared === undefined ? {} : { merge_clone_prepared: task.data.merge_clone_prepared }),
+      ...(task.data.merge_clone_prepared_operation_id === undefined
+        ? {} : { merge_clone_prepared_operation_id: task.data.merge_clone_prepared_operation_id }),
+    })
+    : undefined;
+  if (gate?.outcome === 'held') return false;
+  try {
+    return attemptAutoRequeueTask(taskRunner, cwd, task.name, maxAttempts,
+      gate?.outcome === 'acquired' ? gate.lease : undefined);
+  } finally {
+    await gate?.release();
+  }
 }
 
 function formatAutoRequeueSkipReason(reason: AutoRequeueSkipReason): string {
