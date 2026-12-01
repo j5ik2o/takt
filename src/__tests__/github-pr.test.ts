@@ -2179,6 +2179,131 @@ describe('GitHub PR command boundary', () => {
     expect(execFile).toHaveBeenCalledTimes(3);
   });
 
+  describe('SSH host alias origin resolution (j5ik2o/takt#15)', () => {
+    it.each([
+      ['ssh://git@j5ik2o.github.com/org/repo.git', 'org/repo', 'ssh://git@j5ik2o.github.com/org/repo.git', 'hostname github.com\n'],
+      ['ssh://git@j5ik2o.github.com/org/repo.git', 'contributor/fork', 'ssh://git@j5ik2o.github.com/contributor/fork.git', 'hostname github.com\n'],
+      ['git@j5ik2o.github.com:org/repo.git', 'org/repo', 'git@j5ik2o.github.com:org/repo.git', 'hostname github.com\n'],
+      ['git@j5ik2o.github.com:org/repo.git', 'contributor/fork', 'git@j5ik2o.github.com:contributor/fork.git', 'hostname github.com\n'],
+      ['git@j5ik2o.github.com:org/repo.git', 'org/repo', 'git@j5ik2o.github.com:org/repo.git', 'hostname ssh.github.com\nport 443\n'],
+    ] as const)(
+      'accepts SSH host alias %s for PR head %s when ssh -G resolves to GitHub',
+      async (originUrl, headRepository, expectedUrl, sshConfigOutput) => {
+        execFileSync.mockReturnValue(sshConfigOutput);
+        queueCacciaPullRequestDetails(`git@github.com:${headRepository}.git`, originUrl, originUrl);
+
+        await expect(fetchCacciaPullRequestDetails(7, '/project')).resolves.toMatchObject({
+          headRepositoryUrl: expectedUrl,
+          headRepositoryPushUrls: [expectedUrl],
+        });
+        expect(execFileSync).toHaveBeenCalledWith(
+          'ssh',
+          ['-G', '--', 'j5ik2o.github.com'],
+          expect.objectContaining({ encoding: 'utf-8' }),
+        );
+      },
+    );
+
+    it('accepts uppercase GitHub host in scp-like SSH origin without invoking ssh -G', async () => {
+      queueCacciaPullRequestDetails('git@github.com:org/repo.git', 'git@GitHub.COM:org/repo.git', 'git@GitHub.COM:org/repo.git');
+
+      await expect(fetchCacciaPullRequestDetails(7, '/project')).resolves.toMatchObject({
+        headRepositoryUrl: 'git@GitHub.COM:org/repo.git',
+        headRepositoryPushUrls: ['git@GitHub.COM:org/repo.git'],
+      });
+      expect(execFileSync).not.toHaveBeenCalled();
+    });
+
+    it('preserves SSH host alias URLs when target is specified and resolves to target.hostname', async () => {
+      execFileSync.mockReturnValue('hostname github.com\nuser git\n');
+      const target = parseGitHubPullRequestTarget('https://github.com/acme/target/pull/123');
+      queueAsyncGhResponses(
+        { url: target.url, headRefOid: 'target-head' },
+        {
+          data: {
+            repository: {
+              pullRequest: {
+                number: 123,
+                title: 'Target PR',
+                body: '',
+                headRefName: 'feature/target',
+                headRefOid: 'target-head',
+                headRepository: { sshUrl: 'git@github.com:acme/target.git' },
+              },
+            },
+          },
+        },
+      );
+      asyncCommandResponses.push(
+        'ssh://git@j5ik2o.github.com/acme/source.git',
+        'git@j5ik2o.github.com:acme/source.git',
+      );
+
+      await expect(fetchCacciaPullRequestDetails(123, '/source', undefined, target)).resolves.toMatchObject({
+        headRepositoryUrl: 'ssh://git@j5ik2o.github.com/acme/target.git',
+        headRepositoryPushUrls: ['git@j5ik2o.github.com:acme/target.git'],
+      });
+    });
+
+    it.each([
+      ['ssh://git@evil.github.com/org/repo.git', 'hostname evil.example.com\n'],
+      ['git@evil.github.com:org/repo.git', 'hostname evil.example.com\n'],
+      ['ssh://git@evil.github.com/org/repo.git', 'hostname evil.github.com\n'],
+      ['ssh://git@github.com./org/repo.git', 'hostname github.com.\n'],
+      ['git@github.com.:org/repo.git', 'hostname github.com.\n'],
+    ] as const)('rejects fake or trailing-dot SSH alias %s resolving to %j', async (originUrl, sshOutput) => {
+      execFileSync.mockReturnValue(sshOutput);
+      queueCacciaPullRequestDetails('git@github.com:org/repo.git', originUrl, originUrl);
+
+      await expect(fetchCacciaPullRequestDetails(7, '/project')).rejects.toThrow(
+        'Invalid GitHub origin host for pull request #7',
+      );
+    });
+
+    it('rejects https:// non-github.com origin without consulting ssh -G', async () => {
+      execFileSync.mockReturnValue('hostname github.com\n');
+      queueCacciaPullRequestDetails(
+        'git@github.com:org/repo.git',
+        'https://evil.github.com/org/repo.git',
+        'https://evil.github.com/org/repo.git',
+      );
+
+      await expect(fetchCacciaPullRequestDetails(7, '/project')).rejects.toThrow(
+        'Invalid GitHub origin host for pull request #7',
+      );
+      expect(execFileSync).not.toHaveBeenCalled();
+    });
+
+    it('rejects leading-dash SSH host option injection without invoking ssh', async () => {
+      execFileSync.mockReturnValue('hostname github.com\n');
+      queueCacciaPullRequestDetails(
+        'git@github.com:org/repo.git',
+        'git@-oProxyCommand=id:org/repo.git',
+        'git@-oProxyCommand=id:org/repo.git',
+      );
+
+      await expect(fetchCacciaPullRequestDetails(7, '/project')).rejects.toThrow(
+        'Invalid GitHub origin host for pull request #7',
+      );
+      expect(execFileSync).not.toHaveBeenCalled();
+    });
+
+    it('fails closed when ssh binary is unavailable (ENOENT)', async () => {
+      execFileSync.mockImplementation(() => {
+        throw Object.assign(new Error('spawnSync ssh ENOENT'), { code: 'ENOENT' });
+      });
+      queueCacciaPullRequestDetails(
+        'git@github.com:org/repo.git',
+        'git@j5ik2o.github.com:org/repo.git',
+        'git@j5ik2o.github.com:org/repo.git',
+      );
+
+      await expect(fetchCacciaPullRequestDetails(7, '/project')).rejects.toThrow(
+        'Invalid GitHub origin host for pull request #7',
+      );
+    });
+  });
+
   it.each([
     'https://github.com/contributor/fork.git',
     'git@example.test:contributor/fork.git',

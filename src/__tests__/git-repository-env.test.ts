@@ -344,6 +344,36 @@ describe('resolveRepositoryIdentityEnv', () => {
 
     expect(resolveRepositoryIdentityEnv('/project', {})).toEqual({});
   });
+
+  it('normalizes an SSH host alias resolving to github.com into canonical GH_REPO', () => {
+    mockExecFileSync.mockImplementation((cmd: string) => {
+      if (cmd === 'git') return 'ssh://git@j5ik2o.github.com/owner/repo.git\n';
+      if (cmd === 'ssh') return 'hostname github.com\n';
+      throw new Error(`unexpected command: ${cmd}`);
+    });
+
+    expect(resolveRepositoryIdentityEnv('/project', {})).toEqual({ GH_REPO: 'github.com/owner/repo' });
+  });
+
+  it('normalizes an SSH host alias resolving to ssh.github.com into github.com GH_REPO', () => {
+    mockExecFileSync.mockImplementation((cmd: string) => {
+      if (cmd === 'git') return 'git@j5ik2o.github.com:owner/repo.git\n';
+      if (cmd === 'ssh') return 'hostname ssh.github.com\nport 443\n';
+      throw new Error(`unexpected command: ${cmd}`);
+    });
+
+    expect(resolveRepositoryIdentityEnv('/project', {})).toEqual({ GH_REPO: 'github.com/owner/repo' });
+  });
+
+  it('returns nothing for an SSH host alias resolving to an unrelated host without vcs_provider', () => {
+    mockExecFileSync.mockImplementation((cmd: string) => {
+      if (cmd === 'git') return 'ssh://git@evil.github.com/owner/repo.git\n';
+      if (cmd === 'ssh') return 'hostname evil.example.com\n';
+      throw new Error(`unexpected command: ${cmd}`);
+    });
+
+    expect(resolveRepositoryIdentityEnv('/project', {})).toEqual({});
+  });
 });
 
 describe('resolveTaskRepositoryIdentityEnv', () => {

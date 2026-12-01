@@ -13,6 +13,7 @@ import { isTaktManagedPrBody } from '../git/format.js';
 import { checkGhCli } from './issue.js';
 import { resolveRepositoryNameWithOwner } from './repository.js';
 import { assertGitHubPullRequestTarget, resolvePublishedPrRepositoryUrl, type GitHubPullRequestTarget } from './pull-request-target.js';
+import { isGitHubSshHost, resolveSshHostName } from '../git/ssh-config.js';
 import type {
   CreatePrOptions,
   CreatePrResult,
@@ -1613,7 +1614,7 @@ function resolveCacciaHeadRepositoryUrl(
   target?: GitHubPullRequestTarget,
 ): string {
   if (target !== undefined) {
-    return resolvePublishedPrRepositoryUrl(originUrl, headRepositorySshUrl, target);
+    return resolvePublishedPrRepositoryUrl(originUrl, headRepositorySshUrl, target, resolveSshHostName);
   }
   const headMatch = /^git@github\.com:([A-Za-z0-9-]+\/[A-Za-z0-9_.-]+)\.git$/u.exec(headRepositorySshUrl);
   if (!headMatch?.[1]) {
@@ -1623,19 +1624,26 @@ function resolveCacciaHeadRepositoryUrl(
     throw new Error(`Invalid GitHub SSH URL for pull request #${prNumber}`);
   }
 
-  const originMatch = /^(git@github\.com:|(?:https|ssh):\/\/[^\s/?#]+\/)([^\s/?#]+\/[^\s/?#]+)\/?$/u.exec(originUrl);
-  if (!originMatch?.[1] || !originMatch[2]) {
+  const originMatch = /^(git@([^:\s/]+):|(?:https|ssh):\/\/[^\s/?#]+\/)([^\s/?#]+\/[^\s/?#]+)\/?$/u.exec(originUrl);
+  if (!originMatch?.[1] || !originMatch[3]) {
     throw new Error(`Invalid GitHub origin URL for pull request #${prNumber}`);
   }
-  if (originMatch[1] !== 'git@github.com:') {
+  if (originMatch[2] !== undefined) {
+    if (!isGitHubSshHost(originMatch[2])) {
+      throw new Error(`Invalid GitHub origin host for pull request #${prNumber}`);
+    }
+  } else {
     const parsed = new URL(originUrl);
-    if (parsed.hostname !== 'github.com') {
+    const validHost = parsed.protocol === 'ssh:'
+      ? isGitHubSshHost(parsed.hostname)
+      : parsed.hostname.toLowerCase() === 'github.com';
+    if (!validHost) {
       throw new Error(`Invalid GitHub origin host for pull request #${prNumber}`);
     }
   }
 
   const headRepository = headMatch[1];
-  const originRepository = originMatch[2].replace(/\.git$/iu, '');
+  const originRepository = originMatch[3].replace(/\.git$/iu, '');
   if (originRepository.toLowerCase() === headRepository.toLowerCase()) {
     return originUrl;
   }

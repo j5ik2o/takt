@@ -9,6 +9,7 @@
 
 import { execFileSync } from 'node:child_process';
 import type { VcsProviderType } from '../../core/models/vcs-types.js';
+import { canonicalizeGitHubHost, resolveSshHostName } from './ssh-config.js';
 
 export { VCS_PROVIDER_TYPES } from '../../core/models/vcs-types.js';
 export type { VcsProviderType } from '../../core/models/vcs-types.js';
@@ -22,6 +23,7 @@ const HOST_MAP: ReadonlyMap<string, VcsProviderType> = new Map([
 ]);
 
 const REMOTE_URL_PROTOCOLS = new Set(['https:', 'http:', 'ssh:', 'git:', 'git+ssh:', 'ssh+git:']);
+const SSH_REMOTE_URL_PROTOCOLS = new Set(['ssh:', 'git+ssh:', 'ssh+git:']);
 const WEB_REMOTE_URL_PROTOCOLS = new Set(['https:', 'http:']);
 const SCHEME_PREFIX_REGEX = /^[a-z][a-z0-9+.-]*:\/\//i;
 // scp-like syntax: [user@]host:path, with no slash before the colon. The host
@@ -175,17 +177,48 @@ export function getRemoteRepositoryIdentifiers(cwd: string): string[] {
 }
 
 /**
+ * Return `true` when `url` uses an SSH transport (`ssh://`, `git+ssh://`, `ssh+git://`,
+ * or scp-like `[user@]host:path`), where local `~/.ssh/config` host aliases apply.
+ */
+export function isSshRemoteUrl(url: string): boolean {
+  const trimmed = url.trim();
+  if (SCHEME_PREFIX_REGEX.test(trimmed)) {
+    try {
+      return SSH_REMOTE_URL_PROTOCOLS.has(new URL(trimmed).protocol);
+    } catch {
+      return false;
+    }
+  }
+  return SCP_LIKE_URL_REGEX.test(trimmed);
+}
+
+/**
  * Detect VCS provider from the `origin` remote URL.
  *
  * @returns `'github'` | `'gitlab'` | `undefined`
  */
 export function detectVcsProvider(cwd?: string): VcsProviderType | undefined {
-  const hostname = getRemoteHostname(cwd ?? process.cwd());
+  const url = getOriginRemoteUrl(cwd ?? process.cwd());
+  if (url === undefined) {
+    return undefined;
+  }
+  const hostname = extractHostname(url);
   if (!hostname) {
     return undefined;
   }
 
-  return detectVcsProviderForHostname(hostname);
+  const direct = detectVcsProviderForHostname(hostname);
+  if (direct !== undefined) {
+    return direct;
+  }
+  if (!isSshRemoteUrl(url)) {
+    return undefined;
+  }
+  const resolved = resolveSshHostName(hostname);
+  if (resolved === undefined) {
+    return undefined;
+  }
+  return detectVcsProviderForHostname(canonicalizeGitHubHost(resolved));
 }
 
 /**
