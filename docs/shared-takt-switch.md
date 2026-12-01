@@ -40,26 +40,23 @@ daemon を必要とするコマンドは、起動中の daemon を次のよう�
 1. **実行中の作業がないことを確認する。** 実行中のゴールやタスクがあれば、終わるのを待ちます。現在の daemon は次で確認し、PID・`version`・`cliPath` を控えます。
 
    ```sh
-   cat ~/.takt/daemon.json
+   jq '{pid,version,cliPath}' "${TAKT_CONFIG_DIR:-$HOME/.takt}/daemon.json"
    readlink ~/local/takt-custom    # 戻すときに使うので控える
    ```
 
 2. **古い版の常駐するコマンドをすべて終了する。** 開いている `takt manager` と `takt director` の画面をすべて閉じます。`takt-mcp` は、起動元の MCP クライアントを終了するか、`takt-mcp --http` のプロセスを止めます。残っていないことを確認します。
 
    ```sh
-   pgrep -fl 'takt.*(manager|director)|takt-mcp|app/mcp/index\.js'
+   pgrep -f 'takt.*(manager|director)|takt-mcp|app/mcp/index\.js'
    ```
 
-   この検索は、コマンドラインに `takt` と `manager` を含むだけの無関係なプロセス（takt のチェックアウトで開いたエディタなど）も拾います。数えるのは `takt` と `takt-mcp` の実行だけです。Linux では `-l` がプロセス名しか出さないので、`pgrep -fa` を使います。
+   この検索は、コマンドラインに `takt` と `manager` を含むだけの無関係なプロセス（takt のチェックアウトで開いたエディタなど）も拾います。表示された PID を起動元の管理画面と照合します。残っている PID を識別できない場合は切替を止めます。
 
-3. **古い daemon を止める。** 古い版のまま止めます。止まると `daemon.json` がなくなります。
+3. **古い daemon の停止を確認する。** 古い版で `takt daemon stop` を実行し、終了コードが 0 であることを確認します。手順 1 で控えた PID のプロセスが終了したことをプロセス一覧で確かめます。
 
-   ```sh
-   takt daemon stop
-   cat ~/.takt/daemon.json         # No such file であること
-   ```
+   手順 2 で確認した起動元と、TAKT の記録に書き込むプロセスがすべて停止し、自動再起動も無効になっていることを確かめます。どれか一つでも確認できない場合は、ここで切替を中止します。`daemon.json` が消えたことは補助確認に使います。
 
-4. **新しい版を配置する。** ビルドした一式を `~/local/takt-custom-<新>` に置きます。`~/local/takt-custom-<旧>` は残します。
+4. **新しい版を配置する。** 2026-11-29 の上流取り込みを含む版へ移る場合は、先に下の「配備前と復元前に対象を確定する」と配備前の控えを済ませます。ビルドした一式を `~/local/takt-custom-<新>` に置きます。`~/local/takt-custom-<旧>` は残します。
 
 5. **リンクを切り替える。**
 
@@ -73,15 +70,15 @@ daemon を必要とするコマンドは、起動中の daemon を次のよう�
 7. **PID を照合する。** `cliPath` が新しい版のディレクトリを指し、その PID のプロセスが動いていることを確認します。
 
    ```sh
-   cat ~/.takt/daemon.json         # cliPath が ~/local/takt-custom-<新>/dist/app/daemon/index.js
-   ps -p <daemon.json の pid> -o pid,lstart,command
+   jq '{pid,version,cliPath}' "${TAKT_CONFIG_DIR:-$HOME/.takt}/daemon.json"         # cliPath が ~/local/takt-custom-<新>/dist/app/daemon/index.js
+   ps -p <daemon.json の pid> -o pid,lstart
    ```
 
    続けて manager をもう1つ起動し、`daemon.json` の `pid` が変わらないことを確認します。変わる場合は、古い版から起動した manager、director、`takt-mcp` のどれかが残っています。手順 2 に戻ります。PID が変わらなくても、残った古いコマンドがまだ daemon に接続していないだけのことがあります。残っていないことの確認は、手順 2 の検索で行います。
 
 ## 戻し方
 
-新しい版で問題が出たら、同じ流れで向き先だけを戻します。
+2026-11-29 の上流取り込みより前の版へ戻す場合は、先に下の #252 の手順で記録を復元します。それ以外は次の手順で戻します。
 
 1. 手順 2 と同じ方法で常駐するコマンドをすべて終了し、`takt daemon stop` で daemon を止めます。
 2. 手順 1 で控えた向き先へリンクを戻します。
@@ -122,6 +119,125 @@ daemon を必要とするコマンドは、起動中の daemon を次のよう�
 - **フックだけを止める。** `.takt/config.yaml` から `task_finish_hook` を消します。次に終わるタスクから呼ばれなくなります。起動し直しは要りません。保存済みのタスクの状態は、フックの有無で変わらないので、直すものはありません。
 - **版ごと戻す。** 先に、`task_finish_hook` を書いたすべてのプロジェクトからこのキーを消します。残したまま古い版へ戻すと、古い版がそのプロジェクトの設定を読めません。その後、上の「戻し方」の手順でリンクを戻します。
 
+## 2026-11-29 の上流取り込みを含む版に切り替えるとき（#252）
+
+切替後に作成・更新したゴールには `creationOrigin` や `questionRoute` が入り、旧版はそのゴールや対応するイベントを読めません。切替担当者は次の順で作業します。
+
+1. 手順 1〜3 で利用者の作業を止めます。manager、director、MCP クライアント、HTTP の MCP サーバーと daemon の終了を起動元で確認し、自動再起動や外部からの書き込みも止めます。
+2. 手順 4 の配備前に、以下の一覧と控えを作ります。すべてそろうまで新しい版を起動しません。
+3. 戻すときも新しい版の書き手をすべて止めます。切替後の記録と Git ref を保全し、復元の照合が済んでからリンクを戻します。
+
+### 配備前と復元前に対象を確定する
+
+- 権限 700 の新規ディレクトリを作業記録の置き場にします。担当者、日時、リンク先、設定ディレクトリの絶対実パス（`TAKT_CONFIG_DIR`、未指定なら `$HOME/.takt`）を記します。以下、この設定ディレクトリを「全体」と呼びます。
+- 全体の `projects/*.json` を一件ずつ読み、`canonicalDirectory` を利用者のプロジェクト一覧と照合します。登録外で使ったプロジェクトも加えます。登録がゼロでも全体は対象です。各プロジェクトについて、その直下の `.takt` の絶対実パスと有無を記します。登録が読めない、パスが相対・リンク経由、対象が重複・入れ子、所有者が不明のいずれかなら中止します。
+- 全体のディレクトリごと控えると、登録簿とその隣の問い合わせ、daemon のイベントも残ります。各プロジェクトはゴールやタスクを含む `.takt` ごと控えます。対象ごとに親ディレクトリ内の未使用の名前を一つ選び、控えの絶対パスとして一覧に記します。対象や他の控えの内側に置くとコピーが重なるので中止します。
+- Git のある各リポジトリでも配備前と復元前に、実パスと `git for-each-ref --format='%(refname) %(objectname)'`、`git worktree list --porcelain` の出力を別々の非公開ファイルに保存します。ref がある場合は各時点で新しい名前へ `git bundle create <保存先> --all` を行い、`git bundle verify <保存先>` と `git bundle list-heads <保存先>` で対象 ref と OID を照合します。外部の worktree と未コミットの変更は現物を保持します。Git の ref を削除したり巻き戻したりする必要はありません。
+
+### 一つのディレクトリを控える、または戻す
+
+下の Python 3 スクリプトを作業記録の場所に `switch-state.py` として保存します。引数は操作、対象、控えの順です。後ろ二つには一覧の絶対実パスを指定します。親が同じ通常のディレクトリを対象とし、リンクや特殊ファイルがあれば止まります。操作中は書き込みを止めたままにします。
+
+```python
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import sys
+
+op, live, box = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
+def require(ok):
+    if not ok:
+        sys.exit("一覧、控え、または現行の状態が一致しません")
+
+require(op in ("before", "after", "check", "restore"))
+require(all(p.is_absolute() and p == p.resolve() for p in (live, box)))
+require(live.parent == box.parent and live != box and live != Path("/"))
+home = Path.home().resolve()
+config = Path(os.environ.get("TAKT_CONFIG_DIR") or home / ".takt")
+require(live == config or live.name == ".takt")
+require(not any(p == home or p in home.parents for p in (live, box)))
+require(live.parent.is_dir())
+os.umask(0o077)
+
+def tree(p):
+    if not os.path.lexists(p):
+        return None
+    h = hashlib.sha256()
+    def visit(f):
+        mode = f.lstat().st_mode
+        require(stat.S_ISDIR(mode) or stat.S_ISREG(mode))
+        data = ""
+        if stat.S_ISREG(mode):
+            d = hashlib.sha256()
+            with f.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1048576), b""):
+                    d.update(chunk)
+            data = d.hexdigest()
+        h.update(json.dumps([str(f.relative_to(p)), mode, data]).encode() + b"\n")
+        if stat.S_ISDIR(mode):
+            for child in sorted(f.iterdir()):
+                visit(child)
+    require(p.is_dir() and not p.is_symlink())
+    visit(p)
+    return h.hexdigest()
+
+def record(name, value):
+    with (box / name).open("x") as f:
+        json.dump(value, f)
+
+def read(name):
+    f = box / name
+    require(f.is_file() and not f.is_symlink())
+    return json.loads(f.read_text())
+
+def identity(p):
+    digest = tree(p)
+    return [p.stat().st_dev, p.stat().st_ino, digest] if digest else None
+
+before, stage, saved = (box / n for n in ("before", "stage", "saved"))
+if op == "before":
+    box.mkdir(mode=0o700)
+    digest = tree(live)
+    if digest:
+        shutil.copytree(live, before)
+    require(tree(before) == digest)
+    record("inventory", [str(live), str(box), digest])
+else:
+    require(box.is_dir() and not box.is_symlink())
+    target, location, digest = read("inventory")
+    require([target, location] == [str(live), str(box)] and tree(before) == digest)
+    if op == "after":
+        require(not any(os.path.lexists(box / n) for n in ("stage", "saved", "ready")))
+        current = identity(live)
+        if digest:
+            shutil.copytree(before, stage)
+        require(tree(stage) == digest)
+        record("ready", [current, identity(stage)])
+    else:
+        old, new = read("ready")
+        a, b, c = identity(live), identity(stage), identity(saved)
+        require((new[2] if new else None) == digest)
+        require((a, b, c) in ((old, new, None), (None, new, old), (new, None, old)))
+        if op == "check":
+            sys.exit(0)
+        if (a, b, c) == (old, new, None) and old:
+            live.rename(saved)
+            a, c = None, old
+        if (a, b, c) == (None, new, old) and new:
+            stage.rename(live)
+        require((identity(live), identity(stage), identity(saved)) == (new, None, old))
+```
+
+1. **配備前**　一覧の全行で `python3 switch-state.py before <対象> <控え>` を実行します。欠けている対象も「無かった」と控えます。失敗したら途中の控えを残し、原因を直して未使用の控え名でその行をやり直します。
+2. **復元前**　新しい版を止めた時点の登録簿と利用者の一覧を再確認します。増えたプロジェクトでは、復元用とは別の未使用の控え名で `before` を実行し、「切替後のみ」と一覧に記します。これで新しい `.takt` 全体が残ります。Git の記録も復元前の時点で保全します。配備前の有無が不明な対象や、旧版が新規プロジェクトを直接開く可能性があれば、担当者が復旧対象を確定するまで中止します。旧版の利用を止めた新規プロジェクトは現物を保持し、一覧にその場所を残します。
+3. **復元の準備**　配備前の一覧の全行で `python3 switch-state.py after <対象> <控え>` を実行します。全行の `ready` がそろうまで移動を始めません。準備のコピー中に止まったら、現行と `before` に変更がなく `saved` も無いことを確認し、その行の `stage` と `ready` のうち存在するものを未使用名に隔離して準備をやり直します。
+4. **復元と再開**　全行で先に `python3 switch-state.py check <対象> <控え>` を実行します。すべて成功したら全行で `python3 switch-state.py restore <対象> <控え>` を実行します。行ごとに切替後の現物を `saved` へ移し、準備した控えを元の場所へ移します。中断したら書き手の停止を確認し、同じ一覧の先頭から **check と restore** を再実行します。ディレクトリの識別番号と内容が記録に一致する段階から続きます。
+5. **引き渡し**　全行が成功したら、切替前後の登録簿・ゴール・イベントと Git の ref 名、OID、worktree を照合します。増減や対応しないものを一覧に記し、担当者が扱いを決めるまで控えと Git の現物を残します。照合後に「戻し方」の手順 2・3 でリンクと PID を確認します。
+6. **異常時**　控えの欠落、想定外の移動先、ハッシュの不一致、Git の照合失敗があれば旧版を起動せず、その場で止めます。日時、担当者、最後に成功した行と操作、対象・控え・退避の場所、終了コード、リンク先、daemon の PID・version・cliPath を次の担当者に渡します。プロセスの引数、会話、認証情報は報告に含めません。
+
 ## プロジェクトで共有 TAKT を使うように固定する
 
 mise で npm の takt（例: 0.77.0）を入れていると、`PATH` の `takt` はそちらになります。上流の版は、フォークにしかない設定キー（`task_finish_hook` など）を知りません。そのキーを書いたプロジェクトでは、`takt` が次のエラーで止まります。
@@ -151,11 +267,21 @@ _.path = ["{{env.HOME}}/local/takt-custom/bin"]
 
 ### run の前の確認
 
-`scripts/check-takt-runtime.sh` で、次の3つを確かめます。どれかが合わないと `NG:` の行を出し、終了コード 1 で終わります。
+`scripts/check-takt-runtime.sh` で、次の4つを確かめます。どれかが合わないと `NG:` の行を出し、終了コード 1 で終わります。
 
 1. `command -v takt` が、リンクを解決した後で `~/local/takt-custom/bin/takt` と同じファイルを指すこと。
 2. 共有 TAKT のビルドが、そのキーをプロジェクトの `.takt/config.yaml` のキーとして受け付けること。`dist/core/models/config-schemas.js` の `ProjectConfigSchema` を `node` で読んで調べます。`claude_cli_path` のように global の設定でしか使えないキーは `NG:` になります。キーは `--key` で指定し、繰り返して複数指定できます。値は文字どおりに照合し、正規表現や glob としては扱いません。省略すると `task_finish_hook` を調べます。
 3. `DEPLOYED_FROM_COMMIT` が、版のディレクトリ名（`takt-custom-<短縮SHA>`）と合うこと。`--repo <フォークのチェックアウト> --contains <コミット>` を付けると、配置した版がそのコミットを含むことも確かめます。
+4. 設定ディレクトリ（`TAKT_CONFIG_DIR`、未指定または空ならホームディレクトリの `.takt`）で、稼働中の daemon が対象ビルドのものとして応答できること。`scripts/check-takt-runtime-daemon.mjs` が設定ディレクトリを作らず・書き換えずに次を確かめ、検査結果だけを 1 行で出します（生の記録・コマンドライン・認証情報は出しません）。
+   - **設定先リンクの安定性:** 検査の前後で設定ディレクトリへの経路（途中のシンボリックリンクと実ディレクトリ）および `daemon.json` が入れ替わっていないこと。
+   - **稼働中 daemon の実体と配備パス:** `daemon.json` に記録された PID と起動時刻から対象プロセスの稼働を確かめ、その `cliPath` が `--root` 配下の `dist/app/daemon/index.js` の実パスと一致すること。
+   - **認証済み readiness:** `daemon-ipc.json` を使って会話 IPC へ接続し、認証済みの `hello` 応答で所有者が一致すること。
+
+   第 4 検査の結果は次のいずれかです。
+   - `ok: ready pid=<PID> start=<起動時刻> entry=<実パス>`: 対象ビルドの daemon が稼働しており、認証済み readiness と設定先リンク・記録の安定性を確認できた。
+   - `ok: absent`: 設定ディレクトリまたは `daemon.json` が無く、daemon が動いていない。
+   - `ok: stale`: `daemon.json` は残っているが、記録されたプロセスはすでに終了している。
+   - `NG: <理由>`: 別配置の daemon が稼働中（`wrong-installation`）、IPC 応答を確認できない（`ipc-unconfirmed`）、検査中にリンクや記録が変わった（`changed` / `reread-error`）、記録や経路を検証できない（`unverifiable` / `invalid-entry` / `unknown`）、期限超過（`deadline`）など。
 
 ```sh
 # プロジェクトのディレクトリで実行する
@@ -170,4 +296,4 @@ _.path = ["{{env.HOME}}/local/takt-custom/bin"]
 
 ### 共有 TAKT を更新したとき
 
-新しい版への切替は、上の「手順」のとおり版のディレクトリを作ってリンクを張り替えます。プロジェクトの `mise.toml` は変えません。張り替えた後、キーを使う各プロジェクトで `check-takt-runtime.sh` を実行し、3つとも `ok:` になることを確かめます。新しい版が、プロジェクトの使うキーを持たないことがあります（そのキーを足す前のコミットから作った版など）。その場合は 2 番目の確認が `NG:` になるので、キーを持つ版へ戻します。
+新しい版への切替は、上の「手順」のとおり版のディレクトリを作ってリンクを張り替えます。プロジェクトの `mise.toml` は変えません。張り替えた後、キーを使う各プロジェクトで `check-takt-runtime.sh` を実行し、4つとも `ok:` になることを確かめます。新しい版が、プロジェクトの使うキーを持たないことがあります（そのキーを足す前のコミットから作った版など）。その場合は 2 番目の確認が `NG:` になるので、キーを持つ版へ戻します。古い版や別配置の daemon が残っている場合は 4 番目の確認が `NG: wrong-installation` になるので、手順 2・3 で止めてから起動し直します。
