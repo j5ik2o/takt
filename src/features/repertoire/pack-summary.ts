@@ -4,7 +4,7 @@
  * Extracted to keep install summary parsing testable.
  */
 import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
-import { parse as parseYaml } from 'yaml';
+import { parseYaml } from '../../shared/utils/yaml.js';
 import { dirname, resolve } from 'node:path';
 import { createLogger, getErrorMessage, isPathInside } from '../../shared/utils/index.js';
 import { sanitizeTerminalText } from '../../shared/utils/text.js';
@@ -66,7 +66,7 @@ function isRecord(value: unknown): value is YamlRecord {
 
 function parseYamlRecord(content: string, label: string): YamlRecord | undefined {
   try {
-    const parsed = parseYaml(content);
+    const parsed = parseYaml(content, { warningPolicy: 'suppress' });
     return isRecord(parsed) ? parsed : undefined;
   } catch (e) {
     log.debug(`YAML parse failed for ${label}: ${getErrorMessage(e)}`);

@@ -5,9 +5,15 @@ import { daemonRules } from './scripts/daemon-lint-rules.mjs';
 import { catchLintPlugin, catchRules } from './scripts/catch-lint-rules.mjs';
 import { mcpScopeLintPlugin } from './scripts/mcp-approved-readers-lint-rules.mjs';
 import { recursiveRemovalLintPlugin, recursiveRemovalRules } from './scripts/recursive-removal-lint-rules.mjs';
+import { yamlParseGateLintPlugin } from './scripts/yaml-parse-gate-lint-rules.mjs';
 
 const taktPlugin = {
-  rules: { ...catchLintPlugin.rules, ...mcpScopeLintPlugin.rules, ...recursiveRemovalLintPlugin.rules },
+  rules: {
+    ...catchLintPlugin.rules,
+    ...mcpScopeLintPlugin.rules,
+    ...recursiveRemovalLintPlugin.rules,
+    ...yamlParseGateLintPlugin.rules,
+  },
 };
 
 const root = import.meta.dirname;
@@ -105,7 +111,7 @@ export default tseslint.config(
   {
     files: ['src/**/*.{ts,tsx,mts,mjs,js}'],
     plugins: { takt: taktPlugin },
-    rules: recursiveRemovalRules,
+    rules: { ...recursiveRemovalRules, 'takt/yaml-parse-through-gate': 'error' },
   },
   {
     ignores: ['dist/', 'node_modules/', '*.config.js', 'src/__tests__/'],

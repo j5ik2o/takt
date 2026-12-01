@@ -89,16 +89,16 @@ it('rereads the pending queue after cancellation before a released slot is reuse
   } finally { await f.pool.close(); }
 });
 
-it('counts a failed reservation only against its worker and releases it on the same dispatcher', async () => {
+it('counts a pending retry reservation only against its worker and releases it on the same dispatcher', async () => {
   const f = fixture(0);
-  const assignment = RemoteAssignmentSchema.parse({ projectId: 'R1', taskName: 'failed-task', workerId: 'w1', workerName: 'w1',
+  const assignment = RemoteAssignmentSchema.parse({ projectId: 'R1', taskName: 'retry-task', workerId: 'w1', workerName: 'w1',
     registrationGeneration: randomUUID(), executionId: randomUUID(), assignmentGeneration: 1, requestId: 'r1',
     originalSha: 'a'.repeat(40), origin: 'https://example.test/repo.git', branch: 'result', leaseExpiresAt: 60_000,
     lastAcknowledgedLogSequence: 0, controlSequence: 0, workLocation: '/worker/clone', retryReservation: true });
   const snapshot = f.snapshots.get('R1')!;
   snapshot.concurrency = 1;
   snapshot.tasks = [{ taskName: 'a', mergeTask: false, origin: assignment.origin }];
-  snapshot.remoteRecords = [{ status: 'failed', assignment, failureReason: 'Provider failed' }];
+  snapshot.remoteRecords = [{ status: 'pending', assignment }];
   f.pool.setRemoteWorkers([{ name: 'w1', kind: 'remote', concurrency: 1 }, { name: 'w2', kind: 'remote', concurrency: 1 }]);
   try {
     await f.pool.restore();
@@ -106,7 +106,15 @@ it('counts a failed reservation only against its worker and releases it on the s
     const other = f.pool.pull('w2');
     expect(other).toEqual({ projectId: 'R1', taskName: 'a', workerName: 'w2' });
     f.pool.release(other!);
-    snapshot.remoteRecords = [{ status: 'failed', assignment: { ...assignment, retryReservation: false } }];
+    snapshot.remoteRecords = [{ status: 'failed', assignment, failureReason: 'Provider failed' }];
+    await f.pool.restore();
+    const afterFailure = f.pool.pull('w1');
+    expect(afterFailure).toEqual({ projectId: 'R1', taskName: 'a', workerName: 'w1' });
+    f.pool.release(afterFailure!);
+    snapshot.remoteRecords = [{ status: 'pending', assignment }];
+    await f.pool.restore();
+    expect(f.pool.pull('w1')).toBeUndefined();
+    snapshot.remoteRecords = [{ status: 'pending', assignment: { ...assignment, retryReservation: false } }];
     await f.pool.restore();
     expect(f.pool.pull('w1')).toEqual({ projectId: 'R1', taskName: 'a', workerName: 'w1' });
   } finally { await f.pool.close(); }
@@ -292,5 +300,67 @@ it.each(['inspect', 'waiting'] as const)('preserves active ownership and discard
     expect(f.pool.pull('builtin')).toBeUndefined();
     await f.pool.dispatch();
     expect(host.start.mock.calls).toEqual([['a', 'builtin'], ['c', 'builtin']]);
+  } finally { await f.pool.close(); }
+});
+
+// #288 / #239 R8: terminal remote records (even with legacy retryReservation=true) never occupy a worker slot,
+// while a pending retry reservation continues to protect its worker slot from ordinary tasks.
+it.each(['failed', 'pr_failed', 'completed'] as const)(
+  'does not count a terminal %s record with legacy retryReservation=true against its worker slot',
+  async (terminalStatus) => {
+    const f = fixture(0);
+    const assignment = RemoteAssignmentSchema.parse({
+      projectId: 'R1', taskName: 'terminal-task', workerId: 'w1', workerName: 'w1',
+      registrationGeneration: randomUUID(), executionId: randomUUID(), assignmentGeneration: 1, requestId: 'r1',
+      originalSha: 'a'.repeat(40), origin: 'https://example.test/repo.git', branch: 'result', leaseExpiresAt: 60_000,
+      lastAcknowledgedLogSequence: 0, controlSequence: 0, workLocation: '/worker/clone', retryReservation: true,
+    });
+    const snapshot = f.snapshots.get('R1')!;
+    snapshot.concurrency = 1;
+    snapshot.tasks = [{ taskName: 'a', mergeTask: false, origin: assignment.origin }];
+    snapshot.remoteRecords = [{
+      status: terminalStatus,
+      assignment,
+      ...(terminalStatus === 'completed' ? {} : { failureReason: 'Terminal failure' }),
+    }];
+    f.pool.setRemoteWorkers([{ name: 'w1', kind: 'remote', concurrency: 1 }]);
+    try {
+      await f.pool.restore();
+      expect(f.pool.pull('w1')).toEqual({ projectId: 'R1', taskName: 'a', workerName: 'w1' });
+    } finally { await f.pool.close(); }
+  },
+);
+
+it('protects the worker slot for a pending remote retry reservation while allowing another worker to take ordinary work', async () => {
+  const f = fixture(0);
+  const assignment = RemoteAssignmentSchema.parse({
+    projectId: 'R1', taskName: 'retry-task', workerId: 'w1', workerName: 'w1',
+    registrationGeneration: randomUUID(), executionId: randomUUID(), assignmentGeneration: 1, requestId: 'r1',
+    originalSha: 'a'.repeat(40), origin: 'https://example.test/repo.git', branch: 'result', leaseExpiresAt: 60_000,
+    lastAcknowledgedLogSequence: 0, controlSequence: 0, workLocation: '/worker/clone', retryReservation: true,
+  });
+  const snapshot = f.snapshots.get('R1')!;
+  snapshot.concurrency = 1;
+  snapshot.tasks = [
+    { taskName: 'retry-task', mergeTask: false, origin: assignment.origin, remoteOnly: true, retryWorker: 'w1', retryReady: false },
+  ];
+  snapshot.remoteRecords = [{ status: 'pending', assignment }];
+  f.snapshots.set('R2', {
+    concurrency: 1,
+    available: true,
+    tasks: [{ taskName: 'other-project-task', mergeTask: false, origin: assignment.origin }],
+  });
+  f.pool.setRemoteWorkers([{ name: 'w1', kind: 'remote', concurrency: 1 }, { name: 'w2', kind: 'remote', concurrency: 1 }]);
+  try {
+    await f.pool.restore();
+    expect(f.pool.pull('w1')).toBeUndefined();
+    const other = f.pool.pull('w2');
+    expect(other).toEqual({ projectId: 'R2', taskName: 'other-project-task', workerName: 'w2' });
+    f.pool.release(other!);
+    snapshot.tasks = [
+      { taskName: 'retry-task', mergeTask: false, origin: assignment.origin, remoteOnly: true, retryWorker: 'w1', retryReady: true },
+    ];
+    await f.pool.restore();
+    expect(f.pool.pull('w1')).toEqual({ projectId: 'R1', taskName: 'retry-task', workerName: 'w1' });
   } finally { await f.pool.close(); }
 });

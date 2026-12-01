@@ -11,9 +11,9 @@
 
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { parse as parseYaml } from 'yaml';
 import { z } from 'zod';
 import { RUNTIME_PROVIDER_FILENAME, RUNTIME_PROVIDER_VERSION } from './constants.js';
+import { parseYaml } from '../../../shared/utils/yaml.js';
 import { expandHomePath } from '../pathExpansion.js';
 import {
   RuntimeProviderFileSchema,
@@ -50,7 +50,7 @@ function loadSelectedRuntimeProviderFileAt(filePath: string): RuntimeProviderFil
 }
 
 function parseRuntimeProviderFile(filePath: string, source: string): RuntimeProviderFile | undefined {
-  const raw: unknown = parseYaml(source);
+  const raw: unknown = parseYaml(source, { errorPrefix: `Invalid runtime file "${filePath}"` });
   // An empty document parses to null; treat it as "not configured" rather than a shape error.
   if (raw === null || raw === undefined) {
     return undefined;

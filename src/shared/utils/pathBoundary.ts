@@ -27,6 +27,11 @@ export function lstatIfExists(targetPath: string): Stats | null {
   }
 }
 
+export function canonicalizeExistingPath(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  return existsSync(resolved) ? realpathSync(resolved) : resolved;
+}
+
 export function isRealPathInside(basePath: string, candidatePath: string): boolean {
   const resolvedBase = path.resolve(basePath);
   const resolvedCandidate = path.resolve(candidatePath);

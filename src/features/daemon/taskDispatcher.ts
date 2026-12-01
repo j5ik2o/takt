@@ -129,7 +129,7 @@ export class TaskDispatcher implements WorkerPullPort {
           for (const record of work.remoteRecords ?? []) {
             const assignment = record.assignment;
             const key = JSON.stringify([assignment.projectId, assignment.taskName]);
-            if (record.status === 'running' || assignment.retryReservation) this.active.set(key, {
+            if (record.status === 'running' || record.status === 'pending' && assignment.retryReservation) this.active.set(key, {
               projectId: assignment.projectId, taskName: assignment.taskName, workerName: assignment.workerName,
               retryReservation: record.status !== 'running',
               registrationGeneration: assignment.registrationGeneration,

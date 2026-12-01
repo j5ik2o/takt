@@ -112,6 +112,15 @@ export const RemoteProjectReplySchema = z.discriminatedUnion('kind', [
 ]);
 export type RemoteProjectReply = z.infer<typeof RemoteProjectReplySchema>;
 
+/**
+ * Claim-time failures that the builtin project host records itself. They are handled inside the
+ * project process and never travel on the worker wire protocol.
+ */
+export type RemoteClaimFailure =
+  | { kind: 'unreadable'; taskName: string }
+  | { kind: 'setup_failed'; taskName: string; reason: string }
+  | { kind: 'transient_retry'; taskName: string; reason: string };
+
 export function executionIdentity(assignment: RemoteExecutionIdentity): RemoteExecutionIdentity {
   return { projectId: assignment.projectId, taskName: assignment.taskName, workerId: assignment.workerId,
     registrationGeneration: assignment.registrationGeneration, executionId: assignment.executionId,
