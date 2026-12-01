@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { YamlDiagnosticError, parseYaml } from '../../shared/utils/yaml.js';
+import { parseYaml } from '../../shared/utils/yaml.js';
 import { collectStepFragmentUses, getOwnValue, isRecord } from '../../infra/config/loaders/workflowStepFragmentReader.js';
 import { sanitizeTerminalText } from '../../shared/utils/text.js';
 import { STEP_FRAGMENT_EXTENSIONS } from './file-filter.js';
@@ -38,7 +38,7 @@ function assertSourceReferencesAreCopied(source: FragmentSource, options: StepFr
   } catch (error) {
     throw new Error(
       `Configuration error in repertoire source ${sanitizeTerminalText(source.path)}: failed to inspect step fragment references`,
-      error instanceof YamlDiagnosticError ? undefined : { cause: error },
+      { cause: error },
     );
   }
   for (const ref of refs) {
@@ -117,7 +117,7 @@ function assertFacetPoolReferencesAreCopied(source: FragmentSource, options: Fac
   } catch (error) {
     throw new Error(
       `Configuration error in repertoire source ${sanitizeTerminalText(source.path)}: failed to inspect facet pool references`,
-      error instanceof YamlDiagnosticError ? undefined : { cause: error },
+      { cause: error },
     );
   }
   // Build alias resolution maps: pool-file's own sections + (for workflow sources) inline pool sections.
