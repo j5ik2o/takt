@@ -15,6 +15,8 @@ import { MCP_APPROVED_READER_ALLOWLIST } from './mcp-approved-readers-allowlist.
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const LEDGER_MODULE = 'src/infra/config/global/workspaceRegistry.ts';
+const STANDALONE_INQUIRY_MODULE = 'src/infra/goals/standalone-inquiries.ts';
+const STANDALONE_INQUIRY_STORE = 'StandaloneInquiryStore';
 const APPROVAL_MODULE = 'src/features/mcp/scope/approval.ts';
 // 発行関数の import を許すのは、承認モジュール自身と登録アダプターだけ。
 const APPROVAL_ISSUER_CALLERS = new Set([
@@ -27,6 +29,8 @@ const APPROVAL_ISSUER_CALLERS = new Set([
 // どちらも承認モジュールと登録アダプターの外からの import を落とす。
 const ISSUE_FUNCTIONS = new Set(['issueApproval', 'runApprovalRequest']);
 const LEDGER_READERS = new Set(['readWorkspaceRegistry', 'readWorkspace', 'findWorkspaceForRepository']);
+// 単独質問の保存先。MCP 層からは scope/inquiryReaders.ts だけが触る。
+const STANDALONE_INQUIRY_READERS = new Set([STANDALONE_INQUIRY_STORE]);
 const FS_MODULES = new Map([
   ['node:fs', 'node:fs'], ['fs', 'node:fs'],
   ['node:fs/promises', 'node:fs/promises'], ['fs/promises', 'node:fs/promises'],
@@ -71,29 +75,32 @@ function readModuleText(context, source) {
   }
 }
 
-/** 再 export の連鎖をたどり、台帳への言及に届くかを確かめる（2段以上の再 export に対応）。 */
-function targetMentionsLedger(context, source, depth = 0, visited = new Set()) {
+/** 再 export の連鎖をたどり、監視対象の module への言及に届くかを確かめる（2段以上の再 export に対応）。 */
+function targetMentionsModule(context, source, moduleName, depth = 0, visited = new Set()) {
   if (depth > 4 || typeof source !== 'string' || !source.startsWith('.')) return false;
   const base = resolve(dirname(context.filename), source.replace(/\.js$/, '.ts'));
   if (visited.has(base)) return false;
   visited.add(base);
   const text = readModuleText(context, source);
   if (text === undefined) return false;
-  if (text.includes('workspaceRegistry')) return true;
+  if (text.includes(moduleName)) return true;
   for (const match of text.matchAll(/from\s*['"](\.[^'"]+)['"]/g)) {
-    const next = resolve(dirname(base), match[1].replace(/\.js$/, '.ts'));
-    const nextSource = `./${relative(dirname(base), next).replaceAll('\\', '/')}`;
-    const savedFilename = context.filename;
-    void savedFilename;
     // 次の段は、そのファイルの場所を基準に相対指定子を解決する。
     const fakeContext = { ...context, filename: base };
-    if (targetMentionsLedger(fakeContext, match[1], depth + 1, visited)) return true;
-    void nextSource;
+    if (targetMentionsModule(fakeContext, match[1], moduleName, depth + 1, visited)) return true;
   }
   return false;
 }
 
-function aliasedLedgerSymbol(context, localNode) {
+function targetMentionsLedger(context, source) {
+  return targetMentionsModule(context, source, 'workspaceRegistry');
+}
+
+function targetMentionsStandaloneInquiry(context, source) {
+  return targetMentionsModule(context, source, 'standalone-inquiries');
+}
+
+function aliasedReaderSymbol(context, localNode, modulePath, readers) {
   const services = context.sourceCode.parserServices;
   const checker = services?.program?.getTypeChecker();
   if (checker === undefined || services.esTreeNodeToTSNodeMap === undefined) return undefined;
@@ -102,27 +109,36 @@ function aliasedLedgerSymbol(context, localNode) {
     const symbol = checker.getSymbolAtLocation(tsNode);
     if (symbol === undefined) return undefined;
     const target = (symbol.flags & ts.SymbolFlags.Alias) !== 0 ? checker.getAliasedSymbol(symbol) : symbol;
-    if (!LEDGER_READERS.has(target.name)) return undefined;
-    const onLedger = (target.declarations ?? []).some((declaration) =>
-      relative(repositoryRoot, declaration.getSourceFile().fileName).replaceAll('\\', '/') === LEDGER_MODULE);
-    return onLedger ? target.name : undefined;
+    if (!readers.has(target.name)) return undefined;
+    const onModule = (target.declarations ?? []).some((declaration) =>
+      relative(repositoryRoot, declaration.getSourceFile().fileName).replaceAll('\\', '/') === modulePath);
+    return onModule ? target.name : undefined;
   } catch {
     return undefined;
   }
 }
 
+function aliasedLedgerSymbol(context, localNode) {
+  return aliasedReaderSymbol(context, localNode, LEDGER_MODULE, LEDGER_READERS);
+}
+
+function aliasedStandaloneInquirySymbol(context, localNode) {
+  return aliasedReaderSymbol(context, localNode, STANDALONE_INQUIRY_MODULE, STANDALONE_INQUIRY_READERS);
+}
+
 // 型情報が無い場合の予備経路: 再 export の連鎖をファイル本文でたどり、台帳 reader の別名再 export かを見る。
-function reexportedLedgerName(context, source, importedName, depth = 0) {
+function reexportedReaderName(context, source, importedName, readers, modulePattern, depth = 0) {
   if (depth > 4) return undefined;
   const text = readModuleText(context, source);
   if (text === undefined) return undefined;
+  const names = [...readers].join('|');
   const direct = new RegExp(
-    `export\\s*\\{[^}]*\\b(${[...LEDGER_READERS].join('|')})\\s+as\\s+${importedName}\\b[^}]*\\}\\s*from\\s*['"][^'"]*workspaceRegistry[^'"]*['"]`,
+    `export\\s*\\{[^}]*\\b(${names})\\s+as\\s+${importedName}\\b[^}]*\\}\\s*from\\s*['"][^'"]*${modulePattern}[^'"]*['"]`,
   );
   const directMatch = direct.exec(text);
   if (directMatch !== null) return directMatch[1];
   const sameName = new RegExp(
-    `export\\s*\\{[^}]*\\b(${[...LEDGER_READERS].join('|')})\\b(?!\\s+as\\s)[^}]*\\}\\s*from\\s*['"][^'"]*workspaceRegistry[^'"]*['"]`,
+    `export\\s*\\{[^}]*\\b(${names})\\b(?!\\s+as\\s)[^}]*\\}\\s*from\\s*['"][^'"]*${modulePattern}[^'"]*['"]`,
   );
   const sameMatch = sameName.exec(text);
   if (sameMatch !== null && importedName === sameMatch[1]) return sameMatch[1];
@@ -134,7 +150,7 @@ function reexportedLedgerName(context, source, importedName, depth = 0) {
   if (relayMatch !== null) {
     const base = resolve(dirname(context.filename), source.replace(/\.js$/, '.ts'));
     const fakeContext = { ...context, filename: base };
-    return reexportedLedgerName(fakeContext, relayMatch[2], relayMatch[1], depth + 1);
+    return reexportedReaderName(fakeContext, relayMatch[2], relayMatch[1], readers, modulePattern, depth + 1);
   }
   const relaySame = new RegExp(
     `export\\s*\\{[^}]*\\b${importedName}\\b[^}]*\\}\\s*from\\s*['"](\\.[^'"]+)['"]`,
@@ -143,9 +159,17 @@ function reexportedLedgerName(context, source, importedName, depth = 0) {
   if (relaySameMatch !== null) {
     const base = resolve(dirname(context.filename), source.replace(/\.js$/, '.ts'));
     const fakeContext = { ...context, filename: base };
-    return reexportedLedgerName(fakeContext, relaySameMatch[1], importedName, depth + 1);
+    return reexportedReaderName(fakeContext, relaySameMatch[1], importedName, readers, modulePattern, depth + 1);
   }
   return undefined;
+}
+
+function reexportedLedgerName(context, source, importedName) {
+  return reexportedReaderName(context, source, importedName, LEDGER_READERS, 'workspaceRegistry');
+}
+
+function reexportedStandaloneInquiryName(context, source, importedName) {
+  return reexportedReaderName(context, source, importedName, STANDALONE_INQUIRY_READERS, 'standalone-inquiries');
 }
 
 /** 型参照が Approved かを見る（Approved<...> の形）。 */
@@ -166,6 +190,9 @@ const mcpApprovedReadersOnly = {
       ledgerImport: 'Do not import the raw ledger reader. Read ledgers through the approved scope reader (scope/readers.ts).',
       ledgerCall: 'Do not call the raw ledger reader through a re-export alias. Read ledgers through the approved scope reader (scope/readers.ts).',
       ledgerDynamicImport: 'Do not dynamically import the raw ledger module. Read ledgers through the approved scope reader (scope/readers.ts).',
+      standaloneImport: 'Do not import StandaloneInquiryStore from MCP code. Read standalone inquiries through the approved scope reader (scope/inquiryReaders.ts).',
+      standaloneCall: 'Do not call StandaloneInquiryStore through a re-export alias. Read standalone inquiries through the approved scope reader (scope/inquiryReaders.ts).',
+      standaloneDynamicImport: 'Do not dynamically import StandaloneInquiryStore. Read standalone inquiries through the approved scope reader (scope/inquiryReaders.ts).',
       fsRead: 'Do not read files directly with fs from MCP code. Read through the approved scope readers.',
       brandAssertion: 'Do not forge an Approved target with a type assertion outside the approval module (scope/approval.ts).',
       approvalImport: 'Do not import the approval issuance function outside the approval module and the registration adapters.',
@@ -202,6 +229,21 @@ const mcpApprovedReadersOnly = {
           }
           return;
         }
+        if (callee === STANDALONE_INQUIRY_MODULE) {
+          for (const specifier of node.specifiers) {
+            if (specifier.type === 'ImportSpecifier') {
+              const name = specifier.imported.name;
+              if (STANDALONE_INQUIRY_READERS.has(name) && !isAllowed(context, STANDALONE_INQUIRY_MODULE, name)) {
+                context.report({ node, messageId: 'standaloneImport' });
+              }
+            } else {
+              memberBindings.set(specifier.local.name, {
+                callee: STANDALONE_INQUIRY_MODULE, readers: STANDALONE_INQUIRY_READERS, messageId: 'standaloneCall',
+              });
+            }
+          }
+          return;
+        }
         const fsCallee = FS_MODULES.get(source);
         if (fsCallee !== undefined) {
           for (const specifier of node.specifiers) {
@@ -216,14 +258,27 @@ const mcpApprovedReadersOnly = {
           }
           return;
         }
-        if (!targetMentionsLedger(context, source)) return;
+        if (targetMentionsLedger(context, source)) {
+          for (const specifier of node.specifiers) {
+            if (specifier.type !== 'ImportSpecifier') continue;
+            const importedName = specifier.imported.name;
+            const original = aliasedLedgerSymbol(context, specifier.local)
+              ?? reexportedLedgerName(context, source, importedName);
+            if (original !== undefined && !isAllowed(context, LEDGER_MODULE, original)) {
+              context.report({ node, messageId: 'ledgerCall' });
+              return;
+            }
+          }
+          return;
+        }
+        if (!targetMentionsStandaloneInquiry(context, source)) return;
         for (const specifier of node.specifiers) {
           if (specifier.type !== 'ImportSpecifier') continue;
           const importedName = specifier.imported.name;
-          const original = aliasedLedgerSymbol(context, specifier.local)
-            ?? reexportedLedgerName(context, source, importedName);
-          if (original !== undefined && !isAllowed(context, LEDGER_MODULE, original)) {
-            context.report({ node, messageId: 'ledgerCall' });
+          const original = aliasedStandaloneInquirySymbol(context, specifier.local)
+            ?? reexportedStandaloneInquiryName(context, source, importedName);
+          if (original !== undefined && !isAllowed(context, STANDALONE_INQUIRY_MODULE, original)) {
+            context.report({ node, messageId: 'standaloneCall' });
             return;
           }
         }
@@ -257,6 +312,11 @@ const mcpApprovedReadersOnly = {
         if (isLedgerModule(context, node.source.value)
           && !isAllowed(context, LEDGER_MODULE, DYNAMIC_IMPORT_SYMBOL)) {
           context.report({ node, messageId: 'ledgerDynamicImport' });
+          return;
+        }
+        if (resolveCallee(context, node.source.value) === STANDALONE_INQUIRY_MODULE
+          && !isAllowed(context, STANDALONE_INQUIRY_MODULE, DYNAMIC_IMPORT_SYMBOL)) {
+          context.report({ node, messageId: 'standaloneDynamicImport' });
           return;
         }
         const fsCallee = FS_MODULES.get(node.source.value);
