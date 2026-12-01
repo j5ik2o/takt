@@ -1967,6 +1967,54 @@ describe('Merge PR persistent clone ownership', () => {
     expectPrFileRetained(failed.worktreePath!);
   });
 
+  it.each([
+    [false, 'fetch'], [false, 'push'], [true, 'fetch'], [true, 'push'],
+  ] as const)('passes installed clone Git to the retry workflow (prepared=%s, operation=%s)', async (prepared, operation) => {
+    const clone = cloneExec.cloneAndIsolateAbortable;
+    const cloneSpy = vi.spyOn(cloneExec, 'cloneAndIsolateAbortable');
+    if (!prepared) {
+      cloneSpy.mockImplementationOnce(async (...args) => {
+        await clone(...args);
+        throw new Error('clone preparation interrupted');
+      });
+    }
+    expect(await run()).toMatchObject({ processedCount: 1, mergedCount: 0, exitCode: 1 });
+    cloneSpy.mockClear();
+    const runner = new TaskRunner(project);
+    const failed = runner.listFailedTasks()[0]!;
+    expect(failed.data?.merge_clone_prepared).toBe(prepared);
+    expect(existsSync(failed.worktreePath!)).toBe(true);
+    runner.requeueTask(failed.name, ['failed']);
+    const claimed = runner.claimNextTasks(1)[0]!;
+    mocks.status.mockResolvedValue({ number: 123, headSha: prHead, ci: { finished: true, passed: true },
+      mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', reviewDecision: 'APPROVED', merged: true });
+    const execute = mocks.workflow.getMockImplementation()!;
+    const downstreamGit = vi.fn();
+    const fetchRef = 'refs/heads/feature/pr';
+    const pushRef = 'HEAD:refs/heads/feature/pr';
+    mocks.workflow.mockImplementationOnce(async (request: WorkflowExecutionRequest) => {
+      const previous = await execute(request);
+      expect(readFileSync(reportPath, 'utf8')).toBe('Review completed\n');
+      expect(request.cwd).toBe(failed.worktreePath);
+      const gitCommand = vi.spyOn(cloneExec, 'runGitCommandAbortable').mockImplementation(async (cwd, args) => {
+        downstreamGit(cwd, args);
+        return { stdout: '', stderr: '' };
+      });
+      try {
+        if (operation === 'fetch') await request.prGitOperations!.fetch('origin', fetchRef);
+        else await request.prGitOperations!.push(pushRef);
+      } finally {
+        gitCommand.mockRestore();
+      }
+      return { ...previous, success: true };
+    });
+    const expectedArgs = operation === 'fetch' ? ['fetch', '--force', fork, fetchRef] : ['push', fork, pushRef];
+    expect(await executePersistedPrMergeTask(claimed, runner, project)).toMatchObject({ success: true, merged: true, outcome: 'merged' });
+    expect(downstreamGit.mock.calls).toEqual([[failed.worktreePath, expectedArgs]]);
+    if (prepared) expect(cloneSpy).not.toHaveBeenCalled();
+    expectPrFileRetained(failed.worktreePath!);
+  });
+
   it('clone作成前の失敗でもlist用の再試行準備とRequeueから再開できる', async () => {
     const workflowDir = join(project, '.takt', 'workflows');
     mkdirSync(workflowDir, { recursive: true });

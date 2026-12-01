@@ -1,7 +1,7 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, fstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   createJournalSink, findOpenJournal, type CloneSwapJournalRecord,
@@ -46,6 +46,35 @@ describe('clone swap journal ownership', () => {
     expect(JSON.parse(readFileSync(join(journalDirectory, '002.json'), 'utf-8')))
       .toEqual({ type: 'stage', operationId: OPERATION, stage: 'checked' });
     expect(existsSync(join(journalDirectory, '001.json.tmp'))).toBe(false);
+  });
+
+  it('propagates Windows parent directory fsync EPERM after publishing a journal record', () => {
+    const journalDirectory = journalAt(OPERATION);
+    const sink = createJournalSink({
+      operationId: OPERATION, cwd: recorded, candidatePath: `${recorded}--candidate-${OPERATION}`,
+      backupPath: `${recorded}--backup-${OPERATION}`, journalDirectory,
+    });
+    const fs = process.getBuiltinModule('node:fs') as typeof import('node:fs');
+    const realBuiltin = process.getBuiltinModule.bind(process);
+    const failure = Object.assign(new Error('synthetic journal parent sync failure'), { code: 'EPERM' });
+    const sync = vi.fn((descriptor: number) => {
+      if (fstatSync(descriptor).isDirectory()) throw failure;
+      return fs.fsyncSync(descriptor);
+    });
+    vi.stubGlobal('process', Object.create(process, {
+      platform: { value: 'win32' },
+      getBuiltinModule: { value: (name: string) => name === 'node:fs'
+        ? { ...fs, fsyncSync: sync } : realBuiltin(name) },
+    }));
+    const record = { type: 'stage', operationId: OPERATION, stage: 'staged' } as const;
+    try {
+      expect(() => sink.append(record)).toThrow(failure);
+      expect(sync).toHaveBeenCalledTimes(2);
+      expect(JSON.parse(readFileSync(join(journalDirectory, '001.json'), 'utf8'))).toEqual(record);
+      expect(existsSync(join(journalDirectory, '001.json.tmp'))).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('reports no swap for a clone without a journal', () => {

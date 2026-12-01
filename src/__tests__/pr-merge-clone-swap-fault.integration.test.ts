@@ -634,6 +634,54 @@ describe('PR merge clone swap fault injection', () => {
       .toMatchObject({ outcome: 'unavailable' });
   });
 
+  it('creates an unused managed plan and keeps occupied or unmanaged clone contents', async () => {
+    const project = join(root, 'plan-contract');
+    const managed = join(project, '.takt', 'worktrees');
+    const plan = (number: number, parent: string) => ({
+      prNumber: number, headBranch: 'feature/pr', baseBranch: 'main', headSha: '1'.repeat(40),
+      headRepositoryUrl: 'https://example.invalid/fake.git',
+      headRepositoryPushUrls: ['https://example.invalid/fake.git'],
+      workflow: 'merge-review-fix-simple', method: 'squash' as const,
+      worktreePath: join(parent, `20260101T0000-merge-pr-${number}-0123456789abcdef`),
+      threatCheckMaxDiffBytes: 1024,
+    });
+    mkdirSync(managed, { recursive: true });
+    const runner = new TaskRunner(project);
+    const unused = plan(1, managed);
+    const gate = await acquirePlannedCloneGateKey(project, unused.worktreePath);
+    expect(gate.outcome).toBe('acquired');
+    if (gate.outcome !== 'acquired') throw new Error('Expected a managed plan gate');
+    try {
+      runner.startPrMergeTask(unused, gate.lease);
+    } finally {
+      await gate.release();
+    }
+    expect(existsSync(unused.worktreePath)).toBe(false);
+
+    const occupied = plan(2, managed);
+    mkdirSync(occupied.worktreePath);
+    const managedMarker = join(occupied.worktreePath, 'marker');
+    writeFileSync(managedMarker, 'FAKE_MANAGED');
+    const occupiedGate = await acquirePlannedCloneGateKey(project, occupied.worktreePath);
+    expect(occupiedGate.outcome).toBe('acquired');
+    if (occupiedGate.outcome !== 'acquired') throw new Error('Expected a managed plan gate');
+    try {
+      expect(() => runner.startPrMergeTask(occupied, occupiedGate.lease)).toThrow(/already in use/u);
+    } finally {
+      await occupiedGate.release();
+    }
+    expect(readFileSync(managedMarker, 'utf8')).toBe('FAKE_MANAGED');
+
+    const outside = plan(3, join(root, 'outside-plan'));
+    mkdirSync(outside.worktreePath, { recursive: true });
+    const outsideMarker = join(outside.worktreePath, 'marker');
+    writeFileSync(outsideMarker, 'FAKE_OUTSIDE');
+    expect(await acquirePlannedCloneGateKey(project, outside.worktreePath))
+      .toMatchObject({ outcome: 'unavailable' });
+    expect(readFileSync(outsideMarker, 'utf8')).toBe('FAKE_OUTSIDE');
+    expect(runner.listAllTaskItems()).toMatchObject([{ worktreePath: unused.worktreePath }]);
+  });
+
   it('saves a prepared swap only for the execution that claimed the task', async () => {
     const project = join(root, 'record-project');
     const cloneName = '20260101T0000-merge-pr-123-0123456789abcdef';

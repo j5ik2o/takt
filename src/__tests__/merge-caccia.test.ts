@@ -114,7 +114,7 @@ describe('Merge workflows own Caccia execution', () => {
         changeSummary: { filesChanged: 0, additions: 0, deletions: 0,
           files: [], truncated: false, totalsTruncated: false } } });
     const runner = new TaskRunner(project);
-    const worktreePath = join(project, 'merge-clone');
+    const worktreePath = join(project, '.takt', 'worktrees', '20260101T0000-merge-pr-123-0123456789abcdef');
     runner.enqueuePrMergeTask({ goalId, prUrl, prNumber: details.number, headBranch: details.headBranch,
       baseBranch: details.baseBranch, headSha, headRepositoryUrl: details.headRepositoryUrl,
       headRepositoryPushUrls: details.headRepositoryPushUrls, until, workflow: 'custom-merge',
