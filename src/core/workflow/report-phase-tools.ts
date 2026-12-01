@@ -25,6 +25,8 @@ export function reportPhaseEventTools(provider: RunAgentOptions['resolvedProvide
         'semSearchToolCall', 'readLintsToolCall', 'readTodosToolCall'];
     case 'devin':
       return ['read', 'glob', 'grep'];
+    case 'agy':
+      return ['read_file'];
     default:
       return [];
   }
