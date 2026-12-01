@@ -904,7 +904,9 @@ MockProvider.prototype.setup = config => ({ call: async (prompt, options) => {
   return { ...worker, calls,
     async wait(number: number, executionId?: string) {
       const matches = () => calls().some((call) => call.number === number && (executionId === undefined || call.executionId === executionId));
-      await vi.waitFor(() => expect(matches() || f.store.read().tasks.some((task) => task.status === 'failed') || worker.exit() !== undefined).toBe(true), { timeout: 20_000 });
+      const failed = () => f.store.read().tasks.some((task) => task.status === 'failed'
+        && (executionId === undefined || task.execution_id === executionId || task.remote_assignment?.executionId === executionId));
+      await vi.waitFor(() => expect(matches() || failed() || worker.exit() !== undefined).toBe(true), { timeout: 20_000 });
       expect(matches(), worker.output() + JSON.stringify(f.store.read().tasks.map((task) => ({ status: task.status, failure: task.failure })))).toBe(true);
       return calls().find((call) => call.number === number && (executionId === undefined || call.executionId === executionId))!;
     },
@@ -934,22 +936,47 @@ async function failDuringVerification(f: Awaited<ReturnType<typeof fixture>>, wo
   return { first, verification, assignment: f.store.read().tasks[0]!.remote_assignment! };
 }
 
-isolatedWorkerTest('reserves the failed worker without occupying the project slot for another worker', async () => {
+isolatedWorkerTest('frees the failed worker immediately and reserves it on requeue without occupying the project slot for another worker', async () => {
   const f = await fixture({ workerConcurrency: 1 });
   writeFileSync(join(f.project, '.takt/config.yaml'), 'provider: mock\nconcurrency: 1\n');
   const worker = controlledRealWorker(f);
   let other: ReturnType<typeof controlledRealWorker> | undefined;
   try {
-    await failDuringVerification(f, worker);
+    const failed = await failDuringVerification(f, worker);
+    expect(failed.assignment.workLocation).toBeTruthy();
+    expect(failed.assignment.retryReservation).toBe(false);
+    const listedAfterFail = JSON.parse(firstTextContent((await listTaktTasks({ cwd: f.project })).content));
+    const listedFailedTask = listedAfterFail.tasks.find((task: { name: string }) => task.name === f.task.name);
+    expect(listedFailedTask).toMatchObject({ workerName: 'w1' });
+    expect(listedFailedTask.retryReservation).toBeUndefined();
+
+    worker.recover();
+    const immediate = new TaskRunner(f.project).addTask('Immediate task on freed worker', { goal_id: goalRecord().id,
+      base_branch: goalRecord().branch, workflow: 'remote-fixture', worktree: false });
+    await vi.waitFor(() => expect(f.store.read().tasks.find((task) => task.name === immediate.name))
+      .toMatchObject({ status: 'running', worker_name: 'w1' }), { timeout: 20_000 });
+    worker.releaseAll();
+    await vi.waitFor(() => expect(f.store.read().tasks.find((task) => task.name === immediate.name)?.status)
+      .toBe('completed'), { timeout: 20_000 });
+
+    worker.child.kill('SIGTERM');
+    await worker.closed;
+    const requeued = await requeueTaktGoalTask(
+      { cwd: f.project, goalId: goalRecord().id, taskName: f.task.name },
+      {},
+      new AbortController().signal,
+    );
+    expect(requeued.isError, firstTextContent(requeued.content)).not.toBe(true);
+    expect(f.store.read().tasks[0]).toMatchObject({
+      status: 'pending',
+      remote_assignment: { workLocation: failed.assignment.workLocation, retryReservation: true },
+    });
+    const listedAfterRequeue = JSON.parse(firstTextContent((await listTaktTasks({ cwd: f.project })).content));
+    expect(listedAfterRequeue.tasks.find((task: { name: string }) => task.name === f.task.name))
+      .toMatchObject({ workerName: 'w1', retryReservation: { workerName: 'w1' } });
+
     const waiting = new TaskRunner(f.project).addTask('Waiting task', { goal_id: goalRecord().id,
       base_branch: goalRecord().branch, workflow: 'remote-fixture', worktree: false });
-    const heartbeats = f.responses.filter((response) => response.kind === 'heartbeat').length;
-    await vi.waitFor(() => expect(f.responses.filter((response) => response.kind === 'heartbeat').length)
-      .toBeGreaterThan(heartbeats), { timeout: 15_000 });
-    expect(f.store.read().tasks.find((task) => task.name === waiting.name)!.status).toBe('pending');
-    const listed = JSON.parse(firstTextContent((await listTaktTasks({ cwd: f.project })).content));
-    expect(listed.tasks.find((task: { name: string }) => task.name === f.task.name)).toMatchObject({ workerName: 'w1', retryReservation: { workerName: 'w1' } });
-    expect(f.store.read().tasks[0]!.remote_assignment?.retryReservation).toBe(true);
     const registered = await f.registry.add('w2', 1);
     other = controlledRealWorker(f, registered.token);
     await vi.waitFor(() => expect(other!.calls()).toHaveLength(1), { timeout: 20_000 });
@@ -1275,17 +1302,21 @@ isolatedWorkerTest('restarts from the original SHA when the connected worker wor
   } finally { await f.close(); }
 });
 
-isolatedWorkerTest('releases a failed reservation on goal abort and accepts work from another goal on the same worker', async () => {
+isolatedWorkerTest('keeps a failed task unreserved across goal abort and accepts work from another goal on the same worker', async () => {
   const f = await fixture({ workerConcurrency: 1 });
   const worker = controlledRealWorker(f);
   try {
     const failed = await failDuringVerification(f, worker);
-    expect(failed.assignment.retryReservation).toBe(true);
+    expect(failed.assignment.workLocation).toBeTruthy();
+    expect(failed.assignment.retryReservation).toBe(false);
     worker.recover();
     const result = await abortTaktGoal({ cwd: f.project, goalId: goalRecord().id,
       reason: 'Stop the failed goal' }, {}, new AbortController().signal);
     expect(result.isError, firstTextContent(result.content)).not.toBe(true);
-    expect(f.store.read().tasks[0]!.remote_assignment?.retryReservation).toBe(false);
+    expect(f.store.read().tasks[0]!.remote_assignment).toMatchObject({
+      workLocation: failed.assignment.workLocation,
+      retryReservation: false,
+    });
     expect(existsSync(failed.verification.cwd)).toBe(true);
     const goal = await new GoalStore(f.project).create({ ...goalRecord(), id: randomUUID(), branch: 'takt/after-abort' });
     expect(spawnSync('git', ['-C', f.project, 'branch', goal.branch, f.originalSha]).status).toBe(0);

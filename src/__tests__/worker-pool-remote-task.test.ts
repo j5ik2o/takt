@@ -78,13 +78,22 @@ it('requires the current cleanup ID before acknowledging removal of a failed wor
   if (claim.kind !== 'claim' || claim.assignment === null) throw new Error('Expected claim');
   const assignment = executionIdentity(claim.assignment);
   await f.lifecycle.request({ kind: 'fail', assignment, reason: 'failed' }, 1);
+  expect(f.state().tasks[0]!.remote_assignment).toMatchObject({
+    workLocation: assignment.executionId,
+    retryReservation: false,
+  });
   const cleanupId = randomUUID();
   f.store.update((current) => ({ tasks: current.tasks.map((task) => ({ ...task, deletion: { id: cleanupId, owner_pid: process.pid } })) }));
   const ack = { kind: 'cleanup' as const, assignment, cleanupId, retained: true };
   expect(await f.lifecycle.request({ ...ack, cleanupId: randomUUID() }, 1)).toEqual({ kind: 'updated', record: null });
-  expect(f.state().tasks[0]!.remote_assignment?.retryReservation).toBe(true);
+  expect(f.state().tasks[0]!.deletion?.remote_ack).toBeUndefined();
+  expect(f.state().tasks[0]!.remote_assignment).toMatchObject({
+    workLocation: assignment.executionId,
+    retryReservation: false,
+  });
   await f.lifecycle.request(ack, 1);
   expect(f.state().tasks[0]!.deletion?.remote_ack).toBe(true);
+  expect(f.state().tasks[0]!.deletion?.remote_retained).toBe(true);
   expect(f.state().tasks[0]!.remote_assignment?.retryReservation).toBe(false);
 });
 
@@ -369,7 +378,7 @@ it.each(['PR', 'workflow', 'forced failure'] as const)(
     }
   });
 
-it.each(['fail', 'finish'] as const)('reserves the original worker after a remote %s and restores the reservation', async (kind) => {
+it.each(['fail', 'finish'] as const)('keeps workLocation unreserved after a remote %s and reserves the original worker after requeue', async (kind) => {
   const f = fixture();
   const claim = await f.lifecycle.request(f.claim, 1);
   if (claim.kind !== 'claim' || claim.assignment === null) throw new Error('Expected claim');
@@ -378,11 +387,19 @@ it.each(['fail', 'finish'] as const)('reserves the original worker after a remot
     ? { kind, assignment: identity, reason: 'Connection lost' }
     : { kind, assignment: identity, success: false, reason: 'Provider failed', now: 1 }, 1);
   expect(f.state().tasks[0]).toMatchObject({ status: 'failed', remote_assignment: {
-    executionId: identity.executionId, workerName: 'w1', retryReservation: true,
+    executionId: identity.executionId, workerName: 'w1', workLocation: identity.executionId, retryReservation: false,
   } });
-  const restored = new RemoteTaskLifecycle('/project', f.store, vi.fn());
-  expect(restored.records()).toEqual([expect.objectContaining({ status: 'failed', assignment: expect.objectContaining({
-    executionId: identity.executionId, retryReservation: true,
+  const restoredAfterFail = new RemoteTaskLifecycle('/project', f.store, vi.fn());
+  expect(restoredAfterFail.records()).toEqual([expect.objectContaining({ status: 'failed', assignment: expect.objectContaining({
+    executionId: identity.executionId, workLocation: identity.executionId, retryReservation: false,
+  }) })]);
+  new TaskRetryService('/project', '/project/.takt/tasks.yaml', f.store).requeueTask('T', ['failed']);
+  expect(f.state().tasks[0]).toMatchObject({ status: 'pending', remote_assignment: {
+    executionId: identity.executionId, workerName: 'w1', workLocation: identity.executionId, retryReservation: true,
+  } });
+  const restoredAfterRequeue = new RemoteTaskLifecycle('/project', f.store, vi.fn());
+  expect(restoredAfterRequeue.records()).toEqual([expect.objectContaining({ status: 'pending', assignment: expect.objectContaining({
+    executionId: identity.executionId, workLocation: identity.executionId, retryReservation: true,
   }) })]);
 });
 
@@ -441,6 +458,7 @@ it('rejects completion from the failed attempt after the same task starts a new 
   if (first.kind !== 'claim' || first.assignment === null) throw new Error('Expected claim');
   await f.lifecycle.request({ kind: 'fail', assignment: executionIdentity(first.assignment), reason: 'Provider failed' }, 1);
   new TaskRetryService('/project', '/project/.takt/tasks.yaml', f.store).requeueFailedTask('T');
+  await f.lifecycle.request({ kind: 'retry-state', assignment: executionIdentity(first.assignment), ready: true }, 1);
   const next = await f.lifecycle.request({ ...f.claim, requestId: 'second-pull' }, 1);
   if (next.kind !== 'claim' || next.assignment === null) throw new Error('Expected second claim');
   expect(next.assignment.assignmentGeneration).toBe(8);

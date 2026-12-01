@@ -15,16 +15,17 @@ function makeTask(overrides: Partial<TaskListItem>): TaskListItem {
 }
 
 describe('formatTaskStatusLabel', () => {
-  it('shows the reserved worker and follows reservation release on the same task object', () => {
+  it('shows the reserved worker on a pending retry and omits it when released or failed', () => {
     const id = '11111111-1111-4111-8111-111111111111';
     const remoteAssignment = RemoteAssignmentSchema.parse({ projectId: '/project', taskName: 'retry', workerId: 'w1', workerName: 'w1',
       registrationGeneration: id, executionId: id, assignmentGeneration: 1, requestId: 'request', originalSha: 'a'.repeat(40),
       origin: 'https://example.test/repo.git', branch: 'task', leaseExpiresAt: 1, lastAcknowledgedLogSequence: 0,
       controlSequence: 0, workLocation: id, retryReservation: true });
-    const task = makeTask({ kind: 'failed', name: 'retry', remoteAssignment });
-    expect(formatTaskStatusLabel(task)).toBe('[failed] retry (worker w1 reserved)');
+    expect(formatTaskStatusLabel(makeTask({ kind: 'failed', name: 'retry', remoteAssignment }))).toBe('[failed] retry');
+    const task = makeTask({ kind: 'pending', name: 'retry', remoteAssignment });
+    expect(formatTaskStatusLabel(task)).toBe('[pending] retry (worker w1 reserved)');
     remoteAssignment.retryReservation = false;
-    expect(formatTaskStatusLabel(task)).toBe('[failed] retry');
+    expect(formatTaskStatusLabel(task)).toBe('[pending] retry');
   });
   it.each(['pending', 'running', 'completed', 'failed', 'exceeded', 'pr_failed'] as const)(
     'should sanitize only the name in the %s label without changing the record', (kind) => {
