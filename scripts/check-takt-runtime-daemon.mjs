@@ -53,9 +53,71 @@ function escapeText(value) {
   return escaped;
 }
 
-async function observe(pid, startTime, root, signal, timeoutMs) {
+// The supervisor owns the observation command. Unlike the daemon's managed
+// process path, a deadline can stop the helper directly and wait for its
+// close inside the same cleanup budget.
+function createBoundedCommand() {
+  return {
+    run(request, options) {
+      return new Promise((resolve) => {
+        let child;
+        try {
+          child = spawn(request.executable, [...request.args], {
+            cwd: request.cwd,
+            env: { ...request.env },
+            shell: false,
+            windowsHide: true,
+            stdio: ['ignore', 'pipe', 'ignore'],
+            detached: process.platform !== 'win32',
+          });
+        } catch {
+          resolve({ code: null, signal: null, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), truncated: false });
+          return;
+        }
+
+        const chunks = [];
+        let size = 0;
+        let truncated = false;
+        let finished = false;
+        let timer;
+        const stop = () => {
+          try { child.kill('SIGKILL'); } catch { /* already gone */ }
+        };
+        const onAbort = () => stop();
+        const finish = (code, signal) => {
+          if (finished) return;
+          finished = true;
+          clearTimeout(timer);
+          options.signal.removeEventListener('abort', onAbort);
+          try { child.stdout?.destroy(); } catch { /* already closed */ }
+          resolve({ code, signal, stdout: Buffer.concat(chunks), stderr: Buffer.alloc(0), truncated });
+        };
+
+        options.signal.addEventListener('abort', onAbort, { once: true });
+        timer = setTimeout(stop, Math.max(0, options.timeoutMs));
+        child.stdout?.on('error', () => {});
+        child.stdout?.on('data', (chunk) => {
+          const keep = Math.min(Math.max(0, request.maxOutputBytes - size), chunk.length);
+          if (keep > 0) {
+            chunks.push(Buffer.from(chunk.subarray(0, keep)));
+            size += keep;
+          }
+          if (keep < chunk.length) {
+            truncated = true;
+            stop();
+          }
+        });
+        child.on('error', () => finish(null, null));
+        child.on('close', (code, signal) => finish(code, signal));
+        if (options.signal.aborted) onAbort();
+      });
+    },
+  };
+}
+
+async function observe(pid, startTime, root, signal, timeoutMs, command) {
   const module = await import(pathToFileURL(join(root, 'dist/infra/daemon/process.js')).href);
-  const result = await module.observeProcess({ pid, startTime }, { signal, timeoutMs });
+  const result = await module.observeProcess({ pid, startTime }, { signal, timeoutMs }, command);
   return result.kind;
 }
 
@@ -96,6 +158,7 @@ async function supervise(root) {
   let observing = false;
   let lastDataAt = performance.now();
   const abort = new AbortController();
+  const observationCommand = createBoundedCommand();
 
   function waitForExit(milliseconds) {
     return new Promise((resolve) => {
@@ -196,8 +259,14 @@ async function supervise(root) {
         return;
       }
       observing = true;
-      const timeoutMs = Math.max(1, Math.min(OBSERVATION_TIMEOUT_MS, inspectionEnd - performance.now()));
-      observation = observe(message.pid, message.startTime, root, abort.signal, timeoutMs)
+      const remaining = inspectionEnd - performance.now();
+      // When the helper would overlap the outer deadline, let the outer abort
+      // stop it first. The extra window only orders the two timers; the parent
+      // still ends inspection at the same 4.75 s and cleans up by 5 s.
+      const timeoutMs = remaining <= OBSERVATION_TIMEOUT_MS
+        ? Math.max(1, remaining + 50)
+        : OBSERVATION_TIMEOUT_MS;
+      observation = observe(message.pid, message.startTime, root, abort.signal, timeoutMs, observationCommand)
         .then((kind) => {
           observing = false;
           if (settled) return;
