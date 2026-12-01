@@ -177,8 +177,12 @@ function executeWithRealSave(success: boolean, afterSave: () => void = () => {})
   });
 }
 
-function expectedEvent(name: string, success: boolean): Row {
-  return { kind: 'completion', goalId, taskName: name, runSlug: RUN_SLUG, result: completion(success) };
+function expectedEvent(name: string, success: boolean, executionId?: unknown): Row {
+  return {
+    kind: 'completion', goalId, taskName: name, runSlug: RUN_SLUG,
+    ...(executionId === undefined ? {} : { executionId }),
+    result: completion(success),
+  };
 }
 
 /** A secret built at runtime so no literal token sits in the source. */
@@ -283,11 +287,12 @@ describe('takt run notifies a normal goal completion through its saved record', 
 
     const result = await runWithWorkerPool(runner, [], 1, dir, undefined, undefined, 60_000, 'run');
 
+    const saved = rawRecord(dir, added.name);
     expect(result).toEqual({ success: 1, fail: 0, executedTaskNames: [added.name] });
-    expect(save).toHaveBeenCalledExactlyOnceWith(dir, expectedEvent(added.name, true));
+    expect(saved.execution_id).toEqual(expect.any(String));
+    expect(save).toHaveBeenCalledExactlyOnceWith(dir, expectedEvent(added.name, true, saved.execution_id));
     // The mark was written with the save, so a notice that never lands would still be resent.
     expect(markWhenNotified).toEqual([true]);
-    const saved = rawRecord(dir, added.name);
     expect(saved).toMatchObject({ status: 'completed', run_slug: RUN_SLUG });
     expect(saved.completion_publication_pending).toBeUndefined();
     expect(await pending(dir)).toEqual([]);
@@ -306,9 +311,11 @@ describe('takt run notifies a normal goal completion through its saved record', 
 
     const result = await runWithWorkerPool(runner, [], 1, dir, undefined, undefined, 60_000, 'run');
 
+    const saved = rawRecord(dir, added.name);
     expect(result).toEqual({ success: success ? 1 : 0, fail: success ? 0 : 1, executedTaskNames: [added.name] });
-    expect(save).toHaveBeenCalledExactlyOnceWith(dir, expectedEvent(added.name, success));
-    expect(rawRecord(dir, added.name)).toMatchObject({
+    expect(saved.execution_id).toEqual(expect.any(String));
+    expect(save).toHaveBeenCalledExactlyOnceWith(dir, expectedEvent(added.name, success, saved.execution_id));
+    expect(saved).toMatchObject({
       status: success ? 'completed' : 'failed', run_slug: RUN_SLUG, completion_publication_pending: true,
     });
     expect(await pending(dir)).toEqual([{ name: added.name, runSlug: RUN_SLUG }]);
@@ -331,10 +338,12 @@ describe('takt run notifies a normal goal completion through its saved record', 
 
     const result = await runWithWorkerPool(runner, [], 1, dir, undefined, undefined, 60_000, 'run');
 
+    const saved = rawRecord(dir, added.name);
     expect(result).toEqual({ success: 1, fail: 0, executedTaskNames: [added.name] });
-    expect(save).toHaveBeenCalledExactlyOnceWith(dir, expectedEvent(added.name, true));
+    expect(saved.execution_id).toEqual(expect.any(String));
+    expect(save).toHaveBeenCalledExactlyOnceWith(dir, expectedEvent(added.name, true, saved.execution_id));
     expect(clear).toHaveBeenCalledOnce();
-    expect(rawRecord(dir, added.name).completion_publication_pending).toBe(true);
+    expect(saved.completion_publication_pending).toBe(true);
     const lines = warnings().filter((line) => line.includes(added.name));
     expect(lines).toHaveLength(1);
     expect(lines[0]).toContain('saved as completed');
