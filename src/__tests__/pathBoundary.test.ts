@@ -144,6 +144,22 @@ describe('isPathInside and isRealPathInside boundary contracts (Issue #262 M-1 /
     expect(isPathInside('/', '/foo')).toBe(true);
   });
 
+  it.runIf(process.platform !== 'win32')('allows POSIX paths containing non-NUL control characters in real boundary checks', () => {
+    const belRoot = join(tmpDir, 'unsafe\u0007project');
+    const belChild = join(belRoot, '.takt');
+    mkdirSync(belChild, { recursive: true });
+
+    expect(isPathInside(belRoot, belChild)).toBe(true);
+    expect(isRealPathInside(belRoot, belChild)).toBe(true);
+
+    const lfRoot = join(tmpDir, 'line\nbreak');
+    const lfChild = join(lfRoot, 'sub');
+    mkdirSync(lfChild, { recursive: true });
+
+    expect(isPathInside(lfRoot, lfChild)).toBe(true);
+    expect(isRealPathInside(lfRoot, lfChild)).toBe(true);
+  });
+
   it('rejects a non-existent path whose existing ancestor is a symlink escaping root', () => {
     const rootDir = join(tmpDir, 'root');
     const outsideDir = join(tmpDir, 'outside');

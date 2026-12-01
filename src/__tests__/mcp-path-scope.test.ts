@@ -145,4 +145,20 @@ describe('MCP single-gate path scope (Issue #262 Tier 2 DI)', () => {
     expect(scope.isSamePath('\\\\?\\C:\\cs\\Repo', 'C:\\cs\\Repo')).toBe(true);
     expect(scope.isSamePath('C:\\cs\\repo', 'C:\\cs\\Repo')).toBe(false);
   });
+
+  it('allows non-NUL control characters in POSIX paths while still rejecting NUL', async () => {
+    const { createMcpPathScope, McpPathScopeError } = await loadPathScopeModule();
+    const posixRoot = '/work/line\nbreak';
+    const posixSub = '/work/line\nbreak/unsafe\x07dir';
+    const scope = createMcpPathScope(posixRoot, {
+      platform: 'posix',
+      realpathNative: (targetPath) => targetPath,
+    });
+
+    expect(scope.isPathInside(posixSub)).toBe(true);
+    expect(scope.assertCwdAllowed(posixSub)).toBe(posixSub);
+    expect(scope.isPathWithExistingAncestorInside(`${posixRoot}/missing\x07leaf`)).toBe(true);
+
+    expect(() => scope.assertCwdAllowed(`${posixRoot}/bad\0child`)).toThrow(McpPathScopeError);
+  });
 });

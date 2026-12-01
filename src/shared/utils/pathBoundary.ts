@@ -20,7 +20,10 @@ const WIN32_DRIVE_ROOT = /^[A-Za-z]:$/u;
 const WIN32_DRIVE_ABSOLUTE = /^[A-Za-z]:\\/u;
 const WIN32_RESERVED_DEVICE_NAME = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/u;
 
-function hasControlCharacter(value: string): boolean {
+export function hasInvalidPathCharacter(value: string, platform: PathPlatform): boolean {
+  if (platform === 'posix') {
+    return value.includes('\0');
+  }
   for (const character of value) {
     if (character.codePointAt(0)! <= 0x1f) return true;
   }
@@ -94,7 +97,7 @@ function parseWin32Shape(input: string): AbsolutePathShape | null {
 }
 
 function parseAbsolutePathShape(canonicalPath: string, platform: PathPlatform): AbsolutePathShape | null {
-  if (canonicalPath.length === 0 || hasControlCharacter(canonicalPath)) return null;
+  if (canonicalPath.length === 0 || hasInvalidPathCharacter(canonicalPath, platform)) return null;
   return platform === 'win32' ? parseWin32Shape(canonicalPath) : parsePosixShape(canonicalPath);
 }
 
@@ -111,7 +114,7 @@ function joinShape(rootText: string, segments: readonly string[], platform: Path
 function isSafeMissingSegment(segment: string, platform: PathPlatform): boolean {
   if (segment.length === 0) return false;
   if (segment === '.' || segment === '..') return false;
-  if (hasControlCharacter(segment)) return false;
+  if (hasInvalidPathCharacter(segment, platform)) return false;
   if (platform === 'win32') {
     if (segment.includes(':')) return false;
     if (/[<>"|?*]/u.test(segment)) return false;

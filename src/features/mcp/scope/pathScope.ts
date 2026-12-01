@@ -1,6 +1,7 @@
 import type { CheckedCwd } from './approval.js';
 import {
   canonicalizePathWithExistingAncestor,
+  hasInvalidPathCharacter,
   isCanonicalPathInside,
   isSameCanonicalPath,
   parseCanonicalPath,
@@ -51,13 +52,6 @@ const WIN32_VOLUME_GUID = /^\\\\\?\\Volume\{/iu;
 const WIN32_EXTENDED_DRIVE = /^\\\\\?\\[A-Za-z]:\\/u;
 const WIN32_EXTENDED_UNC = /^\\\\\?\\UNC\\/iu;
 
-function hasControlCharacter(value: string): boolean {
-  for (const character of value) {
-    if (character.codePointAt(0)! <= 0x1f) return true;
-  }
-  return false;
-}
-
 function defaultPlatform(): PathPlatform {
   return process.platform === 'win32' ? 'win32' : 'posix';
 }
@@ -72,7 +66,7 @@ function isEnoent(error: unknown): boolean {
  * '.' / '..' は canonicalizePathWithExistingAncestor が拒否する。
  */
 function hasInvalidInputForm(targetPath: string, platform: PathPlatform): boolean {
-  if (targetPath.length === 0 || hasControlCharacter(targetPath)) return true;
+  if (targetPath.length === 0 || hasInvalidPathCharacter(targetPath, platform)) return true;
   if (platform === 'posix') return !targetPath.startsWith('/');
 
   const normalized = targetPath.replace(/\//gu, '\\');

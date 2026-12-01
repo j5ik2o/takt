@@ -78,9 +78,12 @@ describe('canonical path boundary (Issue #262 Tier 1: POSIX)', () => {
     { id: 'P-01a', target: '/work/root', root: '/work/root', expected: true, note: 'same path' },
     { id: 'P-01b', target: '/foo', root: '/', expected: true, note: 'direct child under POSIX root' },
     { id: 'P-01c', target: '/work/root/..hidden', root: '/work/root', expected: true, note: 'child starting with two dots' },
+    { id: 'P-01d', target: '/work/unsafe\x07project/.takt', root: '/work/unsafe\x07project', expected: true, note: 'non-NUL control character BEL in POSIX path' },
+    { id: 'P-01e', target: '/work/line\nbreak/sub', root: '/work/line\nbreak', expected: true, note: 'non-NUL control character LF in POSIX path' },
     { id: 'P-02a', target: '/work/Root', root: '/work/root', expected: false, note: 'case mismatch on POSIX' },
     { id: 'P-02b', target: '/work/root-other', root: '/work/root', expected: false, note: 'sibling prefix mismatch' },
     { id: 'P-02c', target: '/work', root: '/work/root', expected: false, note: 'parent directory' },
+    { id: 'P-02d', target: '/work/root\0/sub', root: '/work/root', expected: false, note: 'NUL character rejected on POSIX' },
   ])('$id: $note', async ({ target, root, expected }) => {
     const { isCanonicalPathInside } = await loadCanonicalPathBoundary();
 
@@ -122,6 +125,7 @@ describe('parseCanonicalPath contract (m-1)', () => {
     { label: 'CR/LF control character', input: 'C:\\cs\\Repo\r\n', platform: 'win32' as const },
     { label: 'relative POSIX path', input: 'work/root', platform: 'posix' as const },
     { label: 'POSIX dot-dot segment', input: '/work/../etc', platform: 'posix' as const },
+    { label: 'POSIX NUL character', input: '/work/root\0', platform: 'posix' as const },
   ])('returns null for invalid path: $label', async ({ input, platform }) => {
     const { parseCanonicalPath } = await loadCanonicalPathBoundary();
 
@@ -195,5 +199,34 @@ describe('canonicalizePathWithExistingAncestor (m-2)', () => {
     });
 
     expect(result).toBeNull();
+  });
+
+  it('allows non-NUL control characters in POSIX paths and missing segments while rejecting NUL', async () => {
+    const { canonicalizePathWithExistingAncestor, isCanonicalPathInside } = await loadCanonicalPathBoundary();
+
+    const realpathNative = (targetPath: string): string => {
+      if (targetPath === '/work/unsafe\x07project') return '/work/unsafe\x07project';
+      if (targetPath === '/work/line\nbreak') return '/work/line\nbreak';
+      throw createEnoentError(targetPath);
+    };
+
+    const belChild = canonicalizePathWithExistingAncestor('/work/unsafe\x07project/.takt/make\x07child', {
+      platform: 'posix',
+      realpathNative,
+    });
+    expect(belChild).toBe('/work/unsafe\x07project/.takt/make\x07child');
+    expect(isCanonicalPathInside(belChild!, '/work/unsafe\x07project', 'posix')).toBe(true);
+
+    const lfChild = canonicalizePathWithExistingAncestor('/work/line\nbreak/sub\ndir', {
+      platform: 'posix',
+      realpathNative,
+    });
+    expect(lfChild).toBe('/work/line\nbreak/sub\ndir');
+    expect(isCanonicalPathInside(lfChild!, '/work/line\nbreak', 'posix')).toBe(true);
+
+    expect(canonicalizePathWithExistingAncestor('/work/unsafe\x07project/bad\0child', {
+      platform: 'posix',
+      realpathNative,
+    })).toBeNull();
   });
 });
