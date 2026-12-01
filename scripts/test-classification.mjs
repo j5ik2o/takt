@@ -236,6 +236,8 @@ export const auditedIntegrationBoundaryTestFiles = Object.freeze([
 // node:fs with a test double. File-level routing intentionally keeps mixed
 // files together so no filesystem case can leak back into the unit gate.
 export const fileSystemIntegrationTestFiles = Object.freeze([
+  'src/__tests__/agy-settings-and-security.test.ts',
+  'src/__tests__/agy-stream-and-client.test.ts',
   'src/__tests__/allow-git-commit.test.ts',
   'src/__tests__/analytics-metrics.test.ts',
   'src/__tests__/analytics-purge.test.ts',

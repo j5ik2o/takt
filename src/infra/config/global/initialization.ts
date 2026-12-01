@@ -81,6 +81,7 @@ export async function promptProviderSelection(): Promise<InitialSetupProvider> {
     { label: 'Pi SDK', value: 'pi' },
     { label: 'DeepSeek Harness (official TypeScript SDK)', value: 'deepseek-harness' },
     { label: 'Devin CLI', value: 'devin' },
+    { label: 'Antigravity CLI (agy)', value: 'agy' },
   ];
 
   const result = await selectOptionWithDefault(

@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
 import { lstat, readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { parseDocument } from 'yaml';
 import { z } from 'zod/v4';
+import { parseYaml } from '../../shared/utils/yaml.js';
 import { RemoteAssignmentSchema } from '../../core/worker-pool/remoteProtocol.js';
 import { GoalTaskResultSchema, type GoalTaskResult } from '../goals/schema.js';
 import { hasCode, readEntirePrivateFile } from '../daemon/privateFile.js';
@@ -33,9 +33,8 @@ export async function readWatchTasks(cwd: string): Promise<readonly WatchTask[]>
   }
   if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('Unsafe tasks.yaml');
   const text = await readFile(path, 'utf8');
-  const document = parseDocument(text);
-  if (document.errors.length > 0) throw document.errors[0];
-  return TasksSchema.parse(document.toJS({ maxAliasCount: 0 })).tasks;
+  const watchTasks = parseYaml(text, { maxAliasCount: 0, warningPolicy: 'suppress' });
+  return TasksSchema.parse(watchTasks).tasks;
 }
 
 export async function hasTaskDirectory(repositoryDirectory: string, directory: string): Promise<boolean> {
@@ -130,9 +129,7 @@ export async function readPendingGoalTaskCompletions(
   }
   let rawTasks: unknown;
   try {
-    const document = parseDocument(text);
-    if (document.errors.length > 0) throw document.errors[0];
-    const value = document.toJS({ maxAliasCount: 0 }) as { tasks?: unknown } | null;
+    const value = parseYaml(text, { maxAliasCount: 0, warningPolicy: 'suppress' }) as { tasks?: unknown } | null;
     if (value === null || typeof value !== 'object' || !Array.isArray(value.tasks)) {
       throw new Error('tasks.yaml does not hold a tasks list');
     }

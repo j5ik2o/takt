@@ -4,7 +4,8 @@
 
 import { readFileSync, existsSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
-import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
+import { stringify as stringifyYaml } from 'yaml';
+import { parseYaml } from '../../../shared/utils/yaml.js';
 import { getGlobalConfigDir } from '../paths.js';
 import { loadGlobalConfig } from './globalConfig.js';
 
@@ -36,7 +37,7 @@ function loadBookmarksFile(): BookmarksFile {
 
   try {
     const content = readFileSync(bookmarksPath, 'utf-8');
-    const parsed = parseYaml(content);
+    const parsed = parseYaml(content, { warningPolicy: 'suppress' });
     if (parsed && typeof parsed === 'object' && 'workflows' in parsed && Array.isArray(parsed.workflows)) {
       return { workflows: parsed.workflows };
     }

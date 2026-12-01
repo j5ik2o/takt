@@ -133,6 +133,7 @@ These providers require an external CLI:
 - `cursor` — [Cursor Agent](https://docs.cursor.com/)
 - `kiro` — [Kiro CLI](https://kiro.dev/docs/cli/headless/)
 - `devin` — [Devin CLI](https://devin.ai/)
+- `agy` — Antigravity CLI (`agy`, headless NDJSON mode; uses the host `agy` default OAuth login, defaults to `gemini-4-neon-medium`, MCP not supported in Phase 1)
 
 Optional:
 
@@ -399,7 +400,7 @@ Set `director.slack.channel_id` and `director.slack.allowed_user_ids` in global 
 Minimal `~/.takt/config.yaml`:
 
 ```yaml
-provider: claude-sdk    # claude-sdk, claude (alias), claude-headless, claude-terminal, codex, opencode, deepseek-harness, cursor, copilot, kiro, devin, pi, or mock
+provider: claude-sdk    # claude-sdk, claude (alias), claude-headless, claude-terminal, codex, opencode, deepseek-harness, cursor, copilot, kiro, devin, agy, pi, or mock
 model: sonnet       # passed directly to provider
 language: en        # en or ja
 ```

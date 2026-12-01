@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile, readdir, realpath } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
-import { parse as parseYaml, parseDocument } from 'yaml';
 import { z } from 'zod/v4';
+import { parseYaml, parseYamlDocument, type SafeYamlDocument } from '../../shared/utils/yaml.js';
 import { GoalAnswerSchema, GoalExecutionOriginSchema, GoalIdSchema, StandaloneInquirySchema, GoalSchema, GoalTaskResultSchema, type Goal, type GoalQuestion } from '../goals/schema.js';
 import { projectIdForCanonicalDirectory } from '../config/global/projectRegistry.js';
 import type { ConversationAssignment } from '../conversations/schema.js';
@@ -73,7 +73,7 @@ function nodeContentEnd(node: unknown): number | undefined {
  * parsed document's node ranges to find them. Returns undefined when the record's shape
  * is not the plain block style this surgery understands.
  */
-function removeTaskRecordLines(text: string, document: ReturnType<typeof parseDocument>, index: number, keys: readonly string[]): string | undefined {
+function removeTaskRecordLines(text: string, document: SafeYamlDocument, index: number, keys: readonly string[]): string | undefined {
   const sequence = document.getIn(['tasks'], true) as { items?: unknown[] } | undefined;
   const item = sequence?.items?.[index] as { items?: Array<{ key?: { range?: [number, number, number] }; value?: unknown }> } | undefined;
   if (item === undefined || !Array.isArray(item.items)) return undefined;
@@ -185,7 +185,7 @@ export class DaemonPersistedFiles {
 
   async readTasks(repositoryDirectory: string) {
     const content = await readPrivateFile(join(repositoryDirectory, '.takt', 'tasks.yaml'), MAX_PROJECTION_BYTES);
-    return content === undefined ? { tasks: [] } : tasksFile.parse(parseYaml(content.toString('utf8')) as unknown);
+    return content === undefined ? { tasks: [] } : tasksFile.parse(parseYaml(content.toString('utf8'), { warningPolicy: 'suppress' }) as unknown);
   }
 
   async inboxDirectory(repositoryDirectory: string): Promise<string> {
@@ -253,7 +253,7 @@ export class DaemonPersistedFiles {
     return lock.exclusive(`${path}.lock`, async () => {
       const content = await readEntirePrivateFile(path);
       if (content === undefined) return false;
-      const document = parseDocument(content.toString('utf8'));
+      const document = parseYamlDocument(content.toString('utf8'), { warningPolicy: 'suppress' });
       if (document.errors.length > 0) return false;
       const value = document.toJS({ maxAliasCount: 0 }) as { tasks?: unknown } | null;
       if (value === null || typeof value !== 'object' || !Array.isArray(value.tasks)) return false;

@@ -5,7 +5,7 @@ import { warn } from '../../../shared/ui/index.js';
 import { isWorkflowPath, loadAllStandaloneWorkflowsWithSources, loadWorkflowByIdentifier } from '../../../infra/config/index.js';
 import { buildAutoRequeueNote } from '../../../infra/task/index.js';
 import { selectWorkflow } from '../../workflowSelection/index.js';
-import { parse as parseYaml } from 'yaml';
+import { parseYaml } from '../../../shared/utils/yaml.js';
 import { selectRun } from '../../interactive/runSelector.js';
 import {
   loadRunSessionContext,
@@ -163,7 +163,7 @@ export function hasDeprecatedProviderConfig(orderContent: string | null): boolea
   for (const candidate of yamlCandidates) {
     let parsed: unknown;
     try {
-      parsed = parseYaml(candidate);
+      parsed = parseYaml(candidate, { warningPolicy: 'suppress' });
     } catch (error) {
       log.debug('Failed to parse YAML candidate for deprecated provider config detection', {
         error: getErrorMessage(error),

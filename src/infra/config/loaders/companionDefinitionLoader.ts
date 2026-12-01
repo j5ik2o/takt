@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { parse as parseYaml } from 'yaml';
+import { parseYaml } from '../../../shared/utils/yaml.js';
 import { z } from 'zod';
 import type { Language, ResolvedCompanionDefinition } from '../../../core/models/index.js';
 import { MAX_COMPANION_INTERVAL_MS } from '../../../core/models/companion-types.js';
@@ -53,7 +53,9 @@ export function parseCompanionDefinitionDocument(
   content: string,
   referenceName: string,
 ): CompanionDefinitionDocument {
-  const parsed = CompanionDefinitionSchema.parse(parseYaml(content));
+  const parsed = CompanionDefinitionSchema.parse(parseYaml(content, {
+    errorPrefix: `Failed to parse companion definition "${referenceName}"`,
+  }));
   if (parsed.name !== referenceName) {
     throw new Error(`Companion reference "${referenceName}" does not match declared name "${parsed.name}"`);
   }

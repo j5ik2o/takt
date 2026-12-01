@@ -1,7 +1,7 @@
 import * as fs from 'node:fs';
 import { dirname, isAbsolute, resolve } from 'node:path';
 import { isScopeRef } from '#faceted-prompting';
-import { parse as parseYaml } from 'yaml';
+import { parseYaml } from '../../../shared/utils/yaml.js';
 import { z } from 'zod/v4';
 import { StepProviderOptionsObjectSchema } from '../../../core/models/schema-base.js';
 import type { StepProviderOptions } from '../../../core/models/workflow-types.js';
@@ -196,7 +196,9 @@ export function resolveProviderOptionsExtendsResource(
 }
 
 export function parseProviderOptionsDocument(content: string, ref: string): RawWorkflowProviderOptions {
-  const parsed = parseYaml(content);
+  const parsed = parseYaml(content, {
+    errorPrefix: `Configuration error: failed to parse provider_options.extends ${ref}`,
+  });
   if (!isRecord(parsed)) {
     throw new Error(`Configuration error: provider_options.extends must point to a YAML object: ${ref}`);
   }
