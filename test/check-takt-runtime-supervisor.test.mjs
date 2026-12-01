@@ -137,4 +137,26 @@ describe('public check 4 supervisor faults', { skip: !supported }, () => {
       }
     });
   }
+
+  it('returns cleanup-unconfirmed when a helper outlives the deadline and ignores the kill', {
+    skip: process.platform !== 'darwin',
+  }, async (t) => {
+    const install = prepare(t, 'stubborn-observation');
+    const owner = await ownerFor(install);
+    writeRecord(join(install.config, 'daemon.json'), owner);
+    let helper;
+    try {
+      const result = await install.runFault();
+      helper = install.readMarker('observation-launch');
+      t.diagnostic(`Public entry elapsed ${Math.round(result.elapsed)} ms`);
+      verdict(result, 'NG: cleanup-unconfirmed');
+      assert.ok(result.elapsed >= 4400 && result.elapsed <= 6200, 'public entry returned inside its budget');
+      reaped(install);
+      assert.ok(signalZero(owner.pid), 'the observed owner remains live');
+    } finally {
+      if (helper !== undefined) {
+        try { process.kill(helper.pid, 'SIGKILL'); } catch { /* already gone */ }
+      }
+    }
+  });
 });

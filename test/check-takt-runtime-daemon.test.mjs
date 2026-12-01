@@ -7,7 +7,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSyn
 import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { describe, it } from 'node:test';
-import { fixture, listen, ownerFor, repo, signalZero, writeRecord } from './fixtures/check-takt-runtime/fixture.mjs';
+import { fixture, listen, ownerFor, repo, retired, signalZero, writeRecord } from './fixtures/check-takt-runtime/fixture.mjs';
 
 const supported = ['darwin', 'linux'].includes(process.platform);
 
@@ -293,8 +293,8 @@ describe('public check 4', { skip: !supported }, () => {
       if (existsSync(install.holder)) {
         const pid = Number(readFileSync(install.holder, 'utf8'));
         const until = performance.now() + 1500;
-        while (signalZero(pid) && performance.now() < until) await delay(20);
-        assert.equal(signalZero(pid), false, 'fixture descendant released and exited');
+        while (!retired(pid) && performance.now() < until) await delay(20);
+        assert.equal(retired(pid), true, 'fixture descendant released and exited');
       }
     }
   });

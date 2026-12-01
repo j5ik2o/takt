@@ -57,7 +57,17 @@ function escapeText(value) {
 // process path, a deadline can stop the helper directly and wait for its
 // close inside the same cleanup budget.
 function createBoundedCommand() {
+  let active = null;
   return {
+    // A helper that outlived the cleanup budget would otherwise hold a live
+    // handle and keep the supervisor's event loop alive past its own exit.
+    release() {
+      const child = active;
+      active = null;
+      if (child === null) return;
+      try { child.stdout?.destroy(); } catch { /* already closed */ }
+      try { child.unref(); } catch { /* already gone */ }
+    },
     run(request, options) {
       return new Promise((resolve) => {
         let child;
@@ -74,6 +84,7 @@ function createBoundedCommand() {
           resolve({ code: null, signal: null, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), truncated: false });
           return;
         }
+        active = child;
 
         const chunks = [];
         let size = 0;
@@ -87,6 +98,7 @@ function createBoundedCommand() {
         const finish = (code, signal) => {
           if (finished) return;
           finished = true;
+          if (active === child) active = null;
           clearTimeout(timer);
           options.signal.removeEventListener('abort', onAbort);
           try { child.stdout?.destroy(); } catch { /* already closed */ }
@@ -212,7 +224,13 @@ async function supervise(root) {
     try { child.stdin?.destroy(); } catch { cleanupFailed = true; }
     try { child.stdout?.destroy(); } catch { cleanupFailed = true; }
 
-    if (cleanupFailed) failure = 'cleanup-unconfirmed';
+    if (cleanupFailed) {
+      failure = 'cleanup-unconfirmed';
+      // Never let a child that outlived the budget keep this process alive:
+      // drop the handles after the single line is the only remaining output.
+      try { child.unref(); } catch { /* already gone */ }
+      observationCommand.release();
+    }
     if (failure !== undefined) {
       emit(`NG: ${failure}`);
       return;
@@ -345,6 +363,10 @@ async function supervise(root) {
   function maybeComplete() {
     if (settled || failure !== undefined) return;
     if (exitState === null || !eof) return;
+    if (performance.now() >= inspectionEnd) {
+      fail('deadline');
+      return;
+    }
     if (buffer.length > 0) {
       fail('invalid-output');
       return;

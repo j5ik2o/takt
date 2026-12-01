@@ -27,6 +27,14 @@ export function signalZero(pid) {
   }
 }
 
+// A descendant whose parent is gone can stay visible as a zombie after it
+// exits; that counts as released, so accept it alongside a vanished PID.
+export function retired(pid) {
+  if (!signalZero(pid)) return true;
+  const state = spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' });
+  return state.status === 0 && typeof state.stdout === 'string' && state.stdout.trim().startsWith('Z');
+}
+
 export function fixture(t, { traceReader = false, holdOutput = false } = {}) {
   const work = realpathSync(mkdtempSync(join(tmpdir(), 'takt-runtime-259-')));
   t.after(() => rmSync(work, { recursive: true, force: true }));

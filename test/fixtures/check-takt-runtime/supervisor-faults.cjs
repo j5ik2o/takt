@@ -45,6 +45,14 @@ function configure() {
         child.once('close', (code, signal) => record('observation-close', { code, signal }));
         return child;
       }
+      if (command === '/bin/ps' && fault === 'stubborn-observation') {
+        // A real helper that ignores the kill: only the supervisor dropping the
+        // handle can let the public entry return before this process exits.
+        const child = spawn('/bin/sleep', ['30'], options);
+        child.kill = () => true;
+        record('observation-launch', { pid: child.pid, parent: process.pid });
+        return child;
+      }
       return spawn(command, args, options);
     };
   } else {
