@@ -1,4 +1,5 @@
 import { mkdtempSync, writeFileSync } from 'node:fs';
+import { platform } from 'node:os';
 import { join } from 'node:path';
 import type { AgentResponse } from '../../core/models/index.js';
 import { AGENT_FAILURE_CATEGORIES } from '../../shared/types/agent-failure.js';
@@ -426,10 +427,11 @@ async function runSingleAgyAttempt(
     if (staging !== undefined) {
       stagedHook = stageDenyBypassSandboxHook(staging);
       if (stagedHook.hookDir <= canonicalCwd) {
+        const tempVariable = platform() === 'win32' ? 'TEMP' : 'TMPDIR';
         throw new Error(
           `agy sandbox hook directory ${stagedHook.hookDir} sorts before workspace ${canonicalCwd}, `
           + 'which would override run_command cwd in agy 1.5.21; '
-          + `set TMPDIR to a directory that sorts lexicographically after ${canonicalCwd}`,
+          + `set ${tempVariable} to a directory that sorts lexicographically after ${canonicalCwd}`,
         );
       }
     }

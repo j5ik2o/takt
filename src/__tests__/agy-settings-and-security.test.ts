@@ -13,7 +13,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { homedir, platform, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
 import type { ChildProcess } from 'node:child_process';
@@ -24,6 +24,11 @@ vi.mock('node:fs', async (importOriginal) => ({ ...await importOriginal<typeof f
 vi.mock('node:child_process', () => ({
   spawn: vi.fn(),
 }));
+
+vi.mock('node:os', async (importOriginal) => {
+  const os = await importOriginal<typeof import('node:os')>();
+  return { ...os, platform: vi.fn(os.platform) };
+});
 
 vi.mock('cross-spawn', () => ({
   default: (...args: Parameters<typeof spawn>) => spawn(...args),
@@ -150,6 +155,7 @@ describe('Agy CLI arguments, --settings policy, N1 paired deny, and env isolatio
   });
 
   afterEach(() => {
+    vi.mocked(platform).mockReset();
     for (const [key, value] of Object.entries(savedEnv)) {
       if (value === undefined) {
         delete process.env[key];
@@ -908,7 +914,11 @@ describe('Agy CLI arguments, --settings policy, N1 paired deny, and env isolatio
       expect(existsSync(hookDir!)).toBe(false);
     });
 
-    it('fails closed before spawning agy when staged hookDir sorts before workspace cwd (C-2)', async () => {
+    it.each([
+      ['win32', 'TEMP'],
+      ['linux', 'TMPDIR'],
+    ] as const)('fails closed before spawning agy when staged hookDir sorts before workspace cwd (C-2, %s)', async (os, tempVariable) => {
+      vi.mocked(platform).mockReturnValue(os);
       stubSuccessfulSpawn();
       const zzzWorkspace = join(tempRoot, 'zzzz-workspace-after-tmp');
       mkdirSync(zzzWorkspace, { recursive: true });
@@ -925,6 +935,7 @@ describe('Agy CLI arguments, --settings policy, N1 paired deny, and env isolatio
 
       expect(response.status).toBe('error');
       expect(response.error).toMatch(/sorts before workspace/i);
+      expect(response.error).toContain(`set ${tempVariable} to a directory that sorts lexicographically after ${realpathSync.native(zzzWorkspace)}`);
       expect(vi.mocked(spawn)).not.toHaveBeenCalled();
     });
 
