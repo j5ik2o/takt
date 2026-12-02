@@ -2898,10 +2898,12 @@ describe('Web UI HTTP boundary', () => {
 
       await expect(subject.repository.readTask(subject.task.taskId)).resolves.toBeUndefined();
       await expect(neighbour.repository.readTask(neighbour.task.taskId)).resolves.toBeDefined();
+      // Upstream #2138 keeps the run reports after delete/merge. The fork keeps the clone and its metadata
+      // as well (retireClone returns 'kept'), so this branch asserts retention instead of deletion.
       for (const report of reports) await expect(readFile(report.path)).resolves.toEqual(report.bytes);
-      await expect(lstat(subject.clonePath)).rejects.toMatchObject({ code: 'ENOENT' });
+      await expect(lstat(subject.clonePath)).resolves.toBeDefined();
       await expect(lstat(join(subject.repository.paths.worktreeMetadataDirectory, 'feature--subject.json')))
-        .rejects.toMatchObject({ code: 'ENOENT' });
+        .resolves.toBeDefined();
     },
   );
 
