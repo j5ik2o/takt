@@ -1,4 +1,5 @@
 import { mkdtempSync, writeFileSync } from 'node:fs';
+import { platform } from 'node:os';
 import { join } from 'node:path';
 import type { AgentResponse } from '../../core/models/index.js';
 import { AGENT_FAILURE_CATEGORIES } from '../../shared/types/agent-failure.js';
@@ -8,13 +9,21 @@ import {
 } from '../rate-limit/detection.js';
 import { sanitizeSensitiveText } from '../../shared/utils/sensitiveText.js';
 import { ensureCurrentTmpDirExists } from '../../shared/utils/index.js';
-import { lstatIfExists } from '../../shared/utils/pathBoundary.js';
+import { canonicalizeExistingPath, lstatIfExists } from '../../shared/utils/pathBoundary.js';
 import { removePrivateDirectory } from '../../shared/utils/private-file.js';
 import { firstNonEmptyString } from '../structured-cli-output.js';
+import {
+  AGY_HOOK_TEMP_PREFIX,
+  stageDenyBypassSandboxHook,
+  type StagedAgyHookDir,
+} from './hooks.js';
+import { guardHookBoundary } from './hook-boundary.js';
+import { AgyStagingFiles } from './staging-files.js';
 import {
   buildAgyInvocation,
   buildAgyStdin,
   isValidAgySessionId,
+  needsDenyBypassSandboxHook,
   shouldContinueAgySession,
 } from './settings.js';
 import { describeDeniedActionDiagnostic } from './denial-diagnostics.js';
@@ -405,28 +414,77 @@ async function runSingleAgyAttempt(
   const accumulator = createAgyStreamAccumulator(options.onStream, nextToolId);
   const state = accumulator.state;
   let tempDir: string | undefined;
+  let staging: AgyStagingFiles | undefined;
+  let needsHook = false;
+  let preserveStaging = false;
+  let protectedDirs = [options.cwd];
 
   try {
-    tempDir = mkdtempSync(join(tempParent, 'takt-agy-'));
-    const invocation = buildAgyInvocation(options, join(tempDir, 'settings.json'));
+    needsHook = needsDenyBypassSandboxHook(options);
+    tempDir = mkdtempSync(join(tempParent, AGY_HOOK_TEMP_PREFIX));
+    if (needsHook) staging = new AgyStagingFiles(tempDir);
+    const canonicalCwd = canonicalizeExistingPath(options.cwd);
+    let stagedHook: StagedAgyHookDir | undefined;
+    if (staging !== undefined) {
+      stagedHook = stageDenyBypassSandboxHook(staging);
+      if (stagedHook.hookDir <= canonicalCwd) {
+        const tempVariable = platform() === 'win32' ? 'TEMP' : 'TMPDIR';
+        throw new Error(
+          `agy sandbox hook directory ${stagedHook.hookDir} sorts before workspace ${canonicalCwd}, `
+          + 'which would override run_command cwd in agy 1.5.21; '
+          + `set ${tempVariable} to a directory that sorts lexicographically after ${canonicalCwd}`,
+        );
+      }
+    }
+
+    const invocation = buildAgyInvocation(
+      options,
+      join(tempDir, 'settings.json'),
+      stagedHook,
+    );
+    protectedDirs = [
+      canonicalCwd,
+      ...invocation.addDirs
+        .filter((entry) => entry.sources.some((source) => source.kind !== 'staging'))
+        .map((entry) => entry.path),
+    ];
+    let beforeSpawn: (() => void) | undefined;
+    if (stagedHook !== undefined && staging !== undefined) {
+      const hook = stagedHook;
+      const ownedStaging = staging;
+      const recheck = guardHookBoundary(canonicalCwd, invocation.addDirs, hook);
+      beforeSpawn = () => {
+        // A rejected recheck leaves ownership or separation from protected roots uncertain.
+        preserveStaging = true;
+        recheck();
+        ownedStaging.assertReadyForSpawn(hook, invocation.settings !== undefined);
+        preserveStaging = false;
+      };
+    }
     if (invocation.settings !== undefined) {
-      writeFileSync(join(tempDir, 'settings.json'), JSON.stringify(invocation.settings), {
-        mode: 0o600,
-      });
+      const content = JSON.stringify(invocation.settings);
+      if (staging === undefined) {
+        writeFileSync(join(tempDir, 'settings.json'), content, { mode: 0o600 });
+      } else {
+        staging.write(join(staging.root, 'settings.json'), content, 0o600);
+      }
     }
 
     options.onActivity?.({ kind: 'attempt_started' });
     const processResult = await executeAgyProcess(
       invocation.args,
-      options,
+      { ...options, cwd: canonicalCwd },
       buildAgyStdin(prompt, options.systemPrompt),
       (line) => accumulator.pushLine(line),
+      beforeSpawn,
     );
     return { state, processResult };
   } catch (error) {
     return { state, thrownError: error };
   } finally {
-    if (tempDir !== undefined) {
+    if (staging !== undefined && !preserveStaging) {
+      staging.cleanup(protectedDirs, true);
+    } else if (tempDir !== undefined && !needsHook) {
       try {
         const parentStat = lstatIfExists(tempParent);
         const stagingStat = lstatIfExists(tempDir);

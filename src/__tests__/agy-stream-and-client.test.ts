@@ -937,6 +937,66 @@ describe('Agy NDJSON parser, StreamEvent mapping, N2/Trap error detection, and A
       expect(res.error).toContain('stream listener exploded');
       expect(lastKill).toHaveBeenCalled();
     });
+
+    it('classifies PreToolUse hook denial and hook runtime failure as tool_permission_denied on empty response (#343)', async () => {
+      for (const errorMessage of [
+        'tool call denied by pre-tool hook: takt sandbox policy: BypassSandbox is forbidden when sandbox is enabled',
+        'JSON hook "jsonhook__takt-deny-bypass-sandbox_PreToolUse_0_0" failed: command failed: exit status 1',
+      ]) {
+        stubSpawn({
+          stdoutLines: [
+            JSON.stringify({
+              event: 'init',
+              conversation_id: 'conv-hook-deny',
+              init: { model: DEFAULT_TEST_MODEL, cwd: workspaceDir, permission_mode: 'proceed-in-sandbox' },
+            }),
+            JSON.stringify({
+              event: 'step_update',
+              step_update: {
+                step_index: 3,
+                state: 'ACTIVE',
+                step_type: 'tool',
+                tool_name: 'run_command',
+                tool_info: { name: 'run_command', parameters: { CommandLine: 'curl https://example.com' } },
+              },
+            }),
+            JSON.stringify({
+              event: 'step_update',
+              step_update: {
+                step_index: 3,
+                state: 'ERROR',
+                step_type: 'tool',
+                tool_name: 'run_command',
+                tool_info: {
+                  name: 'run_command',
+                  parameters: { CommandLine: 'curl https://example.com' },
+                  error: { type: 'TOOL_ERROR', message: errorMessage },
+                },
+              },
+            }),
+            JSON.stringify({
+              event: 'result',
+              result: {
+                conversation_id: 'conv-hook-deny',
+                status: 'SUCCESS',
+                response: '',
+              },
+            }),
+          ],
+        });
+
+        const agent = getProvider(AGY_PROVIDER).setup({ name: 'coder' });
+        const res = await agent.call('Run unsandboxed command.', {
+          cwd: workspaceDir,
+          model: DEFAULT_TEST_MODEL,
+          permissionMode: 'edit',
+        });
+
+        expect(res.status).toBe('error');
+        expect(res.failureCategory).toBe('tool_permission_denied');
+        expect(res.error).toContain(errorMessage);
+      }
+    });
   });
 
   describe('Bounded read_file soft-deny recovery and denied_actions fail-closed (#337)', () => {

@@ -9,6 +9,8 @@ import { isAgyWriteToolName } from './settings.js';
 const AGY_TOOL_ERROR_DENY_PATTERNS = [
   /matches user-configured deny rule/i,
   /permission denied for/i,
+  /tool call denied by pre-tool hook/i,
+  /JSON hook "jsonhook__takt-deny-bypass-sandbox/i,
 ];
 
 export interface AgyDeniedAction {
