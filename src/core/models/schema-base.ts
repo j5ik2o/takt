@@ -203,7 +203,9 @@ const AgyProviderOptionsSchema = z.object({
   add_dirs: z.array(z.string().min(1)).optional(),
   permissions: z.object(AgyPermissionsShape).strict().optional(),
   guards: ProviderGuardOptionsSchema.optional(),
-});
+}).strict();
+
+const StrictAgyProviderOptionsSchema = AgyProviderOptionsSchema;
 
 const DeepSeekReasoningEffortSchema = z.enum(['off', 'low', 'high', 'max'], {
   error: (issue) => `Invalid DeepSeek reasoning_effort ${JSON.stringify(issue.input)}; expected off, low, high, or max`,
@@ -287,7 +289,7 @@ const StrictStepProviderOptionsSchema = z.object({
   pi: PiProviderOptionsSchema.strict().optional(),
   deepseek_harness: DeepSeekHarnessProviderOptionsSchema.strict().optional(),
   devin: DevinProviderOptionsSchema.strict().optional(),
-  agy: AgyProviderOptionsSchema.strict().optional(),
+  agy: StrictAgyProviderOptionsSchema.optional(),
 }).strict().optional();
 
 /** Provider key schema for profile maps */

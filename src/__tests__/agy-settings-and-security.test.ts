@@ -23,6 +23,7 @@ vi.mock('cross-spawn', () => ({
 }));
 
 import { spawn } from 'node:child_process';
+import { AGY_HOOK_TEMP_PREFIX } from '../infra/agy/hooks.js';
 import { buildAgyEnv, normalizeDarwinSandboxEnv } from '../infra/agy/process.js';
 import { buildAgyInvocation } from '../infra/agy/settings.js';
 import { ProviderRegistry, getProvider } from '../infra/providers/index.js';
@@ -310,7 +311,7 @@ describe('Agy CLI arguments, --settings policy, N1 paired deny, and env isolatio
   });
 
   describe('Permission mode mapping and N1 paired write_file/edit_file deny rules', () => {
-    it('enforces readonly deny set including paired write_file(*) and edit_file(*) plus command/unsandboxed/mcp', async () => {
+    it('enforces readonly deny set including paired write_file(*) and edit_file(*) plus command/mcp without invalid unsandboxed(*)', async () => {
       stubSuccessfulSpawn();
       const agent = getProvider(AGY_PROVIDER).setup({ name: 'reviewer' });
 
@@ -335,11 +336,11 @@ describe('Agy CLI arguments, --settings policy, N1 paired deny, and env isolatio
           'write_file(*)',
           'edit_file(*)',
           'command(*)',
-          'unsandboxed(*)',
           'mcp(*)',
           'command(rm -rf)',
         ]),
       );
+      expect(settings.permissions?.deny).not.toContain('unsandboxed(*)');
       expect(captured!.args).not.toContain('--sandbox');
       expect(captured!.args).not.toContain('--dangerously-skip-permissions');
     });
@@ -370,12 +371,12 @@ describe('Agy CLI arguments, --settings policy, N1 paired deny, and env isolatio
           'write_file(*)',
           'edit_file(*)',
           'command(*)',
-          'unsandboxed(*)',
           'mcp(*)',
           'read_url(*)',
           'execute_url(*)',
         ]),
       );
+      expect(settings.permissions?.deny).not.toContain('unsandboxed(*)');
       expect(captured!.args).not.toContain('--conversation');
       expect(captured!.args).toContain('--json-schema');
     });
@@ -392,7 +393,7 @@ describe('Agy CLI arguments, --settings policy, N1 paired deny, and env isolatio
       ).rejects.toThrow(/output schema/i);
     });
 
-    it('defaults edit mode to sandbox: true with unsandboxed(*) deny and realpath workspace write_file allow (§7 裁定 2, no --mode accept-edits)', async () => {
+    it('defaults edit mode to sandbox: true with PreToolUse hook dir and realpath workspace write_file allow (no invalid unsandboxed(*))', async () => {
       stubSuccessfulSpawn();
       const realWs = realpathSync(workspaceDir);
       const agent = getProvider(AGY_PROVIDER).setup({ name: 'coder' });
@@ -404,6 +405,9 @@ describe('Agy CLI arguments, --settings policy, N1 paired deny, and env isolatio
       });
 
       const settings = captured?.settingsJson as ParsedAgySettings;
+      const addDirs = getAllFlagValues(captured!.args, '--add-dir');
+      const hookDir = addDirs.find((dir) => dir.includes(AGY_HOOK_TEMP_PREFIX));
+      expect(hookDir).toBeDefined();
       expect(captured!.args).toContain('--sandbox');
       expect(captured!.args).not.toContain('--mode');
       expect(captured!.args).not.toContain('accept-edits');
@@ -412,11 +416,15 @@ describe('Agy CLI arguments, --settings policy, N1 paired deny, and env isolatio
       expect(settings.allowNonWorkspaceAccess).toBe(false);
       expect(settings.permissions?.allow).toContain(`write_file(${realWs})`);
       expect(settings.permissions?.deny).toEqual(
-        expect.arrayContaining(['unsandboxed(*)', 'mcp(*)']),
+        expect.arrayContaining(['mcp(*)', `write_file(${hookDir})`]),
       );
+      expect(settings.permissions?.deny).not.toContain('unsandboxed(*)');
+      expect(settings.permissions?.deny).not.toContain(`edit_file(${hookDir})`);
+      // Temp hook dir is cleaned up after call completes
+      expect(existsSync(hookDir!)).toBe(false);
     });
 
-    it('guards edit mode with sandbox: false by asking on command(*) and unsandboxed(*) unless explicitly opted in (C1)', async () => {
+    it('guards edit mode with sandbox: false by asking on command(*) unless explicitly opted in (C1)', async () => {
       stubSuccessfulSpawn();
       const realWs = realpathSync(workspaceDir);
       const agent = getProvider(AGY_PROVIDER).setup({ name: 'coder' });
@@ -440,14 +448,12 @@ describe('Agy CLI arguments, --settings policy, N1 paired deny, and env isolatio
       expect(settings.permissions?.allow).toContain(`write_file(${realWs})`);
       expect(settings.permissions?.allow).not.toContain('command(*)');
       expect(settings.permissions?.allow).not.toContain('unsandboxed(*)');
-      expect(settings.permissions?.ask).toEqual(
-        expect.arrayContaining(['command(*)', 'unsandboxed(*)']),
-      );
+      expect(settings.permissions?.ask).toEqual(['command(*)']);
       expect(settings.permissions?.deny).toContain('mcp(*)');
       expect(settings.permissions?.deny).not.toContain('unsandboxed(*)');
     });
 
-    it('allows command(*) and unsandboxed(*) in edit mode only when sandbox: false AND allowUnsandboxedCommands: true', async () => {
+    it('allows command(*) in edit mode only when sandbox: false AND allowUnsandboxedCommands: true (without invalid unsandboxed(*))', async () => {
       stubSuccessfulSpawn();
       const realWs = realpathSync(workspaceDir);
       const agent = getProvider(AGY_PROVIDER).setup({ name: 'coder' });
@@ -468,13 +474,14 @@ describe('Agy CLI arguments, --settings policy, N1 paired deny, and env isolatio
       expect(settings.toolPermission).toBe('request-review');
       expect(settings.enableTerminalSandbox).toBe(false);
       expect(settings.permissions?.allow).toEqual(
-        expect.arrayContaining([`write_file(${realWs})`, 'command(*)', 'unsandboxed(*)']),
+        expect.arrayContaining([`write_file(${realWs})`, 'command(*)']),
       );
+      expect(settings.permissions?.allow).not.toContain('unsandboxed(*)');
       expect(settings.permissions?.deny).toContain('mcp(*)');
       expect(settings.permissions?.deny).not.toContain('unsandboxed(*)');
     });
 
-    it('preserves explicit user deny rules when sandbox: false and allowUnsandboxedCommands: true', async () => {
+    it('translates explicit user unsandboxed(*) deny into PreToolUse hook while preserving other user deny rules', async () => {
       stubSuccessfulSpawn();
       const agent = getProvider(AGY_PROVIDER).setup({ name: 'coder' });
 
@@ -494,9 +501,13 @@ describe('Agy CLI arguments, --settings policy, N1 paired deny, and env isolatio
       });
 
       const settings = captured?.settingsJson as ParsedAgySettings;
+      const addDirs = getAllFlagValues(captured!.args, '--add-dir');
+      const hookDir = addDirs.find((dir) => dir.includes(AGY_HOOK_TEMP_PREFIX));
+      expect(hookDir).toBeDefined();
       expect(settings.permissions?.deny).toEqual(
-        expect.arrayContaining(['mcp(*)', 'unsandboxed(*)', 'command(rm -rf)']),
+        expect.arrayContaining(['mcp(*)', 'command(rm -rf)', `write_file(${hookDir})`]),
       );
+      expect(settings.permissions?.deny).not.toContain('unsandboxed(*)');
     });
 
     it('enforces strict-readonly even when permissionMode is full or bypassPermissions is true', async () => {
@@ -525,12 +536,12 @@ describe('Agy CLI arguments, --settings policy, N1 paired deny, and env isolatio
           'write_file(*)',
           'edit_file(*)',
           'command(*)',
-          'unsandboxed(*)',
           'mcp(*)',
           'read_url(*)',
           'execute_url(*)',
         ]),
       );
+      expect(settings.permissions?.deny).not.toContain('unsandboxed(*)');
     });
 
     it('adds paired write_file(<realExtra>) and edit_file(<realExtra>) denies for readonly --add-dir directories in edit mode (C5/N1)', async () => {
@@ -547,7 +558,7 @@ describe('Agy CLI arguments, --settings policy, N1 paired deny, and env isolatio
         imageAttachments: [{ placeholder: '[Image #1]', path: imagePath }],
       });
 
-      const addDirs = getAllFlagValues(captured!.args, '--add-dir').map((dir) => realpathSync(dir));
+      const addDirs = getAllFlagValues(captured!.args, '--add-dir');
       expect(addDirs).toContain(realExtra);
 
       const settings = captured?.settingsJson as ParsedAgySettings;
@@ -728,16 +739,26 @@ describe('Agy CLI arguments, --settings policy, N1 paired deny, and env isolatio
       expect(noisyColonsEnv.SHELL).toBe('/bin/zsh');
     });
 
-    it('leaves PATH and SHELL unchanged when /bin/zsh does not exist on darwin', () => {
-      const env: NodeJS.ProcessEnv = {
+    it('falls back to /bin/sh when /bin/zsh does not exist, and leaves env unchanged when no standard shell exists on darwin', () => {
+      const fallbackEnv: NodeJS.ProcessEnv = {
         PATH: '/etc/profiles/per-user/u/bin:/usr/bin:/bin',
         SHELL: '/etc/profiles/per-user/u/bin/zsh',
       };
 
-      normalizeDarwinSandboxEnv(env, 'darwin', () => false);
+      normalizeDarwinSandboxEnv(fallbackEnv, 'darwin', (p) => p === '/bin/sh');
 
-      expect(env.PATH).toBe('/etc/profiles/per-user/u/bin:/usr/bin:/bin');
-      expect(env.SHELL).toBe('/etc/profiles/per-user/u/bin/zsh');
+      expect(fallbackEnv.PATH).toBe('/bin:/etc/profiles/per-user/u/bin:/usr/bin');
+      expect(fallbackEnv.SHELL).toBe('/bin/sh');
+
+      const noShellEnv: NodeJS.ProcessEnv = {
+        PATH: '/etc/profiles/per-user/u/bin:/usr/bin:/bin',
+        SHELL: '/etc/profiles/per-user/u/bin/zsh',
+      };
+
+      normalizeDarwinSandboxEnv(noShellEnv, 'darwin', () => false);
+
+      expect(noShellEnv.PATH).toBe('/etc/profiles/per-user/u/bin:/usr/bin:/bin');
+      expect(noShellEnv.SHELL).toBe('/etc/profiles/per-user/u/bin/zsh');
     });
 
     it('leaves PATH and SHELL unchanged on linux and win32', () => {
@@ -760,51 +781,51 @@ describe('Agy CLI arguments, --settings policy, N1 paired deny, and env isolatio
       expect(winEnv.SHELL).toBe('C:\\Program Files\\Git\\bin\\bash.exe');
     });
 
-    it('buildAgyEnv normalizes only when platform is darwin and sandboxEnabled is true', () => {
+    it('buildAgyEnv always normalizes on darwin regardless of sandbox mode (#344)', () => {
       const nixPath = '/etc/profiles/per-user/u/bin:/usr/bin:/bin';
       const nixShell = '/etc/profiles/per-user/u/bin/zsh';
       process.env.PATH = nixPath;
       process.env.SHELL = nixShell;
 
-      const darwinSandboxed = buildAgyEnv(undefined, true, 'darwin', (p) => p === '/bin/zsh');
-      expect(darwinSandboxed.PATH).toBe('/bin:/etc/profiles/per-user/u/bin:/usr/bin');
-      expect(darwinSandboxed.SHELL).toBe('/bin/zsh');
+      const darwinEnv = buildAgyEnv(undefined, 'darwin', (p) => p === '/bin/zsh');
+      expect(darwinEnv.PATH).toBe('/bin:/etc/profiles/per-user/u/bin:/usr/bin');
+      expect(darwinEnv.SHELL).toBe('/bin/zsh');
 
-      const darwinUnsandboxed = buildAgyEnv(undefined, false, 'darwin', (p) => p === '/bin/zsh');
-      expect(darwinUnsandboxed.PATH).toBe(nixPath);
-      expect(darwinUnsandboxed.SHELL).toBe(nixShell);
+      const linuxEnv = buildAgyEnv(undefined, 'linux', () => true);
+      expect(linuxEnv.PATH).toBe(nixPath);
+      expect(linuxEnv.SHELL).toBe(nixShell);
 
-      const linuxSandboxed = buildAgyEnv(undefined, true, 'linux', () => true);
-      expect(linuxSandboxed.PATH).toBe(nixPath);
-      expect(linuxSandboxed.SHELL).toBe(nixShell);
-
-      const winSandboxed = buildAgyEnv(undefined, true, 'win32', () => true);
-      expect(winSandboxed.PATH).toBe(nixPath);
-      expect(winSandboxed.SHELL).toBe(nixShell);
+      const winEnv = buildAgyEnv(undefined, 'win32', () => true);
+      expect(winEnv.PATH).toBe(nixPath);
+      expect(winEnv.SHELL).toBe(nixShell);
     });
 
-    it('keeps Nix PATH and SHELL unchanged through provider call when sandbox is disabled', async () => {
-      stubSuccessfulSpawn();
-      const nixPath = '/etc/profiles/per-user/u/bin:/usr/bin:/bin';
-      const nixShell = '/etc/profiles/per-user/u/bin/zsh';
-      process.env.PATH = nixPath;
-      process.env.SHELL = nixShell;
+    it.runIf(process.platform === 'darwin' && existsSync('/bin/zsh'))(
+      'normalizes Nix PATH and SHELL through provider call even when sandbox is disabled (#344)',
+      async () => {
+        stubSuccessfulSpawn();
+        const nixPath = '/etc/profiles/per-user/u/bin:/usr/bin:/bin';
+        const nixShell = '/etc/profiles/per-user/u/bin/zsh';
+        process.env.PATH = nixPath;
+        process.env.SHELL = nixShell;
 
-      const agent = getProvider(AGY_PROVIDER).setup({ name: 'coder' });
-      await agent.call('Edit without sandbox.', {
-        cwd: workspaceDir,
-        model: DEFAULT_TEST_MODEL,
-        permissionMode: 'edit',
-        providerOptions: {
-          agy: {
-            sandbox: false,
-          },
-        } as never,
-      });
+        const agent = getProvider(AGY_PROVIDER).setup({ name: 'coder' });
+        await agent.call('Edit without sandbox.', {
+          cwd: workspaceDir,
+          model: DEFAULT_TEST_MODEL,
+          permissionMode: 'edit',
+          providerOptions: {
+            agy: {
+              sandbox: false,
+              allowUnsandboxedCommands: true,
+            },
+          } as never,
+        });
 
-      expect(captured?.env?.PATH).toBe(nixPath);
-      expect(captured?.env?.SHELL).toBe(nixShell);
-    });
+        expect(captured?.env?.PATH).toBe('/bin:/etc/profiles/per-user/u/bin:/usr/bin');
+        expect(captured?.env?.SHELL).toBe('/bin/zsh');
+      },
+    );
 
     it.runIf(process.platform === 'darwin' && existsSync('/bin/zsh'))(
       'passes normalized PATH and SHELL to spawned agy process on darwin when sandbox is enabled',
@@ -840,5 +861,118 @@ describe('Agy CLI arguments, --settings policy, N1 paired deny, and env isolatio
         expect(captured?.env?.SHELL).toBe('/bin/zsh');
       },
     );
+
+    it('emits write_file(<hookDir>) settings in full mode when sandbox: true even with empty denyRules (M-N1)', async () => {
+      stubSuccessfulSpawn();
+      const agent = getProvider(AGY_PROVIDER).setup({ name: 'full-sandboxed' });
+
+      await agent.call('Full in sandbox with no user deny rules.', {
+        cwd: workspaceDir,
+        model: DEFAULT_TEST_MODEL,
+        permissionMode: 'full',
+        providerOptions: {
+          agy: {
+            sandbox: true,
+          },
+        } as never,
+      });
+
+      const addDirs = getAllFlagValues(captured!.args, '--add-dir');
+      const hookDir = addDirs.find((dir) => dir.includes(AGY_HOOK_TEMP_PREFIX));
+      expect(hookDir).toBeDefined();
+      expect(captured!.args).toContain('--sandbox');
+      expect(captured!.args).toContain('--dangerously-skip-permissions');
+      expect(captured!.args).toContain('--settings');
+      const settings = captured?.settingsJson as ParsedAgySettings;
+      expect(settings.permissions?.deny).toEqual([`write_file(${hookDir})`]);
+      expect(existsSync(hookDir!)).toBe(false);
+    });
+
+    it('fails closed before spawning agy when staged hookDir sorts before workspace cwd (C-2)', async () => {
+      stubSuccessfulSpawn();
+      const zzzWorkspace = join(tempRoot, 'zzzz-workspace-after-tmp');
+      mkdirSync(zzzWorkspace, { recursive: true });
+      const savedTmpdir = process.env.TMPDIR;
+      const lowTmpRoot = mkdtempSync(join(tmpdir(), 'aaa-low-tmp-'));
+      process.env.TMPDIR = lowTmpRoot;
+
+      try {
+        const agent = getProvider(AGY_PROVIDER).setup({ name: 'coder' });
+        const response = await agent.call('Should fail closed before spawn.', {
+          cwd: zzzWorkspace,
+          model: DEFAULT_TEST_MODEL,
+          permissionMode: 'edit',
+        });
+
+        expect(response.status).toBe('error');
+        expect(response.error).toMatch(/sorts before workspace/i);
+        expect(vi.mocked(spawn)).not.toHaveBeenCalled();
+      } finally {
+        if (savedTmpdir === undefined) {
+          delete process.env.TMPDIR;
+        } else {
+          process.env.TMPDIR = savedTmpdir;
+        }
+        rmSync(lowTmpRoot, { recursive: true, force: true });
+      }
+    });
+
+    it('cleans up temporary hook directory on spawn error and AbortSignal abort (M-4)', async () => {
+      const capturedHookDirs: string[] = [];
+      vi.mocked(spawn).mockImplementationOnce((_command, args) => {
+        const addDirs = getAllFlagValues(args as string[], '--add-dir');
+        const hookDir = addDirs.find((dir) => dir.includes(AGY_HOOK_TEMP_PREFIX));
+        if (hookDir) capturedHookDirs.push(hookDir);
+        throw new Error('simulated spawn failure');
+      });
+
+      const agent = getProvider(AGY_PROVIDER).setup({ name: 'coder' });
+      const errRes = await agent.call('Trigger spawn throw.', {
+        cwd: workspaceDir,
+        model: DEFAULT_TEST_MODEL,
+        permissionMode: 'edit',
+      });
+      expect(errRes.status).toBe('error');
+      expect(capturedHookDirs).toHaveLength(1);
+      expect(existsSync(capturedHookDirs[0]!)).toBe(false);
+
+      const controller = new AbortController();
+      vi.mocked(spawn).mockImplementationOnce((_command, args) => {
+        const addDirs = getAllFlagValues(args as string[], '--add-dir');
+        const hookDir = addDirs.find((dir) => dir.includes(AGY_HOOK_TEMP_PREFIX));
+        if (hookDir) capturedHookDirs.push(hookDir);
+        const child = new EventEmitter() as ChildProcess;
+        const stdin = new PassThrough();
+        const stdout = new PassThrough();
+        const stderr = new PassThrough();
+        Object.assign(child, {
+          pid: ++nextFakePid,
+          stdin,
+          stdout,
+          stderr,
+          kill: vi.fn(() => {
+            queueMicrotask(() => {
+              stdin.end();
+              stdout.end();
+              stderr.end();
+              child.emit('close', null, 'SIGTERM');
+            });
+            return true;
+          }),
+        });
+        queueMicrotask(() => controller.abort());
+        return child;
+      });
+
+      const abortRes = await agent.call('Trigger abort.', {
+        cwd: workspaceDir,
+        model: DEFAULT_TEST_MODEL,
+        permissionMode: 'edit',
+        abortSignal: controller.signal,
+      });
+      expect(abortRes.status).toBe('error');
+      expect(capturedHookDirs).toHaveLength(2);
+      expect(existsSync(capturedHookDirs[1]!)).toBe(false);
+    });
   });
 });

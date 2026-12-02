@@ -11,8 +11,8 @@ const AGY_COMMAND = 'agy';
 const AGY_MAX_BUFFER_BYTES = 10 * 1024 * 1024;
 const AGY_FORCE_KILL_DELAY_MS = 1_000;
 const DARWIN_STANDARD_BIN_DIR = '/bin';
-const DARWIN_STANDARD_ZSH = '/bin/zsh';
-const DARWIN_STANDARD_SHELLS = new Set(['/bin/zsh', '/bin/sh', '/bin/bash']);
+const DARWIN_STANDARD_SHELL_LIST = ['/bin/zsh', '/bin/sh', '/bin/bash'] as const;
+const DARWIN_STANDARD_SHELLS = new Set<string>(DARWIN_STANDARD_SHELL_LIST);
 
 const AGY_ENV_ALLOWLIST = [
   'ALL_PROXY',
@@ -60,7 +60,12 @@ export function normalizeDarwinSandboxEnv(
   platform: NodeJS.Platform = process.platform,
   pathExists: (path: string) => boolean = existsSync,
 ): void {
-  if (platform !== 'darwin' || !pathExists(DARWIN_STANDARD_ZSH)) {
+  if (platform !== 'darwin') {
+    return;
+  }
+  const fallbackShell = DARWIN_STANDARD_SHELL_LIST.find((shellPath) => pathExists(shellPath));
+  if (fallbackShell === undefined) {
+    log.debug('no standard darwin shell found; skipping SHELL/PATH normalization');
     return;
   }
 
@@ -73,13 +78,12 @@ export function normalizeDarwinSandboxEnv(
     : DARWIN_STANDARD_BIN_DIR;
 
   if (env.SHELL === undefined || !DARWIN_STANDARD_SHELLS.has(env.SHELL)) {
-    env.SHELL = DARWIN_STANDARD_ZSH;
+    env.SHELL = fallbackShell;
   }
 }
 
 export function buildAgyEnv(
   childProcessEnv: Readonly<Record<string, string>> | undefined,
-  sandboxEnabled: boolean,
   platform: NodeJS.Platform = process.platform,
   pathExists: (path: string) => boolean = existsSync,
 ): NodeJS.ProcessEnv {
@@ -91,9 +95,7 @@ export function buildAgyEnv(
     }
   }
   Object.assign(env, pickNestedObservabilityEnv(childProcessEnv));
-  if (sandboxEnabled) {
-    normalizeDarwinSandboxEnv(env, platform, pathExists);
-  }
+  normalizeDarwinSandboxEnv(env, platform, pathExists);
   return env;
 }
 
@@ -108,7 +110,6 @@ export function executeAgyProcess(
   options: AgyCallOptions,
   stdinInput: string,
   onStdoutLine: (line: string) => void,
-  sandboxEnabled: boolean,
 ): Promise<AgyProcessResult> {
   return new Promise<AgyProcessResult>((resolve, reject) => {
     if (options.abortSignal?.aborted) {
@@ -120,7 +121,7 @@ export function executeAgyProcess(
     try {
       child = crossSpawn(options.agyCliPath ?? AGY_COMMAND, args, {
         cwd: options.cwd,
-        env: buildAgyEnv(options.childProcessEnv, sandboxEnabled),
+        env: buildAgyEnv(options.childProcessEnv),
         stdio: ['pipe', 'pipe', 'pipe'],
       });
     } catch (error) {

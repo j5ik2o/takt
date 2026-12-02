@@ -4,6 +4,7 @@ import type { AgyCallOptions } from './types.js';
 
 const AGY_SESSION_ID_PATTERN = /^[A-Za-z0-9._:-]+$/;
 const AGY_DEFAULT_PRINT_TIMEOUT = '0s';
+const UNSANDBOXED_PERMISSION_RULE_PATTERN = /^\s*unsandboxed\s*\(/i;
 
 const WRITE_TOOL_NAMES = new Set([
   'write_file',
@@ -12,6 +13,27 @@ const WRITE_TOOL_NAMES = new Set([
   'multi_replace_file_content',
   'sed_file',
 ]);
+
+export function isUnsandboxedPermissionRule(rule: string): boolean {
+  return UNSANDBOXED_PERMISSION_RULE_PATTERN.test(rule);
+}
+
+export function needsDenyBypassSandboxHook(options: AgyCallOptions): boolean {
+  const isStrictReadonly = options.internalAgentIsolation === 'strict-readonly';
+  if (isStrictReadonly) {
+    return false;
+  }
+  const isFull = options.bypassPermissions === true || options.permissionMode === 'full';
+  const isEdit = !isFull && options.permissionMode === 'edit';
+  if (!isFull && !isEdit) {
+    return false;
+  }
+  const hasUserUnsandboxedDeny = (options.denyRules ?? []).some(isUnsandboxedPermissionRule);
+  if (isFull) {
+    return options.sandbox === true || hasUserUnsandboxedDeny;
+  }
+  return options.sandbox !== false || hasUserUnsandboxedDeny;
+}
 
 export function isValidAgySessionId(sessionId: string): boolean {
   return AGY_SESSION_ID_PATTERN.test(sessionId);
@@ -78,18 +100,25 @@ function collectExplicitAddDirs(options: AgyCallOptions): string[] {
 function buildPermissionSettings(
   options: AgyCallOptions,
   readonlyAddDirs: ReadonlyAddDirs,
+  canonicalHookDir: string | undefined,
 ): Record<string, unknown> | undefined {
   const isStrictReadonly = options.internalAgentIsolation === 'strict-readonly';
   const isFull = !isStrictReadonly
     && (options.bypassPermissions === true || options.permissionMode === 'full');
   const isEdit = !isFull && !isStrictReadonly && options.permissionMode === 'edit';
-  const userDeny = options.denyRules ?? [];
+  const filteredUserDeny = (options.denyRules ?? []).filter(
+    (rule) => !isUnsandboxedPermissionRule(rule),
+  );
+  const hookWriteDeny = canonicalHookDir !== undefined
+    ? [`write_file(${canonicalHookDir})`]
+    : [];
 
   if (isFull) {
-    if (userDeny.length === 0) {
+    const fullDeny = dedupe([...filteredUserDeny, ...hookWriteDeny]);
+    if (fullDeny.length === 0) {
       return undefined;
     }
-    return { permissions: { deny: dedupe(userDeny) } };
+    return { permissions: { deny: fullDeny } };
   }
 
   if (isEdit) {
@@ -98,10 +127,10 @@ function buildPermissionSettings(
 
     if (sandboxEnabled) {
       const sandboxDeny = dedupe([
-        'unsandboxed(*)',
         'mcp(*)',
         ...readonlyAddDirs.writeDenyRules,
-        ...userDeny,
+        ...filteredUserDeny,
+        ...hookWriteDeny,
       ]);
       return {
         toolPermission: 'proceed-in-sandbox',
@@ -117,7 +146,8 @@ function buildPermissionSettings(
     const unsandboxedDeny = dedupe([
       'mcp(*)',
       ...readonlyAddDirs.writeDenyRules,
-      ...userDeny,
+      ...filteredUserDeny,
+      ...hookWriteDeny,
     ]);
 
     if (options.allowUnsandboxedCommands === true) {
@@ -126,7 +156,7 @@ function buildPermissionSettings(
         enableTerminalSandbox: false,
         allowNonWorkspaceAccess: false,
         permissions: {
-          allow: [`write_file(${realWorkspace})`, 'command(*)', 'unsandboxed(*)'],
+          allow: [`write_file(${realWorkspace})`, 'command(*)'],
           deny: unsandboxedDeny,
         },
       };
@@ -138,7 +168,7 @@ function buildPermissionSettings(
       allowNonWorkspaceAccess: false,
       permissions: {
         allow: [`write_file(${realWorkspace})`],
-        ask: ['command(*)', 'unsandboxed(*)'],
+        ask: ['command(*)'],
         deny: unsandboxedDeny,
       },
     };
@@ -148,11 +178,10 @@ function buildPermissionSettings(
     'write_file(*)',
     'edit_file(*)',
     'command(*)',
-    'unsandboxed(*)',
     'mcp(*)',
     ...(isStrictReadonly ? ['read_url(*)', 'execute_url(*)'] : []),
     ...readonlyAddDirs.writeDenyRules,
-    ...userDeny,
+    ...filteredUserDeny,
   ]);
 
   return {
@@ -166,6 +195,7 @@ export interface AgyInvocationPlan {
   readonly args: string[];
   readonly settings: Record<string, unknown> | undefined;
   readonly sandboxEnabled: boolean;
+  readonly denyBypassSandboxHook: boolean;
 }
 
 /**
@@ -175,9 +205,14 @@ export interface AgyInvocationPlan {
 export function buildAgyInvocation(
   options: AgyCallOptions,
   settingsPath: string | undefined,
+  hookDirPath?: string,
 ): AgyInvocationPlan {
   const readonlyAddDirs = collectReadonlyAddDirs(options);
-  const settings = buildPermissionSettings(options, readonlyAddDirs);
+  const denyBypassSandboxHook = needsDenyBypassSandboxHook(options);
+  const canonicalHookDir = denyBypassSandboxHook && hookDirPath !== undefined
+    ? canonicalizeExistingPath(hookDirPath)
+    : undefined;
+  const settings = buildPermissionSettings(options, readonlyAddDirs, canonicalHookDir);
   const args: string[] = [
     '--input-format',
     'stream-json',
@@ -209,6 +244,7 @@ export function buildAgyInvocation(
   const addDirs = dedupe([
     ...collectExplicitAddDirs(options),
     ...readonlyAddDirs.dirs,
+    ...(canonicalHookDir !== undefined ? [canonicalHookDir] : []),
   ]);
   for (const dir of addDirs) {
     args.push('--add-dir', dir);
@@ -231,7 +267,7 @@ export function buildAgyInvocation(
     args.push('--settings', settingsPath);
   }
 
-  return { args, settings, sandboxEnabled };
+  return { args, settings, sandboxEnabled, denyBypassSandboxHook };
 }
 
 export function buildAgyStdin(prompt: string, systemPrompt?: string): string {

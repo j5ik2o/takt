@@ -8,13 +8,19 @@ import {
 } from '../rate-limit/detection.js';
 import { sanitizeSensitiveText } from '../../shared/utils/sensitiveText.js';
 import { ensureCurrentTmpDirExists } from '../../shared/utils/index.js';
-import { lstatIfExists } from '../../shared/utils/pathBoundary.js';
+import { canonicalizeExistingPath, lstatIfExists } from '../../shared/utils/pathBoundary.js';
 import { removePrivateDirectory } from '../../shared/utils/private-file.js';
 import { firstNonEmptyString } from '../structured-cli-output.js';
+import {
+  AGY_HOOK_TEMP_PREFIX,
+  stageDenyBypassSandboxHook,
+  type StagedAgyHookDir,
+} from './hooks.js';
 import {
   buildAgyInvocation,
   buildAgyStdin,
   isValidAgySessionId,
+  needsDenyBypassSandboxHook,
   shouldContinueAgySession,
 } from './settings.js';
 import { executeAgyProcess } from './process.js';
@@ -403,10 +409,27 @@ async function runSingleAgyAttempt(
   const accumulator = createAgyStreamAccumulator(options.onStream, nextToolId);
   const state = accumulator.state;
   let tempDir: string | undefined;
+  let stagedHook: StagedAgyHookDir | undefined;
 
   try {
-    tempDir = mkdtempSync(join(tempParent, 'takt-agy-'));
-    const invocation = buildAgyInvocation(options, join(tempDir, 'settings.json'));
+    tempDir = mkdtempSync(join(tempParent, AGY_HOOK_TEMP_PREFIX));
+    const canonicalCwd = canonicalizeExistingPath(options.cwd);
+    if (needsDenyBypassSandboxHook(options)) {
+      stagedHook = stageDenyBypassSandboxHook(tempDir);
+      if (stagedHook.hookDir <= canonicalCwd) {
+        throw new Error(
+          `agy sandbox hook directory ${stagedHook.hookDir} sorts before workspace ${canonicalCwd}, `
+          + 'which would override run_command cwd in agy 1.5.21; '
+          + `set TMPDIR to a directory that sorts lexicographically after ${canonicalCwd}`,
+        );
+      }
+    }
+
+    const invocation = buildAgyInvocation(
+      options,
+      join(tempDir, 'settings.json'),
+      stagedHook?.hookDir,
+    );
     if (invocation.settings !== undefined) {
       writeFileSync(join(tempDir, 'settings.json'), JSON.stringify(invocation.settings), {
         mode: 0o600,
@@ -416,15 +439,15 @@ async function runSingleAgyAttempt(
     options.onActivity?.({ kind: 'attempt_started' });
     const processResult = await executeAgyProcess(
       invocation.args,
-      options,
+      { ...options, cwd: canonicalCwd },
       buildAgyStdin(prompt, options.systemPrompt),
       (line) => accumulator.pushLine(line),
-      invocation.sandboxEnabled,
     );
     return { state, processResult };
   } catch (error) {
     return { state, thrownError: error };
   } finally {
+    stagedHook?.prepareCleanup();
     if (tempDir !== undefined) {
       try {
         const parentStat = lstatIfExists(tempParent);
