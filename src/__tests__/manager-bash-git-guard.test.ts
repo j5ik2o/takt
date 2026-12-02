@@ -62,6 +62,91 @@ describe('evaluateManagerBashCommand (#226 manager Bash guard)', () => {
   });
 });
 
+describe('evaluateManagerBashCommand shell syntax (#226 案F)', () => {
+  it.each([
+    'git 2>/dev/null push origin HEAD',
+    '2>/dev/null git push origin HEAD',
+    'git -C /tmp/wt >/dev/null merge origin/main',
+    'if git merge origin/main; then echo ok; fi',
+    'if true; then git push origin HEAD; fi',
+    'while git pull origin main; do sleep 1; done',
+    'for f in a; do git commit -m "$f"; done',
+    '! git push origin HEAD',
+    '{ git push origin HEAD; }',
+    "cat <<'EOF'\ndon't\nEOF\ngit push origin HEAD",
+    "cat <<'EOF' && git merge origin/main\nbody\nEOF",
+  ])('denies git write hidden behind redirection, reserved words, or a here-document: %j', (command) => {
+    const decision = evaluateManagerBashCommand(command);
+    expect(decision.allowed).toBe(false);
+    expect(decision.reason).toContain('takt_merge_goal_pr');
+    expect(decision.reason).toContain('Direct git merge/pull/commit/push');
+  });
+
+  it.each([
+    'git status 2>/dev/null',
+    'git log --oneline > /tmp/log.txt 2>&1',
+    'git diff HEAD~1 &> /tmp/diff.txt',
+    'cat < README.md',
+    'git log -n 1 <<< ignored',
+    'echo hi > "$(mktemp)"',
+    'if git rev-parse --verify HEAD >/dev/null 2>&1; then echo ok; else echo ng; fi',
+    'while read -r f; do git log -n 1 -- "$f"; done < files.txt',
+    'for f in a b; do git show "$f"; done',
+    '! git diff --quiet',
+    '{ git status; git log -n 1; }',
+    'time -p git status',
+    'echo $((1 + 2))',
+    'files=()',
+    'echo "${HOME}" ${PATH:-/bin}',
+    "cat <<'EOF'\ndon't\nEOF\ngit status",
+    "cat <<\\EOF\ngit push origin main\nEOF",
+    'cat <<-"EOF"\n\tgit merge origin/main\n\tEOF\necho done',
+    "cat <<'A' <<'B'\ngit push\nA\ngit commit\nB\necho ok",
+    "gh pr create --body \"$(cat <<'EOF'\nhas ) and ` and git push origin main\nEOF\n)\"",
+    "echo \"$(cat <<'EOF'\ngit merge x\nEOF\n)\" > /tmp/out.txt",
+  ])('allows read-only command using supported syntax: %j', (command) => {
+    expect(evaluateManagerBashCommand(command)).toEqual({ allowed: true });
+  });
+
+  it.each([
+    ['cat <<EOF\nx\nEOF', 'unquoted here-document'],
+    ["cat <<'EOF'\nno terminator", 'unterminated here-document'],
+    ["cat <<'EOF'", 'unterminated here-document'],
+    ["echo \"$(cat <<'EOF'\nx\nEOF)\"", 'here-document terminator followed by a closing substitution'],
+    ["cat <<'E$(x)'\nbody\nE$(x)", 'here-document without a supported delimiter'],
+    ["cat <<'EOF'`x`\nbody\nEOF", 'here-document without a supported delimiter'],
+    ["echo $(( 1 <<'EOF' ))\nbody\nEOF", 'shift operator inside arithmetic'],
+    ["echo ${x:-1<<'EOF'}\nbody\nEOF", 'shift operator inside arithmetic'],
+    ["a[1<<'EOF']=1\nbody\nEOF", 'shift operator inside arithmetic'],
+    ['echo ${x', 'unclosed parameter expansion'],
+    ["echo 'unclosed", 'unclosed quote'],
+    ['echo $(git status', 'unclosed command substitution'],
+    ['(git status', 'unclosed parenthesis'],
+    ['echo )', 'unbalanced parenthesis'],
+    ['git status >', 'redirection without a target'],
+    ['diff <(git show A:f) <(git show B:f)', 'process substitution'],
+    ['((n = 1 + 2))', 'arithmetic command'],
+    ['for ((i = 0; i < 2; i++)); do echo $i; done', 'arithmetic command'],
+    ['f() { git status; }', 'function definition'],
+    ['function f { git status; }', 'function command'],
+    ['case $x in a) echo a;; esac', 'case command'],
+    ['coproc git status', 'coproc command'],
+    ['eval echo hi', 'eval command'],
+    ['command eval echo hi', 'eval command'],
+  ])('denies syntax the guard does not model: %j', (command, detail) => {
+    const decision = evaluateManagerBashCommand(command);
+    expect(decision.allowed).toBe(false);
+    expect(decision.reason).toContain('cannot safely analyze');
+    expect(decision.reason).toContain(detail);
+    expect(decision.reason).toContain('takt_merge_goal_pr');
+  });
+
+  it('reports the git write reason even when the command also uses unsupported syntax', () => {
+    const decision = evaluateManagerBashCommand('((git push origin HEAD))');
+    expect(decision.reason).toContain('Direct git merge/pull/commit/push');
+  });
+});
+
 describe('SdkOptionsBuilder Bash PreToolUse wiring (#226)', () => {
   it.each([
     { permissionMode: 'full' as const, aiReviewPermissions: false },

@@ -71,6 +71,13 @@ vi.mock('../infra/task/git-environment.js', () => ({
 vi.mock('../infra/service/syncConflictFiles.js', () => ({
   captureSyncConflictFiles: (...args: unknown[]) => mockCaptureConflictFiles(...args),
 }));
+// The ordered execFileSync script below covers the effect's own Git calls; the gate's start capture and
+// cleanup-only probe are covered by git-merge-gate.integration.test.ts.
+vi.mock('../infra/task/git-merge-gate.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../infra/task/git-merge-gate.js')>()),
+  captureMergeStart: vi.fn(() => ({ head: 'p'.repeat(40), ref: 'refs/heads/task/test', mergeHead: 'm'.repeat(40) })),
+  finishPublishedMerge: vi.fn(() => false),
+}));
 
 vi.mock('node:child_process', async (importOriginal) => ({
   ...(await importOriginal<typeof import('node:child_process')>()),

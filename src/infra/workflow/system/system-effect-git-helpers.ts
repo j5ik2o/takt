@@ -3,7 +3,7 @@ import {
   materializeCloneHeadToRootBranch,
   relayPushCloneToOrigin,
 } from '../../task/index.js';
-import { buildGitMergeArgs } from '../../task/git-merge-gate.js';
+import { buildGitMergeArgs, captureMergeStart, type MergeStart } from '../../task/git-merge-gate.js';
 import { getCommandErrorDetail } from './system-git-context.js';
 
 function assertFetchableBranchName(branch: string): void {
@@ -67,8 +67,12 @@ export function fastForwardPrBranch(cwd: string, branch: string): void {
   runGit(cwd, buildGitMergeArgs({ kind: 'merge', ffMode: 'ff-only', ref: buildRemoteTrackingRef(branch) }));
 }
 
+export function captureBaseMergeStart(cwd: string, branch: string): MergeStart {
+  return captureMergeStart(cwd, buildRemoteTrackingRef(branch));
+}
+
 export function mergeBaseBranch(cwd: string, branch: string): void {
-  runGit(cwd, buildGitMergeArgs({ kind: 'merge', ffMode: 'ff', ref: buildRemoteTrackingRef(branch) }));
+  runGit(cwd, buildGitMergeArgs({ kind: 'merge', ffMode: 'ff', ref: buildRemoteTrackingRef(branch), noAutostash: true }));
 }
 
 export function isMergeInProgressError(error: unknown): boolean {

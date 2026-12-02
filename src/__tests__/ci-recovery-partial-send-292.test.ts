@@ -73,6 +73,8 @@ describe('#292 partial send outcomes', () => {
     vi.clearAllMocks();
     mocks.execFileSync.mockImplementation((_file: string, args: string[]) => {
       if (args.includes('symbolic-ref')) return 'feature/pr\n';
+      // No merge is in progress in the clone (commit_and_push stops before committing when one is).
+      if (args.includes('MERGE_HEAD')) throw Object.assign(new Error('no merge'), { status: 1 });
       if (args.includes('rev-parse')) return `${headSha}\n`;
       return '';
     });

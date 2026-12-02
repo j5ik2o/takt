@@ -4,7 +4,14 @@ import type { SystemStepServicesOptions } from '../../../core/workflow/system/sy
 import { stageAndCommit } from '../../task/git.js';
 import { buildSafeGitEnvironment } from '../../task/git-environment.js';
 import { suppressMergeDrivers } from '../../task/git-merge-environment.js';
-import { buildGitMergeArgs, finalizeMergeCommit } from '../../task/git-merge-gate.js';
+import {
+  buildGitMergeArgs,
+  captureMergeStart,
+  finalizeMergeCommit,
+  MergeFinalizeError,
+  type MergeStart,
+  mayAbortAfterFinalizeFailure,
+} from '../../task/git-merge-gate.js';
 import { toLocalBranchRef, toPullRequestBaseRef } from '../../../shared/utils/gitBranchValidation.js';
 import { runSyncConflictResolver } from '../../service/runSyncConflictResolver.js';
 import { captureSyncConflictFiles } from '../../service/syncConflictFiles.js';
@@ -58,6 +65,12 @@ export async function commitAndPushEffect(
   const pushOutcomes: Array<{ destination: string; status: 'notSent' | 'delivered' | 'unknown' }> = [];
   try {
     const context = requirePrClone(options, payload.pr);
+    if (hasMergeHead((args) => execFileSync('git', args, { cwd: options.cwd, encoding: 'utf8', stdio: 'pipe' }).trim())) {
+      // A plain commit here would conclude the merge without the merge gate's checks.
+      throw new Error('PR clone has a merge in progress (MERGE_HEAD exists); commit_and_push does not conclude merges. '
+        + 'Finish it through the conflict resolution step (resolve_conflicts_with_ai), which checks the merge before committing, '
+        + 'or run `git merge --abort` in the clone.');
+    }
     await stageAndCommit(options.cwd, 'fix: apply TAKT PR review changes', options);
     commitOutcome.status = 'delivered';
     const refspec = `HEAD:${toLocalBranchRef(context.headBranch)}`;
@@ -122,7 +135,7 @@ export async function syncPrCloneEffect(
     }).trim();
     const baseRef = toPullRequestBaseRef(context.baseBranch);
     options.abortSignal?.throwIfAborted();
-    const resolveCurrentConflicts = async (): Promise<Record<string, unknown> | undefined> => {
+    const resolveCurrentConflicts = async (start?: MergeStart): Promise<Record<string, unknown> | undefined> => {
       const conflictFiles = captureSyncConflictFiles(options.cwd, env);
       const response = await runSyncConflictResolver({
         projectCwd: options.projectCwd, cwd: options.cwd, originalInstruction: options.task,
@@ -138,8 +151,7 @@ export async function syncPrCloneEffect(
         });
       }
       conflictFiles.validateAndStage();
-      if (hasMergeHead(git)) finalizeMergeCommit(options.cwd, { env });
-      if (hasMergeHead(git)) throw new Error('PR merge commit was not created');
+      if (hasMergeHead(git)) finalizeMergeCommit(options.cwd, { env, ...(start === undefined ? {} : { start }) });
       abortMerge = undefined;
       return undefined;
     };
@@ -151,7 +163,6 @@ export async function syncPrCloneEffect(
         if (failure) return failure;
       } else if (resolveConflicts) {
         finalizeMergeCommit(options.cwd, { env });
-        if (hasMergeHead(git)) throw new Error('PR merge commit was not created');
       } else {
         return { success: false, failed: false, conflicted: true };
       }
@@ -162,9 +173,11 @@ export async function syncPrCloneEffect(
     } else {
       await runGitCommandAbortable(options.cwd, ['fetch', '--force', 'base', refspec], options.abortSignal, env);
     }
+    let mergeStart: MergeStart | undefined;
     try {
       options.abortSignal?.throwIfAborted();
-      git(buildGitMergeArgs({ kind: 'merge', ffMode: 'ff', ref: baseRef }));
+      mergeStart = captureMergeStart(options.cwd, baseRef, env);
+      git(buildGitMergeArgs({ kind: 'merge', ffMode: 'ff', ref: baseRef, noAutostash: true }));
     } catch (error) {
       abortMerge = () => { git(buildGitMergeArgs({ kind: 'abort' })); };
       if (git(['ls-files', '-u']) === '') {
@@ -178,13 +191,15 @@ export async function syncPrCloneEffect(
       }
     }
     if (conflicted && hasMergeHead(git)) {
-      const failure = await resolveCurrentConflicts();
+      const failure = await resolveCurrentConflicts(mergeStart);
       if (failure) return failure;
     }
     return { success: true, failed: false, conflicted: false };
   } catch (error) {
-    if (options.prExecutionContext?.preserveConflictState) {
-      return { success: false, failed: true, conflicted, error: getCommandErrorDetail(error) };
+    // A committed merge is neither a conflict nor abortable; a preserved one is left for the user.
+    const finalizeConflicted = error instanceof MergeFinalizeError && error.kind === 'committed' ? false : conflicted;
+    if (options.prExecutionContext?.preserveConflictState || !mayAbortAfterFinalizeFailure(error)) {
+      return { success: false, failed: true, conflicted: finalizeConflicted, error: getCommandErrorDetail(error) };
     }
     return abortFailedMerge(abortMerge, { failed: true, conflicted, error: getCommandErrorDetail(error) });
   }

@@ -3,9 +3,15 @@ import { syncPrCloneEffect } from './system-pr-code-effects.js';
 import { runSyncConflictResolver } from '../../service/runSyncConflictResolver.js';
 import { captureSyncConflictFiles } from '../../service/syncConflictFiles.js';
 import { buildSafeGitEnvironment } from '../../task/git-environment.js';
-import { finalizeMergeCommit } from '../../task/git-merge-gate.js';
+import {
+  finalizeMergeCommit,
+  finishPublishedMerge,
+  type MergeStart,
+  mayAbortAfterFinalizeFailure,
+} from '../../task/git-merge-gate.js';
 import {
   abortMerge,
+  captureBaseMergeStart,
   fastForwardPrBranch,
   fetchRemoteBranch,
   isMergeInProgressError,
@@ -28,6 +34,14 @@ import {
 function updatePrHeadBranch(projectCwd: string, worktreePath: string, headRefName: string): void {
   fetchRemoteBranch(projectCwd, worktreePath, headRefName);
   fastForwardPrBranch(worktreePath, headRefName);
+}
+
+/** Finishes cleanup when an earlier resolve published its merge commit but stopped before `merge --quit`. */
+async function finishEarlierPublishedMerge(worktreePath: string): Promise<void> {
+  finishPublishedMerge(
+    worktreePath,
+    await buildSafeGitEnvironment(worktreePath, { allowGitHooks: false, allowGitFilters: false }),
+  );
 }
 
 function getPrSyncSession(
@@ -56,6 +70,11 @@ export async function syncWithRootEffect(
     const session = getPrSyncSession(prSyncSessionStore, options.projectCwd, payload.pr, pr.headRefName);
     const worktreePath = session.worktreePath;
 
+    try {
+      await finishEarlierPublishedMerge(worktreePath);
+    } catch (error) {
+      return { success: false, failed: true, conflicted: false, error: getCommandErrorDetail(error) };
+    }
     try {
       updatePrHeadBranch(options.projectCwd, worktreePath, pr.headRefName);
       fetchRemoteBranch(options.projectCwd, worktreePath, baseRefName);
@@ -109,12 +128,19 @@ export async function resolveConflictsWithAiEffect(
     const session = getPrSyncSession(prSyncSessionStore, options.projectCwd, payload.pr, pr.headRefName);
     const worktreePath = session.worktreePath;
 
+    try {
+      await finishEarlierPublishedMerge(worktreePath);
+    } catch (error) {
+      return { success: false, failed: true, conflicted: false, error: getCommandErrorDetail(error) };
+    }
     let hasConflict = false;
     let retriedAfterAbort = false;
+    let mergeStart: MergeStart | undefined;
     while (true) {
       try {
         updatePrHeadBranch(options.projectCwd, worktreePath, pr.headRefName);
         fetchRemoteBranch(options.projectCwd, worktreePath, baseRefName);
+        mergeStart = captureBaseMergeStart(worktreePath, baseRefName);
         mergeBaseBranch(worktreePath, baseRefName);
         break;
       } catch (error) {
@@ -184,8 +210,11 @@ export async function resolveConflictsWithAiEffect(
 
     try {
       conflictFiles.validateAndStage();
-      finalizeMergeCommit(worktreePath, { env, noVerify: true });
+      finalizeMergeCommit(worktreePath, { env, noVerify: true, ...(mergeStart === undefined ? {} : { start: mergeStart }) });
     } catch (error) {
+      if (!mayAbortAfterFinalizeFailure(error)) {
+        return { success: false, failed: true, conflicted: false, error: getCommandErrorDetail(error) };
+      }
       const abortError = abortMerge(worktreePath);
       return {
         success: false, failed: true, conflicted: true,

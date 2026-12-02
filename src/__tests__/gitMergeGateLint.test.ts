@@ -20,6 +20,11 @@ it.each([
   "import { exec } from 'node:child_process'; exec(`git -C ${dir} merge main`);",
   "import { execFileSync } from 'node:child_process'; const args = ['merge', '--ff', branch]; execFileSync('git', args);",
   "const git = (args: string[]) => args; const args = ['merge', '--no-edit', 'main']; git(args);",
+  "import { execFileSync } from 'node:child_process'; execFileSync('git', ['-C', dir, 'merge', 'main']);",
+  "import { execFileSync } from 'node:child_process'; execFileSync('git', ['-c', 'merge.ff=true', '--no-pager', 'merge', 'main']);",
+  "import { execFileSync } from 'node:child_process'; const args = ['-C', dir, 'merge', 'main']; execFileSync('git', args);",
+  "import { execSync } from 'node:child_process'; execSync('cd repo && git -c core.x=merge merge main');",
+  "import { execFileSync } from 'node:child_process'; function run() { execFileSync('git', args); } const args = ['merge', 'main']; run();",
 ])('rejects direct git merge outside gate: %s', async (code) => {
   expect(await reports(code)).not.toHaveLength(0);
 });
@@ -40,4 +45,36 @@ it('allows buildGitMergeArgs usage, non-git merge arrays, and non-merge git comm
     "execFileSync('git', ['merge-tree', '--write-tree', 'a', 'b']);",
   ].join('\n');
   expect(await reports(code)).toEqual([]);
+});
+
+it.each([
+  "import { execSync } from 'node:child_process'; execSync('git log --grep merge');",
+  "import { exec } from 'node:child_process'; exec(`git -C ${dir} log --grep merge`);",
+  "import { execSync } from 'node:child_process'; execSync('git -C merge status');",
+  "import { execFileSync } from 'node:child_process'; execFileSync('git', ['-C', 'merge', 'status']);",
+  "import { execFileSync } from 'node:child_process'; execFileSync('git', ['log', '--grep', 'merge']);",
+  "import { execFileSync } from 'node:child_process'; execFileSync('git', [sub, 'merge']);",
+])('allows git commands whose subcommand is not merge: %s', async (code) => {
+  expect(await reports(code)).toEqual([]);
+});
+
+it('tracks merge argument arrays by binding, not by name', async () => {
+  const shadowed = [
+    "import { execFileSync } from 'node:child_process';",
+    "const args = ['merge', 'delete'];",
+    'console.log(args);',
+    "function showStatus() { const args = ['status']; execFileSync('git', args); }",
+    'showStatus();',
+  ].join('\n');
+  expect(await reports(shadowed)).toEqual([]);
+
+  const sameBinding = [
+    "import { execFileSync } from 'node:child_process';",
+    "const args = ['merge', 'main'];",
+    "function run() { const other = ['status']; execFileSync('git', other); execFileSync('git', args); }",
+    'run();',
+  ].join('\n');
+  const messages = await reports(sameBinding);
+  expect(messages).toHaveLength(1);
+  expect(messages[0]!.line).toBe(3);
 });

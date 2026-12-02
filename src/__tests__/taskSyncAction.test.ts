@@ -18,7 +18,9 @@ vi.mock('../infra/service/syncConflictFiles.js', () => ({
 }));
 vi.mock('../infra/task/git-merge-gate.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../infra/task/git-merge-gate.js')>()),
+  captureMergeStart: vi.fn(() => ({ head: 'p'.repeat(40), ref: 'refs/heads/task/test-task', mergeHead: 'm'.repeat(40) })),
   finalizeMergeCommit: vi.fn(),
+  finishPublishedMerge: vi.fn(() => false),
 }));
 
 vi.mock('node:fs', async (importOriginal) => ({
@@ -87,6 +89,7 @@ import { error as logError } from '../shared/ui/index.js';
 import { getProvider } from '../infra/providers/index.js';
 import { resolveConfigValues } from '../infra/config/index.js';
 import { syncBranchWithRoot } from '../features/tasks/list/taskSyncAction.js';
+import { finalizeMergeCommit, finishPublishedMerge, MergeFinalizeError } from '../infra/task/git-merge-gate.js';
 import type { TaskListItem } from '../infra/task/index.js';
 import type { AgentResponse } from '../core/models/index.js';
 
@@ -329,6 +332,80 @@ describe('syncBranchWithRoot', () => {
       'git', ['merge', '--abort'],
       expect.objectContaining({ cwd: task.worktreePath }),
     );
+  });
+
+  it('passes the merge start to finalize and merges without autostash', async () => {
+    const task = makeTask();
+    mockExecFileSync
+      .mockReturnValueOnce('' as never)
+      .mockImplementationOnce(() => { throw new Error('CONFLICT'); });
+
+    expect(await syncBranchWithRoot(PROJECT_DIR, task)).toBe(true);
+
+    expect(mockExecFileSync).toHaveBeenCalledWith(
+      'git', ['merge', '--ff', '--no-edit', '--no-autostash', 'refs/remotes/root/sync-target'], expect.any(Object),
+    );
+    expect(vi.mocked(finalizeMergeCommit)).toHaveBeenCalledWith(task.worktreePath, {
+      env: { SAFE_GIT: '1' }, noVerify: true,
+      start: { head: 'p'.repeat(40), ref: 'refs/heads/task/test-task', mergeHead: 'm'.repeat(40) },
+    });
+  });
+
+  it.each(['committed', 'preserve'] as const)(
+    'does not abort or push when finalize stops with kind=%s',
+    async (kind) => {
+      const task = makeTask();
+      mockExecFileSync
+        .mockReturnValueOnce('' as never)
+        .mockImplementationOnce(() => { throw new Error('CONFLICT'); });
+      vi.mocked(finalizeMergeCommit).mockImplementationOnce(() => {
+        throw new MergeFinalizeError(kind, `stopped: ${kind}`);
+      });
+
+      expect(await syncBranchWithRoot(PROJECT_DIR, task)).toBe(false);
+
+      expect(mockExecFileSync).not.toHaveBeenCalledWith('git', ['merge', '--abort'], expect.anything());
+      expect(mockRelayPushCloneToOrigin).not.toHaveBeenCalled();
+      expect(mockLogError).toHaveBeenCalledWith(expect.stringContaining(`stopped: ${kind}`));
+    },
+  );
+
+  it('finishes an earlier published merge with hooks disabled before merging again', async () => {
+    const task = makeTask();
+    mockExecFileSync.mockReturnValue('' as never);
+    vi.mocked(finishPublishedMerge).mockReturnValueOnce(true);
+
+    expect(await syncBranchWithRoot(PROJECT_DIR, task)).toBe(true);
+
+    expect(vi.mocked(finishPublishedMerge)).toHaveBeenCalledWith(task.worktreePath, { SAFE_GIT: '1' });
+  });
+
+  it('stops without merging, aborting, or pushing when finishing an earlier published merge fails', async () => {
+    const task = makeTask();
+    mockExecFileSync.mockReturnValue('' as never);
+    vi.mocked(finishPublishedMerge).mockImplementationOnce(() => {
+      throw new MergeFinalizeError('committed', 'cleanup unfinished');
+    });
+
+    expect(await syncBranchWithRoot(PROJECT_DIR, task)).toBe(false);
+
+    expect(mockExecFileSync.mock.calls.some(([, args]) => (args as string[])[0] === 'merge')).toBe(false);
+    expect(mockRelayPushCloneToOrigin).not.toHaveBeenCalled();
+  });
+
+  it('aborts the merge when finalize reports an abortable failure', async () => {
+    const task = makeTask();
+    mockExecFileSync
+      .mockReturnValueOnce('' as never)
+      .mockImplementationOnce(() => { throw new Error('CONFLICT'); });
+    vi.mocked(finalizeMergeCommit).mockImplementationOnce(() => {
+      throw new MergeFinalizeError('abortable', 'pre-commit hook failed');
+    });
+
+    expect(await syncBranchWithRoot(PROJECT_DIR, task)).toBe(false);
+
+    expect(mockExecFileSync).toHaveBeenCalledWith('git', ['merge', '--abort'], expect.anything());
+    expect(mockRelayPushCloneToOrigin).not.toHaveBeenCalled();
   });
 
   it('does not throw when git merge --abort itself fails', async () => {

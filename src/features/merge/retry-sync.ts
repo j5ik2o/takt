@@ -3,7 +3,13 @@ import { resolve } from 'node:path';
 import type { PrGitOperations } from '../../core/workflow/system/pr-execution-context.js';
 import { runGitCommandAbortable } from '../../infra/task/clone-exec.js';
 import { suppressMergeDrivers } from '../../infra/task/git-merge-environment.js';
-import { buildGitMergeArgs } from '../../infra/task/git-merge-gate.js';
+import {
+  buildGitMergeArgs,
+  captureMergeStart,
+  finalizeMergeCommit,
+  finishPublishedMerge,
+  mayAbortAfterFinalizeFailure,
+} from '../../infra/task/git-merge-gate.js';
 import { captureSyncConflictFiles } from '../../infra/service/syncConflictFiles.js';
 import { runSyncConflictResolver } from '../../infra/service/runSyncConflictResolver.js';
 import { getErrorMessage } from '../../shared/utils/index.js';
@@ -26,6 +32,8 @@ export async function synchronizeRetryPrHead(options: RetrySyncOptions): Promise
   const git = async (args: string[]) =>
     (await runGitCommandAbortable(cwd, args, abortSignal, env)).stdout.trim();
   const mergeHeadPath = resolve(cwd, await git(['rev-parse', '--git-path', 'MERGE_HEAD']));
+  // An earlier retry may have published its merge commit and stopped before cleanup; only that is finished here.
+  finishPublishedMerge(cwd, env);
   if (existsSync(mergeHeadPath) || await git(['ls-files', '-u']) !== '') {
     throw new Error('PR retry clone has an unfinished merge');
   }
@@ -47,8 +55,9 @@ export async function synchronizeRetryPrHead(options: RetrySyncOptions): Promise
     if (mergeBase === originalHead) {
       await git(buildGitMergeArgs({ kind: 'merge', ffMode: 'ff-only', ref: headSha }));
     } else if (mergeBase !== headSha) {
+      const mergeStart = captureMergeStart(cwd, headSha, env);
       try {
-        await git(buildGitMergeArgs({ kind: 'merge', ffMode: 'no-ff', ref: headSha }));
+        await git(buildGitMergeArgs({ kind: 'merge', ffMode: 'no-ff', ref: headSha, noAutostash: true }));
       } catch (mergeError) {
         // MERGE_HEAD was absent before this operation, so only this merge is ours to abort.
         if (!existsSync(mergeHeadPath)) throw mergeError;
@@ -66,11 +75,10 @@ export async function synchronizeRetryPrHead(options: RetrySyncOptions): Promise
             throw new Error(response.error ?? 'AI conflict resolution failed');
           }
           conflictFiles.validateAndStage();
-          await git(['commit', '--no-edit']);
-          if (existsSync(mergeHeadPath) || await git(['ls-files', '-u']) !== '') {
-            throw new Error('PR retry merge did not complete');
-          }
+          finalizeMergeCommit(cwd, { env, start: mergeStart });
         } catch (error) {
+          // A published merge commit or a merge state that is no longer this attempt's must not be aborted.
+          if (!mayAbortAfterFinalizeFailure(error)) throw error;
           try {
             // Cleanup must still run when the task signal has been aborted.
             await runGitCommandAbortable(cwd, buildGitMergeArgs({ kind: 'abort' }), undefined, env);

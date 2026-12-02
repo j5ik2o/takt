@@ -4,7 +4,14 @@ import { createLogger, getErrorMessage } from '../../../shared/utils/index.js';
 import { runSyncConflictResolver } from '../../../infra/service/runSyncConflictResolver.js';
 import { captureSyncConflictFiles } from '../../../infra/service/syncConflictFiles.js';
 import { buildSafeGitEnvironment } from '../../../infra/task/git-environment.js';
-import { buildGitMergeArgs, finalizeMergeCommit } from '../../../infra/task/git-merge-gate.js';
+import {
+  buildGitMergeArgs,
+  captureMergeStart,
+  finalizeMergeCommit,
+  finishPublishedMerge,
+  type MergeStart,
+  mayAbortAfterFinalizeFailure,
+} from '../../../infra/task/git-merge-gate.js';
 import {
   type BranchActionTarget,
   resolveTargetBranch,
@@ -59,8 +66,22 @@ export async function syncBranchWithRoot(
   }
 
   let mergeConflict = false;
+  let mergeStart: MergeStart;
   try {
-    execFileSync('git', buildGitMergeArgs({ kind: 'merge', ffMode: 'ff', ref: SYNC_REF }), {
+    // A previous run may have published its merge commit and stopped before cleanup; finish that first.
+    if (finishPublishedMerge(
+      worktreePath,
+      await buildSafeGitEnvironment(worktreePath, { allowGitHooks: false, allowGitFilters: false }),
+    )) {
+      log.info('Finished cleanup of an already published merge commit', { worktreePath });
+    }
+    mergeStart = captureMergeStart(worktreePath, SYNC_REF);
+  } catch (err) {
+    logError(`Failed to read the sync start state: ${getGitCommandErrorDetail(err)}`);
+    return false;
+  }
+  try {
+    execFileSync('git', buildGitMergeArgs({ kind: 'merge', ffMode: 'ff', ref: SYNC_REF, noAutostash: true }), {
       cwd: worktreePath,
       encoding: 'utf-8',
       stdio: 'pipe',
@@ -102,9 +123,9 @@ export async function syncBranchWithRoot(
   if (response.status === 'done') {
     try {
       conflictFiles.validateAndStage();
-      finalizeMergeCommit(worktreePath, { env, noVerify: true });
+      finalizeMergeCommit(worktreePath, { env, noVerify: true, start: mergeStart });
     } catch (err) {
-      abortMerge(worktreePath);
+      if (mayAbortAfterFinalizeFailure(err)) abortMerge(worktreePath);
       logError(`Failed to finalize conflict resolution: ${getGitCommandErrorDetail(err)}`);
       return false;
     }
