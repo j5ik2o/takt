@@ -114,6 +114,33 @@ describe('git-merge-gate (#226 destructive tree collapse & #47 merge.ff)', () =>
     expect(() => finalizeMergeCommit(dir)).toThrow(/MERGE_HEAD|second_parent|parent/i);
   });
 
+  it('rejects wholesale collapse when multiple files conflict even without exclusive files', () => {
+    const dir = makeDir('takt-merge-gate-multi-conflict-');
+    initRepo(dir);
+    writeFileSync(join(dir, 'a.txt'), 'base-a\n');
+    writeFileSync(join(dir, 'b.txt'), 'base-b\n');
+    git(dir, ['add', '.']);
+    git(dir, ['commit', '-m', 'base']);
+
+    git(dir, ['checkout', '-b', 'pr-branch']);
+    writeFileSync(join(dir, 'a.txt'), 'pr-a\n');
+    writeFileSync(join(dir, 'b.txt'), 'pr-b\n');
+    git(dir, ['commit', '-am', 'pr']);
+
+    git(dir, ['checkout', 'main']);
+    writeFileSync(join(dir, 'a.txt'), 'main-a\n');
+    writeFileSync(join(dir, 'b.txt'), 'main-b\n');
+    git(dir, ['commit', '-am', 'main']);
+
+    git(dir, ['checkout', 'pr-branch']);
+    expect(() => git(dir, ['merge', '--ff', '--no-edit', 'main'])).toThrow();
+    const conflictFiles = captureSyncConflictFiles(dir);
+    writeFileSync(join(dir, 'a.txt'), 'main-a\n');
+    writeFileSync(join(dir, 'b.txt'), 'main-b\n');
+
+    expect(() => conflictFiles.validateAndStage()).toThrow(/MERGE_HEAD|second_parent|parent/i);
+  });
+
   it('does not false-positive on linear history or identical parent trees', () => {
     const dir = makeDir('takt-merge-gate-boundaries-');
     initRepo(dir);

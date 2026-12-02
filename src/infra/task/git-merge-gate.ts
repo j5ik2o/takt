@@ -103,6 +103,52 @@ function hasMergeHead(cwd: string, env?: NodeJS.ProcessEnv): boolean {
   }
 }
 
+function resolveMergeBase(
+  cwd: string,
+  firstParentOid: string,
+  secondParentOid: string,
+  env?: NodeJS.ProcessEnv,
+): string | undefined {
+  try {
+    return runGitText(cwd, ['merge-base', firstParentOid, secondParentOid], env);
+  } catch (error) {
+    if (isExitStatusOne(error)) return undefined;
+    throw error;
+  }
+}
+
+function changedPathsBetween(
+  cwd: string,
+  fromCommit: string,
+  toCommit: string,
+  env?: NodeJS.ProcessEnv,
+): Set<string> {
+  const output = execFileSync('git', ['diff', '--name-only', '-z', fromCommit, toCommit], {
+    cwd,
+    env,
+    encoding: 'utf8',
+    stdio: 'pipe',
+  });
+  return new Set(output.split('\0').filter(Boolean));
+}
+
+function isSinglePathMutualConflict(
+  cwd: string,
+  discardedParentOid: string,
+  keptParentOid: string,
+  env?: NodeJS.ProcessEnv,
+): boolean {
+  const mergeBase = resolveMergeBase(cwd, discardedParentOid, keptParentOid, env);
+  if (mergeBase === undefined || mergeBase === '') return false;
+  const discardedChanged = changedPathsBetween(cwd, mergeBase, discardedParentOid, env);
+  if (discardedChanged.size > 1) return false;
+  const keptChanged = changedPathsBetween(cwd, mergeBase, keptParentOid, env);
+  for (const path of discardedChanged) {
+    if (!keptChanged.has(path)) return false;
+  }
+  return true;
+}
+
 export function detectSingleParentTreeCollapse(
   check: MergeTreeInvariantCheck,
 ): MergeTreeCollapseViolation | undefined {
@@ -122,6 +168,9 @@ export function detectSingleParentTreeCollapse(
   }
 
   if (resultTreeOid === firstParentTreeOid) {
+    if (isSinglePathMutualConflict(cwd, secondParentOid, firstParentOid, env)) {
+      return undefined;
+    }
     return {
       collapsedTo: 'first_parent',
       resultTreeOid,
@@ -130,6 +179,9 @@ export function detectSingleParentTreeCollapse(
     };
   }
   if (resultTreeOid === secondParentTreeOid) {
+    if (isSinglePathMutualConflict(cwd, firstParentOid, secondParentOid, env)) {
+      return undefined;
+    }
     return {
       collapsedTo: 'second_parent',
       resultTreeOid,
