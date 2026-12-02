@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events';
+import * as fs from 'node:fs';
 import {
   chmodSync,
   existsSync,
@@ -17,6 +18,8 @@ import { join, resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
 import type { ChildProcess } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+vi.mock('node:fs', async (importOriginal) => ({ ...await importOriginal<typeof fs>() }));
 
 vi.mock('node:child_process', () => ({
   spawn: vi.fn(),
@@ -789,7 +792,7 @@ describe('Agy CLI arguments, --settings policy, N1 paired deny, and env isolatio
       expect(winEnv.SHELL).toBe('C:\\Program Files\\Git\\bin\\bash.exe');
     });
 
-    it('buildAgyEnv always normalizes on darwin regardless of sandbox mode (#344)', () => {
+    it('buildAgyEnv normalizes only on Darwin', () => {
       const nixPath = '/etc/profiles/per-user/u/bin:/usr/bin:/bin';
       const nixShell = '/etc/profiles/per-user/u/bin/zsh';
       process.env.PATH = nixPath;
@@ -808,17 +811,20 @@ describe('Agy CLI arguments, --settings policy, N1 paired deny, and env isolatio
       expect(winEnv.SHELL).toBe(nixShell);
     });
 
-    it.runIf(process.platform === 'darwin' && existsSync('/bin/zsh'))(
-      'normalizes Nix PATH and SHELL through provider call even when sandbox is disabled (#344)',
-      async () => {
-        stubSuccessfulSpawn();
-        const nixPath = '/etc/profiles/per-user/u/bin:/usr/bin:/bin';
-        const nixShell = '/etc/profiles/per-user/u/bin/zsh';
-        process.env.PATH = nixPath;
-        process.env.SHELL = nixShell;
+    it('normalizes Nix PATH and SHELL through a Darwin provider call when sandbox is disabled', async () => {
+      stubSuccessfulSpawn();
+      const nixPath = '/etc/profiles/per-user/u/bin:/usr/bin:/bin';
+      const nixShell = '/etc/profiles/per-user/u/bin/zsh';
+      process.env.PATH = nixPath;
+      process.env.SHELL = nixShell;
 
+      const realExistsSync = existsSync;
+      try {
+        vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
+        const shellExists = vi.spyOn(fs, 'existsSync')
+          .mockImplementation((path) => path === '/bin/zsh' || realExistsSync(path));
         const agent = getProvider(AGY_PROVIDER).setup({ name: 'coder' });
-        await agent.call('Edit without sandbox.', {
+        const response = await agent.call('Edit without sandbox.', {
           cwd: workspaceDir,
           model: DEFAULT_TEST_MODEL,
           permissionMode: 'edit',
@@ -830,10 +836,16 @@ describe('Agy CLI arguments, --settings policy, N1 paired deny, and env isolatio
           } as never,
         });
 
+        expect(response.status).toBe('done');
+        expect(shellExists).toHaveBeenCalledWith('/bin/zsh');
+        expect(captured?.args).not.toContain('--sandbox');
+        expect(captured?.settingsJson?.enableTerminalSandbox).toBe(false);
         expect(captured?.env?.PATH).toBe('/bin:/etc/profiles/per-user/u/bin:/usr/bin');
         expect(captured?.env?.SHELL).toBe('/bin/zsh');
-      },
-    );
+      } finally {
+        vi.restoreAllMocks();
+      }
+    });
 
     it.runIf(process.platform === 'darwin' && existsSync('/bin/zsh'))(
       'passes normalized PATH and SHELL to spawned agy process on darwin when sandbox is enabled',
