@@ -1,4 +1,4 @@
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 
 export type GitMergeFastForwardMode = 'ff' | 'no-ff' | 'ff-only';
 
@@ -69,30 +69,38 @@ function runGitText(cwd: string, args: readonly string[], env?: NodeJS.ProcessEn
   }).trim();
 }
 
+function isExitStatusOne(error: unknown): boolean {
+  return error instanceof Error && 'status' in error && error.status === 1;
+}
+
 function isAncestor(cwd: string, ancestor: string, descendant: string, env?: NodeJS.ProcessEnv): boolean {
-  const result = spawnSync('git', ['merge-base', '--is-ancestor', ancestor, descendant], {
-    cwd,
-    env,
-    encoding: 'utf8',
-    stdio: 'pipe',
-  });
-  if (result.error !== undefined) throw result.error;
-  if (result.status === 0) return true;
-  if (result.status === 1) return false;
-  throw new Error(`git merge-base --is-ancestor failed (${result.signal ?? result.status}): ${result.stderr.trim()}`);
+  try {
+    execFileSync('git', ['merge-base', '--is-ancestor', ancestor, descendant], {
+      cwd,
+      env,
+      encoding: 'utf8',
+      stdio: 'pipe',
+    });
+    return true;
+  } catch (error) {
+    if (isExitStatusOne(error)) return false;
+    throw error;
+  }
 }
 
 function hasMergeHead(cwd: string, env?: NodeJS.ProcessEnv): boolean {
-  const result = spawnSync('git', ['rev-parse', '-q', '--verify', 'MERGE_HEAD'], {
-    cwd,
-    env,
-    encoding: 'utf8',
-    stdio: 'pipe',
-  });
-  if (result.error !== undefined) throw result.error;
-  if (result.status === 0) return true;
-  if (result.status === 1) return false;
-  throw new Error(`git rev-parse MERGE_HEAD failed (${result.signal ?? result.status}): ${result.stderr.trim()}`);
+  try {
+    execFileSync('git', ['rev-parse', '-q', '--verify', 'MERGE_HEAD'], {
+      cwd,
+      env,
+      encoding: 'utf8',
+      stdio: 'pipe',
+    });
+    return true;
+  } catch (error) {
+    if (isExitStatusOne(error)) return false;
+    throw error;
+  }
 }
 
 export function detectSingleParentTreeCollapse(
