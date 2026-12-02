@@ -18,7 +18,17 @@ describe('agent-failure', () => {
   it('registers the stdout parse failure category', () => {
     expect(AGENT_FAILURE_CATEGORIES).toMatchObject({
       PROVIDER_STREAM_PARSE_ERROR: 'provider_stream_parse_error',
+      TOOL_PERMISSION_DENIED: 'tool_permission_denied',
     });
+    expect(
+      formatAgentFailure(
+        {
+          category: AGENT_FAILURE_CATEGORIES.TOOL_PERMISSION_DENIED,
+          reason: 'agy blocked tool use: denied actions: command (Bash)',
+        },
+        { includeCategoryPrefix: true },
+      ),
+    ).toBe('tool permission denied: agy blocked tool use: denied actions: command (Bash)');
   });
 
   it('creates and formats a stdout parse failure detail', () => {

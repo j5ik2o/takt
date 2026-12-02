@@ -16,6 +16,7 @@ vi.mock('cross-spawn', () => ({
 
 import { spawn } from 'node:child_process';
 import { ProviderRegistry, getProvider } from '../infra/providers/index.js';
+import { AGENT_FAILURE_CATEGORIES } from '../shared/types/agent-failure.js';
 import type { ProviderType, StreamEvent } from '../shared/types/provider.js';
 
 const AGY_PROVIDER = 'agy' as ProviderType;
@@ -30,6 +31,7 @@ interface SpawnPlan {
   exitCode?: number | null;
   signal?: NodeJS.Signals | null;
   keepOpen?: boolean;
+  onBeforeClose?: () => void;
 }
 
 function getFlagValue(args: readonly string[], flag: string): string | undefined {
@@ -50,6 +52,10 @@ describe('Agy NDJSON parser, StreamEvent mapping, N2/Trap error detection, and A
   let lastSettingsPath: string | undefined;
   let lastSettingsExistedAtSpawn: boolean;
   let lastKill: ReturnType<typeof vi.fn> | undefined;
+  let spawnedArgsHistory: string[][];
+  let spawnedSettingsPaths: Array<string | undefined>;
+  let spawnedSettingsExistedHistory: boolean[];
+  let spawnedStdinHistory: string[];
 
   beforeEach(() => {
     vi.mocked(spawn).mockReset();
@@ -70,6 +76,10 @@ describe('Agy NDJSON parser, StreamEvent mapping, N2/Trap error detection, and A
     lastSettingsPath = undefined;
     lastSettingsExistedAtSpawn = false;
     lastKill = undefined;
+    spawnedArgsHistory = [];
+    spawnedSettingsPaths = [];
+    spawnedSettingsExistedHistory = [];
+    spawnedStdinHistory = [];
   });
 
   afterEach(() => {
@@ -86,13 +96,26 @@ describe('Agy NDJSON parser, StreamEvent mapping, N2/Trap error detection, and A
     rmSync(tempRoot, { recursive: true, force: true });
   });
 
-  function stubSpawn(plan: SpawnPlan): void {
+  function stubSpawnSequence(plans: readonly SpawnPlan[]): void {
+    let callIndex = 0;
     vi.mocked(spawn).mockImplementation((_command, args) => {
+      const plan = plans[Math.min(callIndex, plans.length - 1)] ?? {};
+      const currentCallIndex = callIndex++;
       lastArgs = [...(args as string[])];
       lastSettingsPath = getFlagValue(lastArgs, '--settings');
       lastSettingsExistedAtSpawn = lastSettingsPath !== undefined && existsSync(lastSettingsPath);
+      spawnedArgsHistory.push(lastArgs);
+      spawnedSettingsPaths.push(lastSettingsPath);
+      spawnedSettingsExistedHistory.push(lastSettingsExistedAtSpawn);
 
       const stdin = new PassThrough();
+      let stdinBuf = '';
+      stdin.on('data', (chunk: Buffer | string) => {
+        stdinBuf += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+        spawnedStdinHistory[currentCallIndex] = stdinBuf;
+      });
+      spawnedStdinHistory[currentCallIndex] = '';
+
       const stdout = new PassThrough();
       const stderr = new PassThrough();
       const proc = new EventEmitter() as EventEmitter & Partial<ChildProcess>;
@@ -121,6 +144,7 @@ describe('Agy NDJSON parser, StreamEvent mapping, N2/Trap error detection, and A
           stderr.write(chunk);
         }
         if (!plan.keepOpen) {
+          plan.onBeforeClose?.();
           stdout.end();
           stderr.end();
           const exitCode = plan.exitCode === undefined ? 0 : plan.exitCode;
@@ -130,6 +154,10 @@ describe('Agy NDJSON parser, StreamEvent mapping, N2/Trap error detection, and A
 
       return proc as ChildProcess;
     });
+  }
+
+  function stubSpawn(plan: SpawnPlan): void {
+    stubSpawnSequence([plan]);
   }
 
   describe('Normal NDJSON stream parsing and StreamEvent conversion', () => {
@@ -867,6 +895,594 @@ describe('Agy NDJSON parser, StreamEvent mapping, N2/Trap error detection, and A
       expect(res.status).toBe('error');
       expect(res.error).toContain('stream listener exploded');
       expect(lastKill).toHaveBeenCalled();
+    });
+  });
+
+  describe('Bounded read_file soft-deny recovery and denied_actions fail-closed (#337)', () => {
+    it('recovers once via --conversation on read_file-only soft-deny, emits result once, aggregates usage, omits systemPrompt, and cleans up per-attempt tempDir', async () => {
+      stubSpawnSequence([
+        {
+          exitCode: 0,
+          stdoutLines: [
+            JSON.stringify({
+              event: 'init',
+              conversation_id: 'conv-recover-1',
+              init: { model: DEFAULT_TEST_MODEL, cwd: workspaceDir, permission_mode: 'proceed-in-sandbox' },
+            }),
+            JSON.stringify({
+              event: 'step_update',
+              step_type: 'agent_response',
+              state: 'DONE',
+              usage: { input_tokens: 100, output_tokens: 20, total_tokens: 120, cache_read_tokens: 10 },
+            }),
+            JSON.stringify({
+              event: 'result',
+              result: {
+                conversation_id: 'conv-recover-1',
+                status: 'SUCCESS',
+                response: '',
+                denied_actions: [{ action: 'read_file', display_name: 'ReadFile' }],
+              },
+            }),
+          ],
+        },
+        {
+          exitCode: 0,
+          stdoutLines: [
+            JSON.stringify({
+              event: 'init',
+              conversation_id: 'conv-recover-1',
+              init: { model: DEFAULT_TEST_MODEL, cwd: workspaceDir, permission_mode: 'proceed-in-sandbox' },
+            }),
+            JSON.stringify({
+              event: 'step_update',
+              step_type: 'agent_response',
+              state: 'DONE',
+              text_delta: 'Recovered inside workspace.',
+              usage: { input_tokens: 50, output_tokens: 15, total_tokens: 65, cache_read_tokens: 40 },
+            }),
+            JSON.stringify({
+              event: 'result',
+              result: {
+                conversation_id: 'conv-recover-1',
+                status: 'SUCCESS',
+                response: 'Recovered inside workspace.',
+                usage: { input_tokens: 999, output_tokens: 999, total_tokens: 1998, cache_read_tokens: 999 },
+              },
+            }),
+          ],
+        },
+      ]);
+
+      const events: StreamEvent[] = [];
+      const agent = getProvider(AGY_PROVIDER).setup({
+        name: 'coder',
+        systemPrompt: 'UNIQUE_SYSTEM_PROMPT_MARKER',
+      });
+      const res = await agent.call('Collect workspace assets.', {
+        cwd: workspaceDir,
+        model: DEFAULT_TEST_MODEL,
+        permissionMode: 'edit',
+        onStream: (event) => events.push(event),
+      });
+
+      expect(res.status).toBe('done');
+      expect(res.content).toBe('Recovered inside workspace.');
+      expect(res.sessionId).toBe('conv-recover-1');
+      expect(res.providerUsage).toEqual({
+        inputTokens: 150,
+        outputTokens: 35,
+        totalTokens: 185,
+        cacheReadInputTokens: 50,
+        usageMissing: false,
+      });
+
+      expect(spawnedArgsHistory).toHaveLength(2);
+      expect(getFlagValue(spawnedArgsHistory[0]!, '--conversation')).toBeUndefined();
+      expect(getFlagValue(spawnedArgsHistory[1]!, '--conversation')).toBe('conv-recover-1');
+      expect(spawnedArgsHistory[1]).toContain('--sandbox');
+      expect(spawnedStdinHistory[0]).toContain('UNIQUE_SYSTEM_PROMPT_MARKER');
+      expect(spawnedStdinHistory[1]).not.toContain('UNIQUE_SYSTEM_PROMPT_MARKER');
+
+      expect(spawnedSettingsPaths[0]).toBeDefined();
+      expect(spawnedSettingsPaths[1]).toBeDefined();
+      expect(spawnedSettingsPaths[0]).not.toBe(spawnedSettingsPaths[1]);
+      expect(spawnedSettingsExistedHistory).toEqual([true, true]);
+      expect(existsSync(spawnedSettingsPaths[0]!)).toBe(false);
+      expect(existsSync(spawnedSettingsPaths[1]!)).toBe(false);
+
+      const resultEvents = events.filter((event) => event.type === 'result');
+      expect(resultEvents).toHaveLength(1);
+      expect(resultEvents[0]?.data).toMatchObject({ success: true, result: 'Recovered inside workspace.' });
+    });
+
+    it('normalizes entry.action to lowercase when matching recoverable soft-deny actions (Condition 3)', async () => {
+      stubSpawnSequence([
+        {
+          exitCode: 0,
+          stdoutLines: [
+            JSON.stringify({
+              event: 'init',
+              conversation_id: 'conv-upper-read',
+              init: { model: DEFAULT_TEST_MODEL, cwd: workspaceDir, permission_mode: 'proceed-in-sandbox' },
+            }),
+            JSON.stringify({
+              event: 'result',
+              result: {
+                conversation_id: 'conv-upper-read',
+                status: 'SUCCESS',
+                response: '',
+                denied_actions: [{ action: 'READ_FILE', display_name: 'ReadFile' }],
+              },
+            }),
+          ],
+        },
+        {
+          exitCode: 0,
+          stdoutLines: [
+            JSON.stringify({
+              event: 'result',
+              result: {
+                conversation_id: 'conv-upper-read',
+                status: 'SUCCESS',
+                response: 'Recovered after uppercase action.',
+              },
+            }),
+          ],
+        },
+      ]);
+
+      const agent = getProvider(AGY_PROVIDER).setup({ name: 'coder' });
+      const res = await agent.call('Read files.', {
+        cwd: workspaceDir,
+        model: DEFAULT_TEST_MODEL,
+        permissionMode: 'edit',
+      });
+
+      expect(res.status).toBe('done');
+      expect(res.content).toBe('Recovered after uppercase action.');
+      expect(spawnedArgsHistory).toHaveLength(2);
+    });
+
+    it('fails closed without recovery when conversation_id is missing (Condition 1)', async () => {
+      stubSpawnSequence([
+        {
+          exitCode: 0,
+          stdoutLines: [
+            JSON.stringify({
+              event: 'result',
+              result: {
+                status: 'SUCCESS',
+                response: '',
+                denied_actions: [{ action: 'read_file', display_name: 'ReadFile' }],
+              },
+            }),
+          ],
+        },
+      ]);
+
+      const agent = getProvider(AGY_PROVIDER).setup({ name: 'coder' });
+      const res = await agent.call('Read files.', {
+        cwd: workspaceDir,
+        model: DEFAULT_TEST_MODEL,
+        permissionMode: 'edit',
+      });
+
+      expect(res.status).toBe('error');
+      expect(res.failureCategory).toBe(AGENT_FAILURE_CATEGORIES.TOOL_PERMISSION_DENIED);
+      expect(res.error).toContain('read_file (ReadFile)');
+      expect(spawnedArgsHistory).toHaveLength(1);
+    });
+
+    it.each([
+      ['empty response', ''],
+      ['non-empty response (cumulative or repeated denial)', 'Partial continuation text.'],
+    ])('does not treat continuation turn with remaining denied_actions as recovered (%s) (Condition 2)', async (_label, attempt2Response) => {
+      stubSpawnSequence([
+        {
+          exitCode: 0,
+          stdoutLines: [
+            JSON.stringify({
+              event: 'init',
+              conversation_id: 'conv-repeat-deny',
+              init: { model: DEFAULT_TEST_MODEL, cwd: workspaceDir, permission_mode: 'proceed-in-sandbox' },
+            }),
+            JSON.stringify({
+              event: 'result',
+              result: {
+                conversation_id: 'conv-repeat-deny',
+                status: 'SUCCESS',
+                response: '',
+                denied_actions: [{ action: 'read_file', display_name: 'ReadFile' }],
+              },
+            }),
+          ],
+        },
+        {
+          exitCode: 0,
+          stdoutLines: [
+            JSON.stringify({
+              event: 'result',
+              result: {
+                conversation_id: 'conv-repeat-deny',
+                status: 'SUCCESS',
+                response: attempt2Response,
+                denied_actions: [{ action: 'read_file', display_name: 'ReadFile' }],
+              },
+            }),
+          ],
+        },
+      ]);
+
+      const events: StreamEvent[] = [];
+      const agent = getProvider(AGY_PROVIDER).setup({ name: 'coder' });
+      const res = await agent.call('Read files.', {
+        cwd: workspaceDir,
+        model: DEFAULT_TEST_MODEL,
+        permissionMode: 'edit',
+        onStream: (event) => events.push(event),
+      });
+
+      expect(res.status).toBe('error');
+      expect(res.failureCategory).toBe(AGENT_FAILURE_CATEGORIES.TOOL_PERMISSION_DENIED);
+      expect(res.error).toContain('read_file (ReadFile)');
+      if (attempt2Response.length > 0) {
+        expect(res.partialOutput).toBe(attempt2Response);
+      }
+      expect(spawnedArgsHistory).toHaveLength(2);
+      expect(events.filter((event) => event.type === 'result')).toHaveLength(1);
+    });
+
+    it('recovers instead of silently succeeding when partial text precedes a read_file-only soft-deny', async () => {
+      stubSpawnSequence([
+        {
+          exitCode: 0,
+          stdoutLines: [
+            JSON.stringify({
+              event: 'init',
+              conversation_id: 'conv-partial-recover',
+              init: { model: DEFAULT_TEST_MODEL, cwd: workspaceDir, permission_mode: 'proceed-in-sandbox' },
+            }),
+            JSON.stringify({
+              event: 'result',
+              result: {
+                conversation_id: 'conv-partial-recover',
+                status: 'SUCCESS',
+                response: 'STARTING_OUTSIDE_READ\n',
+                denied_actions: [{ action: 'read_file', display_name: 'ReadFile' }],
+              },
+            }),
+          ],
+        },
+        {
+          exitCode: 0,
+          stdoutLines: [
+            JSON.stringify({
+              event: 'result',
+              result: {
+                conversation_id: 'conv-partial-recover',
+                status: 'SUCCESS',
+                response: 'Completed using workspace files.',
+              },
+            }),
+          ],
+        },
+      ]);
+
+      const agent = getProvider(AGY_PROVIDER).setup({ name: 'coder' });
+      const res = await agent.call('Read files.', {
+        cwd: workspaceDir,
+        model: DEFAULT_TEST_MODEL,
+        permissionMode: 'edit',
+      });
+
+      expect(res.status).toBe('done');
+      expect(res.content).toBe('Completed using workspace files.');
+      expect(spawnedArgsHistory).toHaveLength(2);
+    });
+
+    it('fails closed with partialOutput and tool_permission_denied when partial text precedes a non-recoverable denied_actions (Condition 6)', async () => {
+      stubSpawnSequence([
+        {
+          exitCode: 0,
+          stdoutLines: [
+            JSON.stringify({
+              event: 'init',
+              conversation_id: 'conv-partial-nonrec',
+              init: { model: DEFAULT_TEST_MODEL, cwd: workspaceDir, permission_mode: 'proceed-in-sandbox' },
+            }),
+            JSON.stringify({
+              event: 'result',
+              result: {
+                conversation_id: 'conv-partial-nonrec',
+                status: 'SUCCESS',
+                response: 'Partial output before command block.',
+                denied_actions: [{ action: 'command', display_name: 'Bash' }],
+              },
+            }),
+          ],
+        },
+      ]);
+
+      const agent = getProvider(AGY_PROVIDER).setup({ name: 'coder' });
+      const res = await agent.call('Run shell.', {
+        cwd: workspaceDir,
+        model: DEFAULT_TEST_MODEL,
+        permissionMode: 'edit',
+      });
+
+      expect(res.status).toBe('error');
+      expect(res.failureCategory).toBe(AGENT_FAILURE_CATEGORIES.TOOL_PERMISSION_DENIED);
+      expect(res.partialOutput).toBe('Partial output before command block.');
+      expect(res.error).toContain('command (Bash)');
+      expect(spawnedArgsHistory).toHaveLength(1);
+    });
+
+    it('fails closed without recovery on mixed denied_actions, hardDenials alongside read_file, or strict-readonly isolation', async () => {
+      // Mixed denied_actions
+      stubSpawnSequence([
+        {
+          exitCode: 0,
+          stdoutLines: [
+            JSON.stringify({
+              event: 'result',
+              result: {
+                conversation_id: 'conv-mixed',
+                status: 'SUCCESS',
+                response: '',
+                denied_actions: [
+                  { action: 'read_file', display_name: 'ReadFile' },
+                  { action: 'write_file', display_name: 'WriteFile' },
+                ],
+              },
+            }),
+          ],
+        },
+      ]);
+      const agent = getProvider(AGY_PROVIDER).setup({ name: 'coder' });
+      const mixedRes = await agent.call('Task.', {
+        cwd: workspaceDir,
+        model: DEFAULT_TEST_MODEL,
+        permissionMode: 'edit',
+      });
+      expect(mixedRes.status).toBe('error');
+      expect(mixedRes.failureCategory).toBe(AGENT_FAILURE_CATEGORIES.TOOL_PERMISSION_DENIED);
+      expect(spawnedArgsHistory).toHaveLength(1);
+
+      // hardDenials alongside read_file
+      spawnedArgsHistory = [];
+      stubSpawnSequence([
+        {
+          exitCode: 0,
+          stdoutLines: [
+            JSON.stringify({
+              event: 'step_update',
+              step_type: 'tool',
+              state: 'ERROR',
+              tool_name: 'read_file',
+              tool_info: {
+                name: 'read_file',
+                error: { message: 'permission check failed: Matches user-configured deny rule.' },
+              },
+            }),
+            JSON.stringify({
+              event: 'result',
+              result: {
+                conversation_id: 'conv-hard-and-soft',
+                status: 'SUCCESS',
+                response: '',
+                denied_actions: [{ action: 'read_file', display_name: 'ReadFile' }],
+              },
+            }),
+          ],
+        },
+      ]);
+      const hardRes = await agent.call('Task.', {
+        cwd: workspaceDir,
+        model: DEFAULT_TEST_MODEL,
+        permissionMode: 'edit',
+      });
+      expect(hardRes.status).toBe('error');
+      expect(hardRes.failureCategory).toBe(AGENT_FAILURE_CATEGORIES.TOOL_PERMISSION_DENIED);
+      expect(spawnedArgsHistory).toHaveLength(1);
+
+      // strict-readonly isolation
+      spawnedArgsHistory = [];
+      stubSpawnSequence([
+        {
+          exitCode: 0,
+          stdoutLines: [
+            JSON.stringify({
+              event: 'result',
+              result: {
+                conversation_id: 'conv-strict',
+                status: 'SUCCESS',
+                response: '',
+                denied_actions: [{ action: 'read_file', display_name: 'ReadFile' }],
+              },
+            }),
+          ],
+        },
+      ]);
+      const strictRes = await agent.call('Task.', {
+        cwd: workspaceDir,
+        model: DEFAULT_TEST_MODEL,
+        permissionMode: 'readonly',
+        internalAgentIsolation: 'strict-readonly',
+      });
+      expect(strictRes.status).toBe('error');
+      expect(strictRes.failureCategory).toBe(AGENT_FAILURE_CATEGORIES.TOOL_PERMISSION_DENIED);
+      expect(spawnedArgsHistory).toHaveLength(1);
+    });
+
+    it('returns agy execution aborted without throwing when abortSignal aborts before attempt 2 (Condition 5)', async () => {
+      const controller = new AbortController();
+      stubSpawnSequence([
+        {
+          exitCode: 0,
+          stdoutLines: [
+            JSON.stringify({
+              event: 'init',
+              conversation_id: 'conv-abort-mid',
+              init: { model: DEFAULT_TEST_MODEL, cwd: workspaceDir, permission_mode: 'proceed-in-sandbox' },
+            }),
+            JSON.stringify({
+              event: 'result',
+              result: {
+                conversation_id: 'conv-abort-mid',
+                status: 'SUCCESS',
+                response: '',
+                denied_actions: [{ action: 'read_file', display_name: 'ReadFile' }],
+              },
+            }),
+          ],
+        },
+      ]);
+
+      const agent = getProvider(AGY_PROVIDER).setup({ name: 'coder' });
+      const res = await agent.call('Read files.', {
+        cwd: workspaceDir,
+        model: DEFAULT_TEST_MODEL,
+        permissionMode: 'edit',
+        abortSignal: controller.signal,
+        onStream: (event) => {
+          if (event.type === 'init') {
+            controller.abort();
+          }
+        },
+      });
+
+      expect(res.status).toBe('error');
+      expect(res.error).toBe('agy execution aborted');
+      expect(spawnedArgsHistory).toHaveLength(1);
+    });
+
+    it('passes remaining printTimeoutMs budget to attempt 2 and fails closed without spawning when budget is exhausted (Condition 4)', async () => {
+      let now = 1_000_000;
+      const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+      try {
+        stubSpawnSequence([
+          {
+            exitCode: 0,
+            onBeforeClose: () => {
+              now += 4_000;
+            },
+            stdoutLines: [
+              JSON.stringify({
+                event: 'result',
+                result: {
+                  conversation_id: 'conv-timeout-ok',
+                  status: 'SUCCESS',
+                  response: '',
+                  denied_actions: [{ action: 'read_file', display_name: 'ReadFile' }],
+                },
+              }),
+            ],
+          },
+          {
+            exitCode: 0,
+            stdoutLines: [
+              JSON.stringify({
+                event: 'result',
+                result: {
+                  conversation_id: 'conv-timeout-ok',
+                  status: 'SUCCESS',
+                  response: 'Finished within remaining timeout.',
+                },
+              }),
+            ],
+          },
+        ]);
+
+        const agent = getProvider(AGY_PROVIDER).setup({ name: 'coder' });
+        const okRes = await agent.call('Read files.', {
+          cwd: workspaceDir,
+          model: DEFAULT_TEST_MODEL,
+          permissionMode: 'edit',
+          providerOptions: { agy: { printTimeoutMs: 10_000 } },
+        });
+        expect(okRes.status).toBe('done');
+        expect(getFlagValue(spawnedArgsHistory[0]!, '--print-timeout')).toBe('10000ms');
+        expect(getFlagValue(spawnedArgsHistory[1]!, '--print-timeout')).toBe('6000ms');
+
+        // Exhausted budget case
+        spawnedArgsHistory = [];
+        stubSpawnSequence([
+          {
+            exitCode: 0,
+            onBeforeClose: () => {
+              now += 10_000;
+            },
+            stdoutLines: [
+              JSON.stringify({
+                event: 'result',
+                result: {
+                  conversation_id: 'conv-timeout-exhausted',
+                  status: 'SUCCESS',
+                  response: 'Partial before budget exhausted.',
+                  denied_actions: [{ action: 'read_file', display_name: 'ReadFile' }],
+                },
+              }),
+            ],
+          },
+        ]);
+
+        const exhaustedRes = await agent.call('Read files.', {
+          cwd: workspaceDir,
+          model: DEFAULT_TEST_MODEL,
+          permissionMode: 'edit',
+          providerOptions: { agy: { printTimeoutMs: 10_000 } },
+        });
+        expect(exhaustedRes.status).toBe('error');
+        expect(exhaustedRes.failureCategory).toBe(AGENT_FAILURE_CATEGORIES.TOOL_PERMISSION_DENIED);
+        expect(exhaustedRes.partialOutput).toBe('Partial before budget exhausted.');
+        expect(spawnedArgsHistory).toHaveLength(1);
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
+
+    it('enforces Trap 3 conversation_id mismatch check on attempt 2 (Condition 5)', async () => {
+      stubSpawnSequence([
+        {
+          exitCode: 0,
+          stdoutLines: [
+            JSON.stringify({
+              event: 'result',
+              result: {
+                conversation_id: 'conv-trap3-origin',
+                status: 'SUCCESS',
+                response: '',
+                denied_actions: [{ action: 'read_file', display_name: 'ReadFile' }],
+              },
+            }),
+          ],
+        },
+        {
+          exitCode: 0,
+          stdoutLines: [
+            JSON.stringify({
+              event: 'result',
+              result: {
+                conversation_id: 'conv-trap3-unexpected-new',
+                status: 'SUCCESS',
+                response: 'Wrong session response.',
+              },
+            }),
+          ],
+        },
+      ]);
+
+      const agent = getProvider(AGY_PROVIDER).setup({ name: 'coder' });
+      const res = await agent.call('Read files.', {
+        cwd: workspaceDir,
+        model: DEFAULT_TEST_MODEL,
+        permissionMode: 'edit',
+      });
+
+      expect(res.status).toBe('error');
+      expect(res.failureCategory).toBe(AGENT_FAILURE_CATEGORIES.SESSION_CONTINUATION_UNSUPPORTED);
+      expect(spawnedArgsHistory).toHaveLength(2);
     });
   });
 });

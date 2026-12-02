@@ -18,7 +18,7 @@ export interface AgyHardDenial {
   readonly message: string;
 }
 
-interface UsageTotals {
+export interface UsageTotals {
   inputTokens?: number;
   outputTokens?: number;
   totalTokens?: number;
