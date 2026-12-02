@@ -195,7 +195,7 @@ export function resolveResourceContentWithSource(
   if (selectorInstruction) {
     assertSelectorInstructionResourcePathExtension(spec);
   }
-  if (spec.endsWith('.md') && (!selectorInstruction || !/\s/.test(spec))) {
+  if (spec.endsWith('.md') && !/[\r\n\t]/.test(spec) && (!selectorInstruction || !/\s/.test(spec))) {
     const resolved = resolveResourcePath(spec, workflowDir);
     const readPort = getWorkflowReadPort();
     const filePresent = readPort !== undefined

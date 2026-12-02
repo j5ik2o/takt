@@ -102,6 +102,10 @@ function isConfinedReadError(error: unknown): error is ConfinedReadError {
   return error instanceof ConfinedReadError;
 }
 
+export function hasConfinedReadErrorCause(error: unknown): boolean {
+  return findCause(error, isConfinedReadError) !== undefined;
+}
+
 function isApprovalFailure(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
   return error.message.startsWith('Approval ');

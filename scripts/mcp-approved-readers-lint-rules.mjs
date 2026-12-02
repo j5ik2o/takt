@@ -206,8 +206,43 @@ function resolveViaTypeChecker(context, localNode) {
   }
 }
 
-function escapeRegExp(value) {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+/** TypeScript AST から実在する相対再 export 宣言だけを抽出する（コメント・文字列リテラルを除外）。 */
+function parseStaticReexports(filePath, text) {
+  const sourceFile = ts.createSourceFile(filePath, text, ts.ScriptTarget.Latest, false);
+  const namedExports = [];
+  const namespaceExports = [];
+  const starSources = [];
+  for (const statement of sourceFile.statements) {
+    if (!ts.isExportDeclaration(statement) || statement.isTypeOnly) continue;
+    const specifier = statement.moduleSpecifier;
+    if (specifier === undefined || !ts.isStringLiteral(specifier) || !specifier.text.startsWith('.')) continue;
+    const source = specifier.text;
+    const clause = statement.exportClause;
+    if (clause === undefined) {
+      starSources.push(source);
+      continue;
+    }
+    if (ts.isNamespaceExport(clause)) {
+      namespaceExports.push({ exportedName: clause.name.text, source });
+      continue;
+    }
+    if (ts.isNamedExports(clause)) {
+      for (const element of clause.elements) {
+        if (element.isTypeOnly) continue;
+        const exportedName = element.name.text;
+        const originalName = element.propertyName?.text ?? exportedName;
+        namedExports.push({ exportedName, originalName, source });
+      }
+    }
+  }
+  return { namedExports, namespaceExports, starSources };
+}
+
+function isResolvableStaticTarget(fromFile, source) {
+  const targetFile = resolveRelativeTsFile(fromFile, source);
+  if (targetFile === undefined) return false;
+  const targetCallee = relative(repositoryRoot, targetFile).replaceAll('\\', '/');
+  return MODULE_TO_TARGET.has(targetCallee) || readModuleText(targetFile) !== undefined;
 }
 
 /** 静的チェーンフォールバック（TypeChecker なし環境用）: 最大 4 段まで再 export / export * を追跡する。 */
@@ -229,32 +264,19 @@ function resolveViaStaticReexports(fromFile, source, importedName, depth = 0, vi
   const text = readModuleText(nextFile);
   if (text === undefined) return undefined;
 
-  const escapedName = escapeRegExp(importedName);
+  const { namedExports, starSources } = parseStaticReexports(nextFile, text);
 
-  // export { Original as importedName } from './...'
-  const aliasPattern = new RegExp(
-    `export\\s*\\{[^}]*\\b([A-Za-z_$][A-Za-z0-9_$]*)\\s+as\\s+${escapedName}(?![A-Za-z0-9_$])[^}]*\\}\\s*from\\s*['"](\\.[^'"]+)['"]`,
-    'g',
-  );
-  const explicitAlias = [...text.matchAll(aliasPattern)][0];
-  if (explicitAlias !== undefined) {
-    return resolveViaStaticReexports(nextFile, explicitAlias[2], explicitAlias[1], depth + 1, visited);
-  }
-
-  // export { importedName } from './...'
-  const samePattern = new RegExp(
-    `export\\s*\\{[^}]*(?<![A-Za-z0-9_$])${escapedName}(?![A-Za-z0-9_$])(?!\\s+as\\s)[^}]*\\}\\s*from\\s*['"](\\.[^'"]+)['"]`,
-    'g',
-  );
-  const explicitSame = [...text.matchAll(samePattern)][0];
-  if (explicitSame !== undefined) {
-    return resolveViaStaticReexports(nextFile, explicitSame[1], importedName, depth + 1, visited);
+  // 実在する明示的再 export / 別名は export * より優先する。
+  for (const entry of namedExports) {
+    if (entry.exportedName !== importedName) continue;
+    if (isResolvableStaticTarget(nextFile, entry.source)) {
+      return resolveViaStaticReexports(nextFile, entry.source, entry.originalName, depth + 1, visited);
+    }
   }
 
   // export * from './...'
-  const starPattern = /export\s*\*\s*from\s*['"](\.[^'"]+)['"]/g;
-  for (const match of text.matchAll(starPattern)) {
-    const found = resolveViaStaticReexports(nextFile, match[1], importedName, depth + 1, visited);
+  for (const starSource of starSources) {
+    const found = resolveViaStaticReexports(nextFile, starSource, importedName, depth + 1, visited);
     if (found !== undefined) return found;
   }
 
@@ -274,33 +296,22 @@ function reexportedNamespaceTarget(fromFile, source, importedName, depth = 0, vi
   const text = readModuleText(nextFile);
   if (text === undefined) return undefined;
 
-  const escaped = escapeRegExp(importedName);
-  const nsExport = new RegExp(
-    `export\\s*\\*\\s*as\\s+${escaped}(?![A-Za-z0-9_$])\\s*from\\s*['"](\\.[^'"]+)['"]`,
-  );
-  const nsMatch = nsExport.exec(text);
-  if (nsMatch !== null) {
-    return { fromFile: nextFile, source: nsMatch[1] };
+  const { namedExports, namespaceExports, starSources } = parseStaticReexports(nextFile, text);
+
+  const nsEntry = namespaceExports.find((entry) => entry.exportedName === importedName);
+  if (nsEntry !== undefined) {
+    return { fromFile: nextFile, source: nsEntry.source };
   }
 
-  const relay = new RegExp(
-    `export\\s*\\{[^}]*\\b([A-Za-z_$][A-Za-z0-9_$]*)\\s+as\\s+${escaped}(?![A-Za-z0-9_$])[^}]*\\}\\s*from\\s*['"](\\.[^'"]+)['"]`,
-  );
-  const relayMatch = relay.exec(text);
-  if (relayMatch !== null) {
-    return reexportedNamespaceTarget(nextFile, relayMatch[2], relayMatch[1], depth + 1, visited);
+  for (const entry of namedExports) {
+    if (entry.exportedName !== importedName) continue;
+    if (isResolvableStaticTarget(nextFile, entry.source)) {
+      return reexportedNamespaceTarget(nextFile, entry.source, entry.originalName, depth + 1, visited);
+    }
   }
 
-  const relaySame = new RegExp(
-    `export\\s*\\{[^}]*(?<![A-Za-z0-9_$])${escaped}(?![A-Za-z0-9_$])(?!\\s+as\\s)[^}]*\\}\\s*from\\s*['"](\\.[^'"]+)['"]`,
-  );
-  const relaySameMatch = relaySame.exec(text);
-  if (relaySameMatch !== null) {
-    return reexportedNamespaceTarget(nextFile, relaySameMatch[1], importedName, depth + 1, visited);
-  }
-
-  for (const match of text.matchAll(/export\s*\*\s*from\s*['"](\.[^'"]+)['"]/g)) {
-    const found = reexportedNamespaceTarget(nextFile, match[1], importedName, depth + 1, visited);
+  for (const starSource of starSources) {
+    const found = reexportedNamespaceTarget(nextFile, starSource, importedName, depth + 1, visited);
     if (found !== undefined) return found;
   }
 

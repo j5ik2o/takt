@@ -718,4 +718,49 @@ describe('Issue #275: 同族ツール・ローダー内部 config 漏れ防止�
     expect(res.isError).toBe(true);
     expect(res.text).toContain(SCHEMA_INVALID_CODE);
   });
+
+  it('改行・復帰・タブを含む .md 末尾のインライン本文は withWorkflowReadPort 下でもファイル判定せずそのまま返す', () => {
+    const wfDir = join(project, '.takt', 'workflows');
+    writeFileSync(join(wfDir, 'reference.md'), 'file-body\n');
+
+    const scope = createConfinedWorkflowScope({
+      cwd: brandCheckedCwd(project),
+      allowedProjectRoot: brandCheckedCwd(project),
+      globalConfigDirectory: configDir,
+    });
+    withWorkflowReadPort(scope.port, () => {
+      const multiline = '参照してください:\nreference.md';
+      expect(resolveResourceContentWithSource(multiline, wfDir)?.content).toBe(multiline);
+      expect(resolveResourceContentWithSource('./reference.md', wfDir)?.content).toBe('file-body\n');
+    });
+  });
+
+  it('同期 fs 操作が例外を送出した場合も fsProbe が試行を記録してから再送出する', async () => {
+    const fs = await import('node:fs');
+    const missingOutside = join(outsideDir, 'does-not-exist-probe-check');
+    const probe = recordFsOps((target) => target === missingOutside);
+    expect(() => fs.lstatSync(missingOutside)).toThrow();
+    probe.stop();
+    expect(probe.ops).toContain(`lstatSync ${missingOutside}`);
+  });
+
+  it('takt_enqueue_goal_task は範囲外を指す .takt/runtime.yaml シンボリックリンクを拒否し対象を開かない', async () => {
+    const secretRuntime = join(outsideDir, 'secret-runtime.yaml');
+    writeFileSync(secretRuntime, `invalid: [unterminated ${marker}\n`);
+    symlinkSync(secretRuntime, join(project, '.takt', 'runtime.yaml'));
+
+    const probe = recordFsOps((target) => target === secretRuntime);
+    const res = await callTool('all', 'takt_enqueue_goal_task', {
+      cwd: project,
+      goalId,
+      purpose: 'reject symlinked runtime.yaml during enqueue',
+      task: 'do nothing',
+      workflow: 'safe',
+    });
+    probe.stop();
+    expect(res.isError).toBe(true);
+    expect(res.text).toContain('CONFIG_PATH_NOT_ALLOWED');
+    expect(res.text).not.toContain(marker);
+    expect(probe.ops).toEqual([]);
+  });
 });

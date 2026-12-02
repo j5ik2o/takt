@@ -161,6 +161,7 @@ describe('Issue #275: ESLint 関所迂回検知契約（takt/mcp-approved-reader
     ['barrel 経由のワークフロー生 reader import', 'barrel-workflow-import.ts', 1],
     ['別名再 export 経由のワークフロー生 reader 呼出し', 'reexport-workflow-alias-call.ts', 1],
     ['名前空間再 export のネスト経由ワークフロー生 reader 呼出し', 'reexport-namespace-workflow-member-call.ts', 1],
+    ['コメント内再 export に隠されない文字列メンバー参照の呼出し', 'reexport-commented-shadow-call.ts', 1],
     ['ワークフロー生 reader の動的 import', 'dynamic-import-workflow.ts', 1],
     ['runtime/config 生 reader の直接 import', 'direct-runtime-config-import.ts', 2],
   ])('%s を takt/mcp-approved-readers-only が診断する', async (_label, file, expectedCount) => {

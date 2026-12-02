@@ -42,9 +42,14 @@ export function recordingFs(actual: Module, promisesApi: boolean): Module {
     const original = actual[operation];
     if (typeof original !== 'function') continue;
     const replacement = (...args: unknown[]): unknown => {
-      const result = (original as Callable)(...args);
-      record(operation, args[0], args, result);
-      return promisesApi && operation === 'open' ? (result as Promise<object>).then(recordingHandle) : result;
+      try {
+        const result = (original as Callable)(...args);
+        record(operation, args[0], args, result);
+        return promisesApi && operation === 'open' ? (result as Promise<object>).then(recordingHandle) : result;
+      } catch (error) {
+        record(operation, args[0], args);
+        throw error;
+      }
     };
     // realpath.native などの付属の関数は、元のものを保つ。
     wrapped[operation] = Object.assign(replacement, original);

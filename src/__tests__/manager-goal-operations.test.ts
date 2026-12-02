@@ -12,7 +12,7 @@ const doubles = vi.hoisted(() => ({ get: vi.fn(), update: vi.fn(), states: vi.fn
 vi.mock('../infra/goals/store.js', () => ({ GoalStore: class { get = doubles.get; update = doubles.update; } }));
 vi.mock('../infra/task/runner.js', () => ({ TaskRunner: class { listTaskStateItems = doubles.states; listAllTaskItems = doubles.tasks; } }));
 vi.mock('../infra/task/enqueueService.js', () => ({ enqueueTask: doubles.enqueue }));
-vi.mock('../features/mcp/scope/readers.js', () => ({ readApprovedWorkflowConfig: doubles.workflow, listApprovedWorkflows: vi.fn(() => []) }));
+vi.mock('../features/mcp/scope/readers.js', () => ({ readApprovedWorkflowConfig: doubles.workflow, listApprovedWorkflows: vi.fn(() => []), withApprovedConfigReadPort: (_approval: unknown, action: () => unknown) => action() }));
 vi.mock('../features/manager/autoRun.js', () => ({ ensureManagerRun: doubles.ensure }));
 vi.mock('../features/manager/notifications.js', () => ({ resolveManagerNotificationOptions: () => ({ policy: {}, mainMerge: 'approve' }), sendSavedGoalNotifications: vi.fn() }));
 vi.mock('../features/mcp/operations.js', async (original) => ({ ...await original<typeof import('../features/mcp/operations.js')>(), assertCwdAllowedByMcpRoot: vi.fn() }));

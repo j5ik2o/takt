@@ -12,7 +12,7 @@ import { saveEnqueuedTaskFile } from '../../infra/task/enqueuedTaskFile.js';
 import { resolveGitRepositoryDirectory } from '../../infra/task/repositoryDirectory.js';
 import { assertCwdAllowedByMcpRoot, errorResult, jsonResult, type McpOperationDependencies } from './operations.js';
 import { approvalInvalidError } from './scope/publicDiagnostics.js';
-import { listApprovedWorkflows, readApprovedWorkflowConfig } from './scope/readers.js';
+import { listApprovedWorkflows, readApprovedWorkflowConfig, withApprovedConfigReadPort } from './scope/readers.js';
 import { isSameCanonicalPath } from '../../shared/utils/pathBoundary.js';
 import type { EnqueueGoalTaskInput, ListGoalsInput } from './schemas.js';
 import { TaskRunner } from '../../infra/task/runner.js';
@@ -57,7 +57,7 @@ export async function enqueueTaktGoalTask(input: EnqueueGoalTaskInput, deps: Mcp
         }
         const approvedWorkflow = readApprovedWorkflowConfig(deps.workflowApproval, deps.configApproval, { identifier: input.workflow });
         signal.throwIfAborted();
-        const created = await enqueueTask({
+        const created = await withApprovedConfigReadPort(deps.configApproval, () => enqueueTask({
           cwd: input.cwd, task: taskContent, workflow: input.workflow,
           resolvedWorkflow: approvedWorkflow,
           ...(input.runtimeAssignment === undefined ? {} : { runtimeAssignment: input.runtimeAssignment }),
@@ -65,7 +65,7 @@ export async function enqueueTaktGoalTask(input: EnqueueGoalTaskInput, deps: Mcp
           ...(input.workKey === undefined ? {} : { goalWorkKey: input.workKey }),
           worktree: true, autoPr: input.autoPr ?? false, shouldPublishBranchToOrigin: input.shouldPublishBranchToOrigin ?? false,
           taskContext: { baseBranch: goal.branch }, abortSignal: signal,
-        }, saveTaskFile);
+        }, saveTaskFile));
         enqueued = true;
         await store.update(goal.id, (current) => appendGoalWorkLog(current, {
           summary: `Submitted ${created.taskName}: ${input.purpose}`,

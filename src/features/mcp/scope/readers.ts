@@ -40,6 +40,7 @@ import {
   type WorkflowApprovalTarget,
 } from './approval.js';
 import {
+  hasConfinedReadErrorCause,
   toPublicConfigError,
   toPublicRuntimeError,
   toPublicWorkflowError,
@@ -387,5 +388,27 @@ export function readApprovedRuntimeAssignments(
     });
   } catch (error) {
     throw toPublicRuntimeError(error);
+  }
+}
+
+export async function withApprovedConfigReadPort<T>(
+  target: Approved<'config'>,
+  action: () => Promise<T> | T,
+): Promise<T> {
+  let scope: ReturnType<typeof createConfinedWorkflowScope>;
+  try {
+    const entry = requireApproval(target, 'config', APPROVAL_PURPOSE_GET);
+    const cfgTarget = configTargetOf(entry);
+    scope = createConfinedWorkflowScope(cfgTarget);
+  } catch (error) {
+    throw toPublicConfigError(error);
+  }
+  try {
+    return await withWorkflowReadPort(scope.port, action);
+  } catch (error) {
+    if (hasConfinedReadErrorCause(error)) {
+      throw toPublicConfigError(error);
+    }
+    throw error;
   }
 }
