@@ -242,6 +242,7 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build
+      - run: npm test -- src/__tests__/agy-settings-and-security.test.ts
       - run: npm test -- src/__tests__/private-file.test.ts src/__tests__/resume-report-snapshot.test.ts src/__tests__/promptEvalProbeLifecycle.test.ts src/__tests__/runtime-environment-windows.test.ts src/__tests__/executable-path.test.ts src/__tests__/spawn.test.ts src/__tests__/managed-spawn.test.ts src/__tests__/windows-executable-shadowing.test.ts src/__tests__/windows-long-cwd-helper-spawn.test.ts src/__tests__/claude-sdk-runtime-managed-windows.integration.test.ts
       - name: Verify bounded command process-tree termination on Windows
         run: npm test -- src/__tests__/bounded-command-runner.integration.test.ts
