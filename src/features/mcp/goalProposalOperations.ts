@@ -9,7 +9,7 @@ import type { ManagerGoalSummary } from '../../infra/goals/schema.js';
 import { resolveCurrentManagerAssignment, type ManagerAssignmentIdentity } from '../manager/assignment.js';
 import { ConversationIpcClient } from '../manager/conversationIpcClient.js';
 import type { ConversationCommand, OperationResult } from '../manager/conversationPort.js';
-import { assertCwdAllowedByMcpRoot, errorResult, isPathAllowedByMcpRoot, jsonResult, type McpOperationDependencies } from './operations.js';
+import { assertCwdAllowedByMcpRoot, errorResult, isPathAllowedByMcpRoot, jsonResult, type AllowedMcpRoot, type McpOperationDependencies } from './operations.js';
 import { goalValuePage, selectGoalValue } from './goalResponse.js';
 import { pagedResult } from './response.js';
 import type {
@@ -95,7 +95,7 @@ function proposalFields(summary: ManagerGoalSummary) {
 }
 
 // ワークスペースの会話は許可ルート外のリポジトリを含みうるため、cwd とは別に登録先を検証する。
-async function readAllowedPendingProposal(owner: ProposalOwner, allowedProjectRoot: string | undefined) {
+async function readAllowedPendingProposal(owner: ProposalOwner, allowedProjectRoot: AllowedMcpRoot | undefined) {
   const store = new ConversationStateStore(await resolveDaemonConfigDirectory(getGlobalConfigDir()));
   const pending = (await store.read(owner.conversationId))?.record.pending ?? null;
   if (pending !== null && !isPathAllowedByMcpRoot(pending.repositoryDirectory, allowedProjectRoot)) {

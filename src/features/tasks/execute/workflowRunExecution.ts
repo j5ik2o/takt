@@ -24,6 +24,7 @@ export interface WorkflowRunTerminalOutcome {
   readonly status: WorkflowRunTerminalStatus;
   readonly iteration: number;
   readonly reason?: string;
+  readonly workflowHasCaccia?: boolean;
 }
 
 export interface RunFinalization {

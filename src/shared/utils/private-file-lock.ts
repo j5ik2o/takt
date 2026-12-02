@@ -3,6 +3,7 @@ import { unlinkSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import {
   ensurePrivateDirectory,
+  isPublishedPrivateArtifactError,
   PrivateArtifactContentWriteFailedError,
   PrivateArtifactPublicationConflictError,
   readPrivateFileState,
@@ -142,6 +143,9 @@ function tryAcquirePrivateFileLock(lockPath: string): TryAcquireResult {
       writeNewPrivateFileWithMode(lockPath, content, LOCK_MODE);
     } catch (error) {
       // Only a failed unpublished temporary artifact is safe to retry.
+      if (isPublishedPrivateArtifactError(error)) {
+        throw error;
+      }
       if (((error as NodeJS.ErrnoException).code === 'ENOSPC')
         || error instanceof PrivateArtifactContentWriteFailedError) {
         throw new PrivateFileLockAcquisitionError(error instanceof Error ? error.message : String(error), 'ENOSPC', (error as NodeJS.ErrnoException).errno, { cause: error });
@@ -157,6 +161,9 @@ function tryAcquirePrivateFileLock(lockPath: string): TryAcquireResult {
     orphanedLocks.delete(resolve(lockPath));
     return { acquired: { state: acquired.state, content } };
   } catch (error) {
+    if (isPublishedPrivateArtifactError(error)) {
+      throw error;
+    }
     if (!(error instanceof PrivateArtifactPublicationConflictError)
       && !String(error).includes('already exists')) {
       throw error;
@@ -212,6 +219,28 @@ export async function runPrivateFileExclusiveAsync<Result>(
     options.onWait?.();
     await new Promise<void>((resolvePromise) => setTimeout(resolvePromise, LOCK_RETRY_DELAY_MS));
   }
+}
+
+/** One held lock and exactly the file it created, so release removes only what this call took. */
+export interface PrivateFileLockHandle {
+  readonly acquired: true;
+  readonly release: () => unknown;
+}
+
+/**
+ * Try once without waiting. Returns the held lock, or a timeout error when another holder has it;
+ * a batched caller keeps that item for the next attempt instead of queueing.
+ */
+export function tryAcquirePrivateFileLockHandle(
+  lockPath: string,
+): PrivateFileLockHandle | { readonly acquired: false; readonly reason: Error } {
+  ensurePrivateDirectory(dirname(lockPath));
+  const result = tryAcquirePrivateFileLock(lockPath);
+  if (result.acquired === undefined) {
+    return { acquired: false, reason: new PrivateFileLockTimeoutError(lockPath) };
+  }
+  const acquired = result.acquired;
+  return { acquired: true, release: () => releasePrivateFileLock(lockPath, acquired) };
 }
 
 export function runPrivateFileExclusive<Result>(

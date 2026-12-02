@@ -9,6 +9,7 @@ import { acquireProjectExecutionLock, getProjectExecutionOwner, ProjectExecution
   type ProjectExecutionLock } from '../../infra/task/project-execution-lock.js';
 import { executeRunTaskAndCompleteWithDetails } from '../tasks/execute/runTaskExecution.js';
 import { CLAIM_RETRY_INTERVAL_MS, failInterruptedTasksWithGoalEvents, publishSetupFailure, publishTaskCompletion } from '../tasks/execute/claimTasks.js';
+import { prMergeCloneHoldReason } from '../tasks/execute/prMergeCloneClaimGate.js';
 import { runTaskFinishHooksForStates } from '../tasks/execute/taskFinishHook.js';
 import { PendingSetupFailures, type ReleasedSetupFailure } from '../tasks/execute/pendingSetupFailures.js';
 import { checkQueuedTaskProviders } from '../tasks/execute/providerPreflight.js';
@@ -16,9 +17,11 @@ import type { PendingTaskReason, ProjectClaimRetry, ProjectStartResult, ProjectW
 import type { TaskInfo, TaskState } from '../../infra/task/types.js';
 import { TaskClaimLockAcquisitionError, type TaskClaimResult } from '../../infra/task/taskLifecycleService.js';
 import { PrivateFileLockAcquisitionError } from '../../shared/utils/private-file-lock.js';
+import { isPublishedPrivateArtifactError } from '../../shared/utils/private-file.js';
 import { createLogger } from '../../shared/utils/debug.js';
 import { getErrorMessage } from '../../shared/utils/error.js';
 import { sanitizeSensitiveText } from '../../shared/utils/sensitiveText.js';
+import { resolveCompletionAttemptRef } from '../../infra/task/goalCompletionContract.js';
 import { terminateManagedProcesses } from '../../shared/utils/spawn.js';
 import { prepareSharedServerPoolForForcedShutdown } from '../../infra/opencode/server-pool.js';
 import { RemoteTaskLifecycle } from '../../infra/task/remoteTaskLifecycle.js';
@@ -56,6 +59,9 @@ export class BuiltinProjectRuntime implements WorkerProject {
     private readonly onFinishHooksChanged?: (taskNames: readonly string[]) => void,
     private readonly sendWarning?: (message: string) => void) {
     const onAcquisitionError = (error: unknown): never => {
+      if (isPublishedPrivateArtifactError(error)) {
+        throw error;
+      }
       if (error instanceof Error && 'code' in error && error.code === 'ENOSPC') {
         throw new TaskClaimLockAcquisitionError(error.message, 'ENOSPC', { cause: error });
       }
@@ -77,6 +83,7 @@ export class BuiltinProjectRuntime implements WorkerProject {
   }
 
   private isAcquisitionFailure(error: unknown): boolean {
+    if (isPublishedPrivateArtifactError(error)) return false;
     return error instanceof TaskClaimLockAcquisitionError
       || error instanceof PrivateFileLockAcquisitionError && error.code === 'ENOSPC';
   }
@@ -96,12 +103,14 @@ export class BuiltinProjectRuntime implements WorkerProject {
     const retry = this.retryPending();
     if (retry !== undefined) return retry;
     try {
-      failInterruptedTasksWithGoalEvents(this.runner, this.cwd);
+      // #294: stale saved PR merge tasks are re-checked under their clone gates before their
+      // failure is saved; a task another execution holds is left as it is.
+      await failInterruptedTasksWithGoalEvents(this.runner, this.cwd);
       const autoRun = resolveManagerConfig(this.cwd).autoRun;
       const owner = getProjectExecutionOwner(this.cwd);
       const available = autoRun && this.preparationFailure === undefined
         && (owner === undefined || owner.pid === process.pid);
-      const tasks = this.store.read().tasks.filter((task) => {
+      const pending = this.store.read().tasks.filter((task) => {
         if (!autoRun || task.status !== 'pending' || task.goal_id === undefined || task.deletion !== undefined) return false;
         try {
           const goal = new GoalStore(this.cwd).getSync(task.goal_id);
@@ -112,7 +121,7 @@ export class BuiltinProjectRuntime implements WorkerProject {
           return false;
         }
       });
-      if (this.config === undefined || (tasks.length > 0 && this.active.size === 0 && this.starting.size === 0)) this.resolveConfig();
+      if (this.config === undefined || (pending.length > 0 && this.active.size === 0 && this.starting.size === 0)) this.resolveConfig();
       const origin = this.remoteEnabled ? await this.remoteTasks.origin() : undefined;
       const remoteRecords = this.remoteEnabled ? this.remoteTasks.records() : [];
       if (remoteRecords.some((record) => record.status === 'running') && this.lock === undefined
@@ -120,6 +129,10 @@ export class BuiltinProjectRuntime implements WorkerProject {
         this.lock = acquireProjectExecutionLock(this.cwd, 'run');
         this.lock.updateState('running');
       }
+      // #294: a pending saved PR merge clone whose swap cannot be checked, or whose gate another
+      // execution holds, is not offered to the worker; it stays pending for the next inspection.
+      const tasks = pending.filter((task) => task.merge_task !== true
+        || prMergeCloneHoldReason(this.cwd, task.worktree_path ?? '') === undefined);
       return { concurrency: this.config!.concurrency, available,
         ...(remoteRecords.length === 0 ? {} : { remoteRecords }),
         tasks: tasks.map((task) => ({ taskName: task.name, mergeTask: task.merge_task === true,
@@ -308,8 +321,9 @@ export class BuiltinProjectRuntime implements WorkerProject {
         { abortSignal: this.controller.signal, outputMode: 'silent', publishesGoalCompletion: true },
         this.config.ignoreExceed ? { ignoreIterationLimit: true } : undefined)
         .then((result) => {
-          if (result.completion === undefined || result.runSlug === undefined) {
-            log.error('Goal task completion is missing its saved result or run identifier', { goalId: record.goal_id, task: taskName });
+          if (result.completion === undefined
+            || resolveCompletionAttemptRef({ ...(result.runSlug === undefined ? {} : { runSlug: result.runSlug }), executionId: result.executionId ?? task.executionId }) === undefined) {
+            log.error('Goal task completion is missing its saved result or attempt identifier', { goalId: record.goal_id, task: taskName });
             settled = true;
             return;
           }

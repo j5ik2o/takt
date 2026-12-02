@@ -13,11 +13,14 @@ import {
   type ResolvedTaskRetryMetadata,
   buildTerminalTaskRecord,
   generateTaskName,
-  markNormalCompletionPublicationPending,
+  appendPendingCompletionPublication,
 } from './taskRecordMutations.js';
+import { resolveCompletionAttemptRef, sameCompletionAttemptRef } from './goalCompletionContract.js';
 import { findActiveTaskTargetConflict } from './activeTaskTarget.js';
-import { TASK_RESTART_POINT_KEY } from './taskExecutionSchemas.js';
+import { TASK_RESTART_POINT_KEY, MERGE_CLONE_OPERATION_ID_PATTERN } from './taskExecutionSchemas.js';
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { resolve as resolvePath } from 'node:path';
 import { getErrorMessage } from '../../shared/utils/error.js';
 import { createLogger } from '../../shared/utils/debug.js';
 
@@ -29,6 +32,7 @@ import { GoalStore } from '../goals/store.js';
 import { isGoalPaused } from '../goals/state.js';
 import { withGoalExecutionLock } from '../goals/execution-lock.js';
 import { PrivateFileLockTimeoutError } from '../../shared/utils/private-file-lock.js';
+import { isPublishedPrivateArtifactError } from '../../shared/utils/private-file.js';
 import type { GoalTaskSetupGuard } from './goalTaskSetupGuard.js';
 import type { MergeMethod } from '../../core/models/config-types.js';
 import type { PrExecutionContext } from '../../core/workflow/system/pr-execution-context.js';
@@ -43,6 +47,10 @@ export interface PrMergeTaskInput {
   workflow: string; method: MergeMethod; worktreePath: string;
   threatCheckMaxDiffBytes: number;
   concurrency?: number;
+  /** #294: the caller's clone gate lease; the direct entry takes it before the first store write. */
+  gateLease?: unknown;
+  /** #294: the sibling journal name of the planned clone; a new task refuses a used path. */
+  plannedJournalPath?: string;
 }
 
 export type TaskClaimLockFailureCode = 'ENOSPC' | 'TIMEOUT';
@@ -72,6 +80,33 @@ function formatGoalList(items: readonly string[]): string {
 }
 
 /**
+ * #294: a new merge task starts from a planned clone that is really unused. The entry already
+ * holds the clone gate of the planned path, so this checks that the path, its journal, a running
+ * task's reservation of it, and a journal left by an earlier failed attempt are all absent.
+ */
+function assertPlannedPrMergeCloneUnused(
+  input: PrMergeTaskInput, tasks: readonly TaskRecord[], record: TaskRecord,
+): void {
+  const planned = normalizeClonePath(input.worktreePath);
+  if (existsSync(input.worktreePath)) {
+    throw new Error(`Planned PR merge clone path is already in use: ${input.worktreePath}`);
+  }
+  if (input.plannedJournalPath !== undefined && existsSync(input.plannedJournalPath)) {
+    throw new Error(`Planned PR merge clone journal already exists: ${input.plannedJournalPath}`);
+  }
+  const reserved = tasks.find((task) => task.name !== record.name && task.worktree_path !== undefined
+    && normalizeClonePath(task.worktree_path) === planned);
+  if (reserved !== undefined) {
+    throw new Error(`Planned PR merge clone path is saved by task ${reserved.name}`);
+  }
+}
+
+/** The same path comparison everywhere: both sides are resolved against the working directory. */
+export function normalizeClonePath(clonePath: string): string {
+  return resolvePath(clonePath);
+}
+
+/**
  * The store-only body of TaskLifecycleService.clearCompletionPublicationPending (#170, #195-#197).
  * Callers that hold a TaskStore but no TaskLifecycleService (RemoteTaskLifecycle) clear the mark
  * through this function, so the identity check stays in one place.
@@ -85,23 +120,47 @@ export function clearCompletionPublicationPendingFromStore(
   store.update((current) => {
     let changed = false;
     const tasks = current.tasks.map((task) => {
-      if (task.name === taskName
-        && task.goal_id === identity.goalId
-        && task.status === identity.status
-        && task.run_slug === identity.runSlug
-        && task.execution_id === identity.executionId
-        && task.completion_publication_pending === true
-        && task.deletion === undefined) {
-        changed = true;
-        const clearedRecord: TaskRecord = { ...task, completion_publication_pending: undefined };
-        cleared = clearedRecord;
-        return clearedRecord;
-      }
-      return task;
+      if (task.name !== taskName || task.deletion !== undefined) return task;
+      const next = removeMatchingPendingCompletion(task, identity);
+      if (next === undefined) return task;
+      changed = true;
+      cleared = next;
+      return next;
     });
     return changed ? { tasks } : undefined;
   });
   return cleared;
+}
+
+/**
+ * Removes exactly the outbox entry of one attempt, and the legacy mark when it names the same
+ * attempt. The task status is deliberately not compared: a late clear must still find its own
+ * entry after a requeue moved the task back to `pending` (#227).
+ */
+function removeMatchingPendingCompletion(
+  task: TaskRecord,
+  identity: { goalId?: string; status: TaskRecord['status']; runSlug?: string; executionId?: string },
+): TaskRecord | undefined {
+  const outbox = task.pending_completion_publications ?? [];
+  const identityAttempt = resolveCompletionAttemptRef({ runSlug: identity.runSlug, executionId: identity.executionId });
+  const retained = outbox.filter((entry) => {
+    if (entry.goal_id !== identity.goalId || entry.status !== identity.status) return true;
+    const entryAttempt = resolveCompletionAttemptRef({ runSlug: entry.run_slug, executionId: entry.execution_id });
+    if (entryAttempt === undefined || identityAttempt === undefined) return true;
+    return !sameCompletionAttemptRef(entryAttempt, identityAttempt);
+  });
+  const legacyAttempt = resolveCompletionAttemptRef({ runSlug: task.run_slug, executionId: task.execution_id });
+  const legacyClears = task.completion_publication_pending === true
+    && task.goal_id === identity.goalId
+    && legacyAttempt !== undefined
+    && identityAttempt !== undefined
+    && sameCompletionAttemptRef(legacyAttempt, identityAttempt);
+  if (retained.length === outbox.length && !legacyClears) return undefined;
+  return {
+    ...task,
+    completion_publication_pending: legacyClears ? undefined : task.completion_publication_pending,
+    pending_completion_publications: retained.length === 0 ? undefined : retained,
+  };
 }
 
 export class TaskLifecycleService {
@@ -113,8 +172,13 @@ export class TaskLifecycleService {
     private readonly goalTasksOnly?: boolean,
   ) {}
 
-  startPrMergeTask(input: PrMergeTaskInput & { parentTaskName?: string }): TaskInfo {
-    return this.createPrMergeTask(input, 'running');
+  /**
+   * #294: create the direct `takt merge` task. The caller holds the clone gate of the planned path
+   * and passes its lease; the first store write then carries the claim of the same update, so the
+   * task is never left pending or claimed without the gate its clone needs.
+   */
+  startPrMergeTask(input: PrMergeTaskInput & { parentTaskName?: string }, gateLease?: unknown): TaskInfo {
+    return this.createPrMergeTask({ ...input, gateLease }, 'running');
   }
 
   enqueuePrMergeTask(input: PrMergeTaskInput & { goalId: string }): TaskInfo {
@@ -131,7 +195,8 @@ export class TaskLifecycleService {
   }
 
   private createPrMergeTask(
-    input: PrMergeTaskInput & { parentTaskName?: string; goalId?: string }, status: 'pending' | 'running', goal?: Goal,
+    input: PrMergeTaskInput & { parentTaskName?: string; goalId?: string; gateLease?: unknown },
+    status: 'pending' | 'running', goal?: Goal,
   ): TaskInfo {
     const content = [
       `Evaluate pull request #${input.prNumber} using this workflow. Review the cumulative PR diff and record the outcome on the PR.`,
@@ -156,8 +221,9 @@ export class TaskLifecycleService {
         throw new Error(`Linked merge parent task is no longer running on ${input.headBranch}`);
       }
       const slug = `merge-pr-${input.prNumber}`;
+      const name = generateTaskName(slug, current.tasks.map((task) => task.name));
       const record = TaskRecordSchema.parse({
-        name: generateTaskName(slug, current.tasks.map((task) => task.name)),
+        name,
         slug, summary: `Merge PR #${input.prNumber}`, content,
         status, created_at: nowIso(), started_at: status === 'running' ? nowIso() : null, completed_at: null,
         owner_pid: status === 'running' ? process.pid : null,
@@ -174,9 +240,12 @@ export class TaskLifecycleService {
         merge_head_repository_url: input.headRepositoryUrl,
         merge_head_repository_push_urls: input.headRepositoryPushUrls,
         merge_initial_head_sha: input.headSha,
+        // #294: a new task never reuses or replaces an occupied clone, so it starts unprepared and
+        // with no swap record at all; the swap it performs writes its own operation ID later.
         merge_clone_prepared: false,
         auto_pr: false, should_publish_branch_to_origin: false,
       });
+      assertPlannedPrMergeCloneUnused(input, current.tasks, record);
       const conflict = findActiveTaskTargetConflict(
         current.tasks.filter((task) => task.name !== parent?.name), record,
       );
@@ -193,17 +262,131 @@ export class TaskLifecycleService {
     }));
   }
 
-  recordPrMergeClonePrepared(taskName: string): void {
+  /**
+   * #294: save the failure of one running attempt. The same store update compares the saved status
+   * and execution ID as the failure is written, so a failure for an attempt that already ended or
+   * was replaced is never recorded on another attempt.
+   */
+  failRunningTaskExecution(
+    taskName: string,
+    executionId: string | undefined,
+    reason: string,
+  ): TaskState | undefined {
+    const failure = { error: reason };
+    let failedRecord: TaskRecord | undefined;
+    this.store.update((current) => {
+      const index = current.tasks.findIndex((task) => task.name === taskName);
+      if (index === -1) return undefined;
+      const task = current.tasks[index]!;
+      // #294: a caller that names no execution may save only when the stored record names none
+      // either; it never replaces the state of another attempt that has one.
+      if (task.status !== 'running' || task.execution_id !== executionId) return undefined;
+      const failed = appendPendingCompletionPublication(buildTerminalTaskRecord(task, {
+        status: 'failed',
+        completed_at: nowIso(),
+        owner_pid: null,
+        failure,
+        ...(task.goal_id === undefined ? {} : {
+          ...(task.run_slug === undefined && task.execution_id === undefined
+            ? { run_slug: `setup-${randomUUID()}` } : {}),
+          completion: {
+            success: false, interrupted: false, workflowResult: 'aborted',
+            branch: task.branch, failureReason: reason, mergeOutcome: 'unresolved',
+          },
+        }),
+      }), task.goal_id !== undefined);
+      failedRecord = failed;
+      const tasks = [...current.tasks];
+      tasks[index] = failed;
+      return { tasks };
+    });
+    return failedRecord === undefined ? undefined : toTaskState(this.tasksFile, failedRecord);
+  }
+
+  /**
+   * #294: persist `merge_clone_prepared` for the running task. Without `operation` this is the
+   * initial clone path: the flag becomes true and carries no swap operation. With `operation` the
+   * same store update checks the saved running execution, PR and clone path, accepts only `false`,
+   * an unset value, or the same operation's `true`, writes the flag and the operation ID together,
+   * and reads the same record back from this process's own read of the store.
+   */
+  recordPrMergeClonePrepared(
+    taskName: string,
+    operation?: {
+      readonly operationId: string; readonly prNumber: number; readonly cwd: string; readonly executionId?: string;
+      /**
+       * #294: the swap intent the running attempt wrote under the gate. Only an unprepared value
+       * that equals it is replaced; a value left by an earlier attempt is never overwritten.
+       */
+      readonly swapIntentOperationId?: string;
+    },
+  ): { readonly prepared: boolean; readonly operationId: string | undefined } {
+    if (operation === undefined) {
+      // #294: the initial clone is recorded as prepared only by the running attempt that owns it,
+      // and only while its own record still says it is not prepared.
+      let written: string | undefined;
+      this.store.update((current) => {
+        const index = current.tasks.findIndex((task) => task.name === taskName);
+        const task = current.tasks[index];
+        if (task?.status !== 'running' || task.merge_task !== true) {
+          throw new Error(`Running PR merge task not found: ${taskName}`);
+        }
+        if (task.merge_clone_prepared !== false) {
+          throw new Error(`Clone preparation cannot be recorded for a task that is not a fresh run: ${taskName}`);
+        }
+        const tasks = [...current.tasks];
+        tasks[index] = { ...task, merge_clone_prepared: true };
+        written = '';
+        return { tasks };
+      });
+      if (written === undefined) throw new Error(`Clone preparation record did not reach the store for ${taskName}`);
+      return { prepared: true, operationId: written };
+    }
+    if (!MERGE_CLONE_OPERATION_ID_PATTERN.test(operation.operationId)) {
+      throw new Error(`Clone swap operation ID is malformed: ${operation.operationId}`);
+    }
+    let written = false;
     this.store.update((current) => {
       const index = current.tasks.findIndex((task) => task.name === taskName);
       const task = current.tasks[index];
       if (task?.status !== 'running' || task.merge_task !== true) {
         throw new Error(`Running PR merge task not found: ${taskName}`);
       }
+      if (operation.executionId !== undefined && task.execution_id !== operation.executionId) {
+        throw new Error(`Clone swap prepared write is for another execution of ${taskName}`);
+      }
+      if (task.pr_number !== operation.prNumber) {
+        throw new Error(`Clone swap prepared write is for another PR of ${taskName}`);
+      }
+      if (task.worktree_path === undefined || normalizeClonePath(task.worktree_path) !== normalizeClonePath(operation.cwd)) {
+        throw new Error(`Clone swap prepared write is for another clone path of ${taskName}`);
+      }
+      const savedOperationId = task.merge_clone_prepared_operation_id;
+      // #294: the only unprepared value a swap may replace is the intent its own swap attempt saved
+      // under the gate; a value left by an earlier attempt is never overwritten.
+      const allowedPrior = savedOperationId === undefined ? task.merge_clone_prepared === false
+        : task.merge_clone_prepared !== true && operation.swapIntentOperationId !== undefined
+          && savedOperationId === operation.swapIntentOperationId;
+      const alreadySameOperation = task.merge_clone_prepared === true && savedOperationId === operation.operationId;
+      if (!alreadySameOperation && !allowedPrior) {
+        throw new Error(`Clone swap prepared write conflicts with the saved value of ${taskName}`);
+      }
       const tasks = [...current.tasks];
-      tasks[index] = { ...task, merge_clone_prepared: true };
+      tasks[index] = {
+        ...task, merge_clone_prepared: true, merge_clone_prepared_operation_id: operation.operationId,
+      };
+      written = true;
       return { tasks };
-    });
+    }, { onWritten: () => { written = true; } });
+    if (!written) throw new Error(`Clone swap prepared write did not reach the store for ${taskName}`);
+    // #294: the store's publication syncs the file and its parent directory; this read-back is the
+    // same record after that durable write, so a place that cannot sync it throws and the swap
+    // stays incomplete instead of pretending the write survived a crash.
+    const saved = this.store.read().tasks.find((task) => task.name === taskName);
+    if (saved?.merge_clone_prepared !== true || saved.merge_clone_prepared_operation_id !== operation.operationId) {
+      throw new Error(`Clone swap prepared record could not be read back for ${taskName}`);
+    }
+    return { prepared: true, operationId: saved.merge_clone_prepared_operation_id };
   }
 
   recordPrMergeKnownRemoteHead(taskName: string, headSha: string): void {
@@ -310,8 +493,9 @@ export class TaskLifecycleService {
     count: number,
     goalSetupGuard?: GoalTaskSetupGuard,
     onSetupFailed?: (task: TaskState) => void,
+    excludeTaskNames?: ReadonlySet<string>,
   ): TaskInfo[] {
-    return this.claimPendingTasksForClaim(count, undefined, goalSetupGuard, onSetupFailed).claimed;
+    return this.claimPendingTasksForClaim(count, undefined, goalSetupGuard, onSetupFailed, excludeTaskNames).claimed;
   }
 
   claimTask(taskName: string, workerName: string): TaskClaimResult {
@@ -319,6 +503,103 @@ export class TaskLifecycleService {
     if (result.claimed[0] !== undefined) return { kind: 'claimed', task: result.claimed[0] };
     if (result.failed[0] !== undefined) return { kind: 'failed', task: result.failed[0] };
     return { kind: 'declined' };
+  }
+
+  /**
+   * #294: claim only the named pending tasks whose clone gates the caller already holds. The store
+   * update re-checks the pending status, the deletion mark, the saved clone path and, for a saved
+   * swap, that the prepared flag and its operation ID still agree. A task that no longer matches
+   * stays pending for the next read; the claim never moves on to a task the caller did not name.
+   */
+  claimTasksForClaimedClones(
+    owned: readonly { readonly taskName: string; readonly clonePath: string; readonly lease?: unknown }[],
+    selection?: { readonly workerName: string },
+    goalSetupGuard?: GoalTaskSetupGuard,
+    onSetupFailed?: (task: TaskState) => void,
+    maxCount?: number,
+  ): { claimed: TaskInfo[]; failed: TaskState[] } {
+    if (maxCount !== undefined && maxCount <= 0) {
+      return { claimed: [], failed: [] };
+    }
+    const ownedByTask = new Map(owned.map((entry) => [entry.taskName, normalizeClonePath(entry.clonePath)]));
+    const claimed: TaskInfo[] = [];
+    const setupFailures: TaskRecord[] = [];
+    const failed = new Set<string>();
+    let written = false;
+    let saved: { tasks: TaskRecord[] } | undefined;
+    try {
+      saved = withGoalExecutionLock(this.projectDir, () => this.store.update((current) => {
+        const goalStore = new GoalStore(this.projectDir);
+        const blockedByGoal = new Map<string, boolean>();
+        let changed = false;
+        const tasks = current.tasks.map((task) => {
+          if (maxCount !== undefined && claimed.length >= maxCount) return task;
+          const ownedPath = ownedByTask.get(task.name);
+          if (ownedPath === undefined) return task;
+          if (task.status !== 'pending' || task.deletion !== undefined || task.remote_assignment !== undefined) {
+            return task;
+          }
+          if (task.worktree_path === undefined || normalizeClonePath(task.worktree_path) !== ownedPath) return task;
+          if (task.goal_id !== undefined) {
+            try {
+              let blocked = blockedByGoal.get(task.goal_id);
+              if (blocked === undefined) {
+                const goal = goalStore.getSync(task.goal_id);
+                blocked = isGoalPaused(goal) || goal.executionStatus === 'aborted';
+                blockedByGoal.set(task.goal_id, blocked);
+              }
+              if (blocked) return task;
+            } catch (error) {
+              this.onWarning?.(`Cannot read goal for task ${task.name}: ${sanitizeSensitiveText(getErrorMessage(error))}`);
+              return task;
+            }
+          }
+          const next = selection === undefined
+            ? buildClaimedTaskRecord(task)
+            : { ...buildClaimedTaskRecord(task), worker_name: selection.workerName, waiting_reason: undefined };
+          let info: TaskInfo;
+          try {
+            info = toTaskInfo(this.projectDir, this.tasksFile, next);
+          } catch (error) {
+            if (task.goal_id === undefined) throw error;
+            failed.add(task.name);
+            const record = this.buildSetupFailedTaskRecord(task, next, sanitizeSensitiveText(getErrorMessage(error)));
+            setupFailures.push(record);
+            changed = true;
+            return record;
+          }
+          if (task.goal_id !== undefined) {
+            const reason = goalSetupGuard?.setupFailureReason(info);
+            if (reason !== undefined) {
+              this.onWarning?.(`Task ${task.name} cannot run: ${sanitizeSensitiveText(reason)}`);
+              failed.add(task.name);
+              const record = this.buildSetupFailedTaskRecord(task, next, reason);
+              setupFailures.push(record);
+              changed = true;
+              return record;
+            }
+          }
+          claimed.push(info);
+          changed = true;
+          return next;
+        });
+        return changed ? { tasks } : undefined;
+      }, { onWritten: () => { written = true; } }));
+    } catch (error) {
+      if (!written) throw error;
+      this.warnLockReleaseAfterWrite(error);
+    }
+    for (const task of setupFailures) {
+      try {
+        onSetupFailed?.(toTaskState(this.tasksFile, task));
+      } catch (error) {
+        this.warnSetupFailureReport(task.name, error);
+      }
+    }
+    return {
+      claimed,
+      failed: (saved?.tasks ?? []).filter((task) => failed.has(task.name)).map((task) => toTaskState(this.tasksFile, task)),
+    };
   }
 
   failUnreadableGoalTask(taskName: string): TaskState | undefined {
@@ -366,13 +647,12 @@ export class TaskLifecycleService {
   }
 
   private buildGoalTaskSetupFailure(task: TaskRecord, reason: string, record = task): TaskRecord {
-    return buildTerminalTaskRecord(record, {
+    return appendPendingCompletionPublication(buildTerminalTaskRecord(record, {
       status: 'failed', started_at: record.started_at ?? nowIso(), completed_at: nowIso(), owner_pid: null,
       failure: { error: reason }, run_slug: `setup-${randomUUID()}`,
-      completion_publication_pending: true,
       completion: { success: false, interrupted: false, workflowResult: 'error', branch: task.branch,
         failureReason: reason, shaUnavailableReason: 'Workflow execution did not start' },
-    }, this.readTerminalRetryMetadata(task));
+    }, this.readTerminalRetryMetadata(task)), true);
   }
 
   setPendingWaitingReason(taskNames: readonly string[], reason: string | undefined): void {
@@ -394,6 +674,7 @@ export class TaskLifecycleService {
     selection?: { taskName: string; workerName: string },
     goalSetupGuard?: GoalTaskSetupGuard,
     onSetupFailed?: (task: TaskState) => void,
+    excludeTaskNames?: ReadonlySet<string>,
   ): { claimed: TaskInfo[]; failed: TaskState[] } {
     if (count <= 0) {
       return { claimed: [], failed: [] };
@@ -419,6 +700,7 @@ export class TaskLifecycleService {
         const blockedByGoal = new Map<string, boolean>();
         const tasks = current.tasks.map((task) => {
           if (remaining > 0 && task.status === 'pending' && task.deletion === undefined && task.remote_assignment === undefined
+            && !excludeTaskNames?.has(task.name)
             && (selection === undefined || selection.taskName === task.name)
             && (this.goalTasksOnly !== true || task.goal_id !== undefined)) {
             if (task.goal_id !== undefined) {
@@ -464,6 +746,9 @@ export class TaskLifecycleService {
       }, {
         onWritten: () => { written = true; },
         onAcquisitionError: (error) => {
+          if (isPublishedPrivateArtifactError(error)) {
+            throw error;
+          }
           if (error instanceof Error && 'code' in error && error.code === 'ENOSPC') {
             throw new TaskClaimLockAcquisitionError(error.message, 'ENOSPC', { cause: error });
           }
@@ -474,8 +759,8 @@ export class TaskLifecycleService {
         },
       }));
     } catch (error) {
-      if (written) {
-        // The claim is saved; a lock release failure after the write must not lose it (#169).
+      if (written || (writeStarted && isPublishedPrivateArtifactError(error))) {
+        // The claim is saved; a lock release or post-publication sync failure must not lose it (#169).
         this.warnLockReleaseAfterWrite(error);
       } else if (!writeStarted && error instanceof PrivateFileLockTimeoutError) {
         // Nothing is written before the update callback starts, so only then is a goal-execution.lock
@@ -527,17 +812,16 @@ export class TaskLifecycleService {
   }
 
   private buildSetupFailedTaskRecord(task: TaskRecord, next: TaskRecord, reason: string): TaskRecord {
-    return buildTerminalTaskRecord(next, {
+    return appendPendingCompletionPublication(buildTerminalTaskRecord(next, {
       status: 'failed', completed_at: nowIso(), owner_pid: null,
       failure: { error: reason },
       run_slug: `setup-${randomUUID()}`,
-      completion_publication_pending: true,
       completion: {
         success: false, interrupted: false, workflowResult: 'error',
         branch: task.branch, failureReason: reason,
         shaUnavailableReason: 'Workflow execution did not start',
       },
-    }, this.readTerminalRetryMetadata(task));
+    }, this.readTerminalRetryMetadata(task)), true);
   }
 
   invalidatePendingGoalTasks(goalId: string, onInvalidated?: (task: TaskState) => void): void {
@@ -578,57 +862,80 @@ export class TaskLifecycleService {
     if (releaseFailed) throw releaseError;
   }
 
-  failInterruptedRunningTasks(goalId?: string, onRecovered?: (task: TaskState) => void): number {
-    const snapshot = this.store.read();
-    const candidates = new Map(snapshot.tasks
-      .filter((task) => task.status === 'running'
-        && (this.goalTasksOnly !== true || task.goal_id !== undefined)
-        && (goalId === undefined || task.goal_id === goalId)
-        && this.isRunningTaskStale(task))
-      .map((task) => [task.name, task]));
-    if (candidates.size === 0) return 0;
+  /**
+   * #294: pick the stale running tasks before any write. The caller takes each saved PR merge
+   * clone's gate and re-checks this snapshot under it, then saves the failures through
+   * `saveInterruptedRunningTasks`.
+   */
+  staleInterruptedTaskCandidates(goalId?: string): TaskRecord[] {
+    return this.store.read().tasks.filter((task) => task.status === 'running'
+      && (this.goalTasksOnly !== true || task.goal_id !== undefined)
+      && (goalId === undefined || task.goal_id === goalId)
+      && this.isRunningTaskStale(task));
+  }
 
+  /**
+   * #294: re-read one stale candidate under its clone gate. A different status, owner or saved
+   * swap value means the snapshot no longer describes the task, and nothing is saved for it.
+   */
+  isStaleInterruptedCandidateCurrent(candidate: TaskRecord): boolean {
+    // This re-check is only about the saved record: it does not judge staleness again. The store
+    // update that saves the failure re-checks status, owner and staleness before writing.
+    const current = this.store.read().tasks.find((task) => task.name === candidate.name);
+    return current !== undefined
+      && current.status === candidate.status;
+  }
+
+  /**
+   * Record the stale candidates given by `names` as failed and report each one. The caller has
+   * already re-checked its own candidates under their clone gates, so only those names are saved.
+   */
+  saveInterruptedRunningTasks(
+    names: readonly string[], onRecovered?: (task: TaskState) => void,
+  ): number {
+    const selected = new Set(names);
+    if (selected.size === 0) return 0;
+    // The owner identity of each selected attempt, as it was when the caller judged it stale.
+    const candidateByName = new Map(this.store.read().tasks
+      .filter((task) => selected.has(task.name))
+      .map((task) => [task.name, task]));
     const recovered: TaskRecord[] = [];
     let written = false;
     try {
-    this.store.update((current) => {
-      const tasks = current.tasks.map((task) => {
-        const candidate = candidates.get(task.name);
-        if (candidate === undefined || task.status !== candidate.status
-          || task.owner_pid !== candidate.owner_pid || task.owner_start_time !== candidate.owner_start_time) {
-          return task;
-        }
-        const reason = 'Task was interrupted before this TAKT run started. Requeue it explicitly to run again.';
-        let retryMetadata: ResolvedTaskRetryMetadata;
-        try {
-          retryMetadata = this.readTerminalRetryMetadata(task);
-        } catch (error) {
-          // 補助情報の読込失敗で回復を止めず、保存済みの再試行情報を保持する。
-          retryMetadata = { preserveExisting: true };
-          this.onWarning?.(sanitizeSensitiveText(`Cannot read retry metadata for interrupted task ${task.name}: ${getErrorMessage(error)}`));
-        }
-        const completed = buildTerminalTaskRecord(task, {
-          status: 'failed',
-          completed_at: nowIso(),
-          owner_pid: null,
-          failure: {
-            error: reason,
-          },
-          ...(task.goal_id === undefined ? {} : {
-            run_slug: task.run_slug ?? `setup-${randomUUID()}`,
-            completion_publication_pending: true as const,
-            completion: {
-              success: false, interrupted: true, workflowResult: 'error',
-              branch: task.branch, failureReason: reason,
-              shaUnavailableReason: 'Execution process stopped before saving its result',
-            },
-          }),
-        }, retryMetadata);
-        recovered.push(completed);
-        return completed;
-      });
-      return recovered.length === 0 ? undefined : { tasks };
-    }, { onWritten: () => { written = true; } });
+      this.store.update((current) => {
+        const tasks = current.tasks.map((task) => {
+          // The same attempt is identified by its owner record; the caller judges staleness.
+          const candidate = candidateByName.get(task.name);
+          if (candidate === undefined || !selected.has(task.name) || task.status !== 'running'
+            || task.owner_pid !== candidate.owner_pid || task.owner_start_time !== candidate.owner_start_time) return task;
+          const reason = 'Task was interrupted before this TAKT run started. Requeue it explicitly to run again.';
+          let retryMetadata: ResolvedTaskRetryMetadata;
+          try {
+            retryMetadata = this.readTerminalRetryMetadata(task);
+          } catch (error) {
+            // 補助情報の読込失敗で回復を止めず、保存済みの再試行情報を保持する。
+            retryMetadata = { preserveExisting: true };
+            this.onWarning?.(sanitizeSensitiveText(`Cannot read retry metadata for interrupted task ${task.name}: ${getErrorMessage(error)}`));
+          }
+          const completed = appendPendingCompletionPublication(buildTerminalTaskRecord(task, {
+            status: 'failed',
+            completed_at: nowIso(),
+            owner_pid: null,
+            failure: { error: reason },
+            ...(task.goal_id === undefined ? {} : {
+              run_slug: task.run_slug ?? `setup-${randomUUID()}`,
+              completion: {
+                success: false, interrupted: true, workflowResult: 'error',
+                branch: task.branch, failureReason: reason,
+                shaUnavailableReason: 'Execution process stopped before saving its result',
+              },
+            }),
+          }, retryMetadata), task.goal_id !== undefined);
+          recovered.push(completed);
+          return completed;
+        });
+        return recovered.length === 0 ? undefined : { tasks };
+      }, { onWritten: () => { written = true; } });
     } catch (error) {
       if (!written) throw error;
       this.warnLockReleaseAfterWrite(error);
@@ -641,6 +948,12 @@ export class TaskLifecycleService {
       }
     }
     return recovered.length;
+  }
+
+  failInterruptedRunningTasks(goalId?: string, onRecovered?: (task: TaskState) => void): number {
+    return this.saveInterruptedRunningTasks(
+      this.staleInterruptedTaskCandidates(goalId).map((task) => task.name), onRecovered,
+    );
   }
 
   /**
@@ -734,7 +1047,7 @@ export class TaskLifecycleService {
 
       const target = current.tasks[index]!;
       assertTaskStopHandled(target, result.completion);
-      const updated = markNormalCompletionPublicationPending(buildTerminalTaskRecord(target, {
+      const updated = appendPendingCompletionPublication(buildTerminalTaskRecord(target, {
         status: 'completed',
         started_at: result.startedAt,
         completed_at: result.completedAt,
@@ -768,7 +1081,7 @@ export class TaskLifecycleService {
 
       const target = current.tasks[index]!;
       assertTaskStopHandled(target, result.completion);
-      const updated = markNormalCompletionPublicationPending(buildTerminalTaskRecord(target, {
+      const updated = appendPendingCompletionPublication(buildTerminalTaskRecord(target, {
         status: 'failed',
         started_at: result.startedAt,
         completed_at: result.completedAt,
@@ -814,6 +1127,11 @@ export class TaskLifecycleService {
       runSlug: string;
       worktreePath?: string;
       branch?: string;
+      /**
+       * #294: the attempt a re-run keeps. A saved unprepared swap keeps its own execution ID so
+       * its replacement has a proven owner; a new task keeps the ID its claim assigned.
+       */
+      executionId?: string;
     },
   ): TaskInfo {
     let found: TaskRecord | undefined;
@@ -844,6 +1162,7 @@ export class TaskLifecycleService {
           run_slug: execution.runSlug,
           worktree_path: execution.worktreePath ?? target.worktree_path,
           branch: execution.branch ?? target.branch,
+          ...(execution.executionId === undefined ? {} : { execution_id: execution.executionId }),
         };
 
         found = updated;
@@ -872,7 +1191,7 @@ export class TaskLifecycleService {
 
       const target = current.tasks[index]!;
       assertTaskStopHandled(target, result.completion);
-      const updated = markNormalCompletionPublicationPending(buildTerminalTaskRecord(target, {
+      const updated = appendPendingCompletionPublication(buildTerminalTaskRecord(target, {
         status: 'pr_failed',
         started_at: result.startedAt,
         completed_at: result.completedAt,

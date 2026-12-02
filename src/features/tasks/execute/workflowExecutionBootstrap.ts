@@ -23,6 +23,7 @@ import {
 import type { WorkflowOperationJournalContext } from '../../../core/workflow/types.js';
 import {
   inheritResumeReportSnapshot,
+  readResumeReportSnapshotManifest,
   RESUME_ARTIFACTS_FILE_NAME,
 } from '../../../core/workflow/run/resume-report-snapshot.js';
 import { buildResumeReportSnapshotConsumerEntry } from '../../../core/workflow/run/resume-report-reference-snapshot.js';
@@ -84,7 +85,7 @@ import {
 import type { McpAssignmentSection } from '../../../infra/config/runtime-provider/mcp-assignment.js';
 import { resolveRuntimeProviderOptions } from '../../../infra/config/runtime-provider/provider-options.js';
 import { assertTaskPrefixPair, detectStepType } from './workflowExecutionUtils.js';
-import type { WorkflowRunBootstrap } from './workflowRunLifecycle.js';
+import type { WorkflowRunBootstrap, WorkflowRunReopenedTarget } from './workflowRunLifecycle.js';
 import { inheritWorkflowConfigMetadata } from '../../../shared/workflowConfigMetadata.js';
 import { validateWorkflowCallContracts } from '../../../infra/config/loaders/workflowResolver.js';
 import { resolveWorkflowCompanions } from '../../../infra/config/workflowCompanionResolution.js';
@@ -357,6 +358,8 @@ export async function createWorkflowExecutionBootstrap(
   options: WorkflowExecutionOptions,
   runBootstrap: WorkflowRunBootstrap,
   resumeLineage: WorkflowExecutionResumeLineage,
+  /** #292 requeue lineage: present only when a managed requeue reopened its already published target. */
+  reopenedTarget?: WorkflowRunReopenedTarget,
 ): Promise<WorkflowExecutionBootstrap> {
   const effectiveMaxSteps = resolveMaxStepsForRestoredIteration(
     options.maxStepsOverride ?? workflowConfig.maxSteps,
@@ -446,7 +449,17 @@ export async function createWorkflowExecutionBootstrap(
       : { sourceClaimTokens: sourceOperationClaimTokens }),
   };
   let resumeArtifactsManifest: ReturnType<typeof inheritResumeReportSnapshot> | undefined;
-  if (sourceRunSlug && sourceRunSlug !== runSlug) {
+  // #292 requeue lineage: a managed requeue reopens the target the first owner already published. Its inherited
+  // reports are already in place, so re-inheriting would overwrite the intent-owned snapshot. Only skip when the
+  // target is the proven reopened target and still carries the snapshot the first run produced, while preserving
+  // the existing manifest reference in run metadata.
+  const reopenedSnapshotManifest = reopenedTarget === undefined
+    ? undefined
+    : readResumeReportSnapshotManifest(cwd, runSlug, options.runPathsDirectory);
+  if (reopenedSnapshotManifest !== undefined) {
+    resumeArtifactsManifest = reopenedSnapshotManifest;
+  }
+  if (sourceRunSlug && sourceRunSlug !== runSlug && reopenedSnapshotManifest === undefined) {
     try {
       const resumeReportConsumer = options.resumePoint === undefined
         ? undefined
