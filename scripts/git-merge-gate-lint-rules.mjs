@@ -29,12 +29,30 @@ function staticStringValue(node) {
   return undefined;
 }
 
+function firstArrayElementString(node) {
+  if (node === null || node === undefined || node.type !== 'ArrayExpression') return undefined;
+  const first = node.elements[0];
+  if (first === null || first === undefined || first.type === 'SpreadElement') return undefined;
+  if (first.type === 'Literal' && typeof first.value === 'string') return first.value;
+  if (first.type === 'TemplateLiteral' && first.expressions.length === 0) {
+    return first.quasis[0]?.value.cooked ?? first.quasis[0]?.value.raw;
+  }
+  return undefined;
+}
+
 function calleeName(node) {
   if (node.type === 'Identifier') return node.name;
   if (node.type === 'MemberExpression' && !node.computed && node.property.type === 'Identifier') {
     return node.property.name;
   }
   return undefined;
+}
+
+function isGitInvocationCall(node) {
+  const firstArg = staticStringValue(node.arguments[0]);
+  if (firstArg === 'git' || firstArg === 'git.exe') return true;
+  const name = calleeName(node.callee);
+  return name !== undefined && /git/iu.test(name);
 }
 
 const gitMergeThroughGate = {
@@ -55,19 +73,17 @@ const gitMergeThroughGate = {
   },
   create(context) {
     if (isGateFile(context)) return {};
+    const mergeArgVars = new Set();
 
     return {
+      VariableDeclarator(node) {
+        if (node.id.type !== 'Identifier') return;
+        if (firstArrayElementString(node.init) === 'merge') {
+          mergeArgVars.add(node.id.name);
+        }
+      },
       ArrayExpression(node) {
-        const first = node.elements[0];
-        if (first === null || first === undefined || first.type === 'SpreadElement') return;
-        const firstLiteral = first.type === 'Literal' && typeof first.value === 'string'
-          ? first.value
-          : (first.type === 'TemplateLiteral' && first.expressions.length === 0
-            ? (first.quasis[0]?.value.cooked ?? first.quasis[0]?.value.raw)
-            : undefined);
-        if (firstLiteral !== 'merge') return;
-        // Only flag arrays passed as arguments to a call expression (git/execFileSync/spawnSync/etc.)
-        // or returned/assigned in a git invocation helper, avoiding unrelated string union arrays.
+        if (firstArrayElementString(node) !== 'merge') return;
         const parent = node.parent;
         if (parent?.type === 'CallExpression' && parent.arguments.includes(node)) {
           context.report({ node, messageId: 'directMergeArgs' });
@@ -75,10 +91,19 @@ const gitMergeThroughGate = {
       },
       CallExpression(node) {
         const name = calleeName(node.callee);
-        if (name === undefined || !EXEC_STRING_CALLEES.has(name)) return;
-        const firstArg = staticStringValue(node.arguments[0]);
-        if (firstArg !== undefined && GIT_MERGE_SHELL_PATTERN.test(firstArg)) {
-          context.report({ node, messageId: 'directMergeShell' });
+        if (name !== undefined && EXEC_STRING_CALLEES.has(name)) {
+          const firstArg = staticStringValue(node.arguments[0]);
+          if (firstArg !== undefined && GIT_MERGE_SHELL_PATTERN.test(firstArg)) {
+            context.report({ node, messageId: 'directMergeShell' });
+            return;
+          }
+        }
+        if (mergeArgVars.size > 0 && isGitInvocationCall(node)) {
+          for (const arg of node.arguments) {
+            if (arg.type === 'Identifier' && mergeArgVars.has(arg.name)) {
+              context.report({ node: arg, messageId: 'directMergeArgs' });
+            }
+          }
         }
       },
     };

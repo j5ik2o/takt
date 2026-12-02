@@ -4,7 +4,7 @@ export interface BashGitGuardDecision {
 }
 
 const DENY_REASON =
-  'Direct git merge/commit/push from manager Bash is prohibited. Use TAKT MCP tools instead: '
+  'Direct git merge/pull/commit/push from manager Bash is prohibited. Use TAKT MCP tools instead: '
   + 'takt_merge_goal_pr (PR sync/conflict resolution/push/merge), takt_merge_goal_task (goal branch merge), '
   + 'takt_complete_goal (goal branch push & PR publication), takt_publish_pr_failed_goal_task, or takt_enqueue_goal_task.';
 
@@ -23,14 +23,20 @@ const GIT_GLOBAL_OPTIONS_WITH_VALUE = new Set([
 const ENV_ASSIGNMENT_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*=/u;
 
 /**
- * Splits a shell command string into simple command segments, respecting single/double
- * quotes and backslash escapes, while also extracting `$(...)` and backtick bodies.
+ * Parses a shell command string into simple command segments, respecting single/double
+ * quotes, backslash line continuations, unquoted word-start `#` comments, subshell
+ * parentheses, and nested `$(...)` / backtick command substitutions (including inside `"..."`).
  */
-function splitShellSegments(command: string): string[][] {
-  const segments: string[][] = [];
+function parseShellSegments(
+  command: string,
+  startIndex: number,
+  stopChar: ')' | '`' | null,
+  segments: string[][],
+): number {
   let current: string[] = [];
   let token = '';
   let quote: "'" | '"' | null = null;
+  let parenDepth = 0;
 
   const pushToken = (): void => {
     if (token.length > 0) {
@@ -47,8 +53,9 @@ function splitShellSegments(command: string): string[][] {
     }
   };
 
-  for (let i = 0; i < command.length; i += 1) {
+  for (let i = startIndex; i < command.length; i += 1) {
     const ch = command[i]!;
+
     if (quote === "'") {
       if (ch === "'") {
         quote = null;
@@ -58,25 +65,45 @@ function splitShellSegments(command: string): string[][] {
       continue;
     }
 
-    if (ch === '\\' && i + 1 < command.length) {
-      // Preserve escaped character as part of the token (strips leading \ from \git).
-      token += command[i + 1]!;
-      i += 1;
-      continue;
+    // Backslash-newline is a line continuation in Bash (outside single quotes): strip both.
+    if (ch === '\\') {
+      if (command[i + 1] === '\n') {
+        i += 1;
+        continue;
+      }
+      if (command[i + 1] === '\r' && command[i + 2] === '\n') {
+        i += 2;
+        continue;
+      }
+      if (i + 1 < command.length) {
+        token += command[i + 1]!;
+        i += 1;
+        continue;
+      }
     }
 
     if (quote === '"') {
       if (ch === '"') {
         quote = null;
       } else if (ch === '$' && command[i + 1] === '(') {
-        pushSegment();
-        i += 1;
+        i = parseShellSegments(command, i + 2, ')', segments);
       } else if (ch === '`') {
-        pushSegment();
+        i = parseShellSegments(command, i + 1, '`', segments);
       } else {
         token += ch;
       }
       continue;
+    }
+
+    // Unquoted mode
+    if (stopChar === '`' && ch === '`') {
+      pushSegment();
+      return i;
+    }
+
+    if (stopChar === ')' && ch === ')' && parenDepth === 0) {
+      pushSegment();
+      return i;
     }
 
     if (ch === "'" || ch === '"') {
@@ -84,13 +111,39 @@ function splitShellSegments(command: string): string[][] {
       continue;
     }
 
-    if (ch === '$' && command[i + 1] === '(') {
+    if (ch === '#' && token.length === 0) {
       pushSegment();
-      i += 1;
+      while (i + 1 < command.length && command[i + 1] !== '\n') {
+        i += 1;
+      }
       continue;
     }
 
-    if (ch === ')' || ch === '`' || ch === ';' || ch === '\n' || ch === '\r') {
+    if (ch === '$' && command[i + 1] === '(') {
+      pushToken();
+      i = parseShellSegments(command, i + 2, ')', segments);
+      continue;
+    }
+
+    if (ch === '`') {
+      pushToken();
+      i = parseShellSegments(command, i + 1, '`', segments);
+      continue;
+    }
+
+    if (ch === '(') {
+      if (stopChar === ')') parenDepth += 1;
+      pushSegment();
+      continue;
+    }
+
+    if (ch === ')') {
+      if (stopChar === ')' && parenDepth > 0) parenDepth -= 1;
+      pushSegment();
+      continue;
+    }
+
+    if (ch === ';' || ch === '\n' || ch === '\r') {
       pushSegment();
       continue;
     }
@@ -110,6 +163,12 @@ function splitShellSegments(command: string): string[][] {
   }
 
   pushSegment();
+  return command.length;
+}
+
+function splitShellSegments(command: string): string[][] {
+  const segments: string[][] = [];
+  parseShellSegments(command, 0, null, segments);
   return segments;
 }
 
@@ -193,7 +252,7 @@ export function evaluateManagerBashCommand(command: string): BashGitGuardDecisio
     const gitCommand = extractGitSubcommand(unwrapped);
     if (gitCommand === undefined) continue;
 
-    if (gitCommand.subcommand === 'commit' || gitCommand.subcommand === 'push') {
+    if (gitCommand.subcommand === 'commit' || gitCommand.subcommand === 'push' || gitCommand.subcommand === 'pull') {
       return { allowed: false, reason: DENY_REASON };
     }
     if (gitCommand.subcommand === 'merge' && !isSafeMergeCleanupOnly(gitCommand.args)) {

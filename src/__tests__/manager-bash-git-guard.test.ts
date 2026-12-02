@@ -25,6 +25,14 @@ describe('evaluateManagerBashCommand (#226 manager Bash guard)', () => {
     'builtin command git push origin feat',
     '\\git merge origin/main',
     '/usr/bin/git commit -m x',
+    'git \\\n  push origin HEAD',
+    'git \\\r\n  merge origin/main',
+    'echo "$(git push origin main)"',
+    'echo "`git merge origin/main`"',
+    '(git merge origin/main)',
+    '((git push origin HEAD))',
+    'git pull --no-rebase --no-ff -s ours origin topic',
+    'git pull origin main',
   ])('denies direct git write command: %s', (command) => {
     const decision = evaluateManagerBashCommand(command);
     expect(decision.allowed).toBe(false);
@@ -36,6 +44,7 @@ describe('evaluateManagerBashCommand (#226 manager Bash guard)', () => {
     'git merge --quit',
     'git -C /tmp/wt merge --abort',
     'git status',
+    'git status # inspect; git push origin main',
     'git diff HEAD~1',
     'git log --oneline -n 5',
     'git show HEAD',
@@ -46,6 +55,8 @@ describe('evaluateManagerBashCommand (#226 manager Bash guard)', () => {
     'cargo test',
     'gh pr view 123',
     'echo "git merge origin/main"',
+    'echo "git push origin main"',
+    'echo foo#bar',
   ])('allows read-only and safe cleanup command: %s', (command) => {
     expect(evaluateManagerBashCommand(command)).toEqual({ allowed: true });
   });
