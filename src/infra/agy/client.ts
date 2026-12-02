@@ -214,10 +214,15 @@ function classifyFailure(
     stdout: string;
     bufferOverflow: boolean;
   },
+  isRecoveryAttempt = false,
 ): AgentResponse | undefined {
+  const defaultFailureCategory = isRecoveryAttempt
+    ? AGENT_FAILURE_CATEGORIES.TOOL_PERMISSION_DENIED
+    : AGENT_FAILURE_CATEGORIES.PROVIDER_ERROR;
+
   if (processResult.bufferOverflow) {
     return buildErrorResponse(agentType, options, state, 'agy output exceeded the 10 MiB buffer limit', {
-      failureCategory: 'provider_error',
+      failureCategory: defaultFailureCategory,
     });
   }
 
@@ -237,7 +242,7 @@ function classifyFailure(
       return response;
     }
     return buildErrorResponse(agentType, options, state, `agy reported an error: ${raw}`, {
-      failureCategory: 'provider_error',
+      failureCategory: defaultFailureCategory,
     });
   }
 
@@ -248,11 +253,11 @@ function classifyFailure(
       const detail = trimDetail(processResult.stderr) || trimDetail(processResult.stdout)
         || formatAbnormalExit(processResult.exitCode, processResult.signal);
       return buildErrorResponse(agentType, options, state, detail, {
-        failureCategory: 'provider_error',
+        failureCategory: defaultFailureCategory,
       });
     }
     return buildErrorResponse(agentType, options, state, 'agy returned no result event', {
-      failureCategory: 'provider_error',
+      failureCategory: defaultFailureCategory,
     });
   }
 
@@ -268,7 +273,7 @@ function classifyFailure(
       state,
       `agy returned status ${resultStatus ?? 'UNKNOWN'}${detail === undefined ? '' : `: ${detail}`}`,
       {
-        failureCategory: 'provider_error',
+        failureCategory: defaultFailureCategory,
         ...(resultResponse.trim().length > 0 ? { partialOutput: resultResponse } : {}),
       },
     );
@@ -278,7 +283,7 @@ function classifyFailure(
     const detail = trimDetail(processResult.stderr)
       || formatAbnormalExit(processResult.exitCode, processResult.signal);
     return buildErrorResponse(agentType, options, state, detail, {
-      failureCategory: 'provider_error',
+      failureCategory: defaultFailureCategory,
       ...(resultResponse.trim().length > 0 ? { partialOutput: resultResponse } : {}),
     });
   }
@@ -306,6 +311,19 @@ function classifyFailure(
     );
   }
 
+  if (isRecoveryAttempt && state.hardDenials.length > 0) {
+    return buildErrorResponse(
+      agentType,
+      options,
+      state,
+      `agy blocked tool use: ${describeHardDenials(state)}`,
+      {
+        failureCategory: AGENT_FAILURE_CATEGORIES.TOOL_PERMISSION_DENIED,
+        ...(resultResponse.trim().length > 0 ? { partialOutput: resultResponse } : {}),
+      },
+    );
+  }
+
   if (resultResponse.trim().length === 0) {
     if (state.hardDenials.length > 0) {
       return buildErrorResponse(
@@ -316,7 +334,13 @@ function classifyFailure(
         { failureCategory: AGENT_FAILURE_CATEGORIES.TOOL_PERMISSION_DENIED },
       );
     }
-    return buildErrorResponse(agentType, options, state, 'agy returned an empty response');
+    return buildErrorResponse(
+      agentType,
+      options,
+      state,
+      'agy returned an empty response',
+      isRecoveryAttempt ? { failureCategory: AGENT_FAILURE_CATEGORIES.TOOL_PERMISSION_DENIED } : {},
+    );
   }
 
   return undefined;
@@ -374,8 +398,9 @@ async function runSingleAgyAttempt(
   prompt: string,
   options: AgyCallOptions,
   tempParent: string,
+  nextToolId: () => string,
 ): Promise<AgyAttemptOutcome> {
-  const accumulator = createAgyStreamAccumulator(options.onStream);
+  const accumulator = createAgyStreamAccumulator(options.onStream, nextToolId);
   const state = accumulator.state;
   let tempDir: string | undefined;
 
@@ -433,12 +458,14 @@ export async function callAgy(
 
   const tempParent = ensureCurrentTmpDirExists();
   const callStartedAt = Date.now();
+  let toolCounter = 0;
+  const nextToolId = (): string => `agy-tool-${++toolCounter}`;
   let currentPrompt = prompt;
   let currentOptions = options;
   let accumulatedUsage: UsageTotals = {};
 
   for (let recoveryCount = 0; ; recoveryCount++) {
-    const attempt = await runSingleAgyAttempt(currentPrompt, currentOptions, tempParent);
+    const attempt = await runSingleAgyAttempt(currentPrompt, currentOptions, tempParent, nextToolId);
     const { state } = attempt;
 
     if (attempt.thrownError !== undefined) {
@@ -447,7 +474,11 @@ export async function callAgy(
       return buildErrorResponse(agentType, currentOptions, state, message, {
         ...(error instanceof Error && error.name === 'AbortError'
           ? {}
-          : { failureCategory: 'provider_error' }),
+          : {
+              failureCategory: recoveryCount > 0
+                ? AGENT_FAILURE_CATEGORIES.TOOL_PERMISSION_DENIED
+                : AGENT_FAILURE_CATEGORIES.PROVIDER_ERROR,
+            }),
       });
     }
 
@@ -492,13 +523,19 @@ export async function callAgy(
       }
     }
 
-    const failure = classifyFailure(agentType, currentOptions, state, {
-      exitCode: processResult.code,
-      signal: processResult.signal,
-      stderr: processResult.stderr,
-      stdout: processResult.stdout,
-      bufferOverflow: processResult.bufferOverflow,
-    });
+    const failure = classifyFailure(
+      agentType,
+      currentOptions,
+      state,
+      {
+        exitCode: processResult.code,
+        signal: processResult.signal,
+        stderr: processResult.stderr,
+        stdout: processResult.stdout,
+        bufferOverflow: processResult.bufferOverflow,
+      },
+      recoveryCount > 0,
+    );
     if (failure !== undefined) {
       return failure;
     }

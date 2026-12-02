@@ -1484,5 +1484,186 @@ describe('Agy NDJSON parser, StreamEvent mapping, N2/Trap error detection, and A
       expect(res.failureCategory).toBe(AGENT_FAILURE_CATEGORIES.SESSION_CONTINUATION_UNSUPPORTED);
       expect(spawnedArgsHistory).toHaveLength(2);
     });
+
+    it('fails closed with tool_permission_denied when recovery attempt hits hardDenials even with non-empty text and null denied_actions', async () => {
+      stubSpawnSequence([
+        {
+          exitCode: 0,
+          stdoutLines: [
+            JSON.stringify({
+              event: 'result',
+              result: {
+                conversation_id: 'conv-recover-hard-deny',
+                status: 'SUCCESS',
+                response: '',
+                denied_actions: [{ action: 'read_file', display_name: 'ReadFile' }],
+              },
+            }),
+          ],
+        },
+        {
+          exitCode: 0,
+          stdoutLines: [
+            JSON.stringify({
+              event: 'step_update',
+              step_type: 'tool',
+              state: 'ERROR',
+              tool_name: 'edit_file',
+              tool_info: {
+                name: 'edit_file',
+                error: { message: 'permission check failed for write_file: Matches user-configured deny rule.' },
+              },
+            }),
+            JSON.stringify({
+              event: 'result',
+              result: {
+                conversation_id: 'conv-recover-hard-deny',
+                status: 'SUCCESS',
+                response: 'I could not edit the file due to deny policy.',
+                denied_actions: null,
+              },
+            }),
+          ],
+        },
+      ]);
+
+      const agent = getProvider(AGY_PROVIDER).setup({ name: 'coder' });
+      const res = await agent.call('Read and edit.', {
+        cwd: workspaceDir,
+        model: DEFAULT_TEST_MODEL,
+        permissionMode: 'edit',
+      });
+
+      expect(res.status).toBe('error');
+      expect(res.failureCategory).toBe(AGENT_FAILURE_CATEGORIES.TOOL_PERMISSION_DENIED);
+      expect(res.partialOutput).toBe('I could not edit the file due to deny policy.');
+      expect(res.error).toContain('edit_file');
+      expect(spawnedArgsHistory).toHaveLength(2);
+    });
+
+    it('tags recovery-attempt empty response with tool_permission_denied so Phase 1 does not fresh-retry the original prompt', async () => {
+      stubSpawnSequence([
+        {
+          exitCode: 0,
+          stdoutLines: [
+            JSON.stringify({
+              event: 'result',
+              result: {
+                conversation_id: 'conv-recover-empty',
+                status: 'SUCCESS',
+                response: '',
+                denied_actions: [{ action: 'read_file', display_name: 'ReadFile' }],
+              },
+            }),
+          ],
+        },
+        {
+          exitCode: 0,
+          stdoutLines: [
+            JSON.stringify({
+              event: 'result',
+              result: {
+                conversation_id: 'conv-recover-empty',
+                status: 'SUCCESS',
+                response: '',
+                denied_actions: null,
+              },
+            }),
+          ],
+        },
+      ]);
+
+      const agent = getProvider(AGY_PROVIDER).setup({ name: 'coder' });
+      const res = await agent.call('Read files.', {
+        cwd: workspaceDir,
+        model: DEFAULT_TEST_MODEL,
+        permissionMode: 'edit',
+      });
+
+      expect(res.status).toBe('error');
+      expect(res.error).toBe('agy returned an empty response');
+      expect(res.failureCategory).toBe(AGENT_FAILURE_CATEGORIES.TOOL_PERMISSION_DENIED);
+      expect(spawnedArgsHistory).toHaveLength(2);
+    });
+
+    it('allocates monotonic non-colliding tool IDs across recovery attempts', async () => {
+      stubSpawnSequence([
+        {
+          exitCode: 0,
+          stdoutLines: [
+            JSON.stringify({
+              event: 'step_update',
+              step_type: 'tool',
+              state: 'ACTIVE',
+              tool_name: 'read_file',
+              tool_info: { name: 'read_file', parameters: { Path: '/etc/hosts' } },
+            }),
+            JSON.stringify({
+              event: 'step_update',
+              step_type: 'tool',
+              state: 'ERROR',
+              tool_name: 'read_file',
+              tool_info: { name: 'read_file', error: { message: 'user denied permission' } },
+            }),
+            JSON.stringify({
+              event: 'result',
+              result: {
+                conversation_id: 'conv-tool-ids',
+                status: 'SUCCESS',
+                response: '',
+                denied_actions: [{ action: 'read_file', display_name: 'ReadFile' }],
+              },
+            }),
+          ],
+        },
+        {
+          exitCode: 0,
+          stdoutLines: [
+            JSON.stringify({
+              event: 'step_update',
+              step_type: 'tool',
+              state: 'ACTIVE',
+              tool_name: 'read_file',
+              tool_info: { name: 'read_file', parameters: { Path: 'local.txt' } },
+            }),
+            JSON.stringify({
+              event: 'step_update',
+              step_type: 'tool',
+              state: 'DONE',
+              tool_name: 'read_file',
+              tool_info: { name: 'read_file', output: 'ok' },
+            }),
+            JSON.stringify({
+              event: 'result',
+              result: {
+                conversation_id: 'conv-tool-ids',
+                status: 'SUCCESS',
+                response: 'Recovered cleanly.',
+              },
+            }),
+          ],
+        },
+      ]);
+
+      const toolUseIds: string[] = [];
+      const toolResultIds: string[] = [];
+      const agent = getProvider(AGY_PROVIDER).setup({ name: 'coder' });
+      const res = await agent.call('Read files.', {
+        cwd: workspaceDir,
+        model: DEFAULT_TEST_MODEL,
+        permissionMode: 'edit',
+        onStream: (event) => {
+          if (event.type === 'tool_use') {
+            toolUseIds.push(event.data.id);
+          } else if (event.type === 'tool_result') {
+            toolResultIds.push(event.data.id);
+          }
+        },
+      });
+
+      expect(res.status).toBe('done');
+      expect(toolUseIds).toEqual(['agy-tool-1', 'agy-tool-2']);
+      expect(toolResultIds).toEqual(['agy-tool-1', 'agy-tool-2']);
+    });
   });
 });

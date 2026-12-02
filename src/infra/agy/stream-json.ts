@@ -140,6 +140,7 @@ export function usageFromRaw(value: unknown): UsageTotals {
 
 export function createAgyStreamAccumulator(
   onEvent?: (event: StreamEvent) => void,
+  nextToolId?: () => string,
 ): AgyStreamAccumulator {
   const state: AgyStreamState = {
     deniedActions: [],
@@ -152,6 +153,8 @@ export function createAgyStreamAccumulator(
   const activeToolIds = new Map<string, string[]>();
   let toolCounter = 0;
   let initEmitted = false;
+
+  const allocateToolId = nextToolId ?? ((): string => `agy-tool-${++toolCounter}`);
 
   const emit = (event: StreamEvent): void => {
     state.events.push(event);
@@ -170,7 +173,7 @@ export function createAgyStreamAccumulator(
   const popToolId = (tool: string): string => {
     const ids = activeToolIds.get(tool);
     const id = ids?.pop();
-    return id ?? `agy-tool-${++toolCounter}`;
+    return id ?? allocateToolId();
   };
 
   const handleInit = (record: Record<string, unknown>): void => {
@@ -203,7 +206,7 @@ export function createAgyStreamAccumulator(
     }
     const stepState = typeof record.state === 'string' ? record.state.toUpperCase() : '';
     if (stepState === 'ACTIVE') {
-      const id = `agy-tool-${++toolCounter}`;
+      const id = allocateToolId();
       pushToolId(toolName, id);
       emit({
         type: 'tool_use',
