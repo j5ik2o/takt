@@ -5,6 +5,7 @@ import {
 import { dirname, join } from 'node:path';
 import { realpathNative } from '../../shared/utils/pathBoundary.js';
 import { hasSameIdentity } from './hook-boundary.js';
+import type { StagedAgyHookDir } from './hooks.js';
 
 export class AgyStagingFiles {
   readonly root: string;
@@ -25,11 +26,30 @@ export class AgyStagingFiles {
     this.assertRootUnchanged();
   }
 
-  assertRootUnchanged(): void {
+  private assertRootUnchanged(): BigIntStats {
     if (realpathNative(this.input) !== this.root) {
       throw new Error('agy sandbox hook staging directory identity changed');
     }
-    this.assertOwned(this.root);
+    return this.assertOwned(this.root);
+  }
+
+  assertReadyForSpawn(hook: StagedAgyHookDir, hasSettings: boolean): void {
+    const root = this.assertRootUnchanged();
+    if (!hasSameIdentity(root, lstatSync(this.input, { bigint: true }))) {
+      throw new Error('agy sandbox hook staging directory identity changed');
+    }
+    for (const path of [hook.hookDir, dirname(hook.hooksJsonPath)]) {
+      if (!this.assertOwned(path).isDirectory()) {
+        throw new Error('agy sandbox hook staging directory identity is unavailable');
+      }
+    }
+    const files = [hook.hooksJsonPath, hook.scriptPath];
+    if (hasSettings) files.push(join(this.root, 'settings.json'));
+    for (const path of files) {
+      if (!this.assertOwned(path).isFile()) {
+        throw new Error('agy sandbox hook staging file identity is unavailable');
+      }
+    }
   }
 
   private assertOwned(path: string): BigIntStats {

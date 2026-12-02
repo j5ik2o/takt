@@ -416,6 +416,7 @@ async function runSingleAgyAttempt(
   let tempDir: string | undefined;
   let staging: AgyStagingFiles | undefined;
   let needsHook = false;
+  let preserveStaging = false;
   let protectedDirs = [options.cwd];
 
   try {
@@ -447,9 +448,19 @@ async function runSingleAgyAttempt(
         .filter((entry) => entry.sources.some((source) => source.kind !== 'staging'))
         .map((entry) => entry.path),
     ];
-    const recheck = stagedHook === undefined
-      ? undefined
-      : guardHookBoundary(canonicalCwd, invocation.addDirs, stagedHook);
+    let beforeSpawn: (() => void) | undefined;
+    if (stagedHook !== undefined && staging !== undefined) {
+      const hook = stagedHook;
+      const ownedStaging = staging;
+      const recheck = guardHookBoundary(canonicalCwd, invocation.addDirs, hook);
+      beforeSpawn = () => {
+        // A rejected recheck leaves ownership or separation from protected roots uncertain.
+        preserveStaging = true;
+        recheck();
+        ownedStaging.assertReadyForSpawn(hook, invocation.settings !== undefined);
+        preserveStaging = false;
+      };
+    }
     if (invocation.settings !== undefined) {
       const content = JSON.stringify(invocation.settings);
       if (staging === undefined) {
@@ -465,16 +476,13 @@ async function runSingleAgyAttempt(
       { ...options, cwd: canonicalCwd },
       buildAgyStdin(prompt, options.systemPrompt),
       (line) => accumulator.pushLine(line),
-      recheck === undefined ? undefined : () => {
-        staging?.assertRootUnchanged();
-        recheck();
-      },
+      beforeSpawn,
     );
     return { state, processResult };
   } catch (error) {
     return { state, thrownError: error };
   } finally {
-    if (staging !== undefined) {
+    if (staging !== undefined && !preserveStaging) {
       staging.cleanup(protectedDirs, true);
     } else if (tempDir !== undefined && !needsHook) {
       try {

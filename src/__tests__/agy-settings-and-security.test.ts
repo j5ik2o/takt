@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -24,6 +25,11 @@ vi.mock('node:fs', async (importOriginal) => ({ ...await importOriginal<typeof f
 vi.mock('node:child_process', () => ({
   spawn: vi.fn(),
 }));
+
+vi.mock('node:fs', async (importOriginal) => {
+  const fs = await importOriginal<typeof import('node:fs')>();
+  return { ...fs, lstatSync: vi.fn(fs.lstatSync) };
+});
 
 vi.mock('node:os', async (importOriginal) => {
   const os = await importOriginal<typeof import('node:os')>();
@@ -1042,33 +1048,80 @@ describe('Agy CLI arguments, --settings policy, N1 paired deny, and env isolatio
       expect(readdirSync(stagingParent)).toEqual([]);
     });
 
-    it('rechecks the additional directory after the attempt notification', async () => {
+    it.each([
+      ['settings.json', 'missing'],
+      ['hook/.agents/hooks.json', 'unknown'],
+      ['hook/deny-bypass-sandbox.mjs', 'different'],
+      ['hook/.agents', 'wrong kind'],
+      ['hook', 'different'],
+      ['.', 'unknown'],
+      ['..', 'different'],
+      ['protected', 'unreadable'],
+    ] as const)('rejects staging before spawn and preserves it when %s is %s', async (entry, observation) => {
       stubSuccessfulSpawn();
       const stagingParent = join(tempRoot, 'zzz-staging');
       mkdirSync(stagingParent);
       process.env.TMPDIR = stagingParent;
       process.env.TEMP = stagingParent;
-      const originalDir = join(tempRoot, 'original-extra');
+      const fs = await vi.importActual<typeof import('node:fs')>('node:fs');
+      const protectedFile = join(extraDir, 'keep.txt');
+      writeFileSync(protectedFile, 'fixture');
+      const before = new Map<string, bigint>();
+      let hookDir: string | undefined;
       const onActivity = vi.fn(() => {
-        renameSync(extraDir, originalDir);
-        mkdirSync(extraDir);
-        writeFileSync(join(extraDir, 'keep.txt'), 'fixture');
+        const [attempt] = readdirSync(stagingParent);
+        if (attempt === undefined) throw new Error('Missing staged fixture');
+        const root = realpathSync.native(join(stagingParent, attempt));
+        hookDir = join(root, 'hook');
+        for (const path of ['.', 'settings.json', 'hook', 'hook/.agents',
+          'hook/.agents/hooks.json', 'hook/deny-bypass-sandbox.mjs']) {
+          const absolute = join(root, path);
+          before.set(absolute, fs.lstatSync(absolute, { bigint: true }).mode);
+        }
+        const target = entry === 'protected' ? realpathSync.native(extraDir) : join(root, entry);
+        vi.mocked(lstatSync).mockImplementation((path, options) => {
+          const current = fs.lstatSync(path, options);
+          if (path !== target || current === undefined || typeof current.ino !== 'bigint') return current;
+          switch (observation) {
+            case 'missing':
+              throw Object.assign(new Error('Synthetic missing entry'), { code: 'ENOENT' });
+            case 'unreadable':
+              throw Object.assign(new Error('Synthetic unreadable entry'), { code: 'EACCES' });
+            case 'unknown':
+              return Object.assign(current, { birthtimeNs: 0n });
+            case 'different':
+              return Object.assign(current, { ino: current.ino + 1n });
+            case 'wrong kind':
+              return Object.assign(current, { isDirectory: () => false, isFile: () => true });
+          }
+        });
       });
 
-      const response = await callAgy('coder', 'Inspect a fixture.', {
-        cwd: workspaceDir,
-        permissionMode: 'edit',
-        addDirs: [extraDir],
-        onActivity,
-      });
+      try {
+        const response = await callAgy('coder', 'Inspect a fixture.', {
+          cwd: workspaceDir,
+          permissionMode: 'edit',
+          addDirs: [extraDir],
+          onActivity,
+        });
 
-      expect(response.status).toBe('error');
-      expect(response.error).toMatch(/directory identity changed/i);
-      expect(onActivity).toHaveBeenCalledOnce();
-      expect(spawn).not.toHaveBeenCalled();
-      expect(readFileSync(join(extraDir, 'keep.txt'), 'utf8')).toBe('fixture');
-      expect(existsSync(originalDir)).toBe(true);
-      expect(readdirSync(stagingParent)).toEqual([]);
+        expect(onActivity).toHaveBeenCalledOnce();
+        expect(response.status).toBe('error');
+        expect(response.error).toMatch(/identity changed|could not resolve|synthetic missing/i);
+        expect(spawn).not.toHaveBeenCalled();
+        expect(before.size).toBe(6);
+        for (const [path, mode] of before) {
+          expect(fs.lstatSync(path, { bigint: true }).mode).toBe(mode);
+        }
+        expect(readFileSync(protectedFile, 'utf8')).toBe('fixture');
+      } finally {
+        vi.mocked(lstatSync).mockReset();
+        if (process.platform !== 'win32' && hookDir !== undefined && existsSync(hookDir)) {
+          chmodSync(hookDir, 0o700);
+          const agentsDir = join(hookDir, '.agents');
+          if (existsSync(agentsDir)) chmodSync(agentsDir, 0o700);
+        }
+      }
     });
 
     it('removes only owned entries when a callback fails after staging', async () => {
