@@ -79,7 +79,6 @@ export function normalizeDarwinSandboxEnv(
 
 export function buildAgyEnv(
   childProcessEnv: Readonly<Record<string, string>> | undefined,
-  sandboxEnabled: boolean,
   platform: NodeJS.Platform = process.platform,
   pathExists: (path: string) => boolean = existsSync,
 ): NodeJS.ProcessEnv {
@@ -91,9 +90,7 @@ export function buildAgyEnv(
     }
   }
   Object.assign(env, pickNestedObservabilityEnv(childProcessEnv));
-  if (sandboxEnabled) {
-    normalizeDarwinSandboxEnv(env, platform, pathExists);
-  }
+  normalizeDarwinSandboxEnv(env, platform, pathExists);
   return env;
 }
 
@@ -108,7 +105,6 @@ export function executeAgyProcess(
   options: AgyCallOptions,
   stdinInput: string,
   onStdoutLine: (line: string) => void,
-  sandboxEnabled: boolean,
 ): Promise<AgyProcessResult> {
   return new Promise<AgyProcessResult>((resolve, reject) => {
     if (options.abortSignal?.aborted) {
@@ -120,7 +116,7 @@ export function executeAgyProcess(
     try {
       child = crossSpawn(options.agyCliPath ?? AGY_COMMAND, args, {
         cwd: options.cwd,
-        env: buildAgyEnv(options.childProcessEnv, sandboxEnabled),
+        env: buildAgyEnv(options.childProcessEnv),
         stdio: ['pipe', 'pipe', 'pipe'],
       });
     } catch (error) {

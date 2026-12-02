@@ -421,7 +421,6 @@ async function runSingleAgyAttempt(
       options,
       buildAgyStdin(prompt, options.systemPrompt),
       (line) => accumulator.pushLine(line),
-      invocation.sandboxEnabled,
     );
     return { state, processResult };
   } catch (error) {
