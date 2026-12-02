@@ -70,6 +70,10 @@ vi.mock('../infra/task/git-environment.js', () => ({
 vi.mock('../infra/service/syncConflictFiles.js', () => ({
   captureSyncConflictFiles: (...args: unknown[]) => mockCaptureConflictFiles(...args),
 }));
+vi.mock('../infra/task/git-merge-gate.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../infra/task/git-merge-gate.js')>()),
+  finalizeMergeCommit: vi.fn(),
+}));
 
 vi.mock('node:child_process', () => ({
   execFileSync: (...args: unknown[]) => mockExecFileSync(...args),
