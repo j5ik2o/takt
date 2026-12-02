@@ -26,6 +26,8 @@ import type { PrMergeStatus } from '../../infra/github/pr-status.js';
 import type { Goal } from '../../infra/goals/schema.js';
 import type { ManagerWorkflow } from '../manager/workflowSelection.js';
 import type { ManagerRuntimeAssignment } from '../manager/runtimeAssignmentSelection.js';
+import type { Approved } from './scope/approval.js';
+import { isPublicDiagnosticError } from './scope/publicDiagnostics.js';
 import { getTaskGoalIntegrations } from './goalTaskIntegration.js';
 export { jsonResult } from './response.js';
 import {
@@ -61,6 +63,9 @@ export interface McpOperationDependencies {
   managerImageSource?: { root: string; conversationId: string };
   managerWorkflows?: readonly ManagerWorkflow[];
   managerRuntimeAssignments?: readonly ManagerRuntimeAssignment[];
+  workflowApproval?: Approved<'workflow'>;
+  configApproval?: Approved<'config'>;
+  configListApproval?: Approved<'config'>;
   turnOperationId?: string;
   readOnly?: boolean;
   saveTaskFile?: SaveTaskFile;
@@ -72,6 +77,9 @@ export interface McpOperationDependencies {
 }
 
 export function errorResult(action: string, error: unknown): CallToolResult {
+  if (isPublicDiagnosticError(error)) {
+    return textResult(`${action}: ${error.message}`, true);
+  }
   return textResult(`${action}: ${safeExternalErrorMessage(error)}`, true);
 }
 
