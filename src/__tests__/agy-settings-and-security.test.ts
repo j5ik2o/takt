@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events';
+import * as fs from 'node:fs';
 import {
   existsSync,
   mkdirSync,
@@ -13,6 +14,8 @@ import { join, resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
 import type { ChildProcess } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+vi.mock('node:fs', async (importOriginal) => ({ ...await importOriginal<typeof fs>() }));
 
 vi.mock('node:child_process', () => ({
   spawn: vi.fn(),
@@ -786,23 +789,32 @@ describe('Agy CLI arguments, --settings policy, N1 paired deny, and env isolatio
       process.env.PATH = nixPath;
       process.env.SHELL = nixShell;
 
-      const agent = getProvider(AGY_PROVIDER).setup({ name: 'coder' });
-      const response = await agent.call('Edit without sandbox.', {
-        cwd: workspaceDir,
-        model: DEFAULT_TEST_MODEL,
-        permissionMode: 'edit',
-        providerOptions: {
-          agy: {
-            sandbox: false,
-          },
-        } as never,
-      });
+      const realExistsSync = existsSync;
+      try {
+        vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
+        const shellExists = vi.spyOn(fs, 'existsSync')
+          .mockImplementation((path) => path === '/bin/zsh' || realExistsSync(path));
+        const agent = getProvider(AGY_PROVIDER).setup({ name: 'coder' });
+        const response = await agent.call('Edit without sandbox.', {
+          cwd: workspaceDir,
+          model: DEFAULT_TEST_MODEL,
+          permissionMode: 'edit',
+          providerOptions: {
+            agy: {
+              sandbox: false,
+            },
+          } as never,
+        });
 
-      const normalize = process.platform === 'darwin' && existsSync('/bin/zsh');
-      expect(response.status).toBe('done');
-      expect(captured?.args).not.toContain('--sandbox');
-      expect(captured?.env?.PATH).toBe(normalize ? '/bin:/etc/profiles/per-user/u/bin:/usr/bin' : nixPath);
-      expect(captured?.env?.SHELL).toBe(normalize ? '/bin/zsh' : nixShell);
+        expect(response.status).toBe('done');
+        expect(shellExists).toHaveBeenCalledWith('/bin/zsh');
+        expect(captured?.args).not.toContain('--sandbox');
+        expect(captured?.settingsJson?.enableTerminalSandbox).toBe(false);
+        expect(captured?.env?.PATH).toBe('/bin:/etc/profiles/per-user/u/bin:/usr/bin');
+        expect(captured?.env?.SHELL).toBe('/bin/zsh');
+      } finally {
+        vi.restoreAllMocks();
+      }
     });
 
     it.runIf(process.platform === 'darwin' && existsSync('/bin/zsh'))(
