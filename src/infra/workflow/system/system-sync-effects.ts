@@ -3,7 +3,7 @@ import { syncPrCloneEffect } from './system-pr-code-effects.js';
 import { runSyncConflictResolver } from '../../service/runSyncConflictResolver.js';
 import { captureSyncConflictFiles } from '../../service/syncConflictFiles.js';
 import { buildSafeGitEnvironment } from '../../task/git-environment.js';
-import { execFileSync } from 'node:child_process';
+import { finalizeMergeCommit } from '../../task/git-merge-gate.js';
 import {
   abortMerge,
   fastForwardPrBranch,
@@ -184,7 +184,7 @@ export async function resolveConflictsWithAiEffect(
 
     try {
       conflictFiles.validateAndStage();
-      execFileSync('git', ['commit', '--no-verify', '--no-edit'], { cwd: worktreePath, env, stdio: 'pipe' });
+      finalizeMergeCommit(worktreePath, { env, noVerify: true });
     } catch (error) {
       const abortError = abortMerge(worktreePath);
       return {

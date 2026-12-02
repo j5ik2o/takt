@@ -57,6 +57,7 @@ export class ClaudeClient {
       agents: options.agents,
       permissionMode: options.permissionMode,
       aiReviewPermissions: options.aiReviewPermissions,
+      bashCommandGuard: options.bashCommandGuard,
       onStream: options.onStream,
       onActivity: options.onActivity,
       onPermissionRequest: options.onPermissionRequest,

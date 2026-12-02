@@ -4,6 +4,7 @@ import { createLogger, getErrorMessage } from '../../../shared/utils/index.js';
 import { runSyncConflictResolver } from '../../../infra/service/runSyncConflictResolver.js';
 import { captureSyncConflictFiles } from '../../../infra/service/syncConflictFiles.js';
 import { buildSafeGitEnvironment } from '../../../infra/task/git-environment.js';
+import { buildGitMergeArgs, finalizeMergeCommit } from '../../../infra/task/git-merge-gate.js';
 import {
   type BranchActionTarget,
   resolveTargetBranch,
@@ -59,7 +60,7 @@ export async function syncBranchWithRoot(
 
   let mergeConflict = false;
   try {
-    execFileSync('git', ['merge', SYNC_REF], {
+    execFileSync('git', buildGitMergeArgs({ kind: 'merge', ffMode: 'ff', ref: SYNC_REF }), {
       cwd: worktreePath,
       encoding: 'utf-8',
       stdio: 'pipe',
@@ -101,7 +102,7 @@ export async function syncBranchWithRoot(
   if (response.status === 'done') {
     try {
       conflictFiles.validateAndStage();
-      execFileSync('git', ['commit', '--no-verify', '--no-edit'], { cwd: worktreePath, env, stdio: 'pipe' });
+      finalizeMergeCommit(worktreePath, { env, noVerify: true });
     } catch (err) {
       abortMerge(worktreePath);
       logError(`Failed to finalize conflict resolution: ${getGitCommandErrorDetail(err)}`);
@@ -135,7 +136,7 @@ function pushSynced(worktreePath: string, projectDir: string, target: BranchActi
 
 function abortMerge(worktreePath: string): void {
   try {
-    execFileSync('git', ['merge', '--abort'], {
+    execFileSync('git', buildGitMergeArgs({ kind: 'abort' }), {
       cwd: worktreePath,
       encoding: 'utf-8',
       stdio: 'pipe',

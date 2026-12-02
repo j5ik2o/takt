@@ -34,7 +34,7 @@ Choose the operation that fits the next step: takt_enqueue_goal_task for new wor
 
 ## Verification, integration, and PRs
 
-To preserve people's work and the verification target, use a temporary working location for verification. Record the target SHA and, when combining results, its relationship to the original results.
+To preserve people's work and the verification target, use a temporary working location for verification. Limit temporary-location checks to reading and running tests, and never run `git merge`, `git commit`, or `git push` via conversation tools to update a PR or goal branch (except `git merge --abort` / `--quit` for safe cleanup). Record the target SHA and, when combining results, its relationship to the original results.
 
 Verify unintegrated results in a temporary working location at an existing branch or SHA containing those results. If verifying after real integration, use the goal-tip SHA obtained from the integration result. Distinguish arranged operations from operations whose results have been confirmed, and record how still-unknown SHAs and verification results will be obtained and that they remain unconfirmed.
 

@@ -4,6 +4,7 @@ import type { SystemStepServicesOptions } from '../../../core/workflow/system/sy
 import { stageAndCommit } from '../../task/git.js';
 import { buildSafeGitEnvironment } from '../../task/git-environment.js';
 import { suppressMergeDrivers } from '../../task/git-merge-environment.js';
+import { buildGitMergeArgs, finalizeMergeCommit } from '../../task/git-merge-gate.js';
 import { toLocalBranchRef, toPullRequestBaseRef } from '../../../shared/utils/gitBranchValidation.js';
 import { runSyncConflictResolver } from '../../service/runSyncConflictResolver.js';
 import { captureSyncConflictFiles } from '../../service/syncConflictFiles.js';
@@ -137,7 +138,7 @@ export async function syncPrCloneEffect(
         });
       }
       conflictFiles.validateAndStage();
-      if (hasMergeHead(git)) git(['commit', '--no-edit']);
+      if (hasMergeHead(git)) finalizeMergeCommit(options.cwd, { env });
       if (hasMergeHead(git)) throw new Error('PR merge commit was not created');
       abortMerge = undefined;
       return undefined;
@@ -149,7 +150,7 @@ export async function syncPrCloneEffect(
         const failure = await resolveCurrentConflicts();
         if (failure) return failure;
       } else if (resolveConflicts) {
-        git(['commit', '--no-edit']);
+        finalizeMergeCommit(options.cwd, { env });
         if (hasMergeHead(git)) throw new Error('PR merge commit was not created');
       } else {
         return { success: false, failed: false, conflicted: true };
@@ -163,9 +164,9 @@ export async function syncPrCloneEffect(
     }
     try {
       options.abortSignal?.throwIfAborted();
-      git(['merge', '--ff', '--no-edit', baseRef]);
+      git(buildGitMergeArgs({ kind: 'merge', ffMode: 'ff', ref: baseRef }));
     } catch (error) {
-      abortMerge = () => { git(['merge', '--abort']); };
+      abortMerge = () => { git(buildGitMergeArgs({ kind: 'abort' })); };
       if (git(['ls-files', '-u']) === '') {
         abortMerge = undefined;
         throw error;

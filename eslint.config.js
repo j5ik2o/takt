@@ -6,6 +6,7 @@ import { catchLintPlugin, catchRules } from './scripts/catch-lint-rules.mjs';
 import { mcpScopeLintPlugin } from './scripts/mcp-approved-readers-lint-rules.mjs';
 import { recursiveRemovalLintPlugin, recursiveRemovalRules } from './scripts/recursive-removal-lint-rules.mjs';
 import { yamlParseGateLintPlugin } from './scripts/yaml-parse-gate-lint-rules.mjs';
+import { gitMergeGateLintPlugin } from './scripts/git-merge-gate-lint-rules.mjs';
 
 const taktPlugin = {
   rules: {
@@ -13,6 +14,7 @@ const taktPlugin = {
     ...mcpScopeLintPlugin.rules,
     ...recursiveRemovalLintPlugin.rules,
     ...yamlParseGateLintPlugin.rules,
+    ...gitMergeGateLintPlugin.rules,
   },
 };
 
@@ -111,7 +113,7 @@ export default tseslint.config(
   {
     files: ['src/**/*.{ts,tsx,mts,mjs,js}'],
     plugins: { takt: taktPlugin },
-    rules: { ...recursiveRemovalRules, 'takt/yaml-parse-through-gate': 'error' },
+    rules: { ...recursiveRemovalRules, 'takt/yaml-parse-through-gate': 'error', 'takt/git-merge-through-gate': 'error' },
   },
   {
     ignores: ['dist/', 'node_modules/', '*.config.js', 'src/__tests__/'],

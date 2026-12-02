@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import type { PrGitOperations } from '../../core/workflow/system/pr-execution-context.js';
 import { runGitCommandAbortable } from '../../infra/task/clone-exec.js';
 import { suppressMergeDrivers } from '../../infra/task/git-merge-environment.js';
+import { buildGitMergeArgs } from '../../infra/task/git-merge-gate.js';
 import { captureSyncConflictFiles } from '../../infra/service/syncConflictFiles.js';
 import { runSyncConflictResolver } from '../../infra/service/runSyncConflictResolver.js';
 import { getErrorMessage } from '../../shared/utils/index.js';
@@ -44,10 +45,10 @@ export async function synchronizeRetryPrHead(options: RetrySyncOptions): Promise
   if (originalHead !== headSha) {
     const mergeBase = await git(['merge-base', originalHead, headSha]);
     if (mergeBase === originalHead) {
-      await git(['merge', '--ff-only', headSha]);
+      await git(buildGitMergeArgs({ kind: 'merge', ffMode: 'ff-only', ref: headSha }));
     } else if (mergeBase !== headSha) {
       try {
-        await git(['merge', '--no-ff', '--no-edit', headSha]);
+        await git(buildGitMergeArgs({ kind: 'merge', ffMode: 'no-ff', ref: headSha }));
       } catch (mergeError) {
         // MERGE_HEAD was absent before this operation, so only this merge is ours to abort.
         if (!existsSync(mergeHeadPath)) throw mergeError;
@@ -72,7 +73,7 @@ export async function synchronizeRetryPrHead(options: RetrySyncOptions): Promise
         } catch (error) {
           try {
             // Cleanup must still run when the task signal has been aborted.
-            await runGitCommandAbortable(cwd, ['merge', '--abort'], undefined, env);
+            await runGitCommandAbortable(cwd, buildGitMergeArgs({ kind: 'abort' }), undefined, env);
           } catch (cleanupError) {
             throw new Error(`${getErrorMessage(error)}; merge abort failed: ${getErrorMessage(cleanupError)}`, { cause: error });
           }
