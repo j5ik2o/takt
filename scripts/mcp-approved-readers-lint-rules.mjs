@@ -54,6 +54,11 @@ const PROTECTED_READER_TARGETS = [
       'listWorkflowEntries',
       'loadAllWorkflows',
       'loadAllWorkflowsWithSources',
+      'loadAllWorkflowDiscovery',
+      'loadAllWorkflowDiscoveryWithSources',
+      'loadAllStandaloneWorkflows',
+      'loadAllStandaloneWorkflowsWithSources',
+      'listStandaloneWorkflowEntries',
       'loadWorkflowFromFile',
       'loadWorkflowFromFileForDiscovery',
       'loadWorkflowFileWithResolutionOptions',
@@ -206,13 +211,14 @@ function escapeRegExp(value) {
 }
 
 /** 静的チェーンフォールバック（TypeChecker なし環境用）: 最大 4 段まで再 export / export * を追跡する。 */
-function resolveViaStaticReexports(fromFile, source, importedName, depth = 0, visited = new Set()) {
+function resolveViaStaticReexports(fromFile, source, importedName, depth = 0, visited = new Map()) {
   if (depth > 4) return undefined;
   const nextFile = resolveRelativeTsFile(fromFile, source);
   if (nextFile === undefined) return undefined;
   const visitKey = `${nextFile}\0${importedName}`;
-  if (visited.has(visitKey)) return undefined;
-  visited.add(visitKey);
+  const prevDepth = visited.get(visitKey);
+  if (prevDepth !== undefined && prevDepth <= depth) return undefined;
+  visited.set(visitKey, depth);
 
   const nextCallee = relative(repositoryRoot, nextFile).replaceAll('\\', '/');
   const direct = findProtectedTargetByDecl(nextCallee, importedName);
@@ -230,9 +236,9 @@ function resolveViaStaticReexports(fromFile, source, importedName, depth = 0, vi
     `export\\s*\\{[^}]*\\b([A-Za-z_$][A-Za-z0-9_$]*)\\s+as\\s+${escapedName}(?![A-Za-z0-9_$])[^}]*\\}\\s*from\\s*['"](\\.[^'"]+)['"]`,
     'g',
   );
-  for (const match of text.matchAll(aliasPattern)) {
-    const found = resolveViaStaticReexports(nextFile, match[2], match[1], depth + 1, visited);
-    if (found !== undefined) return found;
+  const explicitAlias = [...text.matchAll(aliasPattern)][0];
+  if (explicitAlias !== undefined) {
+    return resolveViaStaticReexports(nextFile, explicitAlias[2], explicitAlias[1], depth + 1, visited);
   }
 
   // export { importedName } from './...'
@@ -240,9 +246,9 @@ function resolveViaStaticReexports(fromFile, source, importedName, depth = 0, vi
     `export\\s*\\{[^}]*(?<![A-Za-z0-9_$])${escapedName}(?![A-Za-z0-9_$])(?!\\s+as\\s)[^}]*\\}\\s*from\\s*['"](\\.[^'"]+)['"]`,
     'g',
   );
-  for (const match of text.matchAll(samePattern)) {
-    const found = resolveViaStaticReexports(nextFile, match[1], importedName, depth + 1, visited);
-    if (found !== undefined) return found;
+  const explicitSame = [...text.matchAll(samePattern)][0];
+  if (explicitSame !== undefined) {
+    return resolveViaStaticReexports(nextFile, explicitSame[1], importedName, depth + 1, visited);
   }
 
   // export * from './...'
@@ -256,13 +262,14 @@ function resolveViaStaticReexports(fromFile, source, importedName, depth = 0, vi
 }
 
 /** `export * as ns from '...'` 形式の名前空間再 export の参照先をたどる。 */
-function reexportedNamespaceTarget(fromFile, source, importedName, depth = 0, visited = new Set()) {
+function reexportedNamespaceTarget(fromFile, source, importedName, depth = 0, visited = new Map()) {
   if (depth > 4) return undefined;
   const nextFile = resolveRelativeTsFile(fromFile, source);
   if (nextFile === undefined) return undefined;
   const visitKey = `${nextFile}\0${importedName}`;
-  if (visited.has(visitKey)) return undefined;
-  visited.add(visitKey);
+  const prevDepth = visited.get(visitKey);
+  if (prevDepth !== undefined && prevDepth <= depth) return undefined;
+  visited.set(visitKey, depth);
 
   const text = readModuleText(nextFile);
   if (text === undefined) return undefined;
@@ -466,11 +473,42 @@ const mcpApprovedReadersOnly = {
         }
       },
       MemberExpression(node) {
-        const property = node.computed
-          ? (node.property.type === 'Literal' ? String(node.property.value) : undefined)
-          : (node.property.type === 'Identifier' ? node.property.name : undefined);
+        const propertyNameOf = (memberNode) => (
+          memberNode.computed
+            ? (memberNode.property.type === 'Literal' ? String(memberNode.property.value) : undefined)
+            : (memberNode.property.type === 'Identifier' ? memberNode.property.name : undefined)
+        );
+        const isImportBinding = (identifierNode) => {
+          let scope = context.sourceCode.getScope(identifierNode);
+          while (scope !== null && scope !== undefined) {
+            const variable = scope.set.get(identifierNode.name);
+            if (variable !== undefined) {
+              return variable.defs.some((def) => def.type === 'ImportBinding');
+            }
+            scope = scope.upper;
+          }
+          return true;
+        };
+        const resolveNamespaceChain = (targetNode, depth = 0) => {
+          if (depth > 4) return undefined;
+          if (targetNode.type === 'Identifier') {
+            if (!isImportBinding(targetNode)) return undefined;
+            return reexportNamespaceBindings.get(targetNode.name);
+          }
+          if (targetNode.type === 'MemberExpression') {
+            const parentNs = resolveNamespaceChain(targetNode.object, depth + 1);
+            if (parentNs === undefined) return undefined;
+            const nestedProp = propertyNameOf(targetNode);
+            if (nestedProp === undefined) return undefined;
+            return reexportedNamespaceTarget(parentNs.fromFile, parentNs.source, nestedProp);
+          }
+          return undefined;
+        };
+
+        const property = propertyNameOf(node);
         if (property === undefined) return;
         if (node.object.type === 'Identifier') {
+          if (!isImportBinding(node.object)) return;
           const binding = memberBindings.get(node.object.name);
           if (binding !== undefined) {
             if (binding.readers.has(property) && !isAllowed(context, binding.callee, property)) {
@@ -478,8 +516,9 @@ const mcpApprovedReadersOnly = {
             }
             return;
           }
-          const reexportBinding = reexportNamespaceBindings.get(node.object.name);
-          if (reexportBinding === undefined) return;
+        }
+        const reexportBinding = resolveNamespaceChain(node.object);
+        if (reexportBinding !== undefined) {
           const matched = (!node.computed ? resolveViaTypeChecker(context, node.property) : undefined)
             ?? resolveViaStaticReexports(reexportBinding.fromFile, reexportBinding.source, property);
           if (matched !== undefined && !isAllowed(context, matched.callee, matched.symbol)) {

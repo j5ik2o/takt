@@ -147,6 +147,11 @@ export function createConfinedConfigScope(
           throw error;
         }
       }
+    } else {
+      const relFromGlobal = relative(resolve(target.globalConfigDirectory), resolved);
+      if (isLogicalSubpath(relFromGlobal) && relFromGlobal !== '') {
+        return undefined;
+      }
     }
 
     throw new ConfinedReadError('PATH_NOT_ALLOWED', 'Configuration file is outside the allowed config scope');
@@ -224,6 +229,14 @@ export function createConfinedWorkflowScope(
       if (userRoot !== undefined) return userRoot;
     }
     if (parentSource === 'builtin' && builtinAnchor !== undefined) {
+      if (parentSourcePath !== undefined) {
+        const rel = relative(builtinAnchor.canonicalRoot, resolve(parentSourcePath));
+        const segments = rel.split(sep).filter((s) => s.length > 0);
+        if (segments.length >= 2 && segments[1] === 'workflows') {
+          const langRoot = resolveManagedSubRoot(builtinAnchor, [segments[0]!, 'workflows'], 'builtin');
+          if (langRoot !== undefined) return langRoot;
+        }
+      }
       return builtinAnchor;
     }
     if (parentSource === 'repertoire' && globalConfigAnchor !== undefined && parentSourcePath !== undefined) {
@@ -241,9 +254,9 @@ export function createConfinedWorkflowScope(
   };
 
   const port: WorkflowReadPort = {
-    readFile(filePath: string, baseDir?: string) {
+    readFile(filePath: string, baseDir?: string, options?: { readonly maxBytes?: number }) {
       const roots = collectAllowedResourceRoots();
-      const result = readConfinedFile(filePath, baseDir ?? projectAnchor.canonicalRoot, roots, hooks);
+      const result = readConfinedFile(filePath, baseDir ?? projectAnchor.canonicalRoot, roots, hooks, options);
       return { content: result.content, canonicalPath: result.canonicalPath };
     },
 
@@ -255,6 +268,22 @@ export function createConfinedWorkflowScope(
       const roots = collectAllowedResourceRoots();
       const inspected = inspectConfinedPath(filePath, effectiveBase, roots);
       return inspected.exists && inspected.isFile === true;
+    },
+
+    assertRegularFileOrAbsent(filePath: string, baseDir?: string): boolean {
+      const effectiveBase = baseDir ?? projectAnchor.canonicalRoot;
+      if (isAbsentManagedUserPath(filePath, effectiveBase)) {
+        return false;
+      }
+      const roots = collectAllowedResourceRoots();
+      const inspected = inspectConfinedPath(filePath, effectiveBase, roots);
+      if (!inspected.exists) {
+        return false;
+      }
+      if (inspected.isFile !== true) {
+        throw new ConfinedReadError('NOT_REGULAR_FILE', 'Target is not a regular file');
+      }
+      return true;
     },
 
     realpath(filePath: string, baseDir?: string): string {

@@ -6,11 +6,10 @@ export function readApprovedWorkflowSummary(
   workflowApproval: Approved<'workflow'>,
   configApproval: Approved<'config'>,
 ): unknown {
-  const scopeReaders = readers as Record<string, (...args: unknown[]) => unknown>;
   return {
-    workflow: scopeReaders.readApprovedWorkflow?.(workflowApproval, configApproval, { identifier: 'default' }),
-    workflows: scopeReaders.listApprovedWorkflows?.(workflowApproval, configApproval, {}),
-    runtime: scopeReaders.readApprovedRuntimeAssignments?.(configApproval, { configuredNames: [] }),
-    snapshot: scopeReaders.readApprovedConfigSnapshot?.(configApproval),
+    workflow: readers.readApprovedWorkflow(workflowApproval, configApproval, { identifier: 'default' }),
+    workflows: readers.listApprovedWorkflows(workflowApproval, configApproval, {}),
+    runtime: readers.readApprovedRuntimeAssignments(configApproval, { configuredNames: [] }),
+    snapshot: readers.readApprovedConfigSnapshot(configApproval),
   };
 }

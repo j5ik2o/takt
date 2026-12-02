@@ -1,4 +1,5 @@
 import { dirname } from 'node:path';
+import { isScopeRef } from '#faceted-prompting';
 import type { WorkflowSystemCommandsConfig } from '../../../core/models/config-types.js';
 import type {
   WorkflowCallArgValue,
@@ -94,6 +95,12 @@ function validateWorkflowCallContractsRecursive(
       const stepPath = findWorkflowStepLocation(workflow, step);
       if (!allowPathBasedCalls && deps.isWorkflowPath(step.call)) {
         continue;
+      }
+      if (!isScopeRef(step.call) && !deps.isWorkflowPath(step.call)) {
+        if (step.call.split('/').some((segment) => segment.length === 0 || segment === '.' || segment === '..')) {
+          deps.onUnresolvedCall?.(workflow, step);
+          continue;
+        }
       }
 
       const childWorkflow = deps.loadWorkflowByIdentifierForWorkflowCall(step.call, projectCwd, {

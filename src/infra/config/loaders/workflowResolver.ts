@@ -162,7 +162,7 @@ function loadWorkflowFromResolvedPath(
 ): WorkflowConfig | null {
   const readPort = getWorkflowReadPort();
   if (readPort !== undefined) {
-    if (!readPort.fileExists(resolvedPath, projectCwd)) {
+    if (!readPort.assertRegularFileOrAbsent(resolvedPath, projectCwd)) {
       return null;
     }
   } else if (!existsSync(resolvedPath)) {

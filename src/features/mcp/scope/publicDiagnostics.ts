@@ -136,6 +136,12 @@ export function toPublicWorkflowError(error: unknown): PublicDiagnosticError {
   if (confined !== undefined) {
     if (confined.code === 'PATH_NOT_ALLOWED') return workflowPathNotAllowedError();
     if (confined.code === 'NOT_FOUND') return workflowNotFoundError();
+    if (confined.code === 'FILE_TOO_LARGE') {
+      return new PublicDiagnosticError(
+        'WORKFLOW_SCHEMA_INVALID',
+        'Workflow definition failed schema validation',
+      );
+    }
     return workflowNotRegularFileError();
   }
 

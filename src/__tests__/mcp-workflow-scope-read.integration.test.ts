@@ -1,7 +1,11 @@
 import { mkdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTaktMcpServer, type TaktMcpToolSet } from '../features/mcp/server.js';
+import { createConfinedWorkflowScope } from '../features/mcp/scope/workflowPolicy.js';
+import { brandCheckedCwd } from '../features/mcp/scope/approval.js';
+import { withWorkflowReadPort } from '../infra/config/loaders/workflowReadPort.js';
+import { resolveResourceContentWithSource } from '../infra/config/loaders/resource-resolver.js';
 import { stringify as stringifyYaml } from 'yaml';
 import { goalId } from './helpers/goal-fixtures.js';
 import { fsListeners } from './helpers/mcp-scope-fs-probe.js';
@@ -138,14 +142,16 @@ describe('Issue #275: takt_get_workflow 範囲外読み拒否・存在オラク�
         { label: 'outside config YAML', workflow: join(outsideDir, 'config.yaml'), watch: outsideDir },
         { label: 'outside non-existent', workflow: join(outsideDir, 'does-not-exist.yaml'), watch: outsideDir },
         { label: 'prefix collision', workflow: join(prefixSiblingDir, 'wf.yaml'), watch: prefixSiblingDir },
-        { label: 'relative traversal', workflow: '../../../outside/valid.yaml', watch: outsideDir },
+        { label: 'relative traversal', workflow: relative(project, join(outsideDir, 'valid.yaml')), watch: outsideDir },
         { label: 'home tilde expansion', workflow: '~/outside.yaml', watch: fakeHome },
       ];
 
       const messages: string[] = [];
       for (const testCase of cases) {
         const probe = recordFsOps(
-          (target) => target.startsWith(testCase.watch) || target.endsWith('/.takt/config.yaml'),
+          (target) => target.startsWith(testCase.watch)
+            || target.endsWith('/.takt/config.yaml')
+            || target === join(configDir, 'config.yaml'),
         );
         const res = await callTool(toolSet, 'takt_get_workflow', {
           cwd: project,
@@ -342,7 +348,7 @@ describe('Issue #275: workflow_call 連鎖脱出・facet 依存リソース脱�
       expect(probe.ops, `workflow_call ${name} must perform 0 FS ops on outside target`).toEqual([]);
     }
 
-    // 同一 projectRoot 内の相対参照（../shared/child.yaml）は継続許可
+    // 同一 projectRoot 内の非特権相対参照（../shared/child.yaml）は継続許可、特権子（mode: system）は信頼境界で拒否
     const sharedDir = join(project, '.takt', 'shared');
     mkdirSync(sharedDir, { recursive: true });
     writeFileSync(
@@ -351,7 +357,16 @@ describe('Issue #275: workflow_call 連鎖脱出・facet 依存リソース脱�
         name: 'in-project-child',
         subworkflow: { callable: true },
         initial_step: 'work',
-        steps: [{ name: 'work', mode: 'system', rules: [{ condition: 'when(true)', next: 'COMPLETE' }] }],
+        steps: [{ name: 'work', instruction: 'do work', rules: [{ condition: 'done', next: 'COMPLETE' }] }],
+      }),
+    );
+    writeFileSync(
+      join(sharedDir, 'privileged-outside-workflows.yaml'),
+      stringifyYaml({
+        name: 'privileged-outside-workflows',
+        subworkflow: { callable: true },
+        initial_step: 'sys',
+        steps: [{ name: 'sys', mode: 'system', rules: [{ condition: 'when(true)', next: 'COMPLETE' }] }],
       }),
     );
     const okParent = join(wfDir, 'parent-ok.yaml');
@@ -377,6 +392,29 @@ describe('Issue #275: workflow_call 連鎖脱出・facet 依存リソース脱�
     });
     expect(okRes.isError, okRes.text).toBe(false);
     expect(JSON.parse(okRes.text)).toMatchObject({ name: 'in-project-child' });
+
+    const privParent = join(wfDir, 'parent-priv-escape.yaml');
+    writeFileSync(
+      privParent,
+      stringifyYaml({
+        name: 'parent-priv-escape',
+        initial_step: 'invoke',
+        steps: [
+          {
+            name: 'invoke',
+            kind: 'workflow_call',
+            call: '../shared/privileged-outside-workflows.yaml',
+            rules: [{ condition: 'COMPLETE', next: 'COMPLETE' }],
+          },
+        ],
+      }),
+    );
+    const privRes = await callTool('all', 'takt_get_workflow', {
+      cwd: project,
+      workflow: privParent,
+      callPath: [0],
+    });
+    expect(privRes.isError, 'privileged child outside .takt/workflows/ must be rejected').toBe(true);
   });
 
   it('許可内ワークフローからの範囲外 facet 参照（絶対パス / ../ 脱出）を FS I/O 0 回で拒否する', async () => {
@@ -585,5 +623,99 @@ describe('Issue #275: 同族ツール・ローダー内部 config 漏れ防止�
     expect(schemaRes.text).toContain(SCHEMA_INVALID_CODE);
     expect(schemaRes.text).not.toContain(marker);
     expect(schemaRes.text).not.toContain('steps');
+  });
+
+  it('未作成の TAKT_CONFIG_DIR（globalConfigDirectory）でも設定読取が PATH_NOT_ALLOWED にならず正例が通る', async () => {
+    const missingGlobalConfigDir = join(sandbox.root, 'never-created-global-config');
+    vi.stubEnv('TAKT_CONFIG_DIR', missingGlobalConfigDir);
+    const res = await callTool('all', 'takt_get_workflow', { cwd: project, workflow: 'safe' });
+    expect(res.isError, res.text).toBe(false);
+  });
+
+  it('許可範囲内のディレクトリを指す明示パスは WORKFLOW_NOT_FOUND ではなく WORKFLOW_NOT_REGULAR_FILE を返す', async () => {
+    const dirAsYaml = join(project, '.takt', 'workflows', 'dir-entry.yaml');
+    mkdirSync(dirAsYaml, { recursive: true });
+    const res = await callTool('all', 'takt_get_workflow', { cwd: project, workflow: dirAsYaml });
+    expect(res.isError).toBe(true);
+    expect(res.text).toContain('WORKFLOW_NOT_REGULAR_FILE');
+  });
+
+  it('facetType 未指定の相対リソース参照で workflowDir 外（..）への脱出を拒否し、内部参照は許可する', () => {
+    const wfDir = join(project, '.takt', 'workflows');
+    const sharedOutsideWfDir = join(project, 'shared-secret.md');
+    writeFileSync(sharedOutsideWfDir, `secret ${marker}\n`);
+    writeFileSync(join(wfDir, 'local-note.md'), 'local-ok\n');
+
+    const scope = createConfinedWorkflowScope({
+      cwd: brandCheckedCwd(project),
+      allowedProjectRoot: brandCheckedCwd(project),
+      globalConfigDirectory: configDir,
+    });
+    withWorkflowReadPort(scope.port, () => {
+      expect(resolveResourceContentWithSource('./local-note.md', wfDir)?.content).toBe('local-ok\n');
+      expect(() => resolveResourceContentWithSource('../../shared-secret.md', wfDir)).toThrow(/must stay inside the workflow directory/);
+    });
+  });
+
+  it('workflow_call の名前指定に .. を含む場合（a/../../x）は契約検証・lookup の両方で拒否される', async () => {
+    writeFileSync(join(project, 'root-target.yaml'), simpleWorkflowYaml('root-target'));
+    writeFileSync(
+      join(project, '.takt', 'workflows', 'traversal-call.yaml'),
+      stringifyYaml({
+        name: 'traversal-call',
+        initial_step: 'call-step',
+        steps: [
+          {
+            name: 'call-step',
+            kind: 'workflow_call',
+            call: 'a/../../../root-target',
+            rules: [{ condition: 'COMPLETE', next: 'COMPLETE' }],
+          },
+        ],
+      }),
+    );
+    const res = await callTool('all', 'takt_get_workflow', {
+      cwd: project,
+      workflow: 'traversal-call',
+      callPath: [0],
+    });
+    expect(res.isError).toBe(true);
+    expect(res.text).toContain('WORKFLOW_PATH_NOT_ALLOWED');
+  });
+
+  it('takt_enqueue_goal_task は範囲外ワークフローパスで設定スナップショット構築前に WORKFLOW_PATH_NOT_ALLOWED を返し config FS I/O 0 回', async () => {
+    const outsideWf = join(outsideDir, 'valid.yaml');
+    const probe = recordFsOps(
+      (target) => target.startsWith(outsideDir)
+        || target.endsWith('/.takt/config.yaml')
+        || target.startsWith(configDir),
+    );
+    const res = await callTool('all', 'takt_enqueue_goal_task', {
+      cwd: project,
+      goalId,
+      purpose: 'reject outside workflow before config snapshot',
+      task: 'do nothing',
+      workflow: outsideWf,
+    });
+    probe.stop();
+    expect(res.isError).toBe(true);
+    expect(res.text).toContain('WORKFLOW_PATH_NOT_ALLOWED');
+    expect(probe.ops).toEqual([]);
+  });
+
+  it('1 MiB 超の step fragment は読取上限で拒否される', async () => {
+    const hugeFragmentPath = join(project, '.takt', 'workflows', 'huge-step.yaml');
+    writeFileSync(hugeFragmentPath, `name: huge\nmode: system\n# ${'x'.repeat(1024 * 1024 + 64)}\n`);
+    writeFileSync(
+      join(project, '.takt', 'workflows', 'use-huge-fragment.yaml'),
+      stringifyYaml({
+        name: 'use-huge-fragment',
+        initial_step: 'huge',
+        steps: [{ $ref: './huge-step.yaml' }],
+      }),
+    );
+    const res = await callTool('all', 'takt_get_workflow', { cwd: project, workflow: 'use-huge-fragment' });
+    expect(res.isError).toBe(true);
+    expect(res.text).toContain(SCHEMA_INVALID_CODE);
   });
 });

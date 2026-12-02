@@ -150,6 +150,41 @@ export function readApprovedConfigSnapshot(
   }
 }
 
+export function readApprovedWorkflowConfig(
+  target: Approved<'workflow'>,
+  configApproval: Approved<'config'>,
+  input: {
+    readonly identifier: string;
+  },
+): WorkflowConfig {
+  try {
+    const wfEntry = requireApproval(target, 'workflow', APPROVAL_PURPOSE_GET);
+    const cfgEntry = requireApproval(configApproval, 'config', APPROVAL_PURPOSE_GET);
+    const wfTarget = workflowTargetOf(wfEntry);
+    configTargetOf(cfgEntry);
+
+    preValidateWorkflowIdentifier(input.identifier, wfTarget);
+
+    const existingSnapshot = getProjectConfigSnapshot(wfTarget.cwd);
+    const snapshot = existingSnapshot ?? readApprovedConfigSnapshot(configApproval);
+    const scope = createConfinedWorkflowScope(wfTarget);
+
+    const runWithSnapshot = <T>(action: () => T): T => (
+      existingSnapshot !== undefined ? action() : withConfigSnapshot(snapshot, action)
+    );
+
+    return runWithSnapshot(() => withWorkflowReadPort(scope.port, () => {
+      const workflow = loadWorkflowByIdentifier(input.identifier, wfTarget.cwd);
+      if (workflow === null) {
+        throw workflowNotFoundError();
+      }
+      return workflow;
+    }));
+  } catch (error) {
+    throw toPublicWorkflowError(error);
+  }
+}
+
 export function readApprovedWorkflow(
   target: Approved<'workflow'>,
   configApproval: Approved<'config'>,

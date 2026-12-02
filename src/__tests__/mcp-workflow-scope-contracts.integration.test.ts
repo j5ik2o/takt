@@ -157,15 +157,20 @@ describe('Issue #275: TypeScript 型レベル契約（ts.createProgram）', () =
 
 describe('Issue #275: ESLint 関所迂回検知契約（takt/mcp-approved-readers-only）', () => {
   it.each([
-    ['ワークフロー生 reader の直接 import', 'direct-workflow-import.ts'],
-    ['barrel 経由のワークフロー生 reader import', 'barrel-workflow-import.ts'],
-    ['別名再 export 経由のワークフロー生 reader 呼出し', 'reexport-workflow-alias-call.ts'],
-    ['ワークフロー生 reader の動的 import', 'dynamic-import-workflow.ts'],
-    ['runtime/config 生 reader の直接 import', 'direct-runtime-config-import.ts'],
-  ])('%s を takt/mcp-approved-readers-only が診断する', async (_label, file) => {
+    ['ワークフロー生 reader の直接 import', 'direct-workflow-import.ts', 1],
+    ['barrel 経由のワークフロー生 reader import', 'barrel-workflow-import.ts', 1],
+    ['別名再 export 経由のワークフロー生 reader 呼出し', 'reexport-workflow-alias-call.ts', 1],
+    ['名前空間再 export のネスト経由ワークフロー生 reader 呼出し', 'reexport-namespace-workflow-member-call.ts', 1],
+    ['ワークフロー生 reader の動的 import', 'dynamic-import-workflow.ts', 1],
+    ['runtime/config 生 reader の直接 import', 'direct-runtime-config-import.ts', 2],
+  ])('%s を takt/mcp-approved-readers-only が診断する', async (_label, file, expectedCount) => {
     const outcome = await applyLintRule(file);
     expect(outcome).toMatchObject({ failure: undefined, linted: true, fatal: [] });
-    expect(outcome.reported.length).toBeGreaterThan(0);
+    expect(outcome.reported.length).toBe(expectedCount);
+    if (file === 'direct-runtime-config-import.ts') {
+      expect(outcome.reported.some((msg) => msg.includes('runtime'))).toBe(true);
+      expect(outcome.reported.some((msg) => msg.includes('config'))).toBe(true);
+    }
   }, 60_000);
 
   it('承認済みの workflow/config reader だけを呼ぶ正例は診断しない', async () => {

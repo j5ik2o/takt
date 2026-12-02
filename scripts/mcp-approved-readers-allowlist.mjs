@@ -385,5 +385,9 @@ export const MCP_APPROVED_READER_ALLOWLIST = [
   { caller: "src/features/tasks/execute/prMergeCloneQuietCheck.ts", callee: "node:fs", symbol: "readdirSync" },
   { caller: "src/features/tasks/execute/prMergeCloneQuietCheck.ts", callee: "node:fs", symbol: "readFileSync" },
   { caller: "src/features/tasks/execute/prMergeCloneQuietCheck.ts", callee: "node:fs", symbol: "realpathSync" },
+  { caller: "src/features/tasks/list/requeueHelpers.ts", callee: "src/infra/config/loaders/workflowResolver.ts", symbol: "loadAllStandaloneWorkflowsWithSources" },
+  { caller: "src/features/web-ui/workflow-catalog.ts", callee: "src/infra/config/loaders/workflowResolver.ts", symbol: "loadAllStandaloneWorkflowsWithSources" },
+  { caller: "src/features/workflowSelection/index.ts", callee: "src/infra/config/loaders/workflowResolver.ts", symbol: "loadAllStandaloneWorkflowsWithSources" },
+  { caller: "src/features/workflowSelection/index.ts", callee: "src/infra/config/loaders/workflowResolver.ts", symbol: "listStandaloneWorkflowEntries" },
   { caller: "src/infra/task/clone.ts", callee: "node:fs", symbol: "readdirSync" },
 ];

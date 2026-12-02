@@ -10,9 +10,18 @@ export interface WorkflowReadPortDirEntry {
 
 export interface WorkflowReadPort {
   /** Read a text file after validating it is inside the allowed roots (no symlinks). */
-  readFile(filePath: string, baseDir?: string): { readonly content: string; readonly canonicalPath: string };
+  readFile(
+    filePath: string,
+    baseDir?: string,
+    options?: { readonly maxBytes?: number },
+  ): { readonly content: string; readonly canonicalPath: string };
   /** Check if a file exists inside the allowed roots. Throws on boundary violation or symlink. */
   fileExists(filePath: string, baseDir?: string): boolean;
+  /**
+   * Check whether an explicit target path exists as a regular file inside the allowed roots.
+   * Returns false if absent; throws NOT_REGULAR_FILE if it exists as a non-regular file (e.g. directory).
+   */
+  assertRegularFileOrAbsent(filePath: string, baseDir?: string): boolean;
   /** Resolve canonical path inside the allowed roots. Throws on boundary violation or symlink. */
   realpath(filePath: string, baseDir?: string): string;
   /** Check if a directory exists inside the allowed roots. Throws on symlinked managed dir. */

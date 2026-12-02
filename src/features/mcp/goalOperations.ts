@@ -12,7 +12,7 @@ import { saveEnqueuedTaskFile } from '../../infra/task/enqueuedTaskFile.js';
 import { resolveGitRepositoryDirectory } from '../../infra/task/repositoryDirectory.js';
 import { assertCwdAllowedByMcpRoot, errorResult, jsonResult, type McpOperationDependencies } from './operations.js';
 import { approvalInvalidError } from './scope/publicDiagnostics.js';
-import { listApprovedWorkflows, readApprovedWorkflow } from './scope/readers.js';
+import { listApprovedWorkflows, readApprovedWorkflowConfig } from './scope/readers.js';
 import { isSameCanonicalPath } from '../../shared/utils/pathBoundary.js';
 import type { EnqueueGoalTaskInput, ListGoalsInput } from './schemas.js';
 import { TaskRunner } from '../../infra/task/runner.js';
@@ -55,10 +55,11 @@ export async function enqueueTaktGoalTask(input: EnqueueGoalTaskInput, deps: Mcp
         if (deps.workflowApproval === undefined || deps.configApproval === undefined) {
           throw approvalInvalidError();
         }
-        readApprovedWorkflow(deps.workflowApproval, deps.configApproval, { identifier: input.workflow });
+        const approvedWorkflow = readApprovedWorkflowConfig(deps.workflowApproval, deps.configApproval, { identifier: input.workflow });
         signal.throwIfAborted();
         const created = await enqueueTask({
           cwd: input.cwd, task: taskContent, workflow: input.workflow,
+          resolvedWorkflow: approvedWorkflow,
           ...(input.runtimeAssignment === undefined ? {} : { runtimeAssignment: input.runtimeAssignment }),
           goalId: goal.id, goalPurpose: input.purpose,
           ...(input.workKey === undefined ? {} : { goalWorkKey: input.workKey }),

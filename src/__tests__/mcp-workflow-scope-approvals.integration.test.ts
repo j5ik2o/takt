@@ -1,4 +1,4 @@
-import { mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { constants as fsConstants, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -37,6 +37,7 @@ interface WorkflowReaders {
 interface SyncAttempt {
   status: 'read' | 'rejected';
   touched: string[];
+  errorMessage?: string;
 }
 
 function trySyncRead(fn: () => unknown): SyncAttempt {
@@ -45,8 +46,12 @@ function trySyncRead(fn: () => unknown): SyncAttempt {
     try {
       fn();
       return { status: 'read', touched };
-    } catch {
-      return { status: 'rejected', touched };
+    } catch (error) {
+      return {
+        status: 'rejected',
+        touched,
+        errorMessage: error instanceof Error ? error.message : String(error),
+      };
     }
   });
 }
@@ -128,13 +133,26 @@ async function duringRequest(
 
 describe('Issue #275 (review-r2 M1\'): 承認併発と confinedReader 通過観測', () => {
   it('takt_get_workflow 正例は同一 requestId で workflow/get と config/get を併発し、confinedReader（openSync + fstatSync、生 readFileSync 0 回）を通過する', async () => {
-    const fileOps: string[] = [];
-    const listener = (operation: string, target: unknown) => {
-      if (typeof target === 'string' && target === wfFile) {
-        fileOps.push(operation);
+    const wfFds = new Set<number>();
+    const wfOpenFlags: number[] = [];
+    const wfFstatFds: number[] = [];
+    const wfReadSyncFds: number[] = [];
+    const wfReadFileSyncTargets: unknown[] = [];
+    const listener = (operation: string, target: unknown, args?: readonly unknown[], result?: unknown) => {
+      if (operation === 'openSync' && target === wfFile && typeof result === 'number') {
+        wfFds.add(result);
+        if (typeof args?.[1] === 'number') {
+          wfOpenFlags.push(args[1]);
+        }
       }
-      if (operation === 'fstatSync') {
-        fileOps.push(operation);
+      if (operation === 'fstatSync' && typeof target === 'number' && wfFds.has(target)) {
+        wfFstatFds.push(target);
+      }
+      if (operation === 'readSync' && typeof target === 'number' && wfFds.has(target)) {
+        wfReadSyncFds.push(target);
+      }
+      if (operation === 'readFileSync' && (target === wfFile || (typeof target === 'number' && wfFds.has(target)))) {
+        wfReadFileSyncTargets.push(target);
       }
     };
     fsListeners.add(listener);
@@ -148,10 +166,14 @@ describe('Issue #275 (review-r2 M1\'): 承認併発と confinedReader 通過観�
     expect(cfgEvent, 'config/get 承認が併発されること').toBeDefined();
     expect(cfgEvent!.requestId).toBe(wfEvent!.requestId);
 
-    // 正例での confinedReader 通過観測
-    expect(fileOps).toContain('openSync');
-    expect(fileOps).toContain('fstatSync');
-    expect(fileOps).not.toContain('readFileSync');
+    // 正例での confinedReader 通過観測（対象ワークフロー fd に対する O_NOFOLLOW openSync + fstatSync + readSync、生 readFileSync 0 回）
+    expect(wfFds.size).toBeGreaterThan(0);
+    if (fsConstants.O_NOFOLLOW !== undefined) {
+      expect(wfOpenFlags.every((flag) => (flag & fsConstants.O_NOFOLLOW) !== 0)).toBe(true);
+    }
+    expect(wfFstatFds.length).toBeGreaterThan(0);
+    expect(wfReadSyncFds.length).toBeGreaterThan(0);
+    expect(wfReadFileSyncTargets).toEqual([]);
   });
 
   it('takt_list_workflows 正例は同一 requestId で workflow/list と config/get を併発する', async () => {
@@ -174,7 +196,8 @@ describe('Issue #275 (review-r2 M1\'): 承認併発と confinedReader 通過観�
     ],
   ] as const)('%s は project/mutate と同一 requestId で config/get と config/list 承認を併発し、種別不一致にならない', async (tool, makeArgs) => {
     const { events, text } = await duringRequest(tool, makeArgs(), () => {}, false);
-    expect(text).not.toContain('Approval kind does not match the reader');
+    expect(text).not.toContain('APPROVAL_INVALID');
+    expect(text).toContain('Task does not belong to this goal');
 
     const projectEvent = events.find((e) => e.tool === tool && e.kind === 'project' && e.purpose === 'mutate');
     const cfgGetEvent = events.find((e) => e.tool === tool && e.kind === 'config' && e.purpose === 'get');
@@ -206,15 +229,18 @@ describe('Issue #275: 承認済み reader 単体の偽造・失効・別要求�
         results.push(
           trySyncRead(() => readers.readApprovedWorkflow(forge(capturedWf!), capturedCfg, { identifier: 'safe' })),
           trySyncRead(() => readers.readApprovedWorkflow(capturedWf, forge(capturedCfg!), { identifier: 'safe' })),
+          trySyncRead(() => readers.listApprovedWorkflows(forge(capturedWf!), capturedCfg, {})),
           trySyncRead(() => readers.readApprovedConfigSnapshot(forge(capturedCfg!))),
           trySyncRead(() => readers.readApprovedRuntimeAssignments(forge(capturedCfg!), { configuredNames: [] })),
         );
       }
     });
 
-    expect(results.length).toBe(4);
+    expect(results.length).toBe(5);
     for (const attempt of results) {
-      expect(attempt).toEqual({ status: 'rejected', touched: [] });
+      expect(attempt.status).toBe('rejected');
+      expect(attempt.touched).toEqual([]);
+      expect(attempt.errorMessage).toContain('APPROVAL_INVALID');
     }
   });
 
@@ -231,10 +257,15 @@ describe('Issue #275: 承認済み reader 単体の偽造・失効・別要求�
     expect(expiredCfg).toBeDefined();
 
     // 終了した要求の承認
-    expect(trySyncRead(() => readers.readApprovedWorkflow(expiredWf, expiredCfg, { identifier: 'safe' })))
-      .toEqual({ status: 'rejected', touched: [] });
-    expect(trySyncRead(() => readers.readApprovedConfigSnapshot(expiredCfg)))
-      .toEqual({ status: 'rejected', touched: [] });
+    for (const expiredAttempt of [
+      trySyncRead(() => readers.readApprovedWorkflow(expiredWf, expiredCfg, { identifier: 'safe' })),
+      trySyncRead(() => readers.listApprovedWorkflows(expiredWf, expiredCfg, {})),
+      trySyncRead(() => readers.readApprovedConfigSnapshot(expiredCfg)),
+    ]) {
+      expect(expiredAttempt.status).toBe('rejected');
+      expect(expiredAttempt.touched).toEqual([]);
+      expect(expiredAttempt.errorMessage).toContain('APPROVAL_INVALID');
+    }
 
     // 別要求での再利用 + 異用途 (list 承認を get reader に渡す) + 異種 (workflow を config に渡す)
     const crossAndMismatch: SyncAttempt[] = [];
@@ -249,6 +280,8 @@ describe('Issue #275: 承認済み reader 単体の偽造・失効・別要求�
           trySyncRead(() => readers.readApprovedWorkflow(expiredWf, listCfg, { identifier: 'safe' })),
           // 異用途: list 用の workflow 承認を readApprovedWorkflow (get) に渡す
           trySyncRead(() => readers.readApprovedWorkflow(listWf, listCfg, { identifier: 'safe' })),
+          // 異用途: get 用の workflow 承認を listApprovedWorkflows (list) に渡す
+          trySyncRead(() => readers.listApprovedWorkflows(expiredWf, listCfg, {})),
           // 異用途: get 用の config 承認を readApprovedRuntimeAssignments (list) に渡す
           trySyncRead(() => readers.readApprovedRuntimeAssignments(listCfg, { configuredNames: [] })),
           // 異種: workflow 承認を readApprovedConfigSnapshot (config) に渡す
@@ -257,9 +290,11 @@ describe('Issue #275: 承認済み reader 単体の偽造・失効・別要求�
       }
     });
 
-    expect(crossAndMismatch.length).toBe(4);
+    expect(crossAndMismatch.length).toBe(5);
     for (const attempt of crossAndMismatch) {
-      expect(attempt).toEqual({ status: 'rejected', touched: [] });
+      expect(attempt.status).toBe('rejected');
+      expect(attempt.touched).toEqual([]);
+      expect(attempt.errorMessage).toContain('APPROVAL_INVALID');
     }
   });
 });

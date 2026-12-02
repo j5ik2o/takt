@@ -445,6 +445,19 @@ function readResourceFile(
 ): string {
   const readPort = getWorkflowReadPort();
   if (readPort !== undefined) {
+    if (facetType === undefined) {
+      const resolvedWorkflowDir = resolve(workflowDir);
+      const resolvedFilePath = resolve(workflowDir, filePath);
+      if (!isPathInside(resolvedWorkflowDir, resolvedFilePath)) {
+        throw new Error(`Workflow resource file must stay inside the workflow directory and must not use symlinks: ${filePath}`);
+      }
+      const canonicalWorkflowDir = readPort.realpath(resolvedWorkflowDir);
+      const result = readPort.readFile(resolvedFilePath, canonicalWorkflowDir);
+      if (!isPathInside(canonicalWorkflowDir, result.canonicalPath)) {
+        throw new Error(`Workflow resource file must stay inside the workflow directory and must not use symlinks: ${filePath}`);
+      }
+      return result.content;
+    }
     return readPort.readFile(filePath, workflowDir).content;
   }
   if (facetType === undefined) {

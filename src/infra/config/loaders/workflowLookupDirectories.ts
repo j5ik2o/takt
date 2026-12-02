@@ -28,13 +28,13 @@ export function resolveWorkflowFile(workflowsDir: string, name: string): string 
   const resolvedWorkflowsDir = resolve(workflowsDir);
   for (const ext of ['.yaml', '.yml']) {
     const filePath = resolve(workflowsDir, `${name}${ext}`);
+    if (!isPathSafe(resolvedWorkflowsDir, filePath)) {
+      continue;
+    }
     if (readPort !== undefined) {
       if (readPort.fileExists(filePath, resolvedWorkflowsDir)) {
         return filePath;
       }
-      continue;
-    }
-    if (!isPathSafe(resolvedWorkflowsDir, filePath)) {
       continue;
     }
     if (existsSync(filePath)) {

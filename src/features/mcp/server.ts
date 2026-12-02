@@ -113,6 +113,8 @@ import {
   readApprovedConfigSnapshot,
   readApprovedRuntimeAssignments,
 } from './scope/readers.js';
+import { toPublicWorkflowError } from './scope/publicDiagnostics.js';
+import { preValidateWorkflowIdentifier } from './scope/workflowPolicy.js';
 
 
 export type TaktMcpToolSet = 'all' | 'read-only' | 'manager';
@@ -277,6 +279,7 @@ export function createTaktMcpServer(
     launchAfterOperation = true,
     configScopes: readonly ('workflow' | 'workflowGet' | 'runtimeAssignments')[] = [],
     approvalMode: 'eager' | 'deferred' = 'eager',
+    preValidateWorkflow?: string,
   ): Promise<CallToolResult> => {
     try { return await withTurn(async () => {
       const assignment = options.toolSet === 'manager' ? await currentAssignment() : undefined;
@@ -375,6 +378,13 @@ export function createTaktMcpServer(
           }
         }
       };
+      if (preValidateWorkflow !== undefined) {
+        try {
+          preValidateWorkflowIdentifier(preValidateWorkflow, scopeTarget);
+        } catch (error) {
+          throw toPublicWorkflowError(error);
+        }
+      }
       return useConfigSnapshot
         ? withConfigSnapshot(readApprovedConfigSnapshot(configGetApproval!), execute)
         : execute();
@@ -601,7 +611,7 @@ export function createTaktMcpServer(
     registerTool('takt_enqueue_goal_task', {
       title: 'Enqueue goal work', description: 'Enqueue ready work locally from the goal branch. Instructions must be self-contained. Workflow names, scope references and paths are accepted. runtimeAssignment is optional and must be a name from takt_list_runtime_assignments. autoPr and shouldPublishBranchToOrigin default to false and may be specified on submission. Responses fit 64 KiB, with explicit truncation. Read saved work with takt_list_tasks offset/limit.',
       inputSchema: enqueueGoalTaskInputSchema,
-    }, (input, extra) => operation(input.cwd, 'Goal task enqueue failed', (deps) => enqueueTaktGoalTask(projectInput(input, deps), deps, turnSignal(extra.signal)), false, ['workflow', 'workflowGet', 'runtimeAssignments']));
+    }, (input, extra) => operation(input.cwd, 'Goal task enqueue failed', (deps) => enqueueTaktGoalTask(projectInput(input, deps), deps, turnSignal(extra.signal)), false, ['workflow', 'workflowGet', 'runtimeAssignments'], 'eager', input.workflow));
     registerTool('takt_requeue_goal_task', {
       title: 'Requeue stopped goal work', description: 'Resume the same failed or exceeded goal task from its saved stopping position, with an optional additional note. An optional runtimeAssignment replaces the runtime assignment saved on the task. A failed task may instead restart from startStep; if the saved position cannot be used, the call fails with the reason and the accepted startStep values. Responses fit 64 KiB, with explicit truncation. Read task state with takt_list_tasks offset/limit and saved records with takt_list_goal_work_log offset/limit. Read record text with takt_get_goal path workLog.summary, recordId and textOffset/maxBytes.',
       inputSchema: requeueGoalTaskInputSchema,

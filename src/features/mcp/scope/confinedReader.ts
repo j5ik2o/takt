@@ -15,7 +15,8 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 export type ConfinedReadErrorCode =
   | 'PATH_NOT_ALLOWED'
   | 'NOT_FOUND'
-  | 'NOT_REGULAR_FILE';
+  | 'NOT_REGULAR_FILE'
+  | 'FILE_TOO_LARGE';
 
 export class ConfinedReadError extends Error {
   readonly code: ConfinedReadErrorCode;
@@ -308,13 +309,19 @@ function reverifyAncestors(verified: VerifiedPath): void {
   }
 }
 
-function readAllFromFd(fd: number): string {
+function readAllFromFd(fd: number, maxBytes?: number): string {
   const chunks: Buffer[] = [];
   const buffer = Buffer.allocUnsafe(READ_CHUNK_BYTES);
+  let totalBytes = 0;
   for (;;) {
-    const bytesRead = readSync(fd, buffer, 0, buffer.length, null);
+    const remaining = maxBytes === undefined ? buffer.length : Math.min(buffer.length, maxBytes - totalBytes + 1);
+    const bytesRead = readSync(fd, buffer, 0, remaining, null);
     if (bytesRead === 0) {
       break;
+    }
+    totalBytes += bytesRead;
+    if (maxBytes !== undefined && totalBytes > maxBytes) {
+      throw new ConfinedReadError('FILE_TOO_LARGE', `Target file exceeds ${maxBytes} bytes`);
     }
     chunks.push(Buffer.from(buffer.subarray(0, bytesRead)));
   }
@@ -359,6 +366,7 @@ export function readConfinedFile(
   baseDir: string,
   allowedRoots: readonly AllowedRoot[],
   hooks?: ConfinedReaderHooks,
+  options?: { readonly maxBytes?: number },
 ): ConfinedReadResult {
   const matched = matchAllowedRoot(candidatePath, baseDir, allowedRoots);
   const verified = verifyPathSegments(matched.root, matched.relativePath, false);
@@ -397,13 +405,17 @@ export function readConfinedFile(
       throw new ConfinedReadError('NOT_REGULAR_FILE', 'Target is not a regular file');
     }
 
+    if (options?.maxBytes !== undefined && fdStat.size > BigInt(options.maxBytes)) {
+      throw new ConfinedReadError('FILE_TOO_LARGE', `Target file exceeds ${options.maxBytes} bytes`);
+    }
+
     if (fdStat.dev !== verified.stat.dev || fdStat.ino !== verified.stat.ino) {
       throw new ConfinedReadError('PATH_NOT_ALLOWED', 'File identity changed between stat and open');
     }
 
     reverifyAncestors(verified);
 
-    const content = readAllFromFd(fd);
+    const content = readAllFromFd(fd, options?.maxBytes);
     return {
       content,
       canonicalPath: verified.canonicalPath,

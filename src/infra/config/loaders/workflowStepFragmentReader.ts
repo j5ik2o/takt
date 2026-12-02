@@ -85,7 +85,15 @@ export function formatPropertyPath(path: readonly PropertyKey[]): string {
 export function readStepFragment(path: string, workflowPath: string, ref: string): RawRecord {
   const readPort = getWorkflowReadPort();
   if (readPort !== undefined) {
-    const { content } = readPort.readFile(path);
+    let content: string;
+    try {
+      ({ content } = readPort.readFile(path, undefined, { maxBytes: MAX_STEP_FRAGMENT_BYTES }));
+    } catch (error) {
+      if (typeof error === 'object' && error !== null && 'code' in error && (error as { code?: unknown }).code === 'FILE_TOO_LARGE') {
+        throw workflowError(workflowPath, `step fragment "${ref}" at ${path} exceeds ${MAX_STEP_FRAGMENT_BYTES} bytes`);
+      }
+      throw error;
+    }
     if (Buffer.byteLength(content, 'utf8') > MAX_STEP_FRAGMENT_BYTES) {
       throw workflowError(workflowPath, `step fragment "${ref}" at ${path} exceeds ${MAX_STEP_FRAGMENT_BYTES} bytes`);
     }
