@@ -1,11 +1,16 @@
 import type { ProviderUsageSnapshot } from '../../core/models/index.js';
 import type { StreamEvent } from '../../shared/types/provider.js';
 import { extractStructuredText, firstNonEmptyString, toRecord } from '../structured-cli-output.js';
+import {
+  readDeniedActionDiagnostic, readLatestToolStep, type DeniedActionDiagnostic, type LatestToolStep,
+} from './denial-diagnostics.js';
 import { isAgyWriteToolName } from './settings.js';
 
 const AGY_TOOL_ERROR_DENY_PATTERNS = [
   /matches user-configured deny rule/i,
   /permission denied for/i,
+  /tool call denied by pre-tool hook/i,
+  /JSON hook "jsonhook__takt-deny-bypass-sandbox/i,
 ];
 
 export interface AgyDeniedAction {
@@ -32,6 +37,7 @@ export interface AgyStreamState {
   result?: Record<string, unknown>;
   structuredOutput?: Record<string, unknown>;
   deniedActions: AgyDeniedAction[];
+  denialDiagnostic: DeniedActionDiagnostic;
   hardDenials: AgyHardDenial[];
   assistantText: string;
   events: StreamEvent[];
@@ -144,12 +150,14 @@ export function createAgyStreamAccumulator(
 ): AgyStreamAccumulator {
   const state: AgyStreamState = {
     deniedActions: [],
+    denialDiagnostic: { kind: 'generic' },
     hardDenials: [],
     assistantText: '',
     events: [],
     usageSeen: false,
     usage: {},
   };
+  let latestToolStep: LatestToolStep | undefined;
   const activeToolIds = new Map<string, string[]>();
   let toolCounter = 0;
   let initEmitted = false;
@@ -200,11 +208,12 @@ export function createAgyStreamAccumulator(
 
   const handleToolStep = (record: Record<string, unknown>): void => {
     const toolInfo = toRecord(record.tool_info);
+    const stepState = typeof record.state === 'string' ? record.state.toUpperCase() : '';
+    latestToolStep = readLatestToolStep(record.tool_name, toolInfo?.name, stepState);
     const toolName = firstNonEmptyString([record.tool_name, toolInfo?.name]);
     if (toolName === undefined) {
       return;
     }
-    const stepState = typeof record.state === 'string' ? record.state.toUpperCase() : '';
     if (stepState === 'ACTIVE') {
       const id = allocateToolId();
       pushToolId(toolName, id);
@@ -282,6 +291,8 @@ export function createAgyStreamAccumulator(
       state.structuredOutput = structured;
     }
     state.deniedActions = readDeniedActions(result.denied_actions);
+    state.denialDiagnostic = readDeniedActionDiagnostic(result.denied_actions, latestToolStep);
+    latestToolStep = undefined;
   };
 
   return {
