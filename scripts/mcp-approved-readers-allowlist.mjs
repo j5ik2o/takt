@@ -72,12 +72,10 @@ export const MCP_APPROVED_READER_ALLOWLIST = [
   { caller: "src/features/manager/startupResolution.ts", callee: "src/infra/config/global/workspaceRegistry.ts", symbol: "readWorkspaceRegistry" },
   { caller: "src/features/manager/workspaceOperations.ts", callee: "src/infra/config/global/workspaceRegistry.ts", symbol: "readWorkspace" },
   { caller: "src/features/mcp/goalOperations.ts", callee: "node:fs/promises", symbol: "realpath" },
-  { caller: "src/features/mcp/operations.ts", callee: "node:fs", symbol: "realpathSync" },
   { caller: "src/features/mcp/scope/inquiryReaders.ts", callee: "src/infra/goals/standalone-inquiries.ts", symbol: "StandaloneInquiryStore" },
   // 承認の要求の外にあるプロセス内の呼出しだけが通る互換経路。要求の中では実行時に拒む。
   { caller: "src/features/mcp/standaloneInquiryOperations.ts", callee: "src/infra/goals/standalone-inquiries.ts", symbol: "StandaloneInquiryStore" },
   { caller: "src/features/mcp/scope/readers.ts", callee: "src/infra/config/global/workspaceRegistry.ts", symbol: "readWorkspace" },
-  { caller: "src/features/mcp/server.ts", callee: "node:fs", symbol: "realpathSync" },
   { caller: "src/features/mcp/standaloneInquiryScope.ts", callee: "node:fs/promises", symbol: "realpath" },
   { caller: "src/features/mcp/standaloneInquiryScope.ts", callee: "src/infra/config/global/workspaceRegistry.ts", symbol: "readWorkspaceRegistry" },
   { caller: "src/features/merge/index.ts", callee: "node:fs", symbol: "readdirSync" },

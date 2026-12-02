@@ -41,11 +41,13 @@ export async function resolveCurrentManagerAssignment(identity: ManagerAssignmen
 export async function resolveAssignedProjectRoot(cwd: string, assignment: ManagerAssignment): Promise<string> {
   const root = await resolveGitRepositoryDirectory(cwd);
   if (assignment.repositoryDirectories.some((directory) => isSameCanonicalPath(directory, root))) return root;
-  for (const directory of assignment.repositoryDirectories) {
-    let assignedRoot: string;
-    try { assignedRoot = await realpath(directory); }
-    catch (error) { if (hasCode(error, 'ENOENT')) continue; throw error; }
-    if (isSameCanonicalPath(assignedRoot, root)) return root;
+  if (assignment.kind === 'workspace') {
+    for (const directory of assignment.repositoryDirectories) {
+      let assignedRoot: string;
+      try { assignedRoot = await realpath(directory); }
+      catch (error) { if (hasCode(error, 'ENOENT')) continue; throw error; }
+      if (isSameCanonicalPath(assignedRoot, root)) return root;
+    }
   }
   throw new Error(`Git repository is not assigned to this manager: ${root} (cwd: ${cwd})`);
 }

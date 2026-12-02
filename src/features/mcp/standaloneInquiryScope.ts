@@ -1,34 +1,20 @@
-import * as path from 'node:path';
 import { realpath } from 'node:fs/promises';
 import { resolveGitRepositoryDirectory } from '../../infra/task/gitRepositoryDirectory.js';
 import { readWorkspaceRegistry } from '../../infra/config/global/workspaceRegistry.js';
 import { getProjectConfigPath } from '../../infra/config/project/projectConfigPaths.js';
 import { hasCode } from '../../infra/daemon/privateFile.js';
 import type { InquiryOwner } from '../../infra/goals/standalone-inquiries.js';
+import { isInsideDirectory } from './mcpRoot.js';
 import {
   APPROVAL_PURPOSE_LIST, APPROVAL_PURPOSE_MUTATE,
   type ApprovalIssuer, type Approved, type StandaloneInquiryVisibility,
 } from './scope/approval.js';
 import {
   canonicalizePathWithExistingAncestor,
-  isCanonicalPathInside,
   isSameCanonicalPath,
-  type PathPlatform,
 } from '../../shared/utils/pathBoundary.js';
 
-type PathApi = Pick<typeof path, 'relative' | 'isAbsolute' | 'sep'>;
-
-function platformOf(paths: PathApi): PathPlatform {
-  return paths.sep === '\\' ? 'win32' : 'posix';
-}
-
-/**
- * パスが許可根の内側か（同一を含む）を単一関所の純粋比較で判定する。
- * 既存の呼出し形を保つため paths 引数は残し、区切り文字からプラットフォームを選ぶ。
- */
-export function isInsideDirectory(target: string, root: string, paths: PathApi = path): boolean {
-  return isCanonicalPathInside(target, root, platformOf(paths));
-}
+export { isInsideDirectory };
 
 /**
  * 単独質問の 3 操作（登録・一覧・取り下げ）の唯一の関所。

@@ -3,7 +3,6 @@ import { WaitCommandInputSchema } from '../../core/daemon/waitCommand.js';
 import type { DaemonStateReply, DaemonStateRequest } from '../../core/daemon/processProtocol.js';
 import { jsonResult } from './response.js';
 import { EPIC_TOOL_NAMES, registerEpicTools } from './epicOperations.js';
-import * as fs from 'node:fs';
 import * as process from 'node:process';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { packageVersion } from '../../shared/package-info.js';
@@ -86,7 +85,13 @@ import { finishGoalInputSchema } from './goalFinishSchemas.js';
 import { mergeTaktGoalTask, mergeTaktGoalPr, completeTaktGoal, checkTaktGoalCompletion, reopenTaktGoal, updateTaktGoalBranches } from './goalIntegrationOperations.js';
 import { getTaktGoalDiff, getTaktGoalHistory, getTaktGoalRelation } from './goalReadOperations.js';
 import { errorResult } from './operations.js';
-import { createMcpPathScope } from './scope/pathScope.js';
+import {
+  assertCwdAllowedByFrozenMcpRoot,
+  freezeMcpRoot,
+  mcpRootPath,
+  type AllowedMcpRoot,
+  type FrozenMcpRoot,
+} from './mcpRoot.js';
 import { workspaceResult } from './workspaceResponse.js';
 import type { Workspace } from '../../infra/config/global/workspaceRegistry.js';
 import type { ListTasksInput } from './schemas.js';
@@ -166,7 +171,7 @@ export interface TaktMcpServerOptions {
   requestDaemon?: (request: DaemonStateRequest) => Promise<DaemonStateReply>;
   turnScope?: TurnToolScope;
   managerAssignment?: ManagerAssignmentIdentity;
-  allowedProjectRoot?: string;
+  allowedProjectRoot?: AllowedMcpRoot;
   toolSet?: TaktMcpToolSet;
   includeReferenceMarkers?: boolean;
   goalExecutionConnection?: ManagerMcpConnection;
@@ -177,10 +182,10 @@ export interface TaktMcpServerOptions {
 function buildMcpOperationDependencies(
   deps: McpOperationDependencies,
   options: TaktMcpServerOptions,
-): McpOperationDependencies {
+): McpOperationDependencies & { readonly allowedProjectRoot: FrozenMcpRoot } {
   return {
     ...deps,
-    allowedProjectRoot: fs.realpathSync.native(options.allowedProjectRoot ?? process.cwd()),
+    allowedProjectRoot: freezeMcpRoot(options.allowedProjectRoot ?? process.cwd()),
     includeReferenceMarkers: options.includeReferenceMarkers,
     readOnly: options.toolSet === 'read-only',
   };
@@ -200,8 +205,8 @@ export function createTaktMcpServer(
     return withConfigSnapshot(snapshot, action);
   };
   const globalConfigDirectory = getGlobalConfigDir();
-  const standaloneAllowedRoot = operationDeps.allowedProjectRoot!;
-  let managerIdentity: ManagerAssignmentIdentity = options.managerAssignment ?? { kind: 'repository', repositoryDirectory: operationDeps.allowedProjectRoot! };
+  const standaloneAllowedRoot = operationDeps.allowedProjectRoot.path;
+  let managerIdentity: ManagerAssignmentIdentity = options.managerAssignment ?? { kind: 'repository', repositoryDirectory: operationDeps.allowedProjectRoot.path };
   const turnImageIdentity = managerIdentity;
   const currentAssignment = () => resolveCurrentManagerAssignment(managerIdentity, globalConfigDirectory);
   // Servers whose tool set is not 'manager' (for example a resident server shared by
@@ -209,7 +214,7 @@ export function createTaktMcpServer(
   // the assignment of the repository that contains the call's cwd, so one server can
   // serve the standalone inquiries of every project under its allowed root.
   const projectInput = <T extends { cwd: string }>(input: T, currentDeps: McpOperationDependencies): T =>
-    options.toolSet === 'manager' ? { ...input, cwd: currentDeps.allowedProjectRoot! } : input;
+    options.toolSet === 'manager' ? { ...input, cwd: mcpRootPath(currentDeps.allowedProjectRoot!) } : input;
   const withTurn = (action: () => Promise<CallToolResult>): Promise<CallToolResult> => options.turnScope === undefined
     ? action() : options.turnScope.run(action);
   const turnSignal = (signal: AbortSignal): AbortSignal => options.turnScope === undefined ? signal : options.turnScope.signal(signal);
@@ -220,9 +225,9 @@ export function createTaktMcpServer(
       const assignment = options.toolSet === 'manager' ? await currentAssignment() : undefined;
       const scopedDeps = { ...operationDeps, turnOperationId: options.turnScope?.operationId };
       const currentDeps = assignment !== undefined
-        ? { ...scopedDeps, allowedProjectRoot: await resolveAssignedProjectRoot(cwd, assignment) }
+        ? { ...scopedDeps, allowedProjectRoot: freezeMcpRoot(await resolveAssignedProjectRoot(cwd, assignment)) }
         : scopedDeps;
-      createMcpPathScope(currentDeps.allowedProjectRoot!).assertCwdAllowed(cwd);
+      assertCwdAllowedByFrozenMcpRoot(cwd, currentDeps.allowedProjectRoot);
       // 承認は、起動根の照合と担当の解決が通った後にだけ発行し、実体を handler へ渡す。
       // 単独質問は関所が対象を束縛した後に自ら発行するので、ここでは発行しない。
       const approval = approvalMode === 'eager' ? approvalIssuerStorage.getStore()?.issueForTool() : undefined;
@@ -428,7 +433,7 @@ export function createTaktMcpServer(
       inputSchema: askStandaloneQuestionInputSchema,
     }, (input, extra) => operation(input.cwd, 'Standalone question failed', async (deps, assignment) => {
       const authorization = await authorizeStandalone(
-        'ask', assignment !== undefined ? deps.allowedProjectRoot! : input.cwd, assignment);
+        'ask', assignment !== undefined ? mcpRootPath(deps.allowedProjectRoot!) : input.cwd, assignment);
       if (authorization.kind !== 'question') throw new Error('Standalone question authorization is not for asking');
       return askTaktStandaloneQuestion(
         { ...input, cwd: authorization.repositoryDirectory }, authorization.target, turnSignal(extra.signal));
