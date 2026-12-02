@@ -14,7 +14,7 @@ import { resolveGitRepositoryDirectory } from '../infra/task/gitRepositoryDirect
 import { goalId, goalRecord } from './helpers/goal-fixtures.js';
 import { fsListeners } from './helpers/mcp-scope-fs-probe.js';
 import {
-  APPROVAL_KINDS, connectInMemory, createObservedDirectorServer, createScopeSandbox, listToolNames, loadScopeModule,
+  APPROVAL_KINDS, connectInMemory, createObservedDirectorServer, createScopeSandbox, git, listToolNames, loadScopeModule,
   resultText, saveGoal, SCOPE_MODULES, type ObservedApproval, type ScopeSandbox, type ToolRegistration,
 } from './helpers/mcp-scope-fixtures.js';
 
@@ -42,6 +42,7 @@ let questions: [string, string];
 beforeEach(async () => {
   sandbox = createScopeSandbox();
   project = sandbox.repository('project');
+  git(project, 'remote', 'add', 'origin', 'https://github.com/scope-fixture/project.git');
   await registerProject({
     globalConfigDirectory: getGlobalConfigDir(), projectDirectory: project, command: 'manager', managerUsed: true,
   });
@@ -59,6 +60,7 @@ function directorActions(): DirectorStateActions {
     setQuestionRoute: vi.fn(async () => ({})), authorizeAddManager: vi.fn<() => void>(),
     addManager: vi.fn(async () => ({ managerId })), fireManager: vi.fn(async () => ({ managerId })),
     tellManager: vi.fn(async () => ({ managerId })),
+    withdrawManagerInquiry: vi.fn(async () => ({ status: 'withdrawn' as const })),
     notifyHuman: vi.fn(async (message: string) => ({ id: 'notice', message })),
   };
 }
@@ -100,6 +102,9 @@ function directorCalls(): Record<(typeof DIRECTOR_TOOL_NAMES)[number], Record<st
     takt_escalate_goal_question: { ...goal, questionId: questions[1] },
     takt_add_manager: { repositoryDirectory: project },
     takt_fire_manager: { managerId },
+    takt_withdraw_manager_inquiry: { operationId: '00000000-0000-4000-8000-000000000001',
+      target: { managerId, inquiryId: '00000000-0000-4000-8000-000000000002' } },
+    takt_get_github_item: { url: 'https://github.com/scope-fixture/project/issues/1' },
     takt_list_director_history: { kind: 'notifications' },
     // takt_notify_human が同じ試験の中で id が notice の通知を保存する（登録の順でそれより後に呼ぶ）。
     takt_get_director_history: { kind: 'notification', id: 'notice' },
