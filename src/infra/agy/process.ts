@@ -77,7 +77,7 @@ export function normalizeDarwinSandboxEnv(
     ? `${DARWIN_STANDARD_BIN_DIR}:${filtered.join(':')}`
     : DARWIN_STANDARD_BIN_DIR;
 
-  if (env.SHELL === undefined || !DARWIN_STANDARD_SHELLS.has(env.SHELL)) {
+  if (env.SHELL === undefined || !DARWIN_STANDARD_SHELLS.has(env.SHELL) || !pathExists(env.SHELL)) {
     env.SHELL = fallbackShell;
   }
 }

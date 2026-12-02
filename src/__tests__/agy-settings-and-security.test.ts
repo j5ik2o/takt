@@ -718,15 +718,23 @@ describe('Agy CLI arguments, --settings policy, N1 paired deny, and env isolatio
         PATH: '/bin:/usr/bin',
         SHELL: '/bin/sh',
       };
-      normalizeDarwinSandboxEnv(shEnv, 'darwin', (p) => p === '/bin/zsh');
+      normalizeDarwinSandboxEnv(shEnv, 'darwin', (p) => p === '/bin/zsh' || p === '/bin/sh');
       expect(shEnv.SHELL).toBe('/bin/sh');
 
       const bashEnv: NodeJS.ProcessEnv = {
         PATH: '/bin:/usr/bin',
         SHELL: '/bin/bash',
       };
-      normalizeDarwinSandboxEnv(bashEnv, 'darwin', (p) => p === '/bin/zsh');
+      normalizeDarwinSandboxEnv(bashEnv, 'darwin', (p) => p === '/bin/zsh' || p === '/bin/bash');
       expect(bashEnv.SHELL).toBe('/bin/bash');
+    });
+
+    it('replaces a missing standard SHELL with an existing fallback on darwin', () => {
+      const env: NodeJS.ProcessEnv = { SHELL: '/bin/zsh' };
+
+      normalizeDarwinSandboxEnv(env, 'darwin', (p) => p === '/bin/sh');
+
+      expect(env.SHELL).toBe('/bin/sh');
     });
 
     it('deduplicates /bin and /bin/ entries and handles boundary or malformed PATH and SHELL values', () => {
