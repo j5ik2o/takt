@@ -12,7 +12,7 @@ const doubles = vi.hoisted(() => ({ get: vi.fn(), update: vi.fn(), states: vi.fn
 vi.mock('../infra/goals/store.js', () => ({ GoalStore: class { get = doubles.get; update = doubles.update; } }));
 vi.mock('../infra/task/runner.js', () => ({ TaskRunner: class { listTaskStateItems = doubles.states; listAllTaskItems = doubles.tasks; } }));
 vi.mock('../infra/task/enqueueService.js', () => ({ enqueueTask: doubles.enqueue }));
-vi.mock('../features/mcp/scope/readers.js', () => ({ readApprovedWorkflow: doubles.workflow, listApprovedWorkflows: vi.fn(() => []) }));
+vi.mock('../features/mcp/scope/readers.js', () => ({ readApprovedWorkflowConfig: doubles.workflow, listApprovedWorkflows: vi.fn(() => []) }));
 vi.mock('../features/manager/autoRun.js', () => ({ ensureManagerRun: doubles.ensure }));
 vi.mock('../features/manager/notifications.js', () => ({ resolveManagerNotificationOptions: () => ({ policy: {}, mainMerge: 'approve' }), sendSavedGoalNotifications: vi.fn() }));
 vi.mock('../features/mcp/operations.js', async (original) => ({ ...await original<typeof import('../features/mcp/operations.js')>(), assertCwdAllowedByMcpRoot: vi.fn() }));
@@ -35,7 +35,7 @@ async function callEnqueueTaktGoalTask(taskInput: Parameters<typeof enqueueTaktG
 beforeEach(() => { vi.resetAllMocks(); goal = goalRecord(); doubles.get.mockImplementation(async () => goal); doubles.update.mockImplementation(async (_id: string, transform: (goal: Goal) => Goal) => { goal = transform(goal); return goal; }); doubles.states.mockReturnValue([]); doubles.workflow.mockReturnValue({ name: 'safe', source: 'project', path: 'safe', initialStep: 'work', steps: [] }); doubles.enqueue.mockResolvedValue({ taskName: 'task-a', tasksFile: '/project/.takt/tasks.yaml', workflow: 'safe' }); });
 it('submits isolated goal work and records its purpose in the shared memory', async () => {
   expect((await callEnqueueTaktGoalTask(input)).isError).toBeUndefined();
-  expect(doubles.enqueue).toHaveBeenCalledWith(expect.objectContaining({ goalId: goal.id, goalPurpose: input.purpose, goalWorkKey: 'csv', worktree: true, autoPr: false, shouldPublishBranchToOrigin: false, taskContext: { baseBranch: goal.branch }, abortSignal: signal }), expect.any(Function));
+  expect(doubles.enqueue).toHaveBeenCalledWith(expect.objectContaining({ goalId: goal.id, goalPurpose: input.purpose, goalWorkKey: 'csv', resolvedWorkflow: expect.objectContaining({ name: 'safe', initialStep: 'work' }), worktree: true, autoPr: false, shouldPublishBranchToOrigin: false, taskContext: { baseBranch: goal.branch }, abortSignal: signal }), expect.any(Function));
   expect(goal.workLog).toHaveLength(1); expect(goal).not.toHaveProperty('operations'); expect(doubles.ensure).toHaveBeenCalledExactlyOnceWith(input.cwd);
 });
 it('finds a previously submitted work key in tasks.yaml and leaves it unchanged', async () => {
@@ -55,7 +55,7 @@ it('lets the manager decide which work can proceed while a question is pending',
 });
 it('rejects a missing workflow before enqueueing', async () => {
   doubles.workflow.mockImplementation(() => { throw new Error('Workflow not found'); });
-  expect((await callEnqueueTaktGoalTask(input)).isError).toBe(true); expect(doubles.enqueue).not.toHaveBeenCalled();
+  expect((await callEnqueueTaktGoalTask(input)).isError).toBe(true); expect(doubles.workflow).toHaveBeenCalledOnce(); expect(doubles.enqueue).not.toHaveBeenCalled();
 });
 it.each(['paused', 'aborted'] as const)('does not enqueue work for a %s goal', async (executionStatus) => {
   goal.executionStatus = executionStatus;
