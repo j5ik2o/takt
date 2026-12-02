@@ -16,6 +16,8 @@ import {
   stageDenyBypassSandboxHook,
   type StagedAgyHookDir,
 } from './hooks.js';
+import { guardHookBoundary } from './hook-boundary.js';
+import { AgyStagingFiles } from './staging-files.js';
 import {
   buildAgyInvocation,
   buildAgyStdin,
@@ -409,13 +411,18 @@ async function runSingleAgyAttempt(
   const accumulator = createAgyStreamAccumulator(options.onStream, nextToolId);
   const state = accumulator.state;
   let tempDir: string | undefined;
-  let stagedHook: StagedAgyHookDir | undefined;
+  let staging: AgyStagingFiles | undefined;
+  let needsHook = false;
+  let protectedDirs = [options.cwd];
 
   try {
+    needsHook = needsDenyBypassSandboxHook(options);
     tempDir = mkdtempSync(join(tempParent, AGY_HOOK_TEMP_PREFIX));
+    if (needsHook) staging = new AgyStagingFiles(tempDir);
     const canonicalCwd = canonicalizeExistingPath(options.cwd);
-    if (needsDenyBypassSandboxHook(options)) {
-      stagedHook = stageDenyBypassSandboxHook(tempDir);
+    let stagedHook: StagedAgyHookDir | undefined;
+    if (staging !== undefined) {
+      stagedHook = stageDenyBypassSandboxHook(staging);
       if (stagedHook.hookDir <= canonicalCwd) {
         throw new Error(
           `agy sandbox hook directory ${stagedHook.hookDir} sorts before workspace ${canonicalCwd}, `
@@ -428,12 +435,24 @@ async function runSingleAgyAttempt(
     const invocation = buildAgyInvocation(
       options,
       join(tempDir, 'settings.json'),
-      stagedHook?.hookDir,
+      stagedHook,
     );
+    protectedDirs = [
+      canonicalCwd,
+      ...invocation.addDirs
+        .filter((entry) => entry.sources.some((source) => source.kind !== 'staging'))
+        .map((entry) => entry.path),
+    ];
+    const recheck = stagedHook === undefined
+      ? undefined
+      : guardHookBoundary(canonicalCwd, invocation.addDirs, stagedHook);
     if (invocation.settings !== undefined) {
-      writeFileSync(join(tempDir, 'settings.json'), JSON.stringify(invocation.settings), {
-        mode: 0o600,
-      });
+      const content = JSON.stringify(invocation.settings);
+      if (staging === undefined) {
+        writeFileSync(join(tempDir, 'settings.json'), content, { mode: 0o600 });
+      } else {
+        staging.write(join(staging.root, 'settings.json'), content, 0o600);
+      }
     }
 
     options.onActivity?.({ kind: 'attempt_started' });
@@ -442,13 +461,18 @@ async function runSingleAgyAttempt(
       { ...options, cwd: canonicalCwd },
       buildAgyStdin(prompt, options.systemPrompt),
       (line) => accumulator.pushLine(line),
+      recheck === undefined ? undefined : () => {
+        staging?.assertRootUnchanged();
+        recheck();
+      },
     );
     return { state, processResult };
   } catch (error) {
     return { state, thrownError: error };
   } finally {
-    stagedHook?.prepareCleanup();
-    if (tempDir !== undefined) {
+    if (staging !== undefined) {
+      staging.cleanup(protectedDirs, true);
+    } else if (tempDir !== undefined && !needsHook) {
       try {
         const parentStat = lstatIfExists(tempParent);
         const stagingStat = lstatIfExists(tempDir);

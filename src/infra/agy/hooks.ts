@@ -1,6 +1,6 @@
-import { accessSync, chmodSync, constants, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, existsSync, type BigIntStats } from 'node:fs';
 import { join } from 'node:path';
-import { canonicalizeExistingPath } from '../../shared/utils/pathBoundary.js';
+import { AgyStagingFiles } from './staging-files.js';
 
 export const AGY_DENY_BYPASS_SANDBOX_HOOK_NAME = 'takt-deny-bypass-sandbox';
 export const AGY_DENY_BYPASS_SANDBOX_REASON =
@@ -47,8 +47,12 @@ try {
 }
 `;
 
+const STAGED_HOOK = Symbol('staged Agy hook');
+
 export interface StagedAgyHookDir {
+  readonly [STAGED_HOOK]: true;
   readonly hookDir: string;
+  readonly identity: BigIntStats;
   readonly scriptPath: string;
   readonly hooksJsonPath: string;
   readonly prepareCleanup: () => void;
@@ -115,47 +119,48 @@ function assertNodeExecutable(
  * inside the same `write_file`-denied `hookDir` with `0o500`/`0o400` on POSIX.
  */
 export function stageDenyBypassSandboxHook(
-  tempDir: string,
+  tempDir: string | AgyStagingFiles,
   nodeExecPath: string = process.execPath,
   platform: NodeJS.Platform = process.platform,
 ): StagedAgyHookDir {
   assertNodeExecutable(nodeExecPath, platform);
 
-  const rawHookDir = join(tempDir, 'hook');
-  const agentsDir = join(rawHookDir, '.agents');
-  mkdirSync(agentsDir, { recursive: true, mode: 0o700 });
+  const staging = typeof tempDir === 'string' ? new AgyStagingFiles(tempDir) : tempDir;
+  try {
+    const { path: hookDir, identity } = staging.mkdir(staging.root, 'hook');
+    const { path: agentsDir } = staging.mkdir(hookDir, '.agents');
+    const scriptPath = join(hookDir, HOOK_SCRIPT_FILENAME);
+    const hooksJsonPath = join(agentsDir, 'hooks.json');
+    staging.write(scriptPath, DENY_BYPASS_SANDBOX_HOOK_SCRIPT, 0o500);
+    const hooksJson = buildDenyBypassSandboxHooksJson(nodeExecPath, scriptPath, platform);
+    staging.write(hooksJsonPath, JSON.stringify(hooksJson), 0o400);
 
-  const hookDir = canonicalizeExistingPath(rawHookDir);
-  const canonicalAgentsDir = join(hookDir, '.agents');
-  const scriptPath = join(hookDir, HOOK_SCRIPT_FILENAME);
-  const hooksJsonPath = join(canonicalAgentsDir, 'hooks.json');
+    if (platform !== 'win32') {
+      staging.chmod(scriptPath, 0o500);
+      staging.chmod(hooksJsonPath, 0o400);
+      staging.chmod(agentsDir, 0o500);
+      staging.chmod(hookDir, 0o500);
+    }
 
-  writeFileSync(scriptPath, DENY_BYPASS_SANDBOX_HOOK_SCRIPT, { mode: 0o500 });
-  const hooksJson = buildDenyBypassSandboxHooksJson(nodeExecPath, scriptPath, platform);
-  writeFileSync(hooksJsonPath, JSON.stringify(hooksJson), { mode: 0o400 });
-
-  if (platform !== 'win32') {
-    chmodSync(scriptPath, 0o500);
-    chmodSync(hooksJsonPath, 0o400);
-    chmodSync(canonicalAgentsDir, 0o500);
-    chmodSync(hookDir, 0o500);
-  }
-
-  return {
-    hookDir,
-    scriptPath,
-    hooksJsonPath,
-    prepareCleanup: (): void => {
-      if (platform === 'win32') {
-        return;
-      }
-      for (const dir of [hookDir, canonicalAgentsDir]) {
-        try {
-          chmodSync(dir, 0o700);
-        } catch {
-          // Best-effort permission restoration before temp directory removal.
+    return {
+      [STAGED_HOOK]: true,
+      hookDir,
+      identity,
+      scriptPath,
+      hooksJsonPath,
+      prepareCleanup: (): void => {
+        if (platform === 'win32') return;
+        for (const dir of [hookDir, agentsDir]) {
+          try {
+            staging.chmod(dir, 0o700);
+          } catch {
+            // Best-effort permission restoration for the owned hook directories.
+          }
         }
-      }
-    },
-  };
+      },
+    };
+  } catch (error) {
+    if (typeof tempDir === 'string') staging.cleanup([], false);
+    throw error;
+  }
 }

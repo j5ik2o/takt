@@ -1,11 +1,15 @@
 import { EventEmitter } from 'node:events';
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
+  renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -23,7 +27,9 @@ vi.mock('cross-spawn', () => ({
 }));
 
 import { spawn } from 'node:child_process';
-import { AGY_HOOK_TEMP_PREFIX } from '../infra/agy/hooks.js';
+import { callAgy } from '../infra/agy/client.js';
+import { AGY_HOOK_TEMP_PREFIX, stageDenyBypassSandboxHook } from '../infra/agy/hooks.js';
+import { guardHookBoundary } from '../infra/agy/hook-boundary.js';
 import { buildAgyEnv, normalizeDarwinSandboxEnv } from '../infra/agy/process.js';
 import { buildAgyInvocation } from '../infra/agy/settings.js';
 import { ProviderRegistry, getProvider } from '../infra/providers/index.js';
@@ -908,6 +914,197 @@ describe('Agy CLI arguments, --settings policy, N1 paired deny, and env isolatio
       expect(response.status).toBe('error');
       expect(response.error).toMatch(/sorts before workspace/i);
       expect(vi.mocked(spawn)).not.toHaveBeenCalled();
+    });
+
+    it('rejects a missing final readonly directory before notifying or spawning', async () => {
+      stubSuccessfulSpawn();
+      const stagingParent = join(tempRoot, 'zzz-staging');
+      mkdirSync(stagingParent);
+      process.env.TMPDIR = stagingParent;
+      process.env.TEMP = stagingParent;
+      const onActivity = vi.fn();
+
+      const response = await callAgy('coder', 'Inspect a fixture.', {
+        cwd: workspaceDir,
+        permissionMode: 'edit',
+        readonlyFileReadPaths: [join(tempRoot, 'missing', 'note.txt')],
+        onActivity,
+      });
+
+      expect(response.status).toBe('error');
+      expect(response.error).toMatch(/resolve.*directory/i);
+      expect(onActivity).not.toHaveBeenCalled();
+      expect(spawn).not.toHaveBeenCalled();
+      expect(readdirSync(stagingParent)).toEqual([]);
+    });
+
+    it.each(['cwd', 'explicit', 'alias', 'image', 'readonly'] as const)(
+      'rejects staging below the protected %s directory',
+      async (source) => {
+        stubSuccessfulSpawn();
+        const stagingParent = join(tempRoot, 'zzz-staging');
+        mkdirSync(stagingParent);
+        process.env.TMPDIR = stagingParent;
+        process.env.TEMP = stagingParent;
+        const alias = join(tempRoot, 'staging-alias');
+        if (source === 'alias') symlinkSync(stagingParent, alias, 'junction');
+        const file = join(stagingParent, 'keep.txt');
+        writeFileSync(file, 'fixture');
+        const onActivity = vi.fn();
+
+        const response = await callAgy('coder', 'Inspect a fixture.', {
+          cwd: source === 'cwd' ? stagingParent : workspaceDir,
+          permissionMode: 'edit',
+          addDirs: source === 'explicit' ? [stagingParent] : source === 'alias' ? [alias] : [],
+          imageAttachments: source === 'image' ? [{ placeholder: '[Image #1]', path: file }] : [],
+          readonlyFileReadPaths: source === 'readonly' ? [file] : [],
+          onActivity,
+        });
+
+        expect(response.status).toBe('error');
+        expect(response.error).toMatch(/inside a protected directory/i);
+        expect(onActivity).not.toHaveBeenCalled();
+        expect(spawn).not.toHaveBeenCalled();
+        expect(readdirSync(stagingParent)).toEqual(['keep.txt']);
+        expect(readFileSync(file, 'utf8')).toBe('fixture');
+      },
+    );
+
+    it('protects a deduplicated directory that also has a staging source', () => {
+      const stagedOwner = join(tempRoot, 'zzz-staging');
+      mkdirSync(stagedOwner);
+      const staged = stageDenyBypassSandboxHook(stagedOwner);
+      try {
+        const plan = buildAgyInvocation({
+          cwd: workspaceDir,
+          permissionMode: 'edit',
+          addDirs: [staged.hookDir],
+          readonlyFileReadPaths: [join(staged.hookDir, 'fixture.txt')],
+        }, undefined, staged);
+
+        expect(getAllFlagValues(plan.args, '--add-dir')).toEqual([staged.hookDir]);
+        expect(() => guardHookBoundary(workspaceDir, plan.addDirs, staged))
+          .toThrow(/inside a protected directory/i);
+        expect(spawn).not.toHaveBeenCalled();
+      } finally {
+        staged.prepareCleanup();
+      }
+    });
+
+    it('keeps cwd and ordered add-dir flags for distinct fixture directories', async () => {
+      stubSuccessfulSpawn();
+      const stagingParent = join(tempRoot, 'zzz-staging');
+      const sibling = join(tempRoot, 'zzz-staging-sibling');
+      mkdirSync(stagingParent);
+      mkdirSync(sibling);
+      process.env.TMPDIR = stagingParent;
+      process.env.TEMP = stagingParent;
+
+      const response = await callAgy('coder', 'Inspect a fixture.', {
+        cwd: workspaceDir,
+        permissionMode: 'edit',
+        addDirs: [extraDir, sibling, extraDir],
+        readonlyFileReadPaths: [join(sibling, 'note.txt')],
+      });
+
+      expect(response.status).toBe('done');
+      expect(spawn).toHaveBeenCalledOnce();
+      expect(vi.mocked(spawn).mock.calls[0]?.[2]).toMatchObject({ cwd: realpathSync.native(workspaceDir) });
+      const addDirs = getAllFlagValues(captured?.args ?? [], '--add-dir');
+      expect(addDirs).toEqual([
+        realpathSync.native(extraDir),
+        realpathSync.native(sibling),
+        expect.stringContaining(AGY_HOOK_TEMP_PREFIX),
+      ]);
+      expect(readdirSync(stagingParent)).toEqual([]);
+    });
+
+    it('rechecks the additional directory after the attempt notification', async () => {
+      stubSuccessfulSpawn();
+      const stagingParent = join(tempRoot, 'zzz-staging');
+      mkdirSync(stagingParent);
+      process.env.TMPDIR = stagingParent;
+      process.env.TEMP = stagingParent;
+      const originalDir = join(tempRoot, 'original-extra');
+      const onActivity = vi.fn(() => {
+        renameSync(extraDir, originalDir);
+        mkdirSync(extraDir);
+        writeFileSync(join(extraDir, 'keep.txt'), 'fixture');
+      });
+
+      const response = await callAgy('coder', 'Inspect a fixture.', {
+        cwd: workspaceDir,
+        permissionMode: 'edit',
+        addDirs: [extraDir],
+        onActivity,
+      });
+
+      expect(response.status).toBe('error');
+      expect(response.error).toMatch(/directory identity changed/i);
+      expect(onActivity).toHaveBeenCalledOnce();
+      expect(spawn).not.toHaveBeenCalled();
+      expect(readFileSync(join(extraDir, 'keep.txt'), 'utf8')).toBe('fixture');
+      expect(existsSync(originalDir)).toBe(true);
+      expect(readdirSync(stagingParent)).toEqual([]);
+    });
+
+    it('removes only owned entries when a callback fails after staging', async () => {
+      stubSuccessfulSpawn();
+      const stagingParent = join(tempRoot, 'zzz-staging');
+      mkdirSync(stagingParent);
+      process.env.TMPDIR = stagingParent;
+      process.env.TEMP = stagingParent;
+      let attemptDir: string | undefined;
+
+      const response = await callAgy('coder', 'Inspect a fixture.', {
+        cwd: workspaceDir,
+        permissionMode: 'edit',
+        onActivity: () => {
+          const [attempt] = readdirSync(stagingParent);
+          if (attempt === undefined) throw new Error('Missing staged fixture');
+          attemptDir = join(stagingParent, attempt);
+          writeFileSync(join(attemptDir, 'keep.txt'), 'fixture');
+          throw new Error('Simulated callback failure');
+        },
+      });
+
+      expect(response.error).toMatch(/simulated callback failure/i);
+      expect(spawn).not.toHaveBeenCalled();
+      expect(attemptDir).toBeDefined();
+      expect(readdirSync(attemptDir!)).toEqual(['keep.txt']);
+    });
+
+    it('rejects a changed staging identity and leaves the replacement directory intact', async () => {
+      stubSuccessfulSpawn();
+      const stagingParent = join(tempRoot, 'zzz-staging');
+      mkdirSync(stagingParent);
+      process.env.TMPDIR = stagingParent;
+      process.env.TEMP = stagingParent;
+      let replacementFile: string | undefined;
+
+      const response = await callAgy('coder', 'Inspect a fixture.', {
+        cwd: workspaceDir,
+        permissionMode: 'edit',
+        onActivity: () => {
+          const [attempt] = readdirSync(stagingParent);
+          if (attempt === undefined) throw new Error('Missing staged fixture');
+          const hook = join(stagingParent, attempt, 'hook');
+          const moved = join(stagingParent, 'original-hook');
+          if (process.platform !== 'win32') chmodSync(hook, 0o700);
+          renameSync(hook, moved);
+          if (process.platform !== 'win32') {
+            chmodSync(join(moved, '.agents'), 0o700);
+          }
+          mkdirSync(hook);
+          replacementFile = join(hook, 'keep.txt');
+          writeFileSync(replacementFile, 'fixture');
+        },
+      });
+
+      expect(response.error).toMatch(/directory identity changed/i);
+      expect(spawn).not.toHaveBeenCalled();
+      expect(replacementFile).toBeDefined();
+      expect(readFileSync(replacementFile!, 'utf8')).toBe('fixture');
     });
 
     it('cleans up temporary hook directory on spawn error and AbortSignal abort (M-4)', async () => {

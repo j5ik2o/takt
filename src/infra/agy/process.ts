@@ -1,4 +1,4 @@
-import type { ChildProcess } from 'node:child_process';
+import type { ChildProcess, SpawnOptions } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { StringDecoder } from 'node:string_decoder';
 import { createLogger, crossSpawn, getErrorMessage } from '../../shared/utils/index.js';
@@ -110,6 +110,7 @@ export function executeAgyProcess(
   options: AgyCallOptions,
   stdinInput: string,
   onStdoutLine: (line: string) => void,
+  beforeSpawn?: () => void,
 ): Promise<AgyProcessResult> {
   return new Promise<AgyProcessResult>((resolve, reject) => {
     if (options.abortSignal?.aborted) {
@@ -119,11 +120,14 @@ export function executeAgyProcess(
 
     let child: ChildProcess;
     try {
-      child = crossSpawn(options.agyCliPath ?? AGY_COMMAND, args, {
+      const command = options.agyCliPath ?? AGY_COMMAND;
+      const spawnOptions: SpawnOptions = {
         cwd: options.cwd,
         env: buildAgyEnv(options.childProcessEnv),
         stdio: ['pipe', 'pipe', 'pipe'],
-      });
+      };
+      beforeSpawn?.();
+      child = crossSpawn(command, args, spawnOptions);
     } catch (error) {
       reject(error);
       return;
