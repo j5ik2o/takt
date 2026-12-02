@@ -1646,7 +1646,7 @@ describe('Agy NDJSON parser, StreamEvent mapping, N2/Trap error detection, and A
       ]);
 
       const toolUseIds: string[] = [];
-      const toolResultIds: string[] = [];
+      const toolResultIds: Array<string | undefined> = [];
       const agent = getProvider(AGY_PROVIDER).setup({ name: 'coder' });
       const res = await agent.call('Read files.', {
         cwd: workspaceDir,
