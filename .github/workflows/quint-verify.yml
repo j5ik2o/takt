@@ -1,0 +1,66 @@
+name: Quint Verify
+
+on:
+  pull_request:
+    types: [opened, synchronize, ready_for_review]
+    paths:
+      - 'specs/quint/**'
+      - 'quint-verify.json'
+      - '.github/workflows/quint-verify.yml'
+  schedule:
+    # Weekly full verification every Sunday 03:15 UTC (12:15 JST)
+    - cron: '15 3 * * 0'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Verification mode (full or pr)'
+        required: false
+        default: 'full'
+        type: choice
+        options:
+          - full
+          - pr
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quint-verify-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.head_ref || github.ref_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  quint-verify-pr:
+    name: quint-verify-pr
+    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'pr')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: j5ik2o/ci/actions/quint-verify@e6ce08875c4739bdb65e8cb88fa7e376c135471a
+        with:
+          manifest: quint-verify.json
+          mode: pr
+          base-ref: ${{ github.event.pull_request.base.sha }}
+          quint-version: '0.32.0'
+          apalache-version: '0.56.1'
+          java-version: '21'
+
+  quint-verify-full:
+    name: quint-verify-full
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'full')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - uses: j5ik2o/ci/actions/quint-verify@e6ce08875c4739bdb65e8cb88fa7e376c135471a
+        with:
+          manifest: quint-verify.json
+          mode: full
+          quint-version: '0.32.0'
+          apalache-version: '0.56.1'
+          java-version: '21'
