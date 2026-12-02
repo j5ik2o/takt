@@ -61,6 +61,7 @@ export const MCP_APPROVED_READER_ALLOWLIST = [
   { caller: "src/features/interactive/runSessionReader.ts", callee: "node:fs", symbol: "opendirSync" },
   { caller: "src/features/interactive/runSessionReader.ts", callee: "node:fs", symbol: "readFileSync" },
   { caller: "src/features/interactive/runSessionReader.ts", callee: "node:fs", symbol: "readdirSync" },
+  { caller: "src/features/manager/assignment.ts", callee: "node:fs/promises", symbol: "realpath" },
   { caller: "src/features/manager/assignment.ts", callee: "src/infra/config/global/workspaceRegistry.ts", symbol: "findWorkspaceForRepository" },
   { caller: "src/features/manager/assignment.ts", callee: "src/infra/config/global/workspaceRegistry.ts", symbol: "readWorkspace" },
   { caller: "src/features/manager/conversationAnswers.ts", callee: "src/infra/goals/standalone-inquiries.ts", symbol: "StandaloneInquiryStore" },

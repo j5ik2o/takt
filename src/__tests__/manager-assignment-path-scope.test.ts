@@ -92,5 +92,42 @@ describe('resolveAssignedProjectRoot canonical path matching (M-3)', () => {
 
     await expect(resolveAssignedProjectRoot('C:\\cs\\repo', assignment))
       .rejects.toThrow(/Git repository is not assigned to this manager/);
+    expect(realpathMock).not.toHaveBeenCalled();
+  });
+
+  it('skips deleted workspace candidates and matches a workspace symlink alias via realpath', async () => {
+    setProcessPlatform('posix');
+    resolveGitRepositoryDirectoryMock.mockResolvedValue('/real/repo');
+    realpathMock
+      .mockRejectedValueOnce(createEnoentError('/missing/repo'))
+      .mockResolvedValueOnce('/real/repo');
+
+    const assignment: ManagerAssignment = {
+      kind: 'workspace',
+      workspaceId: 'ws-1',
+      name: 'ws',
+      repositoryDirectories: ['/missing/repo', '/alias/repo'],
+    };
+
+    const resolved = await resolveAssignedProjectRoot('/real/repo/sub', assignment);
+
+    expect(resolved).toBe('/real/repo');
+    expect(realpathMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not re-resolve repository assignments via realpath so post-startup symlink swaps stay rejected', async () => {
+    setProcessPlatform('posix');
+    resolveGitRepositoryDirectoryMock.mockResolvedValue('/victim/repo');
+    realpathMock.mockResolvedValue('/victim/repo');
+
+    const assignment: ManagerAssignment = {
+      kind: 'repository',
+      repositoryDirectory: '/launch/repo',
+      repositoryDirectories: ['/launch/repo'],
+    };
+
+    await expect(resolveAssignedProjectRoot('/victim/repo', assignment))
+      .rejects.toThrow(/Git repository is not assigned to this manager/);
+    expect(realpathMock).not.toHaveBeenCalled();
   });
 });
