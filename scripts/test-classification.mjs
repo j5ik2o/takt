@@ -152,6 +152,7 @@ export const auditedIntegrationBoundaryTestFiles = Object.freeze([
   'src/__tests__/mcp-scope-registration.integration.test.ts',
   'src/__tests__/mcp-scope-rejections.integration.test.ts',
   'src/__tests__/mcp-scope-standalone-inquiry.integration.test.ts',
+  'src/__tests__/mcp-workspace-registry-isolation.integration.test.ts',
   'src/__tests__/mock-call-log.test.ts',
   'src/__tests__/opencode-client-cleanup.test.ts',
   'src/__tests__/opencode-client-compaction.test.ts',
@@ -428,6 +429,7 @@ export const fileSystemIntegrationTestFiles = Object.freeze([
   'src/__tests__/workflowExecution-ask-user-question.test.ts',
   'src/__tests__/workflowExecution-structured-caller.test.ts',
   'src/__tests__/workflowExecutionEvents.test.ts',
+  'src/__tests__/workspace-registry-isolation.test.ts',
 ]);
 
 // Importing the package barrel validates composition and export visibility
