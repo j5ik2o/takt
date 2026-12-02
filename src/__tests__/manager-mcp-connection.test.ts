@@ -19,6 +19,9 @@ vi.mock('node:http', () => ({ createServer: (handler: (req: IncomingMessage, res
     closeAllConnections: doubles.destroy,
   });
 } }));
+vi.mock('../features/mcp/mcpRoot.js', () => ({
+  freezeMcpRoot: (root: string) => Object.freeze({ kind: 'frozen-mcp-root' as const, path: root }),
+}));
 vi.mock('../features/mcp/server.js', () => ({ createTaktMcpServer: (_deps: unknown, options: unknown) => {
   doubles.createMcp(options);
   return { connect: doubles.connect, close: doubles.serverClose };
