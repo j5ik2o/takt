@@ -8,6 +8,7 @@ import {
   isPathSafe,
 } from '../paths.js';
 import { listBuiltinWorkflowNamesForDir, type WorkflowSource } from './workflowDiscovery.js';
+import { getWorkflowReadPort } from './workflowReadPort.js';
 import type { WorkflowTrustSource } from './workflowTrustSource.js';
 
 interface WorkflowLookupDir {
@@ -23,10 +24,17 @@ export interface NamedWorkflowLookupDir<Source extends WorkflowTrustSource = Wor
 }
 
 export function resolveWorkflowFile(workflowsDir: string, name: string): string | null {
+  const readPort = getWorkflowReadPort();
   const resolvedWorkflowsDir = resolve(workflowsDir);
   for (const ext of ['.yaml', '.yml']) {
     const filePath = resolve(workflowsDir, `${name}${ext}`);
     if (!isPathSafe(resolvedWorkflowsDir, filePath)) {
+      continue;
+    }
+    if (readPort !== undefined) {
+      if (readPort.fileExists(filePath, resolvedWorkflowsDir)) {
+        return filePath;
+      }
       continue;
     }
     if (existsSync(filePath)) {
@@ -47,8 +55,12 @@ export function findWorkflowInLookupDirs<Source extends WorkflowTrustSource>(
   name: string,
   lookupDirs: NamedWorkflowLookupDir<Source>[],
 ): { filePath: string; source: Source } | null {
+  const readPort = getWorkflowReadPort();
   for (const lookupDir of lookupDirs) {
     if (isLookupDirExcludedForName(lookupDir, name)) {
+      continue;
+    }
+    if (readPort !== undefined && !readPort.checkManagedWorkflowDir(lookupDir.dir, lookupDir.source)) {
       continue;
     }
 

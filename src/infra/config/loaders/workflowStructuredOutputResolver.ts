@@ -7,6 +7,7 @@ import {
   getProjectSchemasDir,
   isPathSafe,
 } from '../paths.js';
+import { getWorkflowReadPort } from './workflowReadPort.js';
 
 const SAFE_SCHEMA_NAME_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/;
 
@@ -40,23 +41,30 @@ export function resolveStructuredOutput(
       join(getResourcesDir(), 'schemas'),
     ]
     : [join(options.resourceRoot, 'schemas')];
+  const readPort = getWorkflowReadPort();
   const schemaPath = candidateDirs
     .map((dir) => resolve(dir, `${schemaName}.json`))
-    .find((candidate) => existsSync(candidate));
+    .find((candidate) => (readPort !== undefined ? readPort.fileExists(candidate) : existsSync(candidate)));
 
   if (!schemaPath) {
     throw new Error(`Structured output schema not found for ref "${schemaRef}"`);
   }
 
-  const isAllowed = candidateDirs
-    .map((dir) => resolve(dir))
-    .some((dir) => isPathSafe(dir, schemaPath));
-  if (!isAllowed) {
-    throw new Error(`Invalid schema path for ref "${schemaRef}"`);
+  if (readPort === undefined) {
+    const isAllowed = candidateDirs
+      .map((dir) => resolve(dir))
+      .some((dir) => isPathSafe(dir, schemaPath));
+    if (!isAllowed) {
+      throw new Error(`Invalid schema path for ref "${schemaRef}"`);
+    }
   }
+
+  const schemaContent = readPort !== undefined
+    ? readPort.readFile(schemaPath).content
+    : readFileSync(schemaPath, 'utf-8');
 
   return {
     schemaRef,
-    schema: JSON.parse(readFileSync(schemaPath, 'utf-8')) as Record<string, unknown>,
+    schema: JSON.parse(schemaContent) as Record<string, unknown>,
   };
 }

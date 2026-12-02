@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import type { SchemaShape, TracedValue } from 'traced-config';
 import { parseYaml } from '../../../shared/utils/yaml.js';
+import { getWorkflowReadPort } from '../loaders/workflowReadPort.js';
 import { setNestedConfigValue } from '../env/config-env-overrides.js';
 import {
   getGlobalTracedSchema,
@@ -167,9 +168,15 @@ export function loadConfigTrace(options: LoadConfigTraceOptions): {
   assertNoRemovedProviderOptionEnvironmentVariables();
   const parser = createYamlParser(options);
   const filePreferredEnvPaths = new Set(options.filePreferredEnvPaths);
-  const parsedConfig = existsSync(options.configPath)
-    ? (parser(readFileSync(options.configPath, 'utf-8')) as Record<string, unknown>)
-    : {};
+  const readPort = getWorkflowReadPort();
+  const parsedConfig = readPort !== undefined
+    ? (() => {
+        const content = readPort.readOptionalConfigFile(options.configPath);
+        return content === undefined ? {} : (parser(content) as Record<string, unknown>);
+      })()
+    : (existsSync(options.configPath)
+        ? (parser(readFileSync(options.configPath, 'utf-8')) as Record<string, unknown>)
+        : {});
   assertNoRemovedProviderOptionConfigurationValues(parsedConfig);
   const traceEntries = loadTraceEntriesViaRuntime(options.schema, options.fileOrigin, parsedConfig);
   const rootProviderOptions = traceEntries.get('provider_options');
