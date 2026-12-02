@@ -7,6 +7,7 @@ import { getRepertoireDir } from '../paths.js';
 import { formatWorkflowLoadWarning } from './workflowLoadWarning.js';
 import { isMissingWorkflowCallArgError } from './workflowCallableArgResolver.js';
 import { loadWorkflowFileWithResolutionOptions } from './workflowResolvedLoader.js';
+import { getWorkflowReadPort } from './workflowReadPort.js';
 import type { WorkflowConfig } from '../../../core/models/index.js';
 
 const log = createLogger('workflow-discovery');
@@ -99,6 +100,29 @@ export function* iterateWorkflowDir(
   source: WorkflowSource,
   disabled?: string[],
 ): Generator<WorkflowDirEntry> {
+  const readPort = getWorkflowReadPort();
+  if (readPort !== undefined) {
+    if (!readPort.checkManagedWorkflowDir(dir, source)) return;
+    for (const entry of readPort.listDir(dir)) {
+      if (entry.isFile && (entry.name.endsWith('.yaml') || entry.name.endsWith('.yml'))) {
+        const name = entry.name.replace(/\.ya?ml$/, '');
+        if (!disabled?.includes(name)) {
+          yield { name, path: entry.path, source };
+        }
+        continue;
+      }
+      if (!entry.isDirectory || entry.name === 'provider-options') continue;
+      for (const subEntry of readPort.listDir(entry.path)) {
+        if (!subEntry.isFile) continue;
+        if (!subEntry.name.endsWith('.yaml') && !subEntry.name.endsWith('.yml')) continue;
+        const qualifiedName = `${entry.name}/${subEntry.name.replace(/\.ya?ml$/, '')}`;
+        if (!disabled?.includes(qualifiedName)) {
+          yield { name: qualifiedName, path: subEntry.path, category: entry.name, source };
+        }
+      }
+    }
+    return;
+  }
   if (!existsSync(dir)) return;
   for (const entry of readdirSync(dir)) {
     const entryPath = join(dir, entry);
@@ -151,6 +175,28 @@ export function listBuiltinWorkflowNamesForDir(
 
 function* iterateRepertoireWorkflows(): Generator<WorkflowDirEntry> {
   const repertoireDir = getRepertoireDir();
+  const readPort = getWorkflowReadPort();
+  if (readPort !== undefined) {
+    if (!readPort.directoryExists(repertoireDir)) return;
+    for (const ownerEntry of readPort.listDir(repertoireDir)) {
+      if (!ownerEntry.isDirectory || !ownerEntry.name.startsWith('@')) continue;
+      for (const repoEntry of readPort.listDir(ownerEntry.path)) {
+        if (!repoEntry.isDirectory) continue;
+        const workflowsDir = join(repoEntry.path, 'workflows');
+        if (!readPort.directoryExists(workflowsDir)) continue;
+        for (const workflowEntry of readPort.listDir(workflowsDir)) {
+          if (!workflowEntry.isFile) continue;
+          if (!workflowEntry.name.endsWith('.yaml') && !workflowEntry.name.endsWith('.yml')) continue;
+          yield {
+            name: `@${ownerEntry.name.slice(1)}/${repoEntry.name}/${workflowEntry.name.replace(/\.ya?ml$/, '')}`,
+            path: workflowEntry.path,
+            source: 'repertoire',
+          };
+        }
+      }
+    }
+    return;
+  }
   if (!existsSync(repertoireDir)) return;
   for (const ownerEntry of readdirSync(repertoireDir)) {
     if (!ownerEntry.startsWith('@')) continue;

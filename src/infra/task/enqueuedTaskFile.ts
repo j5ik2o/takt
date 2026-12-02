@@ -63,7 +63,7 @@ export async function saveEnqueuedTaskFile(
   const runner = new TaskRunner(cwd);
   const config = buildValidatedTaskConfig(options);
   const identifier = config.workflow ?? DEFAULT_WORKFLOW_NAME;
-  const workflow = loadWorkflowByIdentifier(identifier, cwd);
+  const workflow = options?.resolvedWorkflow ?? loadWorkflowByIdentifier(identifier, cwd);
   if (workflow === null) throw new Error(`Workflow not found: ${identifier}`);
   validateTaskRuntimeAssignmentForSave(cwd, config.runtime_assignment);
   const slug = await withTaskSaveRuntimeAssignment(config.runtime_assignment, async () => {

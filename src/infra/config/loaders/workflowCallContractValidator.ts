@@ -1,4 +1,5 @@
 import { dirname } from 'node:path';
+import { isScopeRef } from '#faceted-prompting';
 import type { WorkflowSystemCommandsConfig } from '../../../core/models/config-types.js';
 import type {
   WorkflowCallArgValue,
@@ -19,6 +20,7 @@ interface WorkflowCallValidationLookupOptions {
   callableArgs?: Record<string, WorkflowCallArgValue>;
   lookupCwd: string;
   parentTrustInfo?: WorkflowTrustInfo;
+  parentSourcePath?: string;
   skipWorkflowCallContractValidation?: boolean;
   resourceRoot?: string;
 }
@@ -94,12 +96,19 @@ function validateWorkflowCallContractsRecursive(
       if (!allowPathBasedCalls && deps.isWorkflowPath(step.call)) {
         continue;
       }
+      if (!isScopeRef(step.call) && !deps.isWorkflowPath(step.call)) {
+        if (step.call.split('/').some((segment) => segment.length === 0 || segment === '.' || segment === '..')) {
+          deps.onUnresolvedCall?.(workflow, step);
+          continue;
+        }
+      }
 
       const childWorkflow = deps.loadWorkflowByIdentifierForWorkflowCall(step.call, projectCwd, {
         basePath,
         lookupCwd,
         callableArgs: step.args,
         parentTrustInfo,
+        parentSourcePath,
         skipWorkflowCallContractValidation: true,
         resourceRoot,
         workflowSystemCommandsPolicy,

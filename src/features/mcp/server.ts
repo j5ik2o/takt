@@ -53,14 +53,10 @@ import {
 } from './operations.js';
 import { createTaktGoal, enqueueTaktGoalTask, listTaktRuntimeAssignments, listTaktWorkflows } from './goalOperations.js';
 import { getTaktWorkflow } from './workflowOperations.js';
-import { resolveManagerWorkflowSelection } from '../manager/workflowSelection.js';
-import { resolveManagerRuntimeAssignmentSelection } from '../manager/runtimeAssignmentSelection.js';
+import type { ManagerRuntimeAssignmentsConfig, ManagerWorkflowsConfig } from '../../core/models/config-types.js';
 import { resolveManagerConfig } from '../../infra/config/managerConfig.js';
 import { resolveConfigValue } from '../../infra/config/resolveConfigValue.js';
 import { withConfigSnapshot } from '../../infra/config/configSnapshot.js';
-import { loadProjectConfig, loadProjectConfigTraceState } from '../../infra/config/project/projectConfig.js';
-import { invalidateGlobalConfigCache, loadGlobalConfig } from '../../infra/config/global/globalConfig.js';
-import { loadGlobalConfigTraceState } from '../../infra/config/global/globalConfigCore.js';
 import { cleanupTaktTasks } from './taskCleanupOperations.js';
 import { requeueTaktGoalTask, retryTaktGoalTask } from './goalTaskRetryOperations.js';
 import { requeueGoalTaskInputSchema, retryGoalTaskInputSchema } from './goalTaskRetrySchemas.js';
@@ -106,9 +102,24 @@ import type { GoalDriver } from '../../infra/goals/driver-lease.js';
 import { managerImageDirectory } from '../manager/imageAttachments.js';
 import { conversationId } from '../../infra/conversations/identity.js';
 import {
-  APPROVAL_PURPOSE_GET, runApprovalRequest,
-  type ApprovalIssuer, type Approved, type Kind, type ObserveApproval,
+  APPROVAL_PURPOSE_GET,
+  APPROVAL_PURPOSE_LIST,
+  approvalKindForTool,
+  approvalPurposeForTool,
+  brandCheckedCwd,
+  runApprovalRequest,
+  type ApprovalIssuer,
+  type Approved,
+  type Kind,
+  type ObserveApproval,
 } from './scope/approval.js';
+import {
+  listApprovedWorkflows,
+  readApprovedConfigSnapshot,
+  readApprovedRuntimeAssignments,
+} from './scope/readers.js';
+import { toPublicWorkflowError } from './scope/publicDiagnostics.js';
+import { preValidateWorkflowIdentifier } from './scope/workflowPolicy.js';
 
 
 export type TaktMcpToolSet = 'all' | 'read-only' | 'manager';
@@ -191,19 +202,65 @@ function buildMcpOperationDependencies(
   };
 }
 
+const DEFAULT_MANAGER_WORKFLOWS = {
+  ja: [
+    { default: '複数の責務や利用経路にまたがり、複数の観点からのレビューや裁定が必要な開発。' },
+    { simple: '影響範囲が限られ、対象を絞ったテストと一人のレビュアーで確認できる機能追加や修正。' },
+  ],
+  en: [
+    { default: 'Development across responsibilities or user flows that needs multiple review perspectives or adjudication.' },
+    { simple: 'Features and fixes with bounded impact that focused tests and one reviewer can cover.' },
+  ],
+} satisfies Record<'ja' | 'en', ManagerWorkflowsConfig>;
+
+function configuredWorkflowEntries(
+  workflows: ManagerWorkflowsConfig | undefined,
+  language: 'ja' | 'en',
+): readonly { readonly name: string; readonly usageDescription?: string }[] | undefined {
+  const configured = workflows ?? DEFAULT_MANAGER_WORKFLOWS[language];
+  if (configured === 'all') {
+    return undefined;
+  }
+  const entries = new Map<string, string | undefined>();
+  for (const entry of configured) {
+    if (typeof entry === 'string') {
+      entries.set(entry, undefined);
+    } else {
+      for (const [name, description] of Object.entries(entry)) {
+        entries.set(name, description);
+      }
+    }
+  }
+  return Array.from(entries, ([name, usageDescription]) => ({
+    name,
+    ...(usageDescription === undefined ? {} : { usageDescription }),
+  }));
+}
+
+function configuredRuntimeAssignmentEntries(
+  assignments: ManagerRuntimeAssignmentsConfig | undefined,
+): readonly { readonly name: string; readonly usageDescription?: string }[] {
+  const entries = new Map<string, string | undefined>();
+  for (const entry of assignments ?? []) {
+    if (typeof entry === 'string') {
+      entries.set(entry, undefined);
+    } else {
+      for (const [name, description] of Object.entries(entry)) {
+        entries.set(name, description);
+      }
+    }
+  }
+  return Array.from(entries, ([name, usageDescription]) => ({
+    name,
+    ...(usageDescription === undefined ? {} : { usageDescription }),
+  }));
+}
+
 export function createTaktMcpServer(
   deps: McpOperationDependencies = {},
   options: TaktMcpServerOptions = {},
 ): McpServer {
   const operationDeps = buildMcpOperationDependencies(deps, options);
-  const withWorkflowConfig = <T>(cwd: string, action: () => T): T => {
-    invalidateGlobalConfigCache();
-    const snapshot = {
-      projectDir: cwd, project: loadProjectConfig(cwd), global: loadGlobalConfig(),
-      projectTrace: loadProjectConfigTraceState(cwd), globalTrace: loadGlobalConfigTraceState(),
-    };
-    return withConfigSnapshot(snapshot, action);
-  };
   const globalConfigDirectory = getGlobalConfigDir();
   const standaloneAllowedRoot = operationDeps.allowedProjectRoot.path;
   let managerIdentity: ManagerAssignmentIdentity = options.managerAssignment ?? { kind: 'repository', repositoryDirectory: operationDeps.allowedProjectRoot.path };
@@ -219,8 +276,16 @@ export function createTaktMcpServer(
     ? action() : options.turnScope.run(action);
   const turnSignal = (signal: AbortSignal): AbortSignal => options.turnScope === undefined ? signal : options.turnScope.signal(signal);
   // 登録アダプター（registerTool）が要求ごとに受け取る発行関数を、operation へ渡すための文脈。
-  const approvalIssuerStorage = new AsyncLocalStorage<ApprovalIssuer>();
-  const operation = async (cwd: string, errorContext: string, action: (deps: McpOperationDependencies, assignment: ManagerAssignment | undefined, approval: Approved<Kind> | undefined) => CallToolResult | Promise<CallToolResult>, launchAfterOperation = true, configScopes: readonly ('workflow' | 'runtimeAssignments')[] = [], approvalMode: 'eager' | 'deferred' = 'eager'): Promise<CallToolResult> => {
+  const approvalIssuerStorage = new AsyncLocalStorage<{ readonly issuer: ApprovalIssuer; readonly tool: string }>();
+  const operation = async (
+    cwd: string,
+    errorContext: string,
+    action: (deps: McpOperationDependencies, assignment: ManagerAssignment | undefined, approval: Approved<Kind> | undefined) => CallToolResult | Promise<CallToolResult>,
+    launchAfterOperation = true,
+    configScopes: readonly ('workflow' | 'workflowGet' | 'runtimeAssignments')[] = [],
+    approvalMode: 'eager' | 'deferred' = 'eager',
+    preValidateWorkflow?: string,
+  ): Promise<CallToolResult> => {
     try { return await withTurn(async () => {
       const assignment = options.toolSet === 'manager' ? await currentAssignment() : undefined;
       const scopedDeps = { ...operationDeps, turnOperationId: options.turnScope?.operationId };
@@ -228,27 +293,83 @@ export function createTaktMcpServer(
         ? { ...scopedDeps, allowedProjectRoot: freezeMcpRoot(await resolveAssignedProjectRoot(cwd, assignment)) }
         : scopedDeps;
       assertCwdAllowedByFrozenMcpRoot(cwd, currentDeps.allowedProjectRoot);
-      // 承認は、起動根の照合と担当の解決が通った後にだけ発行し、実体を handler へ渡す。
-      // 単独質問は関所が対象を束縛した後に自ら発行するので、ここでは発行しない。
-      const approval = approvalMode === 'eager' ? approvalIssuerStorage.getStore()?.issueForTool() : undefined;
       const projectCwd = projectInput({ cwd }, currentDeps).cwd;
+      // 承認は、起動根の照合と担当の解決が通った後にだけ発行し、実体を handler へ渡す。
+      // 単独質問は関所が対象を束縛した後に自ら発行するので、deferred 時はここで発行しない。
+      const issuerContext = approvalIssuerStorage.getStore();
+      const scopeTarget = {
+        cwd: brandCheckedCwd(projectCwd),
+        allowedProjectRoot: brandCheckedCwd(mcpRootPath(currentDeps.allowedProjectRoot)),
+        globalConfigDirectory,
+      };
+      const toolKind = issuerContext !== undefined ? approvalKindForTool(issuerContext.tool) : undefined;
+      const toolPurpose = issuerContext !== undefined ? approvalPurposeForTool(issuerContext.tool) : undefined;
+      let approval: Approved<Kind> | undefined;
+      let workflowGetApproval: Approved<'workflow'> | undefined;
+      let workflowListApproval: Approved<'workflow'> | undefined;
+      let configGetApproval: Approved<'config'> | undefined;
+      let configListApproval: Approved<'config'> | undefined;
+
+      if (issuerContext !== undefined) {
+        if (approvalMode === 'eager') {
+          if (toolKind === 'workflow') {
+            const wfApproval = issuerContext.issuer.issueForTool<'workflow'>(scopeTarget);
+            approval = wfApproval;
+            if (toolPurpose === APPROVAL_PURPOSE_GET) workflowGetApproval = wfApproval;
+            if (toolPurpose === APPROVAL_PURPOSE_LIST) workflowListApproval = wfApproval;
+          } else if (toolKind === 'config') {
+            const cfgApproval = issuerContext.issuer.issueForTool<'config'>(scopeTarget);
+            approval = cfgApproval;
+            if (toolPurpose === APPROVAL_PURPOSE_GET) configGetApproval = cfgApproval;
+            if (toolPurpose === APPROVAL_PURPOSE_LIST) configListApproval = cfgApproval;
+          } else {
+            approval = issuerContext.issuer.issueForTool();
+          }
+        }
+        if (configScopes.includes('workflowGet') && workflowGetApproval === undefined) {
+          workflowGetApproval = issuerContext.issuer.issue('workflow', APPROVAL_PURPOSE_GET, scopeTarget);
+        }
+        if (configScopes.includes('workflow') && options.toolSet === 'manager' && workflowListApproval === undefined) {
+          workflowListApproval = issuerContext.issuer.issue('workflow', APPROVAL_PURPOSE_LIST, scopeTarget);
+        }
+        if (configScopes.length > 0 && configGetApproval === undefined) {
+          configGetApproval = issuerContext.issuer.issue('config', APPROVAL_PURPOSE_GET, scopeTarget);
+        }
+        if (configScopes.includes('runtimeAssignments') && configListApproval === undefined) {
+          configListApproval = issuerContext.issuer.issue('config', APPROVAL_PURPOSE_LIST, scopeTarget);
+        }
+      }
+
       const useWorkflowConfig = configScopes.includes('workflow') && options.toolSet === 'manager';
       const useRuntimeAssignmentConfig = configScopes.includes('runtimeAssignments');
-      const useConfigSnapshot = configScopes.length > 0 && options.toolSet === 'manager';
+      const useConfigSnapshot = configGetApproval !== undefined && (useWorkflowConfig || useRuntimeAssignmentConfig);
       const execute = async (): Promise<CallToolResult> => {
         let operationResult: CallToolResult | undefined;
         try {
-          const deps = {
+          const managerConfig = useWorkflowConfig || useRuntimeAssignmentConfig ? resolveManagerConfig(projectCwd) : undefined;
+          const configuredWorkflows = useWorkflowConfig
+            ? configuredWorkflowEntries(managerConfig?.workflows, resolveConfigValue(projectCwd, 'language'))
+            : undefined;
+          const managerWorkflows = useWorkflowConfig && configuredWorkflows !== undefined
+            && workflowListApproval !== undefined && configGetApproval !== undefined
+            ? listApprovedWorkflows(workflowListApproval, configGetApproval, { configuredNames: configuredWorkflows })
+            : undefined;
+          const managerRuntimeAssignments = useRuntimeAssignmentConfig && configListApproval !== undefined
+            ? readApprovedRuntimeAssignments(configListApproval, {
+                configuredNames: configuredRuntimeAssignmentEntries(managerConfig?.runtimeAssignments),
+              })
+            : undefined;
+          const deps: McpOperationDependencies = {
             ...currentDeps,
+            ...(workflowGetApproval !== undefined ? { workflowApproval: workflowGetApproval }
+              : workflowListApproval !== undefined ? { workflowApproval: workflowListApproval } : {}),
+            ...(configGetApproval !== undefined ? { configApproval: configGetApproval } : {}),
+            ...(configListApproval !== undefined ? { configListApproval } : {}),
             ...(useWorkflowConfig ? {
               managerImageSource: { root: await managerImageDirectory(turnImageIdentity, globalConfigDirectory), conversationId: conversationId(turnImageIdentity) },
             } : {}),
-            ...(useWorkflowConfig ? {
-              managerWorkflows: resolveManagerWorkflowSelection(projectCwd, resolveManagerConfig(projectCwd), resolveConfigValue(projectCwd, 'language')).workflows,
-            } : {}),
-            ...(useRuntimeAssignmentConfig ? {
-              managerRuntimeAssignments: resolveManagerRuntimeAssignmentSelection(projectCwd, resolveManagerConfig(projectCwd)).runtimeAssignments,
-            } : {}),
+            ...(managerWorkflows !== undefined ? { managerWorkflows } : {}),
+            ...(managerRuntimeAssignments !== undefined ? { managerRuntimeAssignments } : {}),
           };
           const result = await action(deps, assignment, approval);
           operationResult = result;
@@ -262,7 +383,16 @@ export function createTaktMcpServer(
           }
         }
       };
-      return useConfigSnapshot ? withWorkflowConfig(projectCwd, execute) : execute();
+      if (preValidateWorkflow !== undefined) {
+        try {
+          preValidateWorkflowIdentifier(preValidateWorkflow, scopeTarget);
+        } catch (error) {
+          throw toPublicWorkflowError(error);
+        }
+      }
+      return useConfigSnapshot
+        ? withConfigSnapshot(readApprovedConfigSnapshot(configGetApproval!), execute)
+        : execute();
     }); } catch (error) { return errorResult(errorContext, error); }
   };
   const authorizeStandalone = async (
@@ -271,7 +401,7 @@ export function createTaktMcpServer(
     assignment: ManagerAssignment | undefined,
     questionId?: string,
   ) => {
-    const issuer = approvalIssuerStorage.getStore();
+    const issuer = approvalIssuerStorage.getStore()?.issuer;
     if (issuer === undefined) throw new Error('Approval issuer is not available');
     const request: StandaloneInquiryAuthorizationRequest = {
       subject: assignment !== undefined ? 'manager' : 'local',
@@ -293,7 +423,7 @@ export function createTaktMcpServer(
   const registerTool: McpServer['registerTool'] = ((name: string, config: unknown, handler: unknown) => {
     const wrapped = (input: unknown, extra: unknown): Promise<CallToolResult> => runApprovalRequest(
       name, options.observeApproval, async (issuer) => approvalIssuerStorage.run(
-        issuer, () => (handler as (i: unknown, e: unknown) => Promise<CallToolResult>)(input, extra),
+        { issuer, tool: name }, () => (handler as (i: unknown, e: unknown) => Promise<CallToolResult>)(input, extra),
       ));
     return (server.registerTool as unknown as (n: string, c: unknown, h: unknown) => unknown)(name, config, wrapped);
   }) as unknown as McpServer['registerTool'];
@@ -375,7 +505,7 @@ export function createTaktMcpServer(
       inputSchema: { repositoryDirectory: z.string().min(1) },
     }, (input) => workspaceOperation(async () => {
       const assignment = await currentAssignment();
-      approvalIssuerStorage.getStore()?.issueForTool();
+      approvalIssuerStorage.getStore()?.issuer.issueForTool();
       const workspace = await addManagerRepository(assignment, input.repositoryDirectory, globalConfigDirectory);
       if (workspace !== undefined) managerIdentity = { kind: 'workspace', workspaceId: workspace.id };
       return workspace;
@@ -387,7 +517,7 @@ export function createTaktMcpServer(
       const assignment = await currentAssignment();
       // 発行は、所属と削除対象の照合が通った後に removeManagerRepository から受ける。
       return removeManagerRepository(assignment, input.repositoryDirectory, globalConfigDirectory,
-        () => { approvalIssuerStorage.getStore()?.issueForTool(); });
+        () => { approvalIssuerStorage.getStore()?.issuer.issueForTool(); });
     }));
     registerTool('takt_rename_workspace', {
       title: 'Rename the assigned workspace', description: `Change the saved name of the manager workspace. ${workspaceRetrieval}`,
@@ -396,7 +526,7 @@ export function createTaktMcpServer(
       const assignment = await currentAssignment();
       // 発行は、所属の照合が通った後に renameManagerWorkspace から受ける。
       return renameManagerWorkspace(assignment, input.name, globalConfigDirectory,
-        () => { approvalIssuerStorage.getStore()?.issueForTool(); });
+        () => { approvalIssuerStorage.getStore()?.issuer.issueForTool(); });
     }));
     registerTool('takt_verify_goal_specification', {
       title: 'Verify a goal formal specification',
@@ -414,7 +544,7 @@ export function createTaktMcpServer(
     title: 'Read a workflow',
     description: 'Choose a candidate with takt_list_workflows, then read its steps here to confirm what the task will do. Accepts a workflow name, scope reference or path. Returns description, step names, descriptions, kinds, wait, system_inputs, effects, rules and resolved workflow_call targets. Follow a target with its getInput to preserve parent context and arguments. Responses fit 64 KiB, with explicit truncation; use offset/limit for steps.',
     inputSchema: getWorkflowInputSchema,
-  }, (input) => operation(input.cwd, 'Workflow read failed', (deps) => getTaktWorkflow(projectInput(input, deps), deps), false));
+  }, (input) => operation(input.cwd, 'Workflow read failed', (deps) => getTaktWorkflow(projectInput(input, deps), deps), false, ['workflowGet']));
   if (options.toolSet !== 'read-only') {
     const isManagerServer = options.toolSet === 'manager';
     const localScopeDescription = 'The Git repository that contains cwd selects the standalone inquiry owner, and that repository root must be inside the allowed project root. A server that is not a manager handles only inquiries registered from repositories inside the allowed project root; a workspace assigned to a manager explicitly handles all of its inquiries. The allowed project root is the directory where takt-mcp was started.';
@@ -486,7 +616,7 @@ export function createTaktMcpServer(
     registerTool('takt_enqueue_goal_task', {
       title: 'Enqueue goal work', description: 'Enqueue ready work locally from the goal branch. Instructions must be self-contained. Workflow names, scope references and paths are accepted. runtimeAssignment is optional and must be a name from takt_list_runtime_assignments. autoPr and shouldPublishBranchToOrigin default to false and may be specified on submission. Responses fit 64 KiB, with explicit truncation. Read saved work with takt_list_tasks offset/limit.',
       inputSchema: enqueueGoalTaskInputSchema,
-    }, (input, extra) => operation(input.cwd, 'Goal task enqueue failed', (deps) => enqueueTaktGoalTask(projectInput(input, deps), deps, turnSignal(extra.signal)), false, ['workflow', 'runtimeAssignments']));
+    }, (input, extra) => operation(input.cwd, 'Goal task enqueue failed', (deps) => enqueueTaktGoalTask(projectInput(input, deps), deps, turnSignal(extra.signal)), false, ['workflow', 'workflowGet', 'runtimeAssignments'], 'eager', input.workflow));
     registerTool('takt_requeue_goal_task', {
       title: 'Requeue stopped goal work', description: 'Resume the same failed or exceeded goal task from its saved stopping position, with an optional additional note. An optional runtimeAssignment replaces the runtime assignment saved on the task. A failed task may instead restart from startStep; if the saved position cannot be used, the call fails with the reason and the accepted startStep values. Responses fit 64 KiB, with explicit truncation. Read task state with takt_list_tasks offset/limit and saved records with takt_list_goal_work_log offset/limit. Read record text with takt_get_goal path workLog.summary, recordId and textOffset/maxBytes.',
       inputSchema: requeueGoalTaskInputSchema,
@@ -651,7 +781,7 @@ export function createTaktMcpServer(
       if (options.toolSet !== 'manager') throw new Error('Workspace view is only available to managers');
       const assignment = await currentAssignment();
       if (assignment.kind !== 'workspace') throw new Error('Manager does not belong to a workspace');
-      const issuer = approvalIssuerStorage.getStore();
+      const issuer = approvalIssuerStorage.getStore()?.issuer;
       issuer?.issueForTool();
       issuer?.issue('ledger', APPROVAL_PURPOSE_GET, { globalConfigDirectory, workspaceId: assignment.workspaceId });
       return { id: assignment.workspaceId, name: assignment.name, repositoryDirectories: assignment.repositoryDirectories };

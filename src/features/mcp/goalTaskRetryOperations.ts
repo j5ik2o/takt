@@ -15,6 +15,7 @@ import {
 } from '../tasks/taskRetryPersistence.js';
 import { ensureManagerRun } from '../manager/autoRun.js';
 import { validateTaskRuntimeAssignmentForSave } from '../../infra/config/runtime-provider/invocation.js';
+import { withApprovedConfigReadPort } from './scope/readers.js';
 import { goalWrite } from './goalWrite.js';
 import type { McpOperationDependencies } from './operations.js';
 import type { RequeueGoalTaskInput, RetryGoalTaskInput } from './goalTaskRetrySchemas.js';
@@ -117,7 +118,13 @@ async function retryGoalTask(
           && !deps.managerRuntimeAssignments.some(({ name }) => name === input.runtimeAssignment)) {
           throw new Error(`Runtime assignment "${input.runtimeAssignment}" is not allowed for manager tasks. Allowed runtime assignments: ${deps.managerRuntimeAssignments.map(({ name }) => name).join(', ') || '(none)'}. Configure manager.runtime_assignments in project .takt/config.yaml or global .takt/config.yaml under your home directory (or config.yaml in TAKT_CONFIG_DIR).`);
         }
-        validateTaskRuntimeAssignmentForSave(input.cwd, input.runtimeAssignment);
+        if (deps.configApproval !== undefined) {
+          await withApprovedConfigReadPort(deps.configApproval, () => {
+            validateTaskRuntimeAssignmentForSave(input.cwd, input.runtimeAssignment);
+          });
+        } else {
+          validateTaskRuntimeAssignmentForSave(input.cwd, input.runtimeAssignment);
+        }
       }
       const prepared = prepareRetry(input, kind, runner);
       signal.throwIfAborted();

@@ -62,6 +62,7 @@ export function resolveWorkflowCallTarget(
     lookupCwd,
     callableArgs: parentStep.args,
     parentTrustInfo,
+    parentSourcePath,
     skipWorkflowCallContractValidation: true,
     resourceRoot: parentContext?.resourceRoot,
     workflowSystemCommandsPolicy: parentContext?.workflowSystemCommandsPolicy,

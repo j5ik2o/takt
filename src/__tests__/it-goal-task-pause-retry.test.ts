@@ -29,6 +29,7 @@ import type { ProviderCallOptions } from '../infra/providers/types.js';
 import { resolveCodexSdkCli } from '../infra/codex/cli-runtime.js';
 import { turnStart } from './helpers/daemon-turn.js';
 import { enqueueTaktGoalTask } from '../features/mcp/goalOperations.js';
+import { APPROVAL_PURPOSE_GET, brandCheckedCwd, runApprovalRequest } from '../features/mcp/scope/approval.js';
 import { saveEnqueuedTaskFile } from '../infra/task/enqueuedTaskFile.js';
 import { ConversationImageStore } from '../infra/conversations/imageAttachments.js';
 import * as privateFiles from '../infra/daemon/privateFile.js';
@@ -256,6 +257,24 @@ describe('clone 準備中に停止したゴールのタスクを manager MCP か
     await events.markSettled(event.eventId, result);
     temporary.cleanup();
     return { image, images, id, owner };
+  }
+
+  async function callEnqueueGoalTask(
+    input: Parameters<typeof enqueueTaktGoalTask>[0],
+    deps: Parameters<typeof enqueueTaktGoalTask>[1],
+    signal: AbortSignal,
+  ) {
+    return runApprovalRequest('takt_enqueue_goal_task', undefined, async (issuer) => {
+      const checkedCwd = brandCheckedCwd(input.cwd);
+      const target = {
+        cwd: checkedCwd,
+        allowedProjectRoot: checkedCwd,
+        globalConfigDirectory: getGlobalConfigDir(),
+      };
+      const workflowApproval = issuer.issue('workflow', APPROVAL_PURPOSE_GET, target);
+      const configApproval = issuer.issue('config', APPROVAL_PURPOSE_GET, target);
+      return enqueueTaktGoalTask(input, { ...deps, workflowApproval, configApproval }, signal);
+    });
   }
 
   async function enqueueImageTask(task: string, purpose: string) {
@@ -600,7 +619,7 @@ describe('clone 準備中に停止したゴールのタスクを manager MCP か
       return config.name === 'summarizer' ? { call: summary } : setup.call(this, config);
     });
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    const result = await enqueueTaktGoalTask({ cwd, goalId, purpose: 'Inspect selected screen',
+    const result = await callEnqueueGoalTask({ cwd, goalId, purpose: 'Inspect selected screen',
       task: `Inspect image: \`${f.image.path}\``, workflow: 'pause-retry' }, {
       managerImageSource: { root: cwd, conversationId: f.id },
     }, new AbortController().signal);
@@ -624,7 +643,7 @@ describe('clone 準備中に停止したゴールのタスクを manager MCP か
       return read(path, limit);
     });
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    const result = await enqueueTaktGoalTask({ cwd, goalId, purpose: 'Inspect selected screen',
+    const result = await callEnqueueGoalTask({ cwd, goalId, purpose: 'Inspect selected screen',
       task: `Inspect image: \`${f.image.path}\``, workflow: 'pause-retry' }, {
       managerImageSource: { root: cwd, conversationId: f.id },
     }, new AbortController().signal);
@@ -673,7 +692,7 @@ describe('clone 準備中に停止したゴールのタスクを manager MCP か
       imageLockReleasedAtWorkLog = !existsSync(join(cwd, '.takt', 'manager-images', f.id, '.lock'));
       throw new Error('Injected work log failure');
     });
-    const result = await enqueueTaktGoalTask({ cwd, goalId, purpose: 'Inspect selected screen',
+    const result = await callEnqueueGoalTask({ cwd, goalId, purpose: 'Inspect selected screen',
       task: `Inspect image: \`${f.image.path}\``, workflow: 'pause-retry' }, {
       managerImageSource: { root: cwd, conversationId: f.id },
       saveTaskFile: async (...args) => {

@@ -15,6 +15,7 @@ import { z } from 'zod';
 import { RUNTIME_PROVIDER_FILENAME, RUNTIME_PROVIDER_VERSION } from './constants.js';
 import { parseYaml } from '../../../shared/utils/yaml.js';
 import { expandHomePath } from '../pathExpansion.js';
+import { getWorkflowReadPort } from '../loaders/workflowReadPort.js';
 import {
   RuntimeProviderFileSchema,
   type RuntimeProviderFile,
@@ -26,6 +27,14 @@ import { hasActiveProviderSection } from './mode.js';
 
 /** Load and validate a single runtime.yaml. Returns undefined when the file is absent or empty. */
 export function loadRuntimeProviderFileAt(filePath: string): RuntimeProviderFile | undefined {
+  const readPort = getWorkflowReadPort();
+  if (readPort !== undefined) {
+    const content = readPort.readOptionalConfigFile(filePath);
+    if (content === undefined) {
+      return undefined;
+    }
+    return parseRuntimeProviderFile(filePath, content);
+  }
   if (!existsSync(filePath)) {
     return undefined;
   }
@@ -33,9 +42,18 @@ export function loadRuntimeProviderFileAt(filePath: string): RuntimeProviderFile
 }
 
 function loadSelectedRuntimeProviderFileAt(filePath: string): RuntimeProviderFile | undefined {
+  const readPort = getWorkflowReadPort();
   let source: string;
   try {
-    source = readFileSync(filePath, 'utf-8');
+    if (readPort !== undefined) {
+      const content = readPort.readOptionalConfigFile(filePath);
+      if (content === undefined) {
+        throw new Error(`Runtime file not found: ${filePath}`);
+      }
+      source = content;
+    } else {
+      source = readFileSync(filePath, 'utf-8');
+    }
   } catch (error) {
     throw new Error(`Unable to read runtime file "${filePath}": ${errorMessage(error)}`, { cause: error });
   }
