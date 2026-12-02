@@ -34,7 +34,14 @@ export async function goalWrite(
   errorContext: string, tool: keyof typeof inputSchemas,
 ) {
   try {
-    inputSchemas[tool].parse(input);
+    const parsedInput = inputSchemas[tool].safeParse(input);
+    if (!parsedInput.success) {
+      const detail = parsedInput.error.issues
+        .map((issue) => issue.message)
+        .filter((message) => message.length > 0)
+        .join('; ');
+      throw new Error(detail || 'invalid data format');
+    }
     assertCwdAllowedByMcpRoot(input.cwd, deps.allowedProjectRoot);
     const store = new GoalStore(input.cwd);
     const previous = await store.get(input.goalId);
