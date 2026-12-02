@@ -17,6 +17,7 @@ import {
   isValidAgySessionId,
   shouldContinueAgySession,
 } from './settings.js';
+import { describeDeniedActionDiagnostic } from './denial-diagnostics.js';
 import { executeAgyProcess } from './process.js';
 import {
   createAgyStreamAccumulator,
@@ -303,7 +304,8 @@ function classifyFailure(
       agentType,
       options,
       state,
-      `agy blocked tool use: denied actions: ${describeDeniedActions(state)}`,
+      describeDeniedActionDiagnostic(state.denialDiagnostic)
+        ?? `agy blocked tool use: denied actions: ${describeDeniedActions(state)}`,
       {
         failureCategory: AGENT_FAILURE_CATEGORIES.TOOL_PERMISSION_DENIED,
         ...(resultResponse.trim().length > 0 ? { partialOutput: resultResponse } : {}),
