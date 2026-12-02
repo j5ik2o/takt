@@ -365,6 +365,47 @@ describe('Agy NDJSON parser, StreamEvent mapping, N2/Trap error detection, and A
       expect(res.error).toMatch(/command|Bash|denied/i);
     });
 
+    const shellAction = { action: 'command', display_name: 'Bash' };
+    it.each([
+      { name: 'unknown action', actions: [{ action: 'fixture_action' }], expected: 'denied actions: fixture_action' },
+      { name: 'conflicting names', actions: [{ action: 'command', display_name: 'ReadFile' }], expected: 'denied actions: command (ReadFile)' },
+      { name: 'multiple tools', actions: [shellAction, { action: 'read_file' }], expected: 'denied actions: command (Bash), read_file' },
+      { name: 'different last tool', actions: [shellAction], lastTool: 'read_file', expected: 'denied actions: command (Bash)' },
+      { name: 'known action', actions: [shellAction], expected: 'denied actions. Tool: shell command.' },
+      { name: 'known action with error', actions: [shellAction], lastTool: 'run_command', expected: 'denied actions. Tool: shell command. Latest tool step reported an error.' },
+    ])('formats a denial with $name', async ({ actions, lastTool, expected }) => {
+      const result = JSON.stringify({
+        event: 'result',
+        result: { status: 'SUCCESS', response: 'Fixture response', denied_actions: actions },
+      });
+      const step = JSON.stringify({
+        event: 'step_update', step_type: 'tool', state: 'ERROR', tool_name: lastTool,
+        tool_info: { error: { message: 'Fixture tool error' } },
+      });
+      stubSpawn({ exitCode: 0, stdoutLines: lastTool === undefined ? [result] : [step, result] });
+      const events: StreamEvent[] = [];
+      const agent = getProvider(AGY_PROVIDER).setup({ name: 'coder' });
+      const response = await agent.call('Fixture task.', {
+        cwd: workspaceDir,
+        model: DEFAULT_TEST_MODEL,
+        permissionMode: 'readonly',
+        onStream: (event) => events.push(event),
+      });
+
+      const message = 'agy blocked tool use: ' + expected;
+      expect(response).toMatchObject({
+        status: 'error',
+        failureCategory: AGENT_FAILURE_CATEGORIES.TOOL_PERMISSION_DENIED,
+        partialOutput: 'Fixture response',
+        error: message,
+        content: message,
+      });
+      expect(events.filter((event) => event.type === 'result')).toMatchObject([
+        { data: { success: false, error: message, result: message } },
+      ]);
+      expect(spawnedArgsHistory).toHaveLength(1);
+    });
+
     it('treats exit 0 + result(SUCCESS, empty, denied_actions: null) + hard-deny tool step_update as error (N2)', async () => {
       stubSpawn({
         exitCode: 0,
@@ -1070,7 +1111,7 @@ describe('Agy NDJSON parser, StreamEvent mapping, N2/Trap error detection, and A
 
       expect(res.status).toBe('error');
       expect(res.failureCategory).toBe(AGENT_FAILURE_CATEGORIES.TOOL_PERMISSION_DENIED);
-      expect(res.error).toContain('read_file (ReadFile)');
+      expect(res.error).toContain('Tool: read file.');
       expect(spawnedArgsHistory).toHaveLength(1);
     });
 
@@ -1125,7 +1166,7 @@ describe('Agy NDJSON parser, StreamEvent mapping, N2/Trap error detection, and A
 
       expect(res.status).toBe('error');
       expect(res.failureCategory).toBe(AGENT_FAILURE_CATEGORIES.TOOL_PERMISSION_DENIED);
-      expect(res.error).toContain('read_file (ReadFile)');
+      expect(res.error).toContain('Tool: read file.');
       if (attempt2Response.length > 0) {
         expect(res.partialOutput).toBe(attempt2Response);
       }
@@ -1214,7 +1255,7 @@ describe('Agy NDJSON parser, StreamEvent mapping, N2/Trap error detection, and A
       expect(res.status).toBe('error');
       expect(res.failureCategory).toBe(AGENT_FAILURE_CATEGORIES.TOOL_PERMISSION_DENIED);
       expect(res.partialOutput).toBe('Partial output before command block.');
-      expect(res.error).toContain('command (Bash)');
+      expect(res.error).toContain('Tool: shell command.');
       expect(spawnedArgsHistory).toHaveLength(1);
     });
 
