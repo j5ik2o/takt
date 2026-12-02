@@ -132,6 +132,8 @@ describe('Agy CLI arguments, --settings policy, N1 paired deny, and env isolatio
       PATH: process.env.PATH,
       Path: process.env.Path,
       SHELL: process.env.SHELL,
+      TEMP: process.env.TEMP,
+      TMPDIR: process.env.TMPDIR,
     };
     process.env.TAKT_CONFIG_DIR = isolatedTaktConfigDir;
     delete process.env.TAKT_AGY_CLI_PATH;
@@ -892,29 +894,20 @@ describe('Agy CLI arguments, --settings policy, N1 paired deny, and env isolatio
       stubSuccessfulSpawn();
       const zzzWorkspace = join(tempRoot, 'zzzz-workspace-after-tmp');
       mkdirSync(zzzWorkspace, { recursive: true });
-      const savedTmpdir = process.env.TMPDIR;
-      const lowTmpRoot = mkdtempSync(join(tmpdir(), 'aaa-low-tmp-'));
+      const lowTmpRoot = mkdtempSync(join(tempRoot, 'aaa-low-tmp-'));
       process.env.TMPDIR = lowTmpRoot;
+      process.env.TEMP = lowTmpRoot;
 
-      try {
-        const agent = getProvider(AGY_PROVIDER).setup({ name: 'coder' });
-        const response = await agent.call('Should fail closed before spawn.', {
-          cwd: zzzWorkspace,
-          model: DEFAULT_TEST_MODEL,
-          permissionMode: 'edit',
-        });
+      const agent = getProvider(AGY_PROVIDER).setup({ name: 'coder' });
+      const response = await agent.call('Should fail closed before spawn.', {
+        cwd: zzzWorkspace,
+        model: DEFAULT_TEST_MODEL,
+        permissionMode: 'edit',
+      });
 
-        expect(response.status).toBe('error');
-        expect(response.error).toMatch(/sorts before workspace/i);
-        expect(vi.mocked(spawn)).not.toHaveBeenCalled();
-      } finally {
-        if (savedTmpdir === undefined) {
-          delete process.env.TMPDIR;
-        } else {
-          process.env.TMPDIR = savedTmpdir;
-        }
-        rmSync(lowTmpRoot, { recursive: true, force: true });
-      }
+      expect(response.status).toBe('error');
+      expect(response.error).toMatch(/sorts before workspace/i);
+      expect(vi.mocked(spawn)).not.toHaveBeenCalled();
     });
 
     it('cleans up temporary hook directory on spawn error and AbortSignal abort (M-4)', async () => {
