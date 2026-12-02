@@ -1,6 +1,7 @@
 import { dirname, relative, sep } from 'node:path';
 import { existsSync, realpathSync } from 'node:fs';
 import { readWorkflowFile } from './workflow-file-reader.js';
+import { getWorkflowReadPort } from './workflowReadPort.js';
 import type { WorkflowCallArgValue, WorkflowConfig } from '../../../core/models/index.js';
 import { parseYaml } from '../../../shared/utils/yaml.js';
 import type { WorkflowSystemCommandsConfig } from '../../../core/models/config-types.js';
@@ -48,12 +49,20 @@ function loadWorkflowFromFileInternal(
   options: LoadWorkflowFromFileOptions | undefined,
   loadMode: WorkflowLoadMode,
 ): WorkflowConfig {
-  if (!existsSync(filePath)) {
-    throw new Error(`Workflow file not found: ${filePath}`);
+  const readPort = getWorkflowReadPort();
+  let canonicalFilePath: string;
+  let content: string;
+  if (readPort !== undefined) {
+    const loaded = readPort.readFile(filePath);
+    canonicalFilePath = loaded.canonicalPath;
+    content = loaded.content;
+  } else {
+    if (!existsSync(filePath)) {
+      throw new Error(`Workflow file not found: ${filePath}`);
+    }
+    canonicalFilePath = realpathSync(filePath);
+    content = readWorkflowFile(canonicalFilePath);
   }
-
-  const canonicalFilePath = realpathSync(filePath);
-  const content = readWorkflowFile(canonicalFilePath);
   const raw = parseYaml(content, { errorPrefix: `Failed to parse workflow ${canonicalFilePath}` });
   const projectConfig = loadProjectConfig(projectDir);
   const globalConfig = loadGlobalConfig();
@@ -67,8 +76,8 @@ function loadWorkflowFromFileInternal(
     && isPackageWorkflow(logicalWorkflowDir, configuredRepertoireDir);
   const repertoireDir = trustInfo.source === 'repertoire'
     && !useLogicalRepertoireBoundary
-    && existsSync(configuredRepertoireDir)
-    ? realpathSync(configuredRepertoireDir)
+    && (readPort !== undefined ? readPort.directoryExists(configuredRepertoireDir) : existsSync(configuredRepertoireDir))
+    ? (readPort !== undefined ? readPort.realpath(configuredRepertoireDir) : realpathSync(configuredRepertoireDir))
     : configuredRepertoireDir;
   const workflowDir = useLogicalRepertoireBoundary
     ? logicalWorkflowDir
@@ -138,7 +147,7 @@ function loadWorkflowFromFileInternal(
   }
   let workflowRef: string;
   if (trustInfo.source === 'builtin') {
-    const builtinRoot = realpathSync(getResourcesDir());
+    const builtinRoot = readPort !== undefined ? readPort.realpath(getResourcesDir()) : realpathSync(getResourcesDir());
     if (!isPathSafe(builtinRoot, canonicalFilePath)) {
       throw new Error(`Builtin workflow file is outside the builtin resources directory: ${canonicalFilePath}`);
     }

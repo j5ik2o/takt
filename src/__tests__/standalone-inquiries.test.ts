@@ -15,14 +15,14 @@ vi.mock('../features/manager/notifications.js', () => ({
 vi.mock('../shared/i18n/index.js', () => ({ getLabel: (key: string) => key }));
 
 const io = vi.hoisted(() => ({
-  read: vi.fn(), syncRead: vi.fn(), readdir: vi.fn(), opendir: vi.fn(), close: vi.fn(), mkdir: vi.fn(), realpath: vi.fn(), access: vi.fn(), write: vi.fn(), stat: vi.fn(),
+  read: vi.fn(), syncRead: vi.fn(), readdir: vi.fn(), opendir: vi.fn(), close: vi.fn(), mkdir: vi.fn(), realpath: vi.fn(), access: vi.fn(), write: vi.fn(), stat: vi.fn(), unlink: vi.fn(),
 }));
 vi.mock('node:fs', async (original) => ({
   ...await original<typeof import('node:fs')>(), readFileSync: io.syncRead,
 }));
 vi.mock('node:fs/promises', async (original) => ({
   ...await original<typeof import('node:fs/promises')>(),
-  readFile: io.read, readdir: io.readdir, opendir: io.opendir, mkdir: io.mkdir, realpath: io.realpath, access: io.access, stat: io.stat,
+  readFile: io.read, readdir: io.readdir, opendir: io.opendir, mkdir: io.mkdir, realpath: io.realpath, access: io.access, stat: io.stat, unlink: io.unlink,
 }));
 vi.mock('../shared/utils/atomic-file.js', () => ({ writeFileAtomic: io.write }));
 vi.mock('../infra/goals/inquiry-lock.js', () => ({ withInquiryLock: (_directory: string, action: () => Promise<unknown>) => action() }));
@@ -93,6 +93,9 @@ beforeEach(() => {
       : names;
   });
   io.write.mockImplementation((path: string, content: string) => { files.set(path, content); });
+  io.unlink.mockImplementation(async (path: string) => {
+    if (!files.delete(path)) throw missing();
+  });
   io.opendir.mockImplementation(async (path: string) => (async function* () {
     try {
       for (const file of files.keys()) {
@@ -657,5 +660,58 @@ describe('standalone inquiry updates', () => {
     io.write.mockImplementationOnce(() => { throw new Error('publication failed'); });
     await expect(store.create({ body: '新しい相談' })).rejects.toThrow('publication failed');
     expect(await store.list()).toEqual([first]);
+  });
+
+  it('rolls back the newly written inquiry body when recording the origin index fails', async () => {
+    const store = new StandaloneInquiryStore(config, workspace);
+    const originIndexPath = join(config, 'workspaces', workspace.workspaceId, 'inquiry-origin-index.json');
+    const permissionError = Object.assign(new Error('permission denied'), { code: 'EACCES' });
+    io.read.mockImplementationOnce(async (path: string) => {
+      if (path === originIndexPath) throw permissionError;
+      throw missing();
+    });
+
+    await expect(store.create({ body: '索引保存に失敗する相談' }, repository.repositoryDirectory)).rejects.toBe(permissionError);
+    expect(files.has(workspaceFile(firstId))).toBe(false);
+    expect(await store.list()).toEqual([]);
+  });
+
+  it('rejects writing to a corrupted origin index without overwriting existing entries or leaving an orphan body', async () => {
+    const store = new StandaloneInquiryStore(config, workspace);
+    const originIndexPath = join(config, 'workspaces', workspace.workspaceId, 'inquiry-origin-index.json');
+    const corruptedIndex = JSON.stringify({
+      version: 1,
+      entries: {
+        [firstId]: { originRepository: repository.repositoryDirectory, recordedAt: 'not-a-datetime' },
+      },
+    });
+    files.set(originIndexPath, corruptedIndex);
+    vi.mocked(crypto.randomUUID).mockReset().mockReturnValue(secondId);
+
+    await expect(store.create({ body: '破損索引への追加相談' }, repository.repositoryDirectory)).rejects.toThrow();
+    expect(files.get(originIndexPath)).toBe(corruptedIndex);
+    expect(files.has(workspaceFile(secondId))).toBe(false);
+    expect(await store.listPendingPageForOrigins(0, 10, [repository.repositoryDirectory])).toEqual({ inquiries: [], totalCount: 0 });
+  });
+
+  it('pages origin-scoped pending inquiries in ID order and counts all pending matches without retaining out-of-page bodies', async () => {
+    const store = new StandaloneInquiryStore(config, workspace);
+    const originIndexPath = join(config, 'workspaces', workspace.workspaceId, 'inquiry-origin-index.json');
+    const entries: Record<string, { originRepository: string; recordedAt: string }> = {};
+    for (const index of [5, 3, 1, 4, 2, 0]) {
+      const id = `650e8400-e29b-41d4-a716-${String(index).padStart(12, '0')}`;
+      entries[id] = { originRepository: repository.repositoryDirectory, recordedAt: now };
+      files.set(workspaceFile(id), JSON.stringify(StandaloneInquirySchema.parse({
+        id, body: '本文'.repeat(1000), status: index === 4 ? 'withdrawn' : 'pending',
+      })));
+    }
+    files.set(originIndexPath, JSON.stringify({ version: 1, entries }));
+
+    const page = await store.listPendingPageForOrigins(1, 2, [repository.repositoryDirectory]);
+    expect(page.totalCount).toBe(5);
+    expect(page.inquiries.map(({ id }) => id)).toEqual([
+      '650e8400-e29b-41d4-a716-000000000001',
+      '650e8400-e29b-41d4-a716-000000000002',
+    ]);
   });
 });

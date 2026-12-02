@@ -6,12 +6,44 @@ import { resolveWorkflowStateReference } from '../../../core/workflow/state/work
 import { parseWorkflowStateReference } from '../../../core/models/workflow-state-reference.js';
 import { getGitProvider } from '../../git/index.js';
 import { saveCiFailureEvidence } from './ci-failure-evidence.js';
+import { hasCurrentEvidenceContract, hasInvestigationSummary } from './ci-recovery-resume.js';
+import { CI_RECOVERY_STOPPED_MISSING_EVIDENCE } from '../../../core/workflow/engine/system-step-reference-guard.js';
+import {
+  withholdCiRecoveryAction,
+  beginCiRecoveryRun,
+  ciRecoveryOperationId,
+  recordCiRecoveryEvidenceGeneration,
+  reserveCiRecoveryOperation,
+  settleCiRecoveryOperation,
+} from './ci-recovery-ledger.js';
 
 const FIX_PUSH_STEP = 'push_ci_fix';
 const INVESTIGATION_STEP = 'investigate_ci';
+const COLLECT_STEP = 'collect_ci_failure';
 
 function referenceValue(reference: string, state: WorkflowState): unknown {
   return resolveWorkflowStateReference(reference.slice(1, -1).replace(':', '.'), state);
+}
+
+function rerunTargets(failure: PrCiFailure): Array<{ id: number; attempt: number }> {
+  const unique = new Map<string, { id: number; attempt: number }>();
+  for (const { run } of failure.checks) unique.set(run.url, { id: run.id, attempt: run.attempt });
+  return [...unique.values()];
+}
+
+async function openRecoveryLedger(options: SystemStepServicesOptions, _failure: PrCiFailure) {
+  const context = options.prExecutionContext;
+  if (!context || options.runPaths === undefined) return undefined;
+  // A target selected by the canonical lineage must not open a fresh ledger when its reference is gone: stop
+  // before any action instead.
+  const gate = await withholdCiRecoveryAction({ runPaths: options.runPaths, recoveryRunId: options.runPaths.slug });
+  if (gate !== undefined && 'stop' in gate) throw new Error(gate.stop);
+  // The same repository identity the collection used, so the record is shared across the run's actions.
+  const record = await beginCiRecoveryRun({
+    runPaths: options.runPaths, recoveryRunId: options.runPaths.slug,
+    repository: context.headRepositoryUrl, prNumber: context.prNumber,
+  });
+  return { recoveryRunId: record.recoveryRunId, generation: record.generation, version: record.version };
 }
 
 export function prCiStatusOptions(
@@ -47,6 +79,15 @@ export async function resolvePrCiFailure(
 ) {
   const context = options.prExecutionContext;
   if (!context || !state) throw new Error('CI failure input requires PR context and workflow state');
+  const resume = options.ciRecoveryResume;
+  const postCollectionSteps = new Set([
+    'investigate_ci', 'refresh_ci', 'fix_ci', 'review_ci_fix', 'push_ci_fix', 'rerun_ci', 'ci_stopped',
+  ]);
+  if (resume?.startStep !== undefined && postCollectionSteps.has(resume.startStep)
+    && !hasInvestigationSummary(state)) {
+    // #292: a restored investigation without the summary the stop comment needs cannot lead anywhere.
+    throw new Error(CI_RECOVERY_STOPPED_MISSING_EVIDENCE);
+  }
   const headSha = referenceValue(input.head_sha, state);
   if (typeof headSha !== 'string' || !/^[0-9a-f]{40}$/i.test(headSha)) throw new Error('CI failure target requires a HEAD SHA');
   const fixRounds = state.stepIterations.get(FIX_PUSH_STEP) ?? 0;
@@ -96,6 +137,23 @@ export async function resolvePrCiFailure(
     failure = saved.failure;
     promptEvidence = saved.promptEvidence;
     logCount = saved.logCount;
+    const ledgerContext = options.prExecutionContext;
+    if (ledgerContext !== undefined) {
+      const head = saved.failure.headSha;
+      const evidenceKey = JSON.stringify([head, saved.failure.checks
+        .map(({ run }) => [run.id, run.attempt]).sort((a, b) => a[0]! - b[0]!)]);
+      const opened = await beginCiRecoveryRun({
+        runPaths: options.runPaths, recoveryRunId: options.runPaths.slug,
+        repository: ledgerContext.headRepositoryUrl, prNumber: ledgerContext.prNumber,
+      });
+      // Persist the collected evidence generation; totals and operation results carry across HEAD changes.
+      const evidenceOutcome = await recordCiRecoveryEvidenceGeneration({
+        runPaths: options.runPaths, recoveryRunId: opened.recoveryRunId, evidenceKey,
+      });
+      if (!evidenceOutcome.ok) {
+        throw new Error(evidenceOutcome.reason);
+      }
+    }
   } catch (error) {
     fetchOptions.signal?.throwIfAborted();
     const reason = error instanceof Error && 'code' in error && typeof error.code === 'string'
@@ -106,6 +164,7 @@ export async function resolvePrCiFailure(
     promptEvidence = `CI evidence could not be saved for PR #${failure.number}, HEAD ${failure.headSha}. Return insufficient_evidence; do not rerun CI. Storage error: ${reason.slice(0, 300)}`;
   }
   return { ...failure, logCount, fixRounds, rerunCount, recoveryError, promptEvidence,
+    evidenceVerdict: !failure.complete ? 'insufficient' as const : logCount > 0 ? 'logged' as const : 'rerun-only' as const,
     details: JSON.stringify({
       checks: failure.checks.map(({ name, run, jobs }) => ({
         name, run, jobs: jobs.map(({ id, name: jobName, url }) => ({
@@ -145,6 +204,15 @@ export async function rerunCiEffect(
     }
     const provider = options.gitProvider ?? getGitProvider();
     if (!provider.rerunPrCi) throw new Error('CI rerun is not supported by this Git provider');
+    // #292: a run that restarts at rerun_ci never collected the evidence itself, so its restored input is
+    // not reused to rerun CI. A run that reached rerun_ci through collect_ci_failure holds fresh evidence.
+    if (options.ciRecoveryResume?.startStep === 'rerun_ci') {
+      const modifier = options.ciRecoveryResume.sourceWorkflow?.steps
+        .find((candidate) => candidate.name === COLLECT_STEP);
+      if (modifier === undefined || !hasCurrentEvidenceContract(modifier, state)) {
+        throw new Error('CI rerun requires evidence re-collected and saved by this run');
+      }
+    }
     if (!provider.fetchPrStatus) throw new Error('PR status is not supported by this Git provider');
     const current = await provider.fetchPrStatus(context.prNumber, options.projectCwd, { signal: options.abortSignal });
     if (current.number !== context.prNumber) throw new Error('PR status response does not match the requested PR');
@@ -152,8 +220,39 @@ export async function rerunCiEffect(
       return { success: false, failed: true, headChanged: true,
         error: `PR HEAD changed from ${failure.headSha} to ${current.headSha} before CI rerun` };
     }
-    const result = await provider.rerunPrCi(failure, options.projectCwd, { signal: options.abortSignal });
-    return { ...result, rerun: { number: result.number, headSha: result.headSha, runs: result.runs } };
+    // #292: an unmanaged rerun (no run directory) keeps the existing single-attempt provider boundary. A managed
+    // rerun must hold its trial record; without an openable one it stops before any provider call.
+    if (options.runPaths === undefined) {
+      const rerun = await provider.rerunPrCi(failure, options.projectCwd, { signal: options.abortSignal });
+      return { ...rerun, rerun: { number: rerun.number, headSha: rerun.headSha, runs: rerun.runs } };
+    }
+    const ledger = await openRecoveryLedger(options, failure);
+    if (ledger === undefined) {
+      throw new Error('CI rerun requires the recovery trial record of this run');
+    }
+    const operationId = ciRecoveryOperationId({
+      recoveryRunId: ledger.recoveryRunId, kind: 'rerun', generation: ledger.generation, headSha: failure.headSha,
+    });
+    // Reserve the one shared rerun slot under the ledger lock before any send; an unconfirmed reservation stops.
+    const reservation = await reserveCiRecoveryOperation({
+      runPaths: options.runPaths!, recoveryRunId: ledger.recoveryRunId, kind: 'rerun',
+      generation: ledger.generation, headSha: failure.headSha, runs: rerunTargets(failure), operationId,
+    });
+    if (!reservation.ok) throw new Error(`CI rerun blocked: ${reservation.reason}`);
+    const rerun = await provider.rerunPrCi(failure, options.projectCwd, { signal: options.abortSignal });
+    // A partial or unknown multi-run send stops the rest: record it and do not retry in this run.
+    if (!rerun.success) {
+      // A head change is confirmed before any send; any other failure may have reached GitHub and stays unknown.
+      await settleCiRecoveryOperation({ runPaths: options.runPaths!, recoveryRunId: ledger.recoveryRunId,
+        operationId, status: rerun.headChanged === true ? 'failed' : 'unknown',
+        ...(rerun.error === undefined ? {} : { error: rerun.error }),
+        ...(rerun.runOutcomes === undefined ? {} : { attemptOutcomes: rerun.runOutcomes }) });
+      return { ...rerun, rerun: { number: rerun.number, headSha: rerun.headSha, runs: rerun.runs } };
+    }
+    await settleCiRecoveryOperation({ runPaths: options.runPaths!, recoveryRunId: ledger.recoveryRunId,
+      operationId, status: 'confirmed',
+      ...(rerun.runOutcomes === undefined ? {} : { attemptOutcomes: rerun.runOutcomes }) });
+    return { ...rerun, rerun: { number: rerun.number, headSha: rerun.headSha, runs: rerun.runs } };
   } catch (error) {
     options.abortSignal?.throwIfAborted();
     return { success: false, failed: true, error: error instanceof Error ? error.message : String(error) };

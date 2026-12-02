@@ -6,6 +6,7 @@ export const AGENT_FAILURE_CATEGORIES = {
   CREDENTIAL_BINDING_CHANGED: 'credential_binding_changed',
   PROVIDER_STREAM_PARSE_ERROR: 'provider_stream_parse_error',
   STREAM_IDLE_TIMEOUT: 'stream_idle_timeout',
+  TOOL_PERMISSION_DENIED: 'tool_permission_denied',
 } as const;
 
 export const MAX_AGENT_FAILURE_MESSAGE_BYTES = 8 * 1024;
@@ -41,6 +42,7 @@ const FAILURE_CATEGORY_PREFIX: Record<AgentFailureCategory, string> = {
   [AGENT_FAILURE_CATEGORIES.CREDENTIAL_BINDING_CHANGED]: 'credential binding changed',
   [AGENT_FAILURE_CATEGORIES.PROVIDER_STREAM_PARSE_ERROR]: 'provider stream parse error',
   [AGENT_FAILURE_CATEGORIES.STREAM_IDLE_TIMEOUT]: 'stream idle timeout',
+  [AGENT_FAILURE_CATEGORIES.TOOL_PERMISSION_DENIED]: 'tool permission denied',
 };
 
 function stringifyFailureReason(reason: unknown): string {

@@ -5,6 +5,7 @@ import { z } from 'zod/v4';
 import type { FacetResolutionContext } from './resource-resolver.js';
 import { ExternalFacetPoolFileRawSchema, type ExternalFacetPoolFileRaw } from './facetPoolSchema.js';
 import { resolveFacetPoolResource, buildFacetPoolLookupDirs } from './facetPoolLookupDirectories.js';
+import { getWorkflowReadPort } from './workflowReadPort.js';
 
 export interface ResolvedExternalFacetPoolResource {
   readonly raw: ExternalFacetPoolFileRaw;
@@ -31,7 +32,8 @@ export function loadExternalFacetPoolFile(
       `Configuration error: facet pool "${ref}" could not be resolved (searched: ${JSON.stringify(buildFacetPoolLookupDirs(context))})`,
     );
   }
-  const content = readFileSync(resolved.path, 'utf-8');
+  const readPort = getWorkflowReadPort();
+  const content = readPort !== undefined ? readPort.readFile(resolved.path).content : readFileSync(resolved.path, 'utf-8');
   const parsed: unknown = parseYaml(content, {
     errorPrefix: `Configuration error: failed to parse facet pool "${resolved.path}"`,
   });
