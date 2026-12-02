@@ -344,16 +344,28 @@ const mcpApprovedReadersOnly = {
     schema: [],
   },
   create(context) {
-    // 名前空間・既定の import の束縛（local 名 -> { callee, readers, messageId }）。
+    // 名前空間・既定の import の束縛（Variable または識別子名 -> { callee, readers, messageId }）。
     const memberBindings = new Map();
-    // 再 export 元への名前空間 import・動的 import の束縛（local 名 -> { fromFile, source }）。
+    // 再 export 元への名前空間 import・動的 import の束縛（Variable または識別子名 -> { fromFile, source }）。
     const reexportNamespaceBindings = new Map();
 
-    function registerReexportedNamespace(localName, targetFromFile, targetSource) {
+    function bindingKeyOf(identifierNode) {
+      let scope = context.sourceCode.getScope(identifierNode);
+      while (scope !== null && scope !== undefined) {
+        const variable = scope.set.get(identifierNode.name);
+        if (variable !== undefined) {
+          return variable;
+        }
+        scope = scope.upper;
+      }
+      return identifierNode.name;
+    }
+
+    function registerReexportedNamespace(localNode, targetFromFile, targetSource) {
       const targetCallee = resolveCalleeFromFile(targetFromFile, targetSource);
       const directTarget = targetCallee !== undefined ? MODULE_TO_TARGET.get(targetCallee) : undefined;
       if (directTarget !== undefined) {
-        memberBindings.set(localName, {
+        memberBindings.set(bindingKeyOf(localNode), {
           callee: targetCallee,
           readers: directTarget.symbols,
           messageId: directTarget.messages.call,
@@ -361,13 +373,13 @@ const mcpApprovedReadersOnly = {
         return;
       }
       if (typeof targetSource === 'string' && targetSource.startsWith('.')) {
-        reexportNamespaceBindings.set(localName, { fromFile: targetFromFile, source: targetSource });
+        reexportNamespaceBindings.set(bindingKeyOf(localNode), { fromFile: targetFromFile, source: targetSource });
       }
     }
 
     function bindDynamicImportTarget(pattern, source) {
       if (pattern.type === 'Identifier') {
-        reexportNamespaceBindings.set(pattern.name, { fromFile: context.filename, source });
+        reexportNamespaceBindings.set(bindingKeyOf(pattern), { fromFile: context.filename, source });
         return;
       }
       if (pattern.type !== 'ObjectPattern') return;
@@ -393,7 +405,7 @@ const mcpApprovedReadersOnly = {
         if (prop.value.type === 'Identifier') {
           const nsTarget = reexportedNamespaceTarget(context.filename, source, importedName);
           if (nsTarget !== undefined) {
-            registerReexportedNamespace(prop.value.name, nsTarget.fromFile, nsTarget.source);
+            registerReexportedNamespace(prop.value, nsTarget.fromFile, nsTarget.source);
           }
         }
       }
@@ -424,7 +436,7 @@ const mcpApprovedReadersOnly = {
                 context.report({ node, messageId: directTarget.messages.import });
               }
             } else {
-              memberBindings.set(specifier.local.name, {
+              memberBindings.set(bindingKeyOf(specifier.local), {
                 callee,
                 readers: directTarget.symbols,
                 messageId: directTarget.messages.call,
@@ -443,7 +455,7 @@ const mcpApprovedReadersOnly = {
                 context.report({ node, messageId: 'fsRead' });
               }
             } else {
-              memberBindings.set(specifier.local.name, { callee: fsCallee, readers: FS_READERS, messageId: 'fsRead' });
+              memberBindings.set(bindingKeyOf(specifier.local), { callee: fsCallee, readers: FS_READERS, messageId: 'fsRead' });
             }
           }
           return;
@@ -451,7 +463,7 @@ const mcpApprovedReadersOnly = {
         if (typeof source !== 'string' || !source.startsWith('.')) return;
         for (const specifier of node.specifiers) {
           if (specifier.type === 'ImportNamespaceSpecifier') {
-            reexportNamespaceBindings.set(specifier.local.name, { fromFile: context.filename, source });
+            reexportNamespaceBindings.set(bindingKeyOf(specifier.local), { fromFile: context.filename, source });
             continue;
           }
           if (specifier.type !== 'ImportSpecifier' || specifier.importKind === 'type') continue;
@@ -468,7 +480,7 @@ const mcpApprovedReadersOnly = {
           }
           const nsTarget = reexportedNamespaceTarget(context.filename, source, importedName);
           if (nsTarget !== undefined) {
-            registerReexportedNamespace(specifier.local.name, nsTarget.fromFile, nsTarget.source);
+            registerReexportedNamespace(specifier.local, nsTarget.fromFile, nsTarget.source);
           }
         }
       },
@@ -478,22 +490,10 @@ const mcpApprovedReadersOnly = {
             ? (memberNode.property.type === 'Literal' ? String(memberNode.property.value) : undefined)
             : (memberNode.property.type === 'Identifier' ? memberNode.property.name : undefined)
         );
-        const isImportBinding = (identifierNode) => {
-          let scope = context.sourceCode.getScope(identifierNode);
-          while (scope !== null && scope !== undefined) {
-            const variable = scope.set.get(identifierNode.name);
-            if (variable !== undefined) {
-              return variable.defs.some((def) => def.type === 'ImportBinding');
-            }
-            scope = scope.upper;
-          }
-          return true;
-        };
         const resolveNamespaceChain = (targetNode, depth = 0) => {
           if (depth > 4) return undefined;
           if (targetNode.type === 'Identifier') {
-            if (!isImportBinding(targetNode)) return undefined;
-            return reexportNamespaceBindings.get(targetNode.name);
+            return reexportNamespaceBindings.get(bindingKeyOf(targetNode));
           }
           if (targetNode.type === 'MemberExpression') {
             const parentNs = resolveNamespaceChain(targetNode.object, depth + 1);
@@ -508,8 +508,7 @@ const mcpApprovedReadersOnly = {
         const property = propertyNameOf(node);
         if (property === undefined) return;
         if (node.object.type === 'Identifier') {
-          if (!isImportBinding(node.object)) return;
-          const binding = memberBindings.get(node.object.name);
+          const binding = memberBindings.get(bindingKeyOf(node.object));
           if (binding !== undefined) {
             if (binding.readers.has(property) && !isAllowed(context, binding.callee, property)) {
               context.report({ node, messageId: binding.messageId });
