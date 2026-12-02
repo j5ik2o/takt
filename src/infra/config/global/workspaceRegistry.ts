@@ -30,9 +30,13 @@ function workspaceDirectory(globalConfigDirectory: string, id: string): string {
 
 async function writeWorkspace(globalConfigDirectory: string, workspace: Workspace): Promise<Workspace> {
   const parsed = WorkspaceSchema.parse(workspace);
+  const serialized = `${JSON.stringify(parsed, null, 2)}\n`;
+  if (Buffer.byteLength(serialized, 'utf8') > MAX_WORKSPACE_FILE_BYTES) {
+    throw new Error('Invalid workspace configuration: file too large');
+  }
   const directory = workspaceDirectory(globalConfigDirectory, parsed.id);
   await mkdir(directory, { recursive: true, mode: 0o700 });
-  writeFileAtomic(join(directory, WORKSPACE_FILE_NAME), `${JSON.stringify(parsed, null, 2)}\n`, 0o600);
+  writeFileAtomic(join(directory, WORKSPACE_FILE_NAME), serialized, 0o600);
   return parsed;
 }
 

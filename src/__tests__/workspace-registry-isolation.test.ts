@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -7,6 +7,7 @@ import {
   createWorkspace,
   readWorkspace,
   readWorkspaceRegistry,
+  renameWorkspace,
 } from '../infra/config/global/workspaceRegistry.js';
 import { deleteFinishedGoal } from '../infra/goals/deletion.js';
 
@@ -157,5 +158,35 @@ describe('workspaceRegistry fault isolation and strict write invariants', () => 
       expect((caught as Error).message).not.toContain(marker);
       expect((caught as Error).message).not.toContain('Zq24Zq');
     }
+  });
+
+  it('rejects oversized workspace writes before creating files and allows normal-sized workspaces', async () => {
+    await expect(createWorkspace({
+      globalConfigDirectory: globalConfigDir,
+      name: 'x'.repeat(1024 * 1024),
+      repositoryDirectories: [],
+    })).rejects.toThrow('Invalid workspace configuration: file too large');
+
+    await expect(createWorkspace({
+      globalConfigDirectory: globalConfigDir,
+      name: 'あ'.repeat(350_000),
+      repositoryDirectories: [],
+    })).rejects.toThrow('Invalid workspace configuration: file too large');
+
+    expect(existsSync(join(globalConfigDir, 'workspaces'))).toBe(false);
+    await expect(readWorkspaceRegistry(globalConfigDir, { strict: true })).resolves.toEqual([]);
+
+    const created = await createWorkspace({
+      globalConfigDirectory: globalConfigDir,
+      name: 'normal-workspace',
+      repositoryDirectories: [],
+    });
+    expect(existsSync(join(globalConfigDir, 'workspaces', created.id, 'workspace.json'))).toBe(true);
+    await expect(readWorkspace(globalConfigDir, created.id)).resolves.toEqual(created);
+
+    await expect(renameWorkspace(globalConfigDir, created.id, 'x'.repeat(1024 * 1024)))
+      .rejects.toThrow('Invalid workspace configuration: file too large');
+    await expect(readWorkspace(globalConfigDir, created.id)).resolves.toEqual(created);
+    await expect(readWorkspaceRegistry(globalConfigDir, { strict: true })).resolves.toEqual([created]);
   });
 });
