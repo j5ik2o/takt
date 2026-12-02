@@ -227,6 +227,9 @@ export class RemoteWorkerRuntime {
           if (request.assignment.workerId !== request.workerId || request.assignment.registrationGeneration !== request.registrationGeneration) {
             throw new WorkerRejectedError('Workspace assignment does not belong to this worker');
           }
+          // quarantined のあいだは release をここで呼ばない。予約の解放は observeProjects() の保持判定と
+          // taskDispatcher の隔離（isProjectQuarantined / hasProjectSnapshot）が回収する。上流の早期 return を
+          // そのまま残している（意図的な順序。release を先に呼ぶと隔離中の記録より先に予約が消える）。
           if (this.isProjectUnavailable(request.assignment.projectId)) return;
           if (request.error !== undefined) return;
           if (request.operation === 'remove' && request.retirement === undefined) return;

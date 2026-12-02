@@ -49,7 +49,9 @@ export const MCP_APPROVED_READER_ALLOWLIST = [
   { caller: "src/features/director/notificationTarget.ts", callee: "src/infra/goals/standalone-inquiries.ts", symbol: "StandaloneInquiryStore" },
   // upstream #2140 の director 指示による取り下げ（withdrawInquiry.ts）が使う台帳。director の daemon 行動
   // （goalQuestions.ts の回答などと同じ層）で、scope の読取り経路ではない。承認は mcp.ts の handler が
-  // issuer.issueForTool() で先に発行する。元帥の独立レビュー対象（PR 本文に明記）。
+  // 担当と対象の照合が通った後に issuer.issueForTool() で発行する。
+  // 暫定: 関所（scope/inquiryReaders.ts）への集約は次の回に回す。元帥の独立レビューで「allowlist の追記では
+  // なく approved reader へ寄せるべき」と指摘済み（PR #336 本文に明記）。
   { caller: "src/features/director/withdrawInquiry.ts", callee: "src/infra/goals/standalone-inquiries.ts", symbol: "StandaloneInquiryStore" },
   { caller: "src/features/exec/facetEditor.ts", callee: "node:fs", symbol: "readFileSync" },
   { caller: "src/features/exec/presetStore.ts", callee: "node:fs", symbol: "readFileSync" },

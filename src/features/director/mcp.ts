@@ -185,6 +185,12 @@ export function createDirectorMcpServer(configDirectory: string, actions: Direct
   }, async (input: DirectorInquiryWithdrawal, active, requestId, issuer) => {
     const prepared = preparedTools.get(requestId);
     const failIfAssignmentLocked = prepared !== undefined && 'failIfAssignmentLocked' in prepared;
+    // 担当と対象リポジトリの照合が通ってから承認を発行する（takt_tell_manager と同じ順序）。
+    const assignment = await resolveDirectorManager(configDirectory, input.target.managerId);
+    if ('cwd' in input.target && !assignment.repositoryDirectories.includes(input.target.cwd)) {
+      throw new Error('Repository is outside manager assignment');
+    }
+    signal.throwIfAborted();
     issuer.issueForTool();
     try { return jsonResult({ ...input, ...await actions.withdrawManagerInquiry(input, active, failIfAssignmentLocked) }); }
     catch (error) {
@@ -212,8 +218,8 @@ export function createDirectorMcpServer(configDirectory: string, actions: Direct
     description: 'Read details for one GitHub.com Issue or pull request, or review and CI status for one pull request. If the repository has an assigned manager, returns assigned and its manager IDs. Use takt_tell_manager for an assigned repository. This tool performs no GitHub writes and does not create a manager.',
     inputSchema: githubLookupInput,
   }, guarded('takt_get_github_item', async (input: z.infer<typeof githubLookupInput>, active, _requestId, issuer) => {
-    issuer.issueForTool();
-    return jsonResult(await readUnassignedGitHubItem(configDirectory, input, active));
+    // 承認は「割当なしと確定した直後」に readUnassignedGitHubItem 側から発行する（読めない対象のために承認を出さない）。
+    return jsonResult(await readUnassignedGitHubItem(configDirectory, input, active, issuer.issueForTool));
   }));
   registerGuarded('takt_notify_human', { description: 'Save a director notification and show it in the director conversation. New notifications from this turn are grouped into one post when director Slack is configured.',
     inputSchema: z.object({ message: z.string().min(1), target: targetSchema.optional() }).strict() },

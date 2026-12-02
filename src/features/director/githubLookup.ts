@@ -27,7 +27,9 @@ function githubTarget(input: string) {
   return { repository: repository!.toLowerCase(), kind, number, url: `${url.origin}/${repository}/${kind}/${number}` };
 }
 
-export async function readUnassignedGitHubItem(configDirectory: string, input: z.infer<typeof githubLookupInput>, signal: AbortSignal) {
+export async function readUnassignedGitHubItem(
+  configDirectory: string, input: z.infer<typeof githubLookupInput>, signal: AbortSignal, issue: () => void,
+) {
   const target = githubTarget(input.url);
   const view = input.view ?? 'details';
   if (target.kind === 'issues' && view !== 'details') throw new Error('Reviews and CI require a pull request URL');
@@ -40,6 +42,8 @@ export async function readUnassignedGitHubItem(configDirectory: string, input: z
     return remote !== undefined && (remote.hostname === 'github.com' || remote.hostname === 'ssh.github.com')
       && remote.path.toLowerCase() === target.repository;
   })).map((manager) => conversationId(manager));
+  // 割当なしと確定してから承認を発行する（読めない対象のために承認を出さない）。
+  issue();
   if (managerIds.length > 0) return { kind: 'assigned', managerIds };
   if (errors.length > 0) throw new Error('Could not verify all manager assignments. Check the manager list');
 
