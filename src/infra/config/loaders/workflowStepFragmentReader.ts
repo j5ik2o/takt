@@ -1,6 +1,7 @@
 import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import { YamlDiagnosticError, parseYaml } from '../../../shared/utils/yaml.js';
 import { enumerateRawParallelSubSteps } from './workflowParallelTraversal.js';
+import { getWorkflowReadPort } from './workflowReadPort.js';
 
 export type RawRecord = Record<string, unknown>;
 
@@ -82,6 +83,27 @@ export function formatPropertyPath(path: readonly PropertyKey[]): string {
 }
 
 export function readStepFragment(path: string, workflowPath: string, ref: string): RawRecord {
+  const readPort = getWorkflowReadPort();
+  if (readPort !== undefined) {
+    let content: string;
+    try {
+      ({ content } = readPort.readFile(path, undefined, { maxBytes: MAX_STEP_FRAGMENT_BYTES }));
+    } catch (error) {
+      if (typeof error === 'object' && error !== null && 'code' in error && (error as { code?: unknown }).code === 'FILE_TOO_LARGE') {
+        throw workflowError(workflowPath, `step fragment "${ref}" at ${path} exceeds ${MAX_STEP_FRAGMENT_BYTES} bytes`);
+      }
+      throw error;
+    }
+    if (Buffer.byteLength(content, 'utf8') > MAX_STEP_FRAGMENT_BYTES) {
+      throw workflowError(workflowPath, `step fragment "${ref}" at ${path} exceeds ${MAX_STEP_FRAGMENT_BYTES} bytes`);
+    }
+    const parsed = parseYaml(content);
+    if (!isPlainObject(parsed)) {
+      throw workflowError(workflowPath, `step fragment "${ref}" at ${path} must contain one step object`);
+    }
+    assertSafeStepFragmentObject(parsed, workflowPath, `step fragment "${ref}" at ${path}`);
+    return parsed;
+  }
   let fileDescriptor: number | undefined;
   let parsed: unknown;
   let failure: unknown;

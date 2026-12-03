@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import type { GlobalConfig, ProjectConfig } from '../../core/models/config-types.js';
 import type { ConfigTrace } from './traced/tracedConfigLoader.js';
 
-interface ConfigSnapshot {
+export interface ConfigSnapshot {
   projectDir: string;
   additionalProjectDirs?: readonly string[];
   project: ProjectConfig;

@@ -10,6 +10,7 @@ import {
   resolveRefToContent,
   type FacetResolutionContext,
 } from './resource-resolver.js';
+import { getWorkflowReadPort } from './workflowReadPort.js';
 
 const COMPANION_DEFINITION_EXTENSIONS = ['.yaml', '.yml'] as const;
 const DEFAULT_COMPANION_INTERVAL_MS = 15_000;
@@ -93,7 +94,8 @@ function loadFacet(
     rejectSymlinkedCandidateDirs: true,
   });
   if (resolved === undefined) throw new Error(`Undefined companion ${kind} facet "${name}"`);
-  return readFileSync(resolved.path, 'utf-8');
+  const readPort = getWorkflowReadPort();
+  return readPort !== undefined ? readPort.readFile(resolved.path).content : readFileSync(resolved.path, 'utf-8');
 }
 
 function resolveFacetContent(
@@ -120,7 +122,9 @@ export function loadCompanionDefinition(
 ): ResolvedCompanionDefinition {
   const resolved = resolveCompanionDefinitionResource(name, input.candidateDirs);
   if (!resolved) throw new Error(`Undefined companion "${name}"`);
-  const parsed = parseCompanionDefinitionDocument(readFileSync(resolved.path, 'utf-8'), name);
+  const readPort = getWorkflowReadPort();
+  const rawContent = readPort !== undefined ? readPort.readFile(resolved.path).content : readFileSync(resolved.path, 'utf-8');
+  const parsed = parseCompanionDefinitionDocument(rawContent, name);
   const policies = asList(parsed.policy);
   const knowledge = asList(parsed.knowledge);
   const instructionName = parsed.instruction;

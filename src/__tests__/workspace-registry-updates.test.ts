@@ -11,7 +11,11 @@ vi.mock('../infra/conversations/assignmentLock.js', () => ({
 }));
 vi.mock('../infra/task/repositoryDirectory.js', () => ({ resolveGitRepositoryDirectory: async (path: string) => path }));
 vi.mock('../infra/daemon/privateFile.js', () => ({ writePrivateFile: doubles.write }));
-vi.mock('node:fs/promises', () => ({ readFile: doubles.read, readdir: doubles.entries }));
+vi.mock('node:fs/promises', () => ({
+  readFile: doubles.read,
+  readdir: async () => [] as unknown[],
+  lstat: async () => ({ isFile: () => true, isSymbolicLink: () => false, size: 128 }),
+}));
 const id = '550e8400-e29b-41d4-a716-446655440000';
 beforeEach(() => {
   vi.resetAllMocks();

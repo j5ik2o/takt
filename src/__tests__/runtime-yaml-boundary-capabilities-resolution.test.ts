@@ -79,6 +79,54 @@ describe('CT-CAP-3 capability-set leaf purification', () => {
       { name: 'implement', instruction: '{task}', capabilities: 'provider-options/caps.yaml' },
     ])).not.toThrow();
   });
+
+  it('should accept agy.sandbox and agy.allow_unsandboxed_commands in a capability-set', () => {
+    writeCapabilitySet(
+      'agy-assets-unsandboxed',
+      'agy:\n  sandbox: false\n  allow_unsandboxed_commands: true\n',
+    );
+    const config = normalize({}, [
+      { name: 'assets', instruction: '{task}', capabilities: 'provider-options/agy-assets-unsandboxed.yaml' },
+    ]);
+    const step = config.steps[0] as AgentWorkflowStep;
+    expect(step.capabilityProviderOptions?.agy).toEqual({
+      sandbox: false,
+      allowUnsandboxedCommands: true,
+    });
+  });
+
+  it('should reject non-capability agy leaves such as agy.effort in a capability-set', () => {
+    writeCapabilitySet('agy-effort', 'agy:\n  effort: high\n');
+    expect(() => normalize({}, [
+      { name: 'assets', instruction: '{task}', capabilities: 'provider-options/agy-effort.yaml' },
+    ])).toThrow(/agy\.effort.*not a capability leaf/);
+  });
+
+  it('should keep accepting existing claude, codex, and opencode capability sets (m-R4-3 regression)', () => {
+    writeCapabilitySet(
+      'multi-provider-caps',
+      [
+        'claude:',
+        '  allowed_tools:',
+        '    - Read',
+        '  sandbox:',
+        '    allow_unsandboxed_commands: true',
+        'codex:',
+        '  network_access: true',
+        'opencode:',
+        '  network_access: false',
+        '',
+      ].join('\n'),
+    );
+    const config = normalize({}, [
+      { name: 'multi', instruction: '{task}', capabilities: 'provider-options/multi-provider-caps.yaml' },
+    ]);
+    const step = config.steps[0] as AgentWorkflowStep;
+    expect(step.capabilityProviderOptions?.claude?.allowedTools).toEqual(['Read']);
+    expect(step.capabilityProviderOptions?.claude?.sandbox?.allowUnsandboxedCommands).toBe(true);
+    expect(step.capabilityProviderOptions?.codex?.networkAccess).toBe(true);
+    expect(step.capabilityProviderOptions?.opencode?.networkAccess).toBe(false);
+  });
 });
 
 describe('CT-CAP-4 step capabilities replace the workflow default', () => {

@@ -259,5 +259,31 @@ describe('AgyProvider registration, capabilities, schema, and wiring contracts (
         },
       });
     });
+
+    it('rejects unknown or double-nested keys in AgyProviderOptionsSchema (strict fail-fast)', async () => {
+      const { StepProviderOptionsObjectSchema } = await import('../core/models/schema-base.js');
+
+      expect(() =>
+        StepProviderOptionsObjectSchema.parse({
+          agy: {
+            agy: {
+              sandbox: true,
+              allow_unsandboxed_commands: true,
+            },
+          },
+        }),
+      ).toThrow(/unrecognized/i);
+
+      expect(() =>
+        StepProviderOptionsObjectSchema.parse({
+          agy: {
+            effort: 'medium',
+            sandbox: true,
+            allow_unsandboxed_commands: true,
+            add_dirs: ['/Users/example/.local/share/mise'],
+          },
+        }),
+      ).not.toThrow();
+    });
   });
 });

@@ -50,6 +50,7 @@
     "src/__tests__/addTask.test.ts",
     "src/__tests__/agent-runner-compaction.test.ts",
     "src/__tests__/agent-usecases.test.ts",
+    "src/__tests__/agy-hooks.integration.test.ts",
     "src/__tests__/agy-provider.test.ts",
     "src/__tests__/agy-settings-and-security.test.ts",
     "src/__tests__/agy-stream-and-client.test.ts",

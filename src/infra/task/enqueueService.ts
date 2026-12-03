@@ -1,5 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import type { WorkflowConfig } from '../../core/models/index.js';
 import type { GitProvider } from '../git/index.js';
 import { normalizePublicIssueUrl } from '../git/types.js';
 import { generateReportDir } from '../../shared/utils/index.js';
@@ -12,6 +13,7 @@ export interface SaveEnqueuedTaskFileOptions extends Record<string, unknown> {
   goalPurpose?: string;
   goalWorkKey?: string;
   workflow?: string;
+  resolvedWorkflow?: WorkflowConfig;
   runtimeAssignment?: string;
   issue?: number;
   worktree?: boolean | string;
@@ -83,6 +85,7 @@ export interface SaveEnqueuedTaskOptions {
   goalPurpose?: string;
   goalWorkKey?: string;
   workflow: string;
+  resolvedWorkflow?: WorkflowConfig;
   runtimeAssignment?: string;
   worktree?: boolean;
   autoPr?: boolean;
@@ -243,6 +246,7 @@ function buildEnqueuedTaskSaveOptions(
 ): Parameters<SaveEnqueuedTaskFile>[2] {
   return {
     workflow: input.workflow,
+    ...(input.resolvedWorkflow !== undefined ? { resolvedWorkflow: input.resolvedWorkflow } : {}),
     ...(input.runtimeAssignment !== undefined ? { runtimeAssignment: input.runtimeAssignment } : {}),
     ...(input.deduplicateActiveTargets !== undefined
       ? { deduplicateActiveTargets: input.deduplicateActiveTargets }

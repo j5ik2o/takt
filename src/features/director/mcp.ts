@@ -13,6 +13,7 @@ import { conversationId } from '../../infra/conversations/identity.js';
 import { listPendingInquiries } from '../../infra/goals/pending-inquiries.js';
 import { DirectorNotificationTargetSchema as targetSchema, type DirectorNotificationSubject } from '../../infra/daemon/notifications.js';
 import { listTaktGoals, getTaktGoal, errorResult } from '../mcp/operations.js';
+import { freezeMcpRoot } from '../mcp/mcpRoot.js';
 import { getGoalInputSchema, listGoalsInputSchema, listGoalQuestionsInputSchema, getGoalQuestionInputSchema, answerGoalQuestionInputSchema } from '../mcp/schemas.js';
 import { GoalQuestionRouteSchema } from '../../infra/goals/schema.js';
 import { getTaktGoalQuestion, listTaktGoalQuestions } from '../mcp/goalQuestionOperations.js';
@@ -150,14 +151,14 @@ export function createDirectorMcpServer(configDirectory: string, actions: Direct
     const assignment = await resolveDirectorManager(configDirectory, value.managerId);
     if (!assignment.repositoryDirectories.includes(value.cwd)) throw new Error('Repository is outside manager assignment');
     issuer.issueForTool();
-    return listTaktGoals(value, { readOnly: true, allowedProjectRoot: value.cwd }, signal);
+    return listTaktGoals(value, { readOnly: true, allowedProjectRoot: freezeMcpRoot(value.cwd) }, signal);
   });
   registerGuarded('takt_get_goal', { description: 'Read saved goal detail; never read run internals.',
     inputSchema: getGoalInputSchema.extend({ managerId }).strict() }, async (value: z.infer<typeof getGoalInputSchema> & { managerId: string }, _active, _requestId, issuer) => {
     const assignment = await resolveDirectorManager(configDirectory, value.managerId);
     if (!assignment.repositoryDirectories.includes(value.cwd)) throw new Error('Repository is outside manager assignment');
     issuer.issueForTool();
-    return getTaktGoal(value, { readOnly: true, allowedProjectRoot: value.cwd }, signal);
+    return getTaktGoal(value, { readOnly: true, allowedProjectRoot: freezeMcpRoot(value.cwd) }, signal);
   });
   registerGuarded('takt_list_manager_inquiries', { description: 'Read pending human inquiries of an assigned manager. Unreadable standalone inquiry files are skipped and listed in skippedInquiryFiles with path and reason alongside the readable inquiries.',
     inputSchema: z.object({ managerId, ...page }).strict() }, async (value: { managerId: string; offset?: number; limit?: number }, _active, _requestId, issuer) => {
@@ -237,13 +238,13 @@ export function createDirectorMcpServer(configDirectory: string, actions: Direct
     inputSchema: listGoalQuestionsInputSchema.extend({ managerId }).strict() }, async (value: z.input<typeof listGoalQuestionsInputSchema> & { managerId: string }, _active, _requestId, issuer) => {
     await assertDirectorGoalTarget(configDirectory, value);
     issuer.issueForTool();
-    return listTaktGoalQuestions(value, { readOnly: true, allowedProjectRoot: value.cwd });
+    return listTaktGoalQuestions(value, { readOnly: true, allowedProjectRoot: freezeMcpRoot(value.cwd) });
   });
   registerGuarded('takt_get_goal_question', { description: 'Read a saved question and its answer, including human answers.',
     inputSchema: getGoalQuestionInputSchema.extend({ managerId }).strict() }, async (value: z.input<typeof getGoalQuestionInputSchema> & { managerId: string }, _active, _requestId, issuer) => {
     await assertDirectorGoalTarget(configDirectory, value);
     issuer.issueForTool();
-    return getTaktGoalQuestion(value, { readOnly: true, allowedProjectRoot: value.cwd });
+    return getTaktGoalQuestion(value, { readOnly: true, allowedProjectRoot: freezeMcpRoot(value.cwd) });
   });
   registerGuarded('takt_answer_goal_question', { description: 'Answer a pending question addressed to the director. Never answer a human question.',
     inputSchema: answerGoalQuestionInputSchema.extend({ managerId }).strict() }, async (value: z.input<typeof answerGoalQuestionInputSchema> & { managerId: string }, _active, _requestId, issuer) => {

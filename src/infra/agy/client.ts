@@ -1,31 +1,47 @@
 import { mkdtempSync, writeFileSync } from 'node:fs';
+import { platform } from 'node:os';
 import { join } from 'node:path';
 import type { AgentResponse } from '../../core/models/index.js';
+import { AGENT_FAILURE_CATEGORIES } from '../../shared/types/agent-failure.js';
 import {
   buildRateLimitedResponseFields,
   classifyRateLimitError,
 } from '../rate-limit/detection.js';
 import { sanitizeSensitiveText } from '../../shared/utils/sensitiveText.js';
 import { ensureCurrentTmpDirExists } from '../../shared/utils/index.js';
-import { lstatIfExists } from '../../shared/utils/pathBoundary.js';
+import { canonicalizeExistingPath, lstatIfExists } from '../../shared/utils/pathBoundary.js';
 import { removePrivateDirectory } from '../../shared/utils/private-file.js';
 import { firstNonEmptyString } from '../structured-cli-output.js';
+import {
+  AGY_HOOK_TEMP_PREFIX,
+  stageDenyBypassSandboxHook,
+  type StagedAgyHookDir,
+} from './hooks.js';
+import { guardHookBoundary } from './hook-boundary.js';
+import { AgyStagingFiles } from './staging-files.js';
 import {
   buildAgyInvocation,
   buildAgyStdin,
   isValidAgySessionId,
+  needsDenyBypassSandboxHook,
   shouldContinueAgySession,
 } from './settings.js';
+import { describeDeniedActionDiagnostic } from './denial-diagnostics.js';
 import { executeAgyProcess } from './process.js';
 import {
   createAgyStreamAccumulator,
   toProviderUsage,
   usageFromRaw,
   type AgyStreamState,
+  type UsageTotals,
 } from './stream-json.js';
 import type { AgyCallOptions } from './types.js';
 
 const AGY_ERROR_DETAIL_MAX_LENGTH = 1_000;
+const MAX_SOFT_DENY_RECOVERIES = 1;
+const RECOVERABLE_SOFT_DENY_ACTIONS = new Set(['read_file']);
+const SOFT_DENY_RECOVERY_PROMPT =
+  'A read_file request outside the workspace was denied by sandbox policy. Do not access paths outside the workspace. Continue and complete the task using only files inside the workspace.';
 
 interface AgyErrorPayload {
   readonly raw: string;
@@ -83,12 +99,39 @@ function describeHardDenials(state: AgyStreamState): string {
     .join(', ');
 }
 
-function buildProviderUsage(state: AgyStreamState, isResumedSession: boolean) {
-  const totals = state.usageSeen
+function extractUsageTotals(state: AgyStreamState, isResumedSession: boolean): UsageTotals {
+  return state.usageSeen
     ? state.usage
     : isResumedSession
       ? {}
       : usageFromRaw(state.result?.usage);
+}
+
+function addOptionalNumber(a: number | undefined, b: number | undefined): number | undefined {
+  if (a === undefined) return b;
+  if (b === undefined) return a;
+  return a + b;
+}
+
+function mergeUsageTotals(a: UsageTotals, b: UsageTotals): UsageTotals {
+  const inputTokens = addOptionalNumber(a.inputTokens, b.inputTokens);
+  const outputTokens = addOptionalNumber(a.outputTokens, b.outputTokens);
+  const totalTokens = addOptionalNumber(a.totalTokens, b.totalTokens);
+  const cacheReadInputTokens = addOptionalNumber(a.cacheReadInputTokens, b.cacheReadInputTokens);
+  const cacheCreationInputTokens = addOptionalNumber(
+    a.cacheCreationInputTokens,
+    b.cacheCreationInputTokens,
+  );
+  return {
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(totalTokens !== undefined ? { totalTokens } : {}),
+    ...(cacheReadInputTokens !== undefined ? { cacheReadInputTokens } : {}),
+    ...(cacheCreationInputTokens !== undefined ? { cacheCreationInputTokens } : {}),
+  };
+}
+
+function buildProviderUsageFromTotals(totals: UsageTotals) {
   const snapshot = toProviderUsage(totals);
   return snapshot.usageMissing ? undefined : snapshot;
 }
@@ -144,9 +187,10 @@ function buildDoneResponse(
   agentType: string,
   options: AgyCallOptions,
   state: AgyStreamState,
+  usageTotals: UsageTotals,
 ): AgentResponse {
   const content = readResultString(state, 'response') ?? state.assistantText;
-  const providerUsage = buildProviderUsage(state, shouldContinueAgySession(options));
+  const providerUsage = buildProviderUsageFromTotals(usageTotals);
   const response: AgentResponse = {
     persona: agentType,
     status: 'done',
@@ -180,10 +224,15 @@ function classifyFailure(
     stdout: string;
     bufferOverflow: boolean;
   },
+  isRecoveryAttempt = false,
 ): AgentResponse | undefined {
+  const defaultFailureCategory = isRecoveryAttempt
+    ? AGENT_FAILURE_CATEGORIES.TOOL_PERMISSION_DENIED
+    : AGENT_FAILURE_CATEGORIES.PROVIDER_ERROR;
+
   if (processResult.bufferOverflow) {
     return buildErrorResponse(agentType, options, state, 'agy output exceeded the 10 MiB buffer limit', {
-      failureCategory: 'provider_error',
+      failureCategory: defaultFailureCategory,
     });
   }
 
@@ -203,7 +252,7 @@ function classifyFailure(
       return response;
     }
     return buildErrorResponse(agentType, options, state, `agy reported an error: ${raw}`, {
-      failureCategory: 'provider_error',
+      failureCategory: defaultFailureCategory,
     });
   }
 
@@ -214,11 +263,11 @@ function classifyFailure(
       const detail = trimDetail(processResult.stderr) || trimDetail(processResult.stdout)
         || formatAbnormalExit(processResult.exitCode, processResult.signal);
       return buildErrorResponse(agentType, options, state, detail, {
-        failureCategory: 'provider_error',
+        failureCategory: defaultFailureCategory,
       });
     }
     return buildErrorResponse(agentType, options, state, 'agy returned no result event', {
-      failureCategory: 'provider_error',
+      failureCategory: defaultFailureCategory,
     });
   }
 
@@ -234,7 +283,7 @@ function classifyFailure(
       state,
       `agy returned status ${resultStatus ?? 'UNKNOWN'}${detail === undefined ? '' : `: ${detail}`}`,
       {
-        failureCategory: 'provider_error',
+        failureCategory: defaultFailureCategory,
         ...(resultResponse.trim().length > 0 ? { partialOutput: resultResponse } : {}),
       },
     );
@@ -244,7 +293,7 @@ function classifyFailure(
     const detail = trimDetail(processResult.stderr)
       || formatAbnormalExit(processResult.exitCode, processResult.signal);
     return buildErrorResponse(agentType, options, state, detail, {
-      failureCategory: 'provider_error',
+      failureCategory: defaultFailureCategory,
       ...(resultResponse.trim().length > 0 ? { partialOutput: resultResponse } : {}),
     });
   }
@@ -259,27 +308,194 @@ function classifyFailure(
     );
   }
 
+  if (state.deniedActions.length > 0) {
+    return buildErrorResponse(
+      agentType,
+      options,
+      state,
+      describeDeniedActionDiagnostic(state.denialDiagnostic)
+        ?? `agy blocked tool use: denied actions: ${describeDeniedActions(state)}`,
+      {
+        failureCategory: AGENT_FAILURE_CATEGORIES.TOOL_PERMISSION_DENIED,
+        ...(resultResponse.trim().length > 0 ? { partialOutput: resultResponse } : {}),
+      },
+    );
+  }
+
+  if (isRecoveryAttempt && state.hardDenials.length > 0) {
+    return buildErrorResponse(
+      agentType,
+      options,
+      state,
+      `agy blocked tool use: ${describeHardDenials(state)}`,
+      {
+        failureCategory: AGENT_FAILURE_CATEGORIES.TOOL_PERMISSION_DENIED,
+        ...(resultResponse.trim().length > 0 ? { partialOutput: resultResponse } : {}),
+      },
+    );
+  }
+
   if (resultResponse.trim().length === 0) {
-    if (state.deniedActions.length > 0) {
-      return buildErrorResponse(
-        agentType,
-        options,
-        state,
-        `agy blocked tool use: denied actions: ${describeDeniedActions(state)}`,
-      );
-    }
     if (state.hardDenials.length > 0) {
       return buildErrorResponse(
         agentType,
         options,
         state,
         `agy blocked tool use: ${describeHardDenials(state)}`,
+        { failureCategory: AGENT_FAILURE_CATEGORIES.TOOL_PERMISSION_DENIED },
       );
     }
-    return buildErrorResponse(agentType, options, state, 'agy returned an empty response');
+    return buildErrorResponse(
+      agentType,
+      options,
+      state,
+      'agy returned an empty response',
+      isRecoveryAttempt ? { failureCategory: AGENT_FAILURE_CATEGORIES.TOOL_PERMISSION_DENIED } : {},
+    );
   }
 
   return undefined;
+}
+
+function isRecoverableSoftDeny(
+  options: AgyCallOptions,
+  state: AgyStreamState,
+  processResult: {
+    exitCode: number | null;
+    signal: NodeJS.Signals | null;
+    stderr: string;
+    bufferOverflow: boolean;
+    aborted: boolean;
+  },
+): boolean {
+  if (
+    processResult.bufferOverflow
+    || processResult.aborted
+    || processResult.exitCode !== 0
+    || processResult.signal !== null
+    || findAgyError(processResult.stderr) !== undefined
+  ) {
+    return false;
+  }
+  if (state.result === undefined || readResultString(state, 'status') !== 'SUCCESS') {
+    return false;
+  }
+  if (shouldContinueAgySession(options) && state.conversationId !== options.sessionId) {
+    return false;
+  }
+  if (options.internalAgentIsolation === 'strict-readonly') {
+    return false;
+  }
+  if (state.conversationId === undefined || !isValidAgySessionId(state.conversationId)) {
+    return false;
+  }
+  if (state.hardDenials.length > 0 || state.deniedActions.length === 0) {
+    return false;
+  }
+  return state.deniedActions.every(
+    (entry) =>
+      entry.action !== undefined
+      && RECOVERABLE_SOFT_DENY_ACTIONS.has(entry.action.trim().toLowerCase()),
+  );
+}
+
+interface AgyAttemptOutcome {
+  readonly state: AgyStreamState;
+  readonly processResult?: Awaited<ReturnType<typeof executeAgyProcess>>;
+  readonly thrownError?: unknown;
+}
+
+async function runSingleAgyAttempt(
+  prompt: string,
+  options: AgyCallOptions,
+  tempParent: string,
+  nextToolId: () => string,
+): Promise<AgyAttemptOutcome> {
+  const accumulator = createAgyStreamAccumulator(options.onStream, nextToolId);
+  const state = accumulator.state;
+  let tempDir: string | undefined;
+  let staging: AgyStagingFiles | undefined;
+  let needsHook = false;
+  let preserveStaging = false;
+  let protectedDirs = [options.cwd];
+
+  try {
+    needsHook = needsDenyBypassSandboxHook(options);
+    tempDir = mkdtempSync(join(tempParent, AGY_HOOK_TEMP_PREFIX));
+    if (needsHook) staging = new AgyStagingFiles(tempDir);
+    const canonicalCwd = canonicalizeExistingPath(options.cwd);
+    let stagedHook: StagedAgyHookDir | undefined;
+    if (staging !== undefined) {
+      stagedHook = stageDenyBypassSandboxHook(staging);
+      if (stagedHook.hookDir <= canonicalCwd) {
+        const tempVariable = platform() === 'win32' ? 'TEMP' : 'TMPDIR';
+        throw new Error(
+          `agy sandbox hook directory ${stagedHook.hookDir} sorts before workspace ${canonicalCwd}, `
+          + 'which would override run_command cwd in agy 1.5.21; '
+          + `set ${tempVariable} to a directory that sorts lexicographically after ${canonicalCwd}`,
+        );
+      }
+    }
+
+    const invocation = buildAgyInvocation(
+      options,
+      join(tempDir, 'settings.json'),
+      stagedHook,
+    );
+    protectedDirs = [
+      canonicalCwd,
+      ...invocation.addDirs
+        .filter((entry) => entry.sources.some((source) => source.kind !== 'staging'))
+        .map((entry) => entry.path),
+    ];
+    let beforeSpawn: (() => void) | undefined;
+    if (stagedHook !== undefined && staging !== undefined) {
+      const hook = stagedHook;
+      const ownedStaging = staging;
+      const recheck = guardHookBoundary(canonicalCwd, invocation.addDirs, hook);
+      beforeSpawn = () => {
+        // A rejected recheck leaves ownership or separation from protected roots uncertain.
+        preserveStaging = true;
+        recheck();
+        ownedStaging.assertReadyForSpawn(hook, invocation.settings !== undefined);
+        preserveStaging = false;
+      };
+    }
+    if (invocation.settings !== undefined) {
+      const content = JSON.stringify(invocation.settings);
+      if (staging === undefined) {
+        writeFileSync(join(tempDir, 'settings.json'), content, { mode: 0o600 });
+      } else {
+        staging.write(join(staging.root, 'settings.json'), content, 0o600);
+      }
+    }
+
+    options.onActivity?.({ kind: 'attempt_started' });
+    const processResult = await executeAgyProcess(
+      invocation.args,
+      { ...options, cwd: canonicalCwd },
+      buildAgyStdin(prompt, options.systemPrompt),
+      (line) => accumulator.pushLine(line),
+      beforeSpawn,
+    );
+    return { state, processResult };
+  } catch (error) {
+    return { state, thrownError: error };
+  } finally {
+    if (staging !== undefined && !preserveStaging) {
+      staging.cleanup(protectedDirs, true);
+    } else if (tempDir !== undefined && !needsHook) {
+      try {
+        const parentStat = lstatIfExists(tempParent);
+        const stagingStat = lstatIfExists(tempDir);
+        if (parentStat !== null && stagingStat !== null) {
+          removePrivateDirectory(tempParent, tempDir, parentStat, stagingStat);
+        }
+      } catch {
+        // Temp settings cleanup is best-effort; the OS owns the private temp root.
+      }
+    }
+  }
 }
 
 export async function callAgy(
@@ -299,65 +515,92 @@ export async function callAgy(
 
   options.abortSignal?.throwIfAborted();
 
-  const accumulator = createAgyStreamAccumulator(options.onStream);
-  const state = accumulator.state;
   const tempParent = ensureCurrentTmpDirExists();
-  let tempDir: string | undefined;
-  let settingsPath: string | undefined;
-  let processResult: Awaited<ReturnType<typeof executeAgyProcess>>;
+  const callStartedAt = Date.now();
+  let toolCounter = 0;
+  const nextToolId = (): string => `agy-tool-${++toolCounter}`;
+  let currentPrompt = prompt;
+  let currentOptions = options;
+  let accumulatedUsage: UsageTotals = {};
 
-  try {
-    tempDir = mkdtempSync(join(tempParent, 'takt-agy-'));
-    const invocation = buildAgyInvocation(options, join(tempDir, 'settings.json'));
-    if (invocation.settings !== undefined) {
-      settingsPath = join(tempDir, 'settings.json');
-      writeFileSync(settingsPath, JSON.stringify(invocation.settings), { mode: 0o600 });
+  for (let recoveryCount = 0; ; recoveryCount++) {
+    const attempt = await runSingleAgyAttempt(currentPrompt, currentOptions, tempParent, nextToolId);
+    const { state } = attempt;
+
+    if (attempt.thrownError !== undefined) {
+      const error = attempt.thrownError;
+      const message = error instanceof Error ? error.message : String(error);
+      return buildErrorResponse(agentType, currentOptions, state, message, {
+        ...(error instanceof Error && error.name === 'AbortError'
+          ? {}
+          : {
+              failureCategory: recoveryCount > 0
+                ? AGENT_FAILURE_CATEGORIES.TOOL_PERMISSION_DENIED
+                : AGENT_FAILURE_CATEGORIES.PROVIDER_ERROR,
+            }),
+      });
     }
 
-    options.onActivity?.({ kind: 'attempt_started' });
-    processResult = await executeAgyProcess(
-      invocation.args,
-      options,
-      buildAgyStdin(prompt, options.systemPrompt),
-      (line) => accumulator.pushLine(line),
-      invocation.sandboxEnabled,
+    const processResult = attempt.processResult!;
+    if (processResult.aborted) {
+      return buildErrorResponse(agentType, currentOptions, state, 'agy execution aborted');
+    }
+
+    accumulatedUsage = mergeUsageTotals(
+      accumulatedUsage,
+      extractUsageTotals(state, shouldContinueAgySession(currentOptions)),
     );
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    return buildErrorResponse(agentType, options, state, message, {
-      ...(error instanceof Error && error.name === 'AbortError' ? {} : { failureCategory: 'provider_error' }),
-    });
-  } finally {
-    if (tempDir !== undefined) {
-      try {
-        const parentStat = lstatIfExists(tempParent);
-        const stagingStat = lstatIfExists(tempDir);
-        if (parentStat !== null && stagingStat !== null) {
-          removePrivateDirectory(tempParent, tempDir, parentStat, stagingStat);
-        }
-      } catch {
-        // Temp settings cleanup is best-effort; the OS owns the private temp root.
+
+    if (
+      recoveryCount < MAX_SOFT_DENY_RECOVERIES
+      && isRecoverableSoftDeny(currentOptions, state, {
+        exitCode: processResult.code,
+        signal: processResult.signal,
+        stderr: processResult.stderr,
+        bufferOverflow: processResult.bufferOverflow,
+        aborted: processResult.aborted,
+      })
+    ) {
+      if (options.abortSignal?.aborted) {
+        return buildErrorResponse(agentType, currentOptions, state, 'agy execution aborted');
+      }
+
+      let remainingTimeoutMs: number | undefined;
+      if (options.printTimeoutMs !== undefined) {
+        remainingTimeoutMs = options.printTimeoutMs - (Date.now() - callStartedAt);
+      }
+
+      if (remainingTimeoutMs === undefined || remainingTimeoutMs > 0) {
+        currentPrompt = SOFT_DENY_RECOVERY_PROMPT;
+        currentOptions = {
+          ...options,
+          sessionId: state.conversationId,
+          systemPrompt: undefined,
+          ...(remainingTimeoutMs !== undefined ? { printTimeoutMs: remainingTimeoutMs } : {}),
+        };
+        continue;
       }
     }
-  }
 
-  if (processResult.aborted) {
-    const response = buildErrorResponse(agentType, options, state, 'agy execution aborted');
-    return response;
-  }
+    const failure = classifyFailure(
+      agentType,
+      currentOptions,
+      state,
+      {
+        exitCode: processResult.code,
+        signal: processResult.signal,
+        stderr: processResult.stderr,
+        stdout: processResult.stdout,
+        bufferOverflow: processResult.bufferOverflow,
+      },
+      recoveryCount > 0,
+    );
+    if (failure !== undefined) {
+      return failure;
+    }
 
-  const failure = classifyFailure(agentType, options, state, {
-    exitCode: processResult.code,
-    signal: processResult.signal,
-    stderr: processResult.stderr,
-    stdout: processResult.stdout,
-    bufferOverflow: processResult.bufferOverflow,
-  });
-  if (failure !== undefined) {
-    return failure;
+    return buildDoneResponse(agentType, currentOptions, state, accumulatedUsage);
   }
-
-  return buildDoneResponse(agentType, options, state);
 }
 
 export class AgyClient {

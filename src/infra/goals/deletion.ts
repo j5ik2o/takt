@@ -34,7 +34,7 @@ export async function deleteFinishedGoal(
 
 // ワークスペースから外したリポジトリのゴールも、元のワークスペースの完了・中止したエピックが参照し続ける。
 async function assertNoWorkspaceEpicReferences(globalConfigDirectory: string, goal: EpicMember): Promise<void> {
-  for (const workspace of await readWorkspaceRegistry(globalConfigDirectory)) {
+  for (const workspace of await readWorkspaceRegistry(globalConfigDirectory, { strict: true })) {
     await assertGoalHasNoEpicReferences({ globalConfigDirectory, workspaceId: workspace.id }, goal);
   }
 }

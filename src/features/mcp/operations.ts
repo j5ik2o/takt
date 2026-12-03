@@ -1,5 +1,18 @@
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
-import { createMcpPathScope } from './scope/pathScope.js';
+import {
+  assertCwdAllowedByMcpRoot,
+  freezeMcpRoot,
+  isPathAllowedByMcpRoot,
+  type AllowedMcpRoot,
+  type FrozenMcpRoot,
+} from './mcpRoot.js';
+export {
+  assertCwdAllowedByMcpRoot,
+  freezeMcpRoot,
+  isPathAllowedByMcpRoot,
+  type AllowedMcpRoot,
+  type FrozenMcpRoot,
+};
 import { GoalStore } from '../../infra/goals/store.js';
 import { isGoalFinished } from '../../infra/goals/activity.js';
 import { readRunMetaBySlug } from '../../core/workflow/run/run-meta.js';
@@ -13,6 +26,8 @@ import type { PrMergeStatus } from '../../infra/github/pr-status.js';
 import type { Goal } from '../../infra/goals/schema.js';
 import type { ManagerWorkflow } from '../manager/workflowSelection.js';
 import type { ManagerRuntimeAssignment } from '../manager/runtimeAssignmentSelection.js';
+import type { Approved } from './scope/approval.js';
+import { isPublicDiagnosticError } from './scope/publicDiagnostics.js';
 import { getTaskGoalIntegrations } from './goalTaskIntegration.js';
 export { jsonResult } from './response.js';
 import {
@@ -48,17 +63,23 @@ export interface McpOperationDependencies {
   managerImageSource?: { root: string; conversationId: string };
   managerWorkflows?: readonly ManagerWorkflow[];
   managerRuntimeAssignments?: readonly ManagerRuntimeAssignment[];
+  workflowApproval?: Approved<'workflow'>;
+  configApproval?: Approved<'config'>;
+  configListApproval?: Approved<'config'>;
   turnOperationId?: string;
   readOnly?: boolean;
   saveTaskFile?: SaveTaskFile;
   createIssueFromTaskResult?: CreateIssueFromTaskResult;
   readGoalPullRequestStatus?: ReadGoalPullRequestStatus;
-  allowedProjectRoot?: string;
+  allowedProjectRoot?: AllowedMcpRoot;
   /** Only the interactive read-only server emits internal conversation metadata. */
   includeReferenceMarkers?: boolean;
 }
 
 export function errorResult(action: string, error: unknown): CallToolResult {
+  if (isPublicDiagnosticError(error)) {
+    return textResult(`${action}: ${error.message}`, true);
+  }
   return textResult(`${action}: ${safeExternalErrorMessage(error)}`, true);
 }
 
@@ -260,26 +281,6 @@ export async function tellTaktRun(
   }
 }
 
-/** 単一関所への薄い委譲。起動根を渡さない内部呼出しだけは従来どおり全許可とする。 */
-export function isPathAllowedByMcpRoot(target: string, allowedProjectRoot: string | undefined): boolean {
-  if (allowedProjectRoot === undefined) {
-    return true;
-  }
-
-  try {
-    return createMcpPathScope(allowedProjectRoot).isPathInside(target);
-  } catch {
-    return false;
-  }
-}
-
-export function assertCwdAllowedByMcpRoot(cwd: string, allowedProjectRoot: string | undefined): void {
-  if (allowedProjectRoot === undefined) {
-    return;
-  }
-
-  createMcpPathScope(allowedProjectRoot).assertCwdAllowed(cwd);
-}
 
 function issueFailureResult(failure: IssueEnqueueFailure): CallToolResult {
   if (failure.stage === 'issue_creation') {

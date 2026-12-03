@@ -107,23 +107,14 @@ function outsideRootError(targetPath: string): McpPathScopeError {
   );
 }
 
-export function createMcpPathScope(
-  allowedRoot: string,
+export function createFrozenMcpPathScope(
+  canonicalRoot: string,
   options: McpPathScopeOptions = {},
 ): McpPathScope {
   const platform = options.platform ?? defaultPlatform();
   const resolveRealPath = options.realpathNative ?? realpathNative;
 
-  if (hasInvalidInputForm(allowedRoot, platform)) throw errorForInvalidPath(allowedRoot);
-
-  let canonicalRoot: string;
-  try {
-    canonicalRoot = resolveRealPath(allowedRoot);
-  } catch (error) {
-    if (isEnoent(error)) throw errorForMissingPath(allowedRoot);
-    throw error;
-  }
-  if (!isCanonicalAbsolutePath(canonicalRoot, platform)) throw errorForInvalidPath(allowedRoot);
+  if (!isCanonicalAbsolutePath(canonicalRoot, platform)) throw errorForInvalidPath(canonicalRoot);
 
   const resolveInside = (targetPath: string): string | null => {
     if (hasInvalidInputForm(targetPath, platform)) return null;
@@ -177,4 +168,25 @@ export function createMcpPathScope(
       return canonical !== null && isCanonicalPathInside(canonical, canonicalRoot, platform);
     },
   };
+}
+
+export function createMcpPathScope(
+  allowedRoot: string,
+  options: McpPathScopeOptions = {},
+): McpPathScope {
+  const platform = options.platform ?? defaultPlatform();
+  const resolveRealPath = options.realpathNative ?? realpathNative;
+
+  if (hasInvalidInputForm(allowedRoot, platform)) throw errorForInvalidPath(allowedRoot);
+
+  let canonicalRoot: string;
+  try {
+    canonicalRoot = resolveRealPath(allowedRoot);
+  } catch (error) {
+    if (isEnoent(error)) throw errorForMissingPath(allowedRoot);
+    throw error;
+  }
+  if (!isCanonicalAbsolutePath(canonicalRoot, platform)) throw errorForInvalidPath(allowedRoot);
+
+  return createFrozenMcpPathScope(canonicalRoot, options);
 }
