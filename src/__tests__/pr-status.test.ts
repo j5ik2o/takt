@@ -636,6 +636,30 @@ describe('PR status acquisition', () => {
         unavailable: [{ name: 'e2e', url: `${otherRun}/job/30`, reason: expect.any(String) }] });
       expect(evidence.checks.find(({ name }) => name === 'e2e')?.jobs[0]).not.toHaveProperty('cancelledBySibling');
     });
+    // 上流 #2163 の `gh api --paginate --slurp` の契約は、上流では注釈を読む経路でしか固定されていない。
+    // フォークは注釈を読まないため、この契約を固定する試験が無かった（`--paginate` / `--slurp` を外しても
+    // 既存の試験は全緑のまま）。注釈を読む実装が入り直したときに page 2 以降を取りこぼさないよう、
+    // 「注釈 API を呼んだなら必ず 2 つのフラグが付く」をここで固定する。
+    it('注釈を読む実装が入ったときに備え、注釈 API の呼び出しは--paginate と--slurp を伴う契約を固定する', async () => {
+      // 101 件の注釈（100 件が page 1、1 件が page 2）。
+      const noise = Array.from({ length: 100 }, (_, index) => ({
+        path: '.github', annotation_level: 'warning', message: `Node.js 20 deprecation notice ${index}` }));
+      install([actionsCheck('unit', 20), actionsCheck('e2e', 22, 'CANCELLED')], [
+        job(20, 'unit', 'failure', ranStep, { startedAt: '2026-10-05T12:00:00Z', completedAt: '2026-10-05T12:01:00Z' }),
+        job(22, 'e2e', 'cancelled', cancelledMidSteps, { startedAt: '2026-10-05T12:00:00Z', completedAt: '2026-10-05T12:01:05Z' }),
+      ], { 20: 'expected 2 to equal 3', 22: '' }, {}, { 22: [...noise, failFastAnnotations[0]!] });
+
+      await failureEvidence();
+
+      const annotationCalls = execFile.mock.calls
+        .map(([, args]) => args as string[])
+        .filter((args) => args.some((arg) => arg.includes('/check-runs/') && arg.includes('/annotations')));
+      // 注釈 API が呼ばれたなら、必ず --paginate と --slurp を伴う（page 2 以降を取りこぼさない）。
+      for (const args of annotationCalls) {
+        expect(args).toEqual(expect.arrayContaining(['--paginate', '--slurp']));
+        expect(args).toContain('--hostname');
+      }
+    });
   });
 
   it.each(['', 'HTTP 403: Resource not accessible by integration'])('ログ不足%jを完全な証拠や外部要因へ変換しない', async (log) => {

@@ -42,10 +42,10 @@ export async function readUnassignedGitHubItem(
     return remote !== undefined && (remote.hostname === 'github.com' || remote.hostname === 'ssh.github.com')
       && remote.path.toLowerCase() === target.repository;
   })).map((manager) => conversationId(manager));
-  // 割当なしと確定してから承認を発行する（読めない対象のために承認を出さない）。
-  issue();
   if (managerIds.length > 0) return { kind: 'assigned', managerIds };
   if (errors.length > 0) throw new Error('Could not verify all manager assignments. Check the manager list');
+  // 割当なしと確定してから承認を発行する（読めない対象のために承認を出さない）。
+  issue();
 
   const query = { signal: AbortSignal.any([signal, AbortSignal.timeout(GITHUB_LOOKUP_TIMEOUT_MS)]) };
   if (view === 'ci') {

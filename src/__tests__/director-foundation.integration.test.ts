@@ -484,6 +484,71 @@ it('looks up only unassigned GitHub items through read-only queries', async () =
   ]);
 });
 
+// 差し戻し条件 3 の対照: githubLookup の Fail-First の順序（割当なしと確定してから承認を発行し、
+// 外部の読取りへ出る）を、承認の発行回数と GitHub 呼出し回数で観測する。
+// 期待: 割当あり → 承認 0 / 確認エラー → 承認 0 / 正当な未割当 → 承認 1 かつ GitHub 1。
+async function connectMcpObservingApprovals(observed: Array<{ tool: string; kind: string; purpose: string }>) {
+  const connection = await startLocalMcpConnection((_request, _connection, resources) =>
+    createDirectorMcpServer(directory, actions, signal(), resources, undefined, (event) => {
+      observed.push({ tool: event.tool, kind: event.kind, purpose: event.purpose });
+    }));
+  const client = new Client({ name: 'director-approval-test', version: '1' });
+  const transport = new StreamableHTTPClientTransport(new URL(connection.config.url), {
+    requestInit: { headers: connection.config.headers },
+  });
+  cleanups.push(async () => { await client.close(); await connection.dispose(); });
+  await client.connect(transport);
+  return client;
+}
+
+const lookupApprovals = (observed: Array<{ tool: string }>) =>
+  observed.filter(({ tool }) => tool === 'takt_get_github_item').length;
+
+// 差し戻し条件 3 の対照 3 本。配線を共有し、ケースごとに新しい全局ディレクトリで走らせる。
+async function lookupWithObservedApprovals(setup: {
+  registerAssigned?: boolean; registerUnreadable?: boolean;
+}) {
+  let assigned: string | undefined;
+  if (setup.registerAssigned === true) assigned = await seedManager('lookup-assigned');
+  if (setup.registerUnreadable === true) {
+    // 登録したあとにディレクトリを消し、割当の確認がエラーになる登録を作る。
+    const unreadable = join(directory, 'lookup-unreadable');
+    mkdirSync(unreadable, { recursive: true });
+    await registerProject({ globalConfigDirectory: directory, projectDirectory: unreadable, command: 'manager', managerUsed: true });
+    rmSync(unreadable, { recursive: true, force: true });
+  }
+  const origin = vi.spyOn(gitRemotes, 'getOriginRemoteUrl');
+  origin.mockImplementation((cwd) => cwd !== undefined && cwd === assigned ? 'git@github.com:owner/repo.git' : undefined);
+  const run = vi.spyOn(githubCommands, 'runPrCommand');
+  const observed: Array<{ tool: string; kind: string; purpose: string }> = [];
+  const client = await connectMcpObservingApprovals(observed);
+  return { run, observed, lookup: (url: string) => client.callTool({ name: 'takt_get_github_item', arguments: { url } }) };
+}
+
+it('issues no approval for takt_get_github_item when the item belongs to an assigned manager', async () => {
+  const { run, observed, lookup } = await lookupWithObservedApprovals({ registerAssigned: true });
+  expect(decoded(await lookup('https://github.com/owner/repo/issues/12'))).toMatchObject({ kind: 'assigned' });
+  expect(lookupApprovals(observed)).toBe(0);
+  expect(run).not.toHaveBeenCalled();
+});
+
+it('issues no approval for takt_get_github_item when the assignments cannot all be verified', async () => {
+  const { run, observed, lookup } = await lookupWithObservedApprovals({ registerUnreadable: true });
+  expect((await lookup('https://github.com/owner/repo/issues/12')).isError).toBe(true);
+  expect(lookupApprovals(observed)).toBe(0);
+  expect(run).not.toHaveBeenCalled();
+});
+
+it('issues exactly one approval for takt_get_github_item for a confirmed unassigned item and then reads GitHub once', async () => {
+  const { run, observed, lookup } = await lookupWithObservedApprovals({});
+  const url = 'https://github.com/owner/other/issues/12';
+  run.mockResolvedValueOnce(JSON.stringify({ number: 12, url, title: 'Issue', state: 'OPEN' }));
+  expect(decoded(await lookup(url))).toMatchObject({ kind: 'issue', result: { number: 12 } });
+  expect(lookupApprovals(observed)).toBe(1);
+  expect(run).toHaveBeenCalledOnce();
+});
+
+
 it('changes the question route only in a real human turn and preserves existing questions and answers across both changes', async () => {
   const repository = await seedManager('routing');
   const saved = saveGoal(repository, 'created', 'active');
