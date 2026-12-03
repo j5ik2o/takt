@@ -340,6 +340,8 @@ export class FileEventStore implements EventStore, ConversationTurns {
           && event.event.command.display !== false ? event.event.command.text : undefined;
         const turn: StoredTurn = { operationId: event.operationId, ...(message === undefined ? {} : { message }),
           acceptedSequence: event.acceptedSequence, pending: record.state === 'queued',
+          ...(event.event.kind === 'human_command' && event.event.command.kind === 'delete_director_goal'
+            ? { directorGoalDeletion: true } : {}),
           ...(record.state === 'settled' ? { outcome: record.result.outcome } : {}) };
         // Later reads return the same object, so a caller must not be able to change it.
         if (record.state === 'settled') {

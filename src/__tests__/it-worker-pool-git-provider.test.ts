@@ -1,7 +1,6 @@
 /**
- * The builtin worker runs goal tasks without the CLI initialization that reads `vcs_provider`, so its
- * runtime must select the git provider from the project configuration before it executes a task (#208).
- * Otherwise a project configured for a self-hosted GitLab falls back to GitHub when it creates a PR.
+ * Verifies that BuiltinProjectRuntime selects the git provider from the project configuration before it
+ * executes a task (#208). Otherwise a project configured for a self-hosted GitLab falls back to GitHub when it creates a PR.
  */
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -54,8 +53,15 @@ afterEach(async () => {
 it.each([
   { setting: 'gitlab', origin: 'https://git.example.test/group/repo.git', expected: GitLabProvider },
   { setting: undefined, origin: 'https://github.com/example/repo.git', expected: GitHubProvider },
+  { setting: undefined, origin: 'https://gitlab.com/group/repo.git', expected: GitLabProvider },
+  { setting: 'github', origin: 'https://gitlab.com/group/repo.git', expected: GitHubProvider },
+  { setting: undefined, origin: undefined, expected: GitHubProvider },
 ])('selects the $setting git provider of the project before the builtin worker executes a task (origin $origin)', async ({ setting, origin, expected }) => {
-  for (const args of [['init', '-b', 'main'], ['remote', 'add', 'origin', origin]]) {
+  const gitCommands: string[][] = [['init', '-b', 'main']];
+  if (origin !== undefined) {
+    gitCommands.push(['remote', 'add', 'origin', origin]);
+  }
+  for (const args of gitCommands) {
     const result = spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8' });
     expect(result.status, result.stderr).toBe(0);
   }
@@ -76,4 +82,16 @@ it.each([
   expect(await runtime.start(task.name, 'builtin')).toEqual({ kind: 'started' });
   await vi.waitFor(() => expect(finished).toHaveBeenCalledWith(task.name));
   expect(selected).toBeInstanceOf(expected);
+});
+
+it('rejects starting a task when vcs_provider in project config is invalid', async () => {
+  const result = spawnSync('git', ['-C', cwd, 'init', '-b', 'main'], { encoding: 'utf8' });
+  expect(result.status, result.stderr).toBe(0);
+  writeFileSync(join(cwd, '.takt', 'config.yaml'), stringifyYaml({ provider: 'mock', concurrency: 1, vcs_provider: 'bitbucket' }));
+  invalidateGlobalConfigCache();
+  invalidateAllResolvedConfigCache();
+  const task = new TaskRunner(cwd, { goalTasksOnly: true }).addTask('invalid git provider', { goal_id: goalRecord().id });
+  runtime = new BuiltinProjectRuntime(cwd, finished, vi.fn());
+  await expect(runtime.start(task.name, 'builtin')).rejects.toThrow(/vcs_provider|Invalid/i);
+  expect(doubles.execute).not.toHaveBeenCalled();
 });

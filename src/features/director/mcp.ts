@@ -21,6 +21,7 @@ import { answerDirectorGoalQuestion, assertDirectorGoalTarget, escalateDirectorG
 import { jsonResult, pagedResult } from '../mcp/response.js';
 import { listDirectorManagers, resolveDirectorManager } from './managers.js';
 import { resolveDirectorNotificationSubject } from './notificationTarget.js';
+import { directorNotificationTargetPrefix } from './notificationDisplay.js';
 import { githubLookupInput, readUnassignedGitHubItem } from './githubLookup.js';
 import { DirectorHistory, getDirectorHistorySchema, listDirectorHistorySchema } from './history.js';
 import { DirectorMessageOriginSchema, type DirectorMessageOrigin } from '../../infra/conversations/schema.js';
@@ -46,7 +47,7 @@ export interface DirectorStateActions {
   fireManager(managerId: string, signal: AbortSignal): Promise<{ managerId: string }>;
   tellManager(managerId: string, text: string, origin: DirectorMessageOrigin, cwd?: string): Promise<Record<string, unknown>>;
   withdrawManagerInquiry(input: DirectorInquiryWithdrawal, signal: AbortSignal, failIfAssignmentLocked: boolean): Promise<{ status: 'answered' | 'withdrawn' }>;
-  notifyHuman(message: string, subject?: DirectorNotificationSubject): Promise<{ id: string; message: string }>;
+  notifyHuman(message: string, subject?: DirectorNotificationSubject): Promise<{ id: string; message: string; saved?: boolean }>;
 }
 
 export function createDirectorMcpServer(configDirectory: string, actions: DirectorStateActions, signal: AbortSignal,
@@ -222,15 +223,14 @@ export function createDirectorMcpServer(configDirectory: string, actions: Direct
     // 承認は「割当なしと確定した直後」に readUnassignedGitHubItem 側から発行する（読めない対象のために承認を出さない）。
     return jsonResult(await readUnassignedGitHubItem(configDirectory, input, active, issuer.issueForTool));
   }));
-  registerGuarded('takt_notify_human', { description: 'Save a director notification and show it in the director conversation. New notifications from this turn are grouped into one post when director Slack is configured.',
-    inputSchema: z.object({ message: z.string().min(1), target: targetSchema.optional() }).strict() },
+  registerGuarded('takt_notify_human', { description: 'Save a director notification and show it in the director conversation. The saved flag reports whether a new notification was recorded. New notifications from this turn are grouped into one post when director Slack is configured.',
+    inputSchema: z.object({ message: z.string().min(1).describe('Notification body. The application displays the speaker.'),
+      target: targetSchema.optional() }).strict() },
   async (value: { message: string; target?: z.infer<typeof targetSchema> }, _active, _requestId, issuer) => {
     const subject = value.target === undefined ? undefined : await resolveDirectorNotificationSubject(configDirectory, value.target);
     issuer.issueForTool();
     signal.throwIfAborted();
-    const message = value.target === undefined ? value.message : 'goalId' in value.target
-      ? `${value.target.cwd} (${value.target.goalId}): ${value.message}`
-      : `${value.target.managerId} (${value.target.inquiryId}): ${value.message}`;
+    const message = value.target === undefined ? value.message : directorNotificationTargetPrefix(value.target) + value.message;
     const notification = await actions.notifyHuman(message, subject);
     return jsonResult(notification);
   });

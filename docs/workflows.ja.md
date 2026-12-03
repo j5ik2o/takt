@@ -1374,7 +1374,7 @@ caccia:
 
 `comment_pr`には任意の`body_format: plain_text`を指定できます。補間済みの本文全体をコードブロックで囲み、区切りのバッククォートは本文中の最長の連続列より長くします。CI回復の停止・push失敗コメントでこの形式を使い、チェック名・job名・調査要点・エラーを文字として表示します。未指定の場合は従来どおりMarkdown本文を渡します。
 
-CI の回復に使う `pr_ci_failure` は、`source: current_pr` と、HEAD を指す完全な state 参照 `head_sha` を受け取ります。結果には、対象の PR 番号 `number` と `headSha` が入ります。証拠が揃っているかは `complete`、失敗の証拠は `checks`、証拠が不足した理由は `unavailable` で確認できます。修正回数 `fixRounds`、再実行回数 `rerunCount`、コメント用の文字列 `details` も返します。`logCount` は保存した job ログの件数です。組み込みワークフローが修正に進むには、この値が1以上である必要があります。
+CI の回復に使う `pr_ci_failure` は、`source: current_pr` と、HEAD を指す完全な state 参照 `head_sha` を受け取ります。結果には、対象の PR 番号 `number` と `headSha` が入ります。同じ失敗 run で実行途中に取り消され `--log-failed` が空の job は、当該 job に失敗 step がなく（全 step の conclusion が `success`・`cancelled`・`skipped`・`neutral` のいずれか）、兄弟 job の失敗完了時刻が当該 job の開始から完了までの間にあり、当該 job の Check Run 注釈で fail-fast 取消が確認でき、かつその兄弟 job の失敗ログを取得できている場合に限り、`cancelledBySibling: true` を付けて `checks` に残し、証拠の欠落には数えません。それ以外で原因を確認できない取消は引き続き `unavailable` に残ります。証拠が揃っているかは `complete`、失敗の証拠は `checks`、証拠が不足した理由は `unavailable` で確認できます。修正回数 `fixRounds`、再実行回数 `rerunCount`、コメント用の文字列 `details` も返します。`logCount` は保存した job ログの件数です。組み込みワークフローが修正に進むには、この値が1以上である必要があります。
 
 取得した Actions run では、どのチェックからも参照されていない失敗 job も証拠に含めます。`checks` には run、attempt、job の情報と取得したログ本文が入ります。Actions チェックが特定の失敗 job を指す場合は、その job の証拠がチェックに入ります。特定の失敗 job を指さない場合は、run の失敗 job の証拠が入ります。失敗 job のログ本文がなければ、開始前の取り消しでも、兄弟 job の失敗による取り消しでも、`unavailable` に記録します。`complete` が `true` になるのは、Actions の失敗 job があり、そのすべてにログ本文が揃い、ほかに不足がない場合です。Actions のログを持たない外部チェックの失敗は `external` に記録し、ほかのチェックの証拠が揃っているかの判定には影響しません。ワークフローを再開すると、保存済みの失敗の証拠は `complete: false` の値に置き換わります。
 

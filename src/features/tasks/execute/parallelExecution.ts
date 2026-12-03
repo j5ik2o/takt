@@ -126,6 +126,7 @@ export async function runWithWorkerPool(
   const taskAbortController = shutdownSignals === undefined ? new AbortController() : undefined;
   const schedulingSignal = shutdownSignals?.schedulingSignal ?? schedulingController!.signal;
   const taskAbortSignal = shutdownSignals?.taskAbortSignal ?? taskAbortController!.signal;
+  const notificationSignal = AbortSignal.any([schedulingSignal, taskAbortSignal]);
   const shutdownManager = shutdownSignals === undefined ? new ShutdownManager({
     callbacks: {
       onGraceful: () => {
@@ -146,6 +147,7 @@ export async function runWithWorkerPool(
 
   const queue = [...initialTasks];
   const active = new Map<Promise<boolean>, TaskInfo>();
+  const pendingNotifications = new Set<Promise<void>>();
   const colorCounter = { value: 0 };
   let preparationFailure: { error: unknown } | undefined;
   let claimRetryAt: number | undefined;
@@ -234,8 +236,8 @@ export async function runWithWorkerPool(
     while (mode === 'watch' || queue.length > 0 || active.size > 0 || claimRetryAt !== undefined) {
       if (!schedulingSignal.aborted && preparationFailure === undefined) {
         if (queue.length > 0) shutdownSignals?.onTasksClaimed?.();
-        fillSlots(queue, active, concurrency, taskRunner, cwd, taskExecutionOptions, runOptions,
-          schedulingSignal, taskAbortSignal, colorCounter);
+        fillSlots(queue, active, pendingNotifications, concurrency, taskRunner, cwd, taskExecutionOptions, runOptions,
+          schedulingSignal, taskAbortSignal, notificationSignal, colorCounter);
         if ((selfSigintOnce || selfSigintTwice) && !selfSigintInjected && active.size > 0) {
           selfSigintInjected = true;
           process.emit('SIGINT');
@@ -315,6 +317,8 @@ export async function runWithWorkerPool(
   } finally {
     // The caller owns the project lock until every task has finished saving.
     await Promise.allSettled([...active.keys()]);
+    // The CLI exits after this command returns. Finish sending saved notifications without occupying task slots.
+    await Promise.allSettled([...pendingNotifications]);
     shutdownManager?.cleanup();
   }
 
@@ -487,6 +491,7 @@ function formatAutoRequeueSkipReason(reason: AutoRequeueSkipReason): string {
 function fillSlots(
   queue: TaskInfo[],
   active: Map<Promise<boolean>, TaskInfo>,
+  pendingNotifications: Set<Promise<void>>,
   concurrency: number,
   taskRunner: TaskRunner,
   cwd: string,
@@ -494,6 +499,7 @@ function fillSlots(
   runOptions: RunWorkerOptions | undefined,
   schedulingSignal: AbortSignal,
   taskAbortSignal: AbortSignal,
+  notificationSignal: AbortSignal,
   colorCounter: { value: number },
 ): void {
   while (!schedulingSignal.aborted && active.size < concurrency && queue.length > 0) {
@@ -541,6 +547,14 @@ function fillSlots(
             ...(result.executionId === undefined ? {} : { executionId: result.executionId }),
             completion: result.completion,
           });
+          // The completion event above is the durable record; this adds the optional prepared-PR notice (#2136).
+          const { publishGoalTaskCompletion } = await import('../../manager/notifications.js');
+          const notification = publishGoalTaskCompletion(cwd, taskRunner, task, goalId, result.runSlug ?? '', result.completion, notificationSignal);
+          if (notification !== undefined) {
+            pendingNotifications.add(notification);
+            const settled = () => pendingNotifications.delete(notification);
+            void notification.then(settled, settled);
+          }
           return result.success;
         });
     active.set(promise, task);

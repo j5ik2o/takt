@@ -14,6 +14,7 @@ import { readInboxJson } from '../../infra/daemon/inboxFiles.js';
 import { z } from 'zod/v4';
 import { ConversationIdSchema } from '../../infra/conversations/schema.js';
 import type { TurnOutcome } from '../../core/daemon/messages.js';
+import type { PreparedGoalPrNotices } from './preparedGoalPrNotice.js';
 import { managerInboxTurnEvent } from './inboxEvent.js';
 import { completionInboxEventId, resolveCompletionAttemptRef } from '../../infra/task/goalCompletionIdentity.js';
 
@@ -34,7 +35,8 @@ export async function retireLegacyPatrols(directory: string): Promise<void> {
 }
 
 export async function receiveInboxChange(change: WatchFileChange, files: DaemonPersistedFiles,
-  conversations: DaemonConversations, ingress: Pick<DaemonIngress, 'accept'>): Promise<void> {
+  conversations: DaemonConversations, ingress: Pick<DaemonIngress, 'accept'>, signal: AbortSignal = new AbortController().signal,
+  prepared?: { notices: PreparedGoalPrNotices; wake(): void }): Promise<void> {
   if (change.removed || change.target.kind !== 'inbox') return;
   const directory = change.target.targetId;
   const saved = await files.readInboxEvent(directory, basename(change.path));
@@ -60,6 +62,7 @@ export async function receiveInboxChange(change: WatchFileChange, files: DaemonP
     const input: EventInput = { eventId: id, requestId: id, conversationId: conversationId(assignment), source: 'run', occurredAt: saved.createdAt, event };
     const admission = await ingress.accept(input);
     if (admission.kind !== 'accepted') throw new Error(`Inbox event was not accepted: ${admission.reason}`);
+    if (prepared !== undefined && await prepared.notices.enqueue(event, signal)) prepared.wake();
   }
   await unlink(change.path).catch((error: unknown) => { if (!hasCode(error, 'ENOENT')) throw error; });
 }

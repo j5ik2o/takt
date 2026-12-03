@@ -30,7 +30,8 @@
             version = packageJson.version;
             src = ./.;
 
-            npmDepsHash = "sha256-23wTJ1iBN790yKMCfS6N3ymdVDS3LI4qLLKXcZVywYQ=";
+            # 取り込み後の package-lock.json（フォークと上流のどちらとも一致しない）から算出した値。
+            npmDepsHash = "sha256-NnxoseGzf/E33REOTxH5Q5SFIYWtEoIAL9gE2BHd2iM=";
             npmDepsFetcherVersion = 2;
             nodejs = nodejs;
             ONNXRUNTIME_NODE_INSTALL = "skip";
