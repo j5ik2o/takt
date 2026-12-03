@@ -39,6 +39,13 @@ function updatePrHeadBranch(projectCwd: string, worktreePath: string, headRefNam
   fastForwardPrBranch(worktreePath, headRefName);
 }
 
+function checkCancellationBeforePush(session: PrSyncSession, signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    session.preserveOnRelease = true;
+    signal.throwIfAborted();
+  }
+}
+
 async function assertSyncReady(cwd: string, env: NodeJS.ProcessEnv, lease: MergeLease): Promise<void> {
   assertMergeEnvironment(cwd, lease, env);
   if (await finishPublishedMerge(cwd, env, lease) === 'unpublished') {
@@ -114,7 +121,7 @@ export async function syncWithRootEffect(
         error: abortError ? appendSecondaryError(detail, 'merge abort failed', abortError) : detail };
     }
 
-    options.abortSignal?.throwIfAborted();
+    checkCancellationBeforePush(session, options.abortSignal);
     try {
       pushSynced(worktreePath, options.projectCwd, pr.headRefName);
       return { success: true, failed: false, conflicted: false };
@@ -180,7 +187,7 @@ export async function resolveConflictsWithAiEffect(
         return { success: false, failed: true, conflicted: false,
           error: abortError ? appendSecondaryError(detail, 'merge abort failed', abortError) : detail };
       }
-      options.abortSignal?.throwIfAborted();
+      checkCancellationBeforePush(session, options.abortSignal);
       try {
         pushSynced(worktreePath, options.projectCwd, pr.headRefName);
         return { success: true, failed: false, conflicted: false };
@@ -240,7 +247,7 @@ export async function resolveConflictsWithAiEffect(
       };
     }
 
-    options.abortSignal?.throwIfAborted();
+    checkCancellationBeforePush(session, options.abortSignal);
     try {
       pushSynced(worktreePath, options.projectCwd, pr.headRefName);
     } catch (error) {

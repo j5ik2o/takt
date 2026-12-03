@@ -33,9 +33,9 @@ function requirePrClone(options: SystemStepServicesOptions, pr: number) {
   return context;
 }
 
-function assertPrCloneBranch(options: SystemStepServicesOptions, headBranch: string): void {
+function assertPrCloneBranch(options: SystemStepServicesOptions, headBranch: string, env?: NodeJS.ProcessEnv): void {
   const branch = execFileSync('git', ['symbolic-ref', '--short', 'HEAD'], {
-    cwd: options.cwd, encoding: 'utf8', stdio: 'pipe',
+    cwd: options.cwd, encoding: 'utf8', stdio: 'pipe', env,
   }).trim();
   if (branch !== headBranch) throw new Error('PR clone is on a different head branch');
 }
@@ -148,8 +148,8 @@ export async function syncPrCloneEffect(
     }));
     const owner = acquireMergeLease(options.cwd, env);
     lease = owner;
+    assertPrCloneBranch(options, context.headBranch, env);
     const earlierMerge = await finishPublishedMerge(options.cwd, env, owner);
-    assertPrCloneBranch(options, context.headBranch);
     if (earlierMerge === 'unpublished' && !context.preserveConflictState) {
       return { success: false, failed: true, conflicted: false, error: `An unfinished merge remains in ${options.cwd}.` };
     }

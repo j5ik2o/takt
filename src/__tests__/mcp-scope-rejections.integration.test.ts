@@ -139,7 +139,7 @@ async function callDirector(name: string, input: Record<string, unknown>, turnAc
   const unused = async (): Promise<never> => { throw new Error(`Unexpected director action for ${name}`); };
   const actions: DirectorStateActions = {
     setQuestionRoute: unused, authorizeAddManager: () => {}, addManager: unused, fireManager: unused, tellManager,
-    notifyHuman: unused,
+    withdrawManagerInquiry: unused, notifyHuman: unused,
   };
   const connection = await startLocalMcpConnection((_request, _connection, resources) => createObservedDirectorServer(
     getGlobalConfigDir(), turnActions ?? actions, new AbortController().signal, resources, undefined,

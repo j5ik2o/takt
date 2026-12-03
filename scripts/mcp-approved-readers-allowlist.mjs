@@ -391,4 +391,12 @@ export const MCP_APPROVED_READER_ALLOWLIST = [
   { caller: "src/features/workflowSelection/index.ts", callee: "src/infra/config/loaders/workflowResolver.ts", symbol: "loadAllStandaloneWorkflowsWithSources" },
   { caller: "src/features/workflowSelection/index.ts", callee: "src/infra/config/loaders/workflowResolver.ts", symbol: "listStandaloneWorkflowEntries" },
   { caller: "src/infra/task/clone.ts", callee: "node:fs", symbol: "readdirSync" },
+  // 上流 #2149 / #1767 の取り込みで入った読取り。フォークの関所を通さない直接の fs 呼出しなので、辺を明示して許可する。
+  { caller: "src/features/tui/skillFiles.ts", callee: "node:fs/promises", symbol: "readFile" },
+  { caller: "src/features/tui/skillFiles.ts", callee: "node:fs/promises", symbol: "readdir" },
+  { caller: "src/features/tui/skillFiles.ts", callee: "node:fs/promises", symbol: "realpath" },
+  { caller: "src/infra/opencode/manager-access.ts", callee: "node:fs", symbol: "readdirSync" },
+  { caller: "src/infra/opencode/manager-clone-directories.ts", callee: "node:fs", symbol: "realpathSync" },
+  { caller: "src/infra/opencode/manager-clone-ownership.ts", callee: "node:fs", symbol: "realpathSync" },
+  { caller: "src/infra/task/clone-meta.ts", callee: "node:fs", symbol: "readdirSync" },
 ];

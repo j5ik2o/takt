@@ -7,7 +7,17 @@ import {
   toTaskListItem,
   toTaskState,
 } from './mapper.js';
+import { parseGitHubPullRequestTarget } from '../github/pull-request-target.js';
 import { TaskStore } from './store.js';
+
+export interface PreparedPrHead {
+  readonly goalId: string;
+  readonly prNumber: number;
+  readonly prUrl: string;
+  readonly headBranch: string;
+  readonly baseBranch: string;
+  readonly headSha: string;
+}
 
 export class TaskQueryService {
   constructor(
@@ -53,6 +63,19 @@ export class TaskQueryService {
   listTaskStateItems(): TaskState[] {
     const state = this.store.read();
     return state.tasks.map((task) => toTaskState(this.tasksFile, task));
+  }
+
+  hasPreparedPrHead(target: PreparedPrHead): boolean {
+    const pr = parseGitHubPullRequestTarget(target.prUrl);
+    return this.store.read().tasks.some((task) => {
+      if (task.status !== 'completed' || task.merge_task !== true || task.merge_until !== 'prepare'
+        || task.goal_id !== target.goalId || task.pr_number !== target.prNumber || task.pr_url === undefined
+        || task.branch !== target.headBranch || task.base_branch !== target.baseBranch
+        || task.completion?.success !== true || task.completion.mergeOutcome !== 'prepared'
+        || task.completion.preparedPrHeadSha !== target.headSha) return false;
+      try { return parseGitHubPullRequestTarget(task.pr_url).url === pr.url; }
+      catch { return false; } // An unreadable historical URL cannot confirm this PR.
+    });
   }
 
   listFailedTasks(): TaskListItem[] {

@@ -2,6 +2,9 @@ import { invalidatePendingGoalTasksWithFinishHook } from '../tasks/execute/taskF
 import { managerImageDirectory, resolveManagerImages } from './imageAttachments.js';
 import { randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
+import { FileEventStore } from '../../infra/daemon/eventStore.js';
+import { DaemonLogger } from '../../infra/daemon/logger.js';
+import { reportDaemonError } from '../../infra/daemon/diagnostics.js';
 import { DaemonEpicFiles } from '../../infra/daemon/epicFiles.js';
 import { isDeepStrictEqual } from 'node:util';
 import { buildManagerTurnPrompt } from './conversationPrompt.js';
@@ -30,6 +33,7 @@ import { validateGoalBranchReferences } from '../../infra/goals/git.js';
 import { setGoalExecutionStatus } from '../../infra/goals/execution.js';
 import { GoalExecutionSavedError, throwGoalExecutionSavedError } from '../../infra/goals/goalExecutionSavedError.js';
 import { deleteFinishedGoal } from '../../infra/goals/deletion.js';
+import { deleteDirectorGoal } from '../director/deleteGoal.js';
 import { TaskRunner } from '../../infra/task/runner.js';
 import { ensureManagerRun } from './autoRun.js';
 import { resolveConfigValue } from '../../infra/config/resolveConfigValue.js';
@@ -41,6 +45,8 @@ import { reconcileLostRun } from '../daemonTurn/reconcileLostRun.js';
 import { isGoalPatrolCandidate } from '../../infra/goals/activity.js';
 import { readWatchTasks, type WatchTask } from '../daemon/watchers/state.js';
 import { createLogger } from '../../shared/utils/debug.js';
+import { getErrorMessage } from '../../shared/utils/error.js';
+import { sanitizeSensitiveText } from '../../shared/utils/sensitive-text.js';
 import { resolveManagerWorkspaceAccess, managerWorkspaceAccessNotice } from './workspaceAccess.js';
 
 const log = createLogger('manager-conversation-service');
@@ -58,6 +64,7 @@ function identityOf(assignment: ConversationDisplayAssignment): ConversationAssi
 }
 
 export function createConversationTurnService(configDirectory: string, runtime: ConversationRuntime): Pick<TurnBusiness, 'execute'> {
+  const events = new FileEventStore(configDirectory);
   return {
     async execute(input, io): Promise<TurnOutcome> {
       const state = new TurnConversationState(input.state, io);
@@ -71,6 +78,7 @@ export function createConversationTurnService(configDirectory: string, runtime: 
       let language = resolveConfigValue(cwd, 'language');
       const priorPending = state.current.pending;
       const directorMessage = event.kind === 'director_message';
+      const managerResult = event.kind === 'manager_result';
       const human = event.kind === 'human_command';
       const patrol = event.kind === 'patrol';
       const command = human || event.kind === 'inquiry_answer' ? event.command
@@ -84,6 +92,14 @@ export function createConversationTurnService(configDirectory: string, runtime: 
       let promptEvent = event;
       try {
         io.signal.throwIfAborted();
+        if (command.kind === 'delete_director_goal') {
+          if (assignment.kind !== 'daemon' || event.kind !== 'human_command' || input.event.source !== 'tui'
+            || event.speaker.namespace === 'agent') throw new ConversationError('invalid_input');
+          await deleteDirectorGoal(configDirectory, command.target, io.signal);
+          return { kind: 'completed', result: { kind: 'notice',
+            message: getLabel('manager.goalDeleted', language, { goalId: command.target.goalId }) } };
+        }
+        if (managerResult && assignment.kind !== 'daemon') throw new ConversationError('invalid_assignment');
         if ((command.kind === 'approve_summary' || command.kind === 'dismiss_summary' || command.kind === 'propose_summary')
           && command.conversationId !== input.turn.conversationId) throw new ConversationError('invalid_assignment');
         if (event.kind === 'epic_verification_result' || event.kind === 'epic_completed') {
@@ -151,7 +167,7 @@ export function createConversationTurnService(configDirectory: string, runtime: 
             ? 'manager.goalPaused' : 'manager.goalAborted', language, { goalId: eventGoal.goal.id }) } };
         }
         if (identity.kind === 'daemon' && !['message', 'answer_question', 'approve_summary', 'dismiss_summary'].includes(command.kind)) throw new ConversationError('invalid_input');
-        if (state.current.approval?.state === 'reserved'
+        if (!managerResult && state.current.approval?.state === 'reserved'
           && (command.kind !== 'approve_summary' || command.revision !== state.current.approval.revision)) throw new ConversationError('registration_recovery');
         if (clear) {
           return { kind: 'completed', result: { kind: 'notice', message: getLabel('manager.conversation.cleared', language) },
@@ -272,7 +288,7 @@ export function createConversationTurnService(configDirectory: string, runtime: 
             const workspaceAccess = resolved.provider === 'opencode' && assignment.kind !== 'daemon'
               ? resolveManagerWorkspaceAccess(input.turn.conversationId, assignment.repositoryDirectories) : undefined;
             const businessContext = assignment.kind === 'daemon' ? '' : await buildTurnBusinessContext(assignment, priorPending, configDirectory);
-            const interruptedMessage = patrol ? null : state.current.interruptedMessage;
+            const interruptedMessage = patrol || managerResult ? null : state.current.interruptedMessage;
             const question = event.kind === 'inquiry_answered'
               ? eventGoal?.goal.questions?.find(({ id }) => id === event.questionId)?.body : undefined;
             const imageIds = [...new Set([
@@ -285,13 +301,26 @@ export function createConversationTurnService(configDirectory: string, runtime: 
               await state.save({ session: { ...state.current.session,
                 imageAttachmentIds: [...new Set([...state.current.session.imageAttachmentIds, ...imageIds])] } });
             }
+            const managerResultContext = input.managerResultCandidates === undefined ? {}
+              : await events.readPendingDirectorResults(input.managerResultCandidates, io.signal).then(
+                (availableManagerResults) => ({ availableManagerResults }),
+                async (error: unknown) => {
+                  io.signal.throwIfAborted();
+                  const message = sanitizeSensitiveText(`Cannot read saved manager results: ${getErrorMessage(error)}`);
+                  await new DaemonLogger(configDirectory).write('error', message).catch(reportDaemonError);
+                  io.signal.throwIfAborted();
+                  return { managerResultLookupFailed: true as const };
+                },
+              );
             const prompt = buildManagerTurnPrompt({
+              ...managerResultContext,
               directorPendingProposal: human && assignment.kind === 'daemon' ? priorPending : null,
               ...(imageAttachments.length === 0 ? {} : { imageAttachments }), lang: language, event: promptEvent, question,
               interruptedMessage: verify ? null : interruptedMessage });
+            const directorEventTurn = !human && assignment.kind === 'daemon';
             const output = await resolved.executor.execute({
               prompt,
-              ...(!human && assignment.kind === 'daemon' ? { eventTurn: true } : {}),
+              ...(directorEventTurn ? { eventTurn: true } : {}),
               ...(workspaceAccess === undefined ? {} : { openCodeWorkspaceAccess: workspaceAccess.access }),
               ...(imageAttachments.length === 0 ? {} : { imageAttachments }),
               requestDaemon: io.request,
@@ -301,10 +330,10 @@ export function createConversationTurnService(configDirectory: string, runtime: 
               assignment: assignment.kind === 'daemon' ? undefined : identityOf(assignment),
               abortSignal: io.signal,
               onActivity: (activity) => io.progress(activity),
-              onText: (message) => io.progress({ kind: 'turn_text', message }),
+              ...(directorEventTurn ? {} : { onText: (message: string) => io.progress({ kind: 'turn_text', message }) }),
               onToolEvent: (event) => {
                 if (event.toolActivity === undefined || event.data.id === undefined || event.data.id === '') throw new Error('Missing tool call identity');
-                return io.progress({ kind: 'tool_event', eventId: randomUUID(), event: {
+                return io.progress({ kind: 'tool_event', eventId: randomUUID(), ...(managerResult ? { transcriptSummaryOnly: true } : {}), event: {
                   ...event, toolActivity: { ...event.toolActivity, operationId: input.turn.operationId, generation: input.turn.generation },
                 } as IdentifiedToolActivityEvent });
               },
@@ -345,7 +374,8 @@ export function createConversationTurnService(configDirectory: string, runtime: 
             }
             const accessNotice = workspaceAccess === undefined ? '' : managerWorkspaceAccessNotice(
               assignment.repositoryDirectories, latest.repositoryDirectories, workspaceAccess.missingDirectories, language);
-            return { kind: 'completed', result: { kind: 'reply', message: [output.message, accessNotice].filter(Boolean).join('\n\n') }, ...(patrol ? {} : { change: state.change({
+            return { kind: 'completed', result: managerResult ? { kind: 'notice', message: '' }
+              : { kind: 'reply', message: [output.message, accessNotice].filter(Boolean).join('\n\n') }, ...(patrol ? {} : { change: state.change({
               session: { ...state.current.session, sessionId: output.sessionId ?? null,
                 ...(assignment.kind === 'daemon' || state.current.session.imageAttachmentIds === undefined && state.current.session.sessionId !== null ? {}
                   : { imageAttachmentIds: output.sessionId === undefined ? []

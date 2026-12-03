@@ -167,9 +167,8 @@ export async function resolvePrCiFailure(
     evidenceVerdict: !failure.complete ? 'insufficient' as const : logCount > 0 ? 'logged' as const : 'rerun-only' as const,
     details: JSON.stringify({
       checks: failure.checks.map(({ name, run, jobs }) => ({
-        name, run, jobs: jobs.map(({ id, name: jobName, url }) => ({
-          id, name: jobName, url,
-        })),
+        // #256/#292: the cancelledBySibling mark is never published as evidence.
+        name, run, jobs: jobs.map(({ id, name: jobName, url }) => ({ id, name: jobName, url })),
       })),
       ...(failure.external === undefined ? {} : { external: failure.external }),
       unavailable: failure.unavailable,
@@ -199,6 +198,7 @@ export async function rerunCiEffect(
     }
     if (!failure.complete || failure.unavailable.length > 0 || failure.checks.length === 0
       || failure.checks.some(({ run, jobs }) => run.headSha !== failure.headSha
+        // #256/#292: a logless job stays insufficient even when it is marked cancelledBySibling.
         || jobs.length === 0 || jobs.some((job) => job.log === undefined || job.log.trim().length === 0))) {
       throw new Error('CI rerun requires complete failure evidence');
     }

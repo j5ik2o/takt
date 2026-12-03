@@ -49,6 +49,8 @@ async function saveIndex(
     }
     for (const job of check.jobs) {
       signal?.throwIfAborted();
+      // #256/#292: a logless job never counts as usable evidence, even when a provider marked it
+      // cancelledBySibling. The mark is dropped here so the saved index and the verdict agree.
       if (!job.log?.trim()) {
         if (!unavailable.some((item) => item.name === check.name && item.url === job.url)) {
           addUnavailable({ name: check.name, url: job.url, reason: 'Failed job log is missing' });

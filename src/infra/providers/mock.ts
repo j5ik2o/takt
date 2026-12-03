@@ -5,7 +5,7 @@
 import { callMock, callMockCustom, type MockCallOptions } from '../mock/index.js';
 import type { AgentResponse } from '../../core/models/index.js';
 import { keepsAllowedToolWithoutEdit as keepsClaudeAllowedToolWithoutEdit } from './allowed-tool-edit-policy.js';
-import { createLogger } from '../../shared/utils/index.js';
+import { createLogger } from '../../shared/utils/debug.js';
 import {
   assertOutputSchema,
   type AgentSetup,

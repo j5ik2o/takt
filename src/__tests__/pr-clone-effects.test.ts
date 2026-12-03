@@ -192,6 +192,19 @@ describe('PR clone code effects', () => {
     expect(await commitAndPushEffect(options, { pr: 123 })).toMatchObject({ failed: true });
     expect(mocks.commit).not.toHaveBeenCalled();
   });
+  it('別ブランチでは公開済みmergeの後処理やfetchの前に停止する', async () => {
+    const git = mocks.git.getMockImplementation()!;
+    mocks.git.mockImplementation((command, args: string[], ...rest: unknown[]) => {
+      if (args[0] === 'symbolic-ref' && args[1] === '--short') return 'other';
+      return git(command, args, ...rest);
+    });
+
+    expect(await syncPrCloneEffect(options, { pr: 123 }, false)).toMatchObject({
+      success: false, failed: true, error: expect.stringContaining('different head branch'),
+    });
+    expect(mocks.git.mock.calls.some(([, args]) => args[0] === 'ls-files')).toBe(false);
+    expect(mocks.network).not.toHaveBeenCalled();
+  });
   it('同期はbaseを同じcloneに取り込みpushを後続effectへ委ねる', async () => {
     expect(await syncPrCloneEffect(options, { pr: 123 }, false)).toMatchObject({ success: true });
     expect(mocks.network).toHaveBeenCalledWith('/clone', ['fetch', '--force', 'base', 'refs/heads/main:refs/takt/pr-base/main'], undefined,

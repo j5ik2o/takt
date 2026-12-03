@@ -30,6 +30,7 @@ const {
   mockBuildSafeGitEnvironment,
   mockCaptureConflictFiles,
   mockValidateConflictFiles,
+  mockFinalizeMergeCommit,
 } = vi.hoisted(() => ({
   mockExecFileSync: vi.fn(),
   mockGetCurrentBranch: vi.fn(),
@@ -51,6 +52,7 @@ const {
   mockBuildSafeGitEnvironment: vi.fn(),
   mockCaptureConflictFiles: vi.fn(),
   mockValidateConflictFiles: vi.fn(),
+  mockFinalizeMergeCommit: vi.fn(),
 }));
 
 vi.mock('node:fs', async (importOriginal) => {
@@ -81,6 +83,7 @@ vi.mock('../infra/task/git-merge-gate.js', async (importOriginal) => ({
   assertMergeCloneDisposable: vi.fn(),
   canAbortStartedMerge: vi.fn(() => true),
   finishPublishedMerge: vi.fn(() => 'clean'),
+  finalizeMergeCommit: mockFinalizeMergeCommit,
 }));
 
 vi.mock('node:child_process', async (importOriginal) => ({
@@ -420,6 +423,29 @@ describe('system workflow PR sync integration', () => {
     expect(mockRelayPushCloneToOrigin).toHaveBeenCalledWith(worktreePath, projectDir, 'task/test-branch');
     expect(mockMergePr.mock.calls[0]?.slice(0, 2)).toEqual([42, projectDir]);
     expect(readFileSync(cloneMetaPath, 'utf-8')).toBe(JSON.stringify({ branch: 'task/test-branch', clonePath: '/existing/clone' }));
+  });
+
+  it('preserves the clone when cancellation arrives after conflict resolution is committed', async () => {
+    const controller = new AbortController();
+    mockExecFileSync.mockImplementation((_command, args: string[]) => {
+      if (args[0] === 'merge' && args[1] === '--ff') {
+        throw createCommandError('merge conflict', 'CONFLICT (content): Merge conflict in src/file.ts');
+      }
+      return '';
+    });
+    mockFinalizeMergeCommit.mockImplementationOnce(async () => {
+      controller.abort(new Error('cancelled after finalization'));
+    });
+
+    const result = await resolveConflictsWithAiEffect({
+      cwd: projectDir, projectCwd: projectDir, task: 'Synchronize', abortSignal: controller.signal,
+    }, { pr: 42 });
+
+    expect(result).toMatchObject({ success: false, failed: true, error: expect.stringContaining('cancelled after finalization') });
+    expect(mockValidateConflictFiles).toHaveBeenCalledOnce();
+    expect(mockFinalizeMergeCommit).toHaveBeenCalledOnce();
+    expect(mockRelayPushCloneToOrigin).not.toHaveBeenCalled();
+    expect(mockRemoveClone).not.toHaveBeenCalled();
   });
 
   it('resolve_conflicts_with_ai failure from a non-PR cwd enqueues a follow-up task', async () => {

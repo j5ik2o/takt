@@ -167,7 +167,7 @@ describe('OpenCode Skill execution contract', () => {
           const request = { sessionID: payload.sessionID, system: [], tools: Object.fromEntries(
             [...Object.keys(payload.tools), 'skill', 'shell', 'write', 'ambient_extra'].map((name) => [name, {}])) };
           await hooks.get('context')!(request);
-          expect(Object.keys(request.tools)).toHaveLength(15);
+          expect(Object.keys(request.tools)).toHaveLength(expected.length);
           expect(new Set(Object.keys(request.tools))).toEqual(new Set(expected));
         } finally { if (typeof cleanup === 'function') await cleanup(); }
       }
