@@ -335,9 +335,11 @@ it('serializes concurrent standalone answer and withdrawal updates', async () =>
 type BatchKind = 'goal' | 'repository standalone' | 'workspace standalone' | 'other repository standalone';
 
 // 単独質問の取り下げは、この版では台帳へ直接触らないため使えない（台帳の I/O は approved reader の関所を通す）。
-// 本体は goal と単独で共通にしておき、単独の 3 形は `it.skip` で残す。単独質問の取り下げを関所経由で
-// 足す別 PR で、下の `batchStandalone` を `it.each` に戻すだけで有効になる。
-// 対応表は decision-material-336-local-fix.md の「単独側の対応表」。
+// この本体は、ゴール質問の混在バッチ（下の goal の it.each）がそのまま実行する。
+// 単独質問の 3 形は it.skip ではなく、現行契約を実行する試験（明示的に拒否され、状態と回答が変わらない）に
+// 置き換えてある。成功動作と同時実行を検査していた元の 6 実行は、枝 local/standalone-executions と
+// パッチ local-preserved-standalone-executions.patch にコードごと保全している。
+// 対応表は decision-material-336-b3.md の「定義と実行ケースの対応表」と「元の 6 実行の保全」。
 async function batchWithdrawalCase({ kind, conflicts }: { readonly kind: BatchKind; readonly conflicts: boolean }) {
   const cwd = await seedManager('batch-withdrawal');
   const addDirectory = kind === 'other repository standalone' ? await seedManager('batch-add') : cwd;
