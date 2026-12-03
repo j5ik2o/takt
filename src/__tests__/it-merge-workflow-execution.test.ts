@@ -1627,23 +1627,8 @@ describe('Builtin PR merge workflow execution', () => {
       expect(index.external).toEqual([expect.objectContaining({ name: 'third-party' })]);
     });
 
-    it('fail-fastによる実行途中取消が混在しても、診断できた欠陥はci_stoppedへ落ちず修正へ進む', async () => {
-      const h = await runRecovery({ ciFailures: [defect()], failFastCiEvidence: true });
-      expect(h.state.status).toBe('completed');
-      expect(h.calls.filter((call) => call.startsWith('agent:'))).toEqual([
-        'agent:investigate_ci', 'agent:fix_ci', 'agent:review_ci_fix',
-      ]);
-      expect(h.rerunPrCi).not.toHaveBeenCalled();
-      const investigation = h.recoveryPrompts[0]!.prompt;
-      for (const count of ['complete=true', 'unique job logs=1', 'cancelled by sibling jobs=1', 'unavailable=0']) {
-        expect(investigation).toContain(count);
-      }
-      const index = evidenceIndex(investigation);
-      expect(index.unavailable).toEqual([]);
-      expect(index.checks.map(({ jobs }) => jobs.map(({ logPath, cancelledBySibling }) => [logPath !== null, cancelledBySibling === true])))
-        .toEqual([[[true, false]], [[false, true]]]);
-    });
-
+    // 上流 #2163 の「fail-fast の取消は証拠から外す」試験。フォークの #256/#292 はログ本文の無い失敗 job を
+    // 不足にするため、同じ入力は上の「fail-fast による実行途中取消のログが無ければ…停止する」が固定している。
     it('同じrunの複数checkと6件の長いjobログを一度だけ保存し3段階のpromptから参照できる', async () => {
       const h = await runRecovery({ ciFailures: [defect()], largeCiLogs: true });
       expect(h.state.status).toBe('completed');

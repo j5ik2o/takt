@@ -1253,7 +1253,9 @@ describe('local goal integration and inspection through manager MCP', () => {
     const unverifiedSummarySuffix = ' Kept its work clone, but could not verify its location, so the location is not recorded.';
     const unknownSuffix = ' Kept a work clone, but could not confirm that it belongs to this task, so the location is not recorded.';
     const unknownNote = '作業用クローンがこのタスクの物だと確かめられなかったので、場所は書かずに、消さずに残したまま記録しました。';
-    const slackHeading = () => `[${basename(cwd)}] 進捗をお知らせします（ゴール: ローカルのゴールを管理する）`;
+    // 上流 #2141 で Slack の見出しは「*Manager｜<状態> · <プロジェクト> · <目的>*」に揃った。
+    // 見出しのあとには空行が 1 行入る（上流 #2141）。
+    const slackHeading = () => `*Manager｜進捗 · ${basename(cwd)} · ローカルのゴールを管理する*\n`;
     const worktreeBase = () => join(cwd, '.takt', 'takt-worktrees');
 
     beforeEach(() => {
