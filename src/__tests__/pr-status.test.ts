@@ -403,27 +403,32 @@ describe('PR status acquisition', () => {
       });
     }
 
+    // 上流 #2163 は fail-fast の取消を注釈で確かめて証拠から外す。フォークの #256/#292 は
+    // ログ本文の無い失敗 job をどの経路でも不足にするため、取消の注釈があっても不足のままにする。
     it.each([
       ['失敗チェックが先', [actionsCheck('unit', 20), actionsCheck('e2e', 22, 'CANCELLED')]],
       ['取消チェックが先', [actionsCheck('e2e', 22, 'CANCELLED'), actionsCheck('unit', 20)]],
-    ] as const)('fail-fastで実行途中に取り消されたjobのログが空でも、同じrunの失敗jobと時系列・fail-fast注釈が一致すれば証拠欠落にしない（%s）', async (_label, checks) => {
+    ] as const)('fail-fastで実行途中に取り消されたjobのログが空なら、同じrunの失敗jobと時系列・fail-fast注釈が一致しても証拠欠落にする（%s）', async (_label, checks) => {
       install(checks, [
         job(20, 'unit', 'failure', ranStep, { startedAt: '2026-10-05T12:00:00Z', completedAt: '2026-10-05T12:01:00Z' }),
         job(22, 'e2e', 'cancelled', cancelledMidSteps, { startedAt: '2026-10-05T12:00:00Z', completedAt: '2026-10-05T12:01:05Z' }),
       ], { 20: 'expected 2 to equal 3', 22: '' }, {}, { 22: failFastAnnotations });
 
       const evidence = await failureEvidence() as PrCiFailure;
-      expect(evidence).toMatchObject({ complete: true, unavailable: [] });
-      for (const checkEntry of evidence.checks) {
-        expect(checkEntry.jobs).toEqual([
-          { id: 20, name: 'unit', url: `${run}/job/20`, log: 'expected 2 to equal 3' },
-          { id: 22, name: 'e2e', url: `${run}/job/22`, cancelledBySibling: true },
-        ]);
-        expect(checkEntry.jobs[1]).not.toHaveProperty('log');
-      }
+      expect(evidence).toMatchObject({ complete: false,
+        unavailable: [{ name: 'e2e', url: `${run}/job/22`, reason: expect.any(String) }] });
+      const unitCheck = evidence.checks.find(({ name }) => name === 'unit');
+      const e2eCheck = evidence.checks.find(({ name }) => name === 'e2e');
+      expect(unitCheck?.jobs).toEqual([
+        { id: 20, name: 'unit', url: `${run}/job/20`, log: 'expected 2 to equal 3' },
+      ]);
+      expect(e2eCheck?.jobs).toEqual([{ id: 22, name: 'e2e', url: `${run}/job/22` }]);
+      expect(e2eCheck?.jobs[0]).not.toHaveProperty('cancelledBySibling');
+      expect(e2eCheck?.jobs[0]).not.toHaveProperty('log');
+      expect(execFile.mock.calls.some(([, args]) => (args as string[]).some((arg) => arg.includes('/annotations')))).toBe(false);
     });
 
-    it('取消jobの注釈が100件を超えても、後続ページのfail-fast注釈まで辿って証拠欠落にしない', async () => {
+    it('取消jobの注釈が100件を超えても、注釈を読まずにログの空を証拠欠落にする', async () => {
       const noise = Array.from({ length: 100 }, (_, index) => ({
         path: '.github', annotation_level: 'warning', message: `Node.js 20 deprecation notice ${index}` }));
       install([actionsCheck('unit', 20), actionsCheck('e2e', 22, 'CANCELLED')], [
@@ -432,23 +437,26 @@ describe('PR status acquisition', () => {
       ], { 20: 'expected 2 to equal 3', 22: '' }, {}, { 22: [...noise, failFastAnnotations[0]!] });
 
       const evidence = await failureEvidence() as PrCiFailure;
-      expect(evidence).toMatchObject({ complete: true, unavailable: [] });
-      expect(evidence.checks.find(({ name }) => name === 'e2e')?.jobs.find(({ id }) => id === 22))
-        .toMatchObject({ id: 22, cancelledBySibling: true });
-      const annotationCall = execFile.mock.calls.find(([, args]) => args.some((arg: string) => arg.includes('/annotations')));
-      expect(annotationCall?.[1]).toEqual(expect.arrayContaining(['--paginate', '--slurp']));
+      expect(evidence).toMatchObject({ complete: false,
+        unavailable: [{ name: 'e2e', url: `${run}/job/22`, reason: expect.any(String) }] });
+      const e2eJob = evidence.checks.find(({ name }) => name === 'e2e')?.jobs[0];
+      expect(e2eJob).toMatchObject({ id: 22 });
+      expect(e2eJob).not.toHaveProperty('cancelledBySibling');
+      expect(e2eJob).not.toHaveProperty('log');
+      expect(execFile.mock.calls.some(([, args]) => (args as string[]).some((arg) => arg.includes('/annotations')))).toBe(false);
     });
 
-    it('run単位の失敗チェックにfail-fast取消jobが混在しても、兄弟失敗のログとfail-fast注釈があれば完全になる', async () => {
+    it('run単位の失敗チェックにfail-fast取消jobが混在すれば、兄弟失敗のログとfail-fast注釈があっても不完全にする', async () => {
       install([{ ...check('COMPLETED', 'FAILURE'), name: 'CI', detailsUrl: run }], [
         job(20, 'unit', 'failure', ranStep, { startedAt: '2026-10-05T12:00:00Z', completedAt: '2026-10-05T12:01:00Z' }),
         job(22, 'e2e', 'cancelled', cancelledMidSteps, { startedAt: '2026-10-05T12:00:00Z', completedAt: '2026-10-05T12:01:05Z' }),
       ], { 20: 'expected 2 to equal 3', 22: '' }, {}, { 22: failFastAnnotations });
 
-      expect(await failureEvidence()).toMatchObject({ complete: true, unavailable: [],
+      expect(await failureEvidence()).toMatchObject({ complete: false,
+        unavailable: [{ name: 'CI', url: `${run}/job/22`, reason: expect.any(String) }],
         checks: [{ name: 'CI', jobs: [
           { id: 20, log: 'expected 2 to equal 3' },
-          { id: 22, cancelledBySibling: true },
+          { id: 22 },
         ] }] });
     });
 
@@ -459,14 +467,13 @@ describe('PR status acquisition', () => {
       ], { 20: 'expected 2 to equal 3', 22: 'The operation was canceled.' }, {}, { 22: failFastAnnotations });
 
       const evidence = await failureEvidence() as PrCiFailure;
-      expect(evidence).toMatchObject({ complete: true, unavailable: [] });
-      for (const checkEntry of evidence.checks) {
-        expect(checkEntry.jobs).toEqual([
-          { id: 20, name: 'unit', url: `${run}/job/20`, log: 'expected 2 to equal 3' },
-          { id: 22, name: 'e2e', url: `${run}/job/22`, log: 'The operation was canceled.' },
-        ]);
-        expect(checkEntry.jobs[1]).not.toHaveProperty('cancelledBySibling');
-      }
+      expect(evidence).toMatchObject({ complete: true, unavailable: [],
+        checks: [
+          { name: 'unit', jobs: [{ id: 20, name: 'unit', url: `${run}/job/20`, log: 'expected 2 to equal 3' }] },
+          { name: 'e2e', jobs: [{ id: 22, name: 'e2e', url: `${run}/job/22`, log: 'The operation was canceled.' }] },
+        ] });
+      // ログ本文があるので、取消の印は付けない（#292 の job 単位の照合）。
+      expect(evidence.checks.find(({ name }) => name === 'e2e')?.jobs[0]).not.toHaveProperty('cancelledBySibling');
     });
 
     it.each([
@@ -803,7 +810,7 @@ describe('PR status acquisition', () => {
       expect(e2eCheck?.jobs[0]).not.toHaveProperty('notStarted');
       expect(e2eCheck?.jobs[0]).not.toHaveProperty('cancelledBySibling');
       expect(e2eCheck?.jobs[0]).not.toHaveProperty('log');
-      expect(apiCalls()).toEqual([]);
+      expect(execFile.mock.calls.some(([, args]) => (args as string[]).some((arg) => arg.includes('/annotations')))).toBe(false);
     });
 
     it('取消jobに注釈が何件あっても、注釈を読まずにログの空を証拠欠落にする', async () => {
@@ -821,7 +828,7 @@ describe('PR status acquisition', () => {
       expect(e2eJob).toMatchObject({ id: 22 });
       expect(e2eJob).not.toHaveProperty('cancelledBySibling');
       expect(e2eJob).not.toHaveProperty('log');
-      expect(apiCalls()).toEqual([]);
+      expect(execFile.mock.calls.some(([, args]) => (args as string[]).some((arg) => arg.includes('/annotations')))).toBe(false);
     });
 
     it('run単位の失敗チェックにfail-fast取消jobが混在すれば、兄弟失敗のログがあっても不完全にする', async () => {
@@ -1146,7 +1153,7 @@ describe('PR status acquisition', () => {
         expect(unavailableUrls(evidence)).toEqual([`${run}/job/87`]);
         expect(evidence.checks[0]!.jobs[0]).not.toHaveProperty('notStarted');
         expect(logReads()).toContain(87);
-        expect(apiCalls()).toEqual([]);
+        expect(execFile.mock.calls.some(([, args]) => (args as string[]).some((arg) => arg.includes('/annotations')))).toBe(false);
       });
 
       it('取り消されてstepが空のjobにログがあれば、そのログを証拠にして完全にする', async () => {
@@ -1190,7 +1197,7 @@ describe('PR status acquisition', () => {
         expect(unavailableUrls(evidence)).toEqual([`${run}/job/30`, `${run}/job/32`]);
         expect(evidence.checks.find(({ name }) => name === 'build')?.jobs).toMatchObject([{ id: 30 }]);
         expect(evidence.checks.find(({ name }) => name === 'test')?.jobs[0]).not.toHaveProperty('cancelledBySibling');
-        expect(apiCalls()).toEqual([]);
+        expect(execFile.mock.calls.some(([, args]) => (args as string[]).some((arg) => arg.includes('/annotations')))).toBe(false);
       });
 
       it('fail-fastの注釈が指すjobにログがあっても、取り消されたjobの空ログは不足にする', async () => {

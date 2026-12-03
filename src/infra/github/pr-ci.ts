@@ -58,6 +58,12 @@ type CheckRunAnnotation = z.infer<typeof CheckRunAnnotationSchema>;
 // `gh api --paginate --slurp` returns one array per page.
 const CheckRunAnnotationPagesSchema = z.array(z.array(CheckRunAnnotationSchema)).transform((pages) => pages.flat());
 
+/**
+ * #256/#292: a failed job without a log body stays insufficient even when its cancellation looks like
+ * fail-fast. The checks API cannot prove who cancelled it, so the exclusion would rest on inference.
+ */
+const FAIL_FAST_CANCELLED_JOBS_ARE_INSUFFICIENT = true;
+
 const NON_FAILING_CANCELLED_STEP_CONCLUSIONS = new Set(['success', 'cancelled', 'skipped', 'neutral']);
 const FAIL_FAST_ANNOTATION_PATTERN = /^The strategy configuration was canceled because "[^"]+" failed\.?$/;
 
@@ -212,8 +218,9 @@ export async function collectPrCiFailure(
         }
         const log = await pendingLog;
         if (log === null) {
-          // A job cancelled mid-execution after a sibling failed (e.g. fail-fast) has no failure log;
-          // keep it as evidence only when the cancellation itself is verifiable.
+          // フォークの #256/#292 は、ログ本文の無い失敗 job をどの経路でも不足にする。上流 #2163 の
+          // fail-fast 取消の除外は、注釈から発行元と原因 job を確定できず推しになるため使わない。
+          if (FAIL_FAST_CANCELLED_JOBS_ARE_INSUFFICIENT) throw new Error(`Failed job ${job.databaseId} has no log content`);
           const siblingIds = siblingFailuresDuringCancelledJob(run, job);
           if (siblingIds.length === 0) throw new Error(`Failed job ${job.databaseId} has no log content`);
           let pendingAnnotations = annotations.get(logKey);

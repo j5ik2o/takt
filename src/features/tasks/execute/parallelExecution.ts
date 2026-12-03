@@ -548,8 +548,8 @@ function fillSlots(
             completion: result.completion,
           });
           // The completion event above is the durable record; this adds the optional prepared-PR notice (#2136).
-          const { publishGoalTaskCompletion } = await import('../../manager/notifications.js');
-          const notification = publishGoalTaskCompletion(cwd, taskRunner, task, goalId, result.runSlug ?? '', result.completion, notificationSignal);
+          const { notifyPreparedGoalTaskCompletion } = await import('../../manager/notifications.js');
+          const notification = notifyPreparedGoalTaskCompletion(cwd, taskRunner, task, goalId, result.completion, notificationSignal);
           if (notification !== undefined) {
             pendingNotifications.add(notification);
             const settled = () => pendingNotifications.delete(notification);

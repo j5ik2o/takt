@@ -7,8 +7,7 @@ import { resolveManagerConfig } from '../../infra/config/managerConfig.js';
 import { invalidateGlobalConfigCache, resolveWorkflowConfigValues } from '../../infra/config/index.js';
 import { acquireProjectExecutionLock, getProjectExecutionOwner, ProjectExecutionAlreadyRunningError,
   type ProjectExecutionLock } from '../../infra/task/project-execution-lock.js';
-import { saveManagerEvent } from '../../infra/goals/events.js';
-import { publishGoalTaskCompletion } from '../manager/notifications.js';
+import { notifyPreparedGoalTaskCompletion } from '../manager/notifications.js';
 import { executeRunTaskAndCompleteWithDetails } from '../tasks/execute/runTaskExecution.js';
 import { CLAIM_RETRY_INTERVAL_MS, failInterruptedTasksWithGoalEvents, publishSetupFailure, publishTaskCompletion } from '../tasks/execute/claimTasks.js';
 import { prMergeCloneHoldReason } from '../tasks/execute/prMergeCloneClaimGate.js';
@@ -332,7 +331,7 @@ export class BuiltinProjectRuntime implements WorkerProject {
           publishTaskCompletion(this.runner, this.cwd, { name: taskName, goalId: record.goal_id!, executionId: task.executionId }, result);
           // The completion event above is the durable record; this adds the optional prepared-PR notice (#2136).
           // It only reads the goal and PR state, so an attempt keyed by executionId alone still notifies.
-          void publishGoalTaskCompletion(this.cwd, this.runner, task, record.goal_id!, result.runSlug ?? '', result.completion, this.controller.signal);
+          void notifyPreparedGoalTaskCompletion(this.cwd, this.runner, task, record.goal_id!, result.completion, this.controller.signal);
           settled = true;
         })
         .finally(() => {

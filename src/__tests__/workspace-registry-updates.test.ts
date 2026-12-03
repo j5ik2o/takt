@@ -13,7 +13,7 @@ vi.mock('../infra/task/repositoryDirectory.js', () => ({ resolveGitRepositoryDir
 vi.mock('../infra/daemon/privateFile.js', () => ({ writePrivateFile: doubles.write }));
 vi.mock('node:fs/promises', () => ({
   readFile: doubles.read,
-  readdir: async () => [] as unknown[],
+  readdir: async (...args: unknown[]) => (doubles.entries as (...a: unknown[]) => unknown)(...args),
   lstat: async () => ({ isFile: () => true, isSymbolicLink: () => false, size: 128 }),
 }));
 const id = '550e8400-e29b-41d4-a716-446655440000';
@@ -27,7 +27,7 @@ beforeEach(() => {
 
 it('reuses the saved UUID and repository order for the same set in reverse order', async () => {
   const workspace = { id, name: 'apps', repositoryDirectories: ['/a', '/b'] };
-  doubles.entries.mockResolvedValue([{ name: id, isDirectory: () => true }]);
+  doubles.entries.mockResolvedValue([{ name: id, isDirectory: () => true, isSymbolicLink: () => false }]);
   doubles.read.mockResolvedValue(JSON.stringify(workspace));
   expect(await getOrCreateWorkspaceForRepositories('/config', ['/b', '/a'], new AbortController().signal)).toEqual(workspace);
   expect(doubles.write).not.toHaveBeenCalled();
@@ -35,7 +35,7 @@ it('reuses the saved UUID and repository order for the same set in reverse order
 });
 
 it('rejects a partially overlapping repository set without publishing a workspace', async () => {
-  doubles.entries.mockResolvedValue([{ name: id, isDirectory: () => true }]);
+  doubles.entries.mockResolvedValue([{ name: id, isDirectory: () => true, isSymbolicLink: () => false }]);
   doubles.read.mockResolvedValue(JSON.stringify({ id, name: 'apps', repositoryDirectories: ['/a', '/b'] }));
   await expect(getOrCreateWorkspaceForRepositories('/config', ['/a', '/c'], new AbortController().signal)).rejects.toThrow(id);
   expect(doubles.write).not.toHaveBeenCalled();

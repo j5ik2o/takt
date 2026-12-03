@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { link, lstat, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { ciFailureRunKey, ciFailureRunsWithLogs, type PrCiFailure } from '../../../core/workflow/system/pr-ci.js';
+import { type PrCiFailure } from '../../../core/workflow/system/pr-ci.js';
 import type { RunPaths } from '../../../core/workflow/run/run-paths.js';
 import { isRealPathInside } from '../../../shared/utils/pathBoundary.js';
 import { ensureDirectoryIgnoredByGit, ensureWorktreeTaktRunsIgnored } from '../../task/projectLocalTaktSync.js';
@@ -36,7 +36,6 @@ async function saveIndex(
 ): Promise<{ failure: PrCiFailure; manifestPath: string; logCount: number }> {
   const saved = new Map<string, string>();
   const unavailable = [...failure.unavailable];
-  const runsWithLogs = ciFailureRunsWithLogs(failure);
   const addUnavailable = (item: PrCiFailure['unavailable'][number]) => {
     if (unavailable.some((existing) => existing.name === item.name && existing.url === item.url
       && existing.reason === item.reason)) return;
@@ -45,16 +44,14 @@ async function saveIndex(
   const checks = [];
   for (const check of failure.checks) {
     const jobs = [];
-    const checkRunKey = ciFailureRunKey(check.run);
     if (check.jobs.length === 0) {
       addUnavailable({ name: check.name, url: check.run.url, reason: 'Failed check has no job evidence' });
     }
     for (const job of check.jobs) {
       signal?.throwIfAborted();
-      if (job.cancelledBySibling === true && !job.log?.trim() && runsWithLogs.has(checkRunKey)) {
-        jobs.push({ id: job.id, name: job.name, url: job.url, logPath: null, cancelledBySibling: true });
-        continue;
-      }
+      // #256/#292: a logless job never counts as usable evidence, even when a provider marked it
+      // cancelledBySibling. The mark is dropped here so the saved index and the verdict agree.
+      if (job.cancelledBySibling === true && !job.log?.trim()) { /* insufficient: fall through */ }
       if (!job.log?.trim()) {
         if (!unavailable.some((item) => item.name === check.name && item.url === job.url)) {
           addUnavailable({ name: check.name, url: job.url, reason: 'Failed job log is missing' });

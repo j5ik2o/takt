@@ -69,10 +69,9 @@ export async function sendSavedGoalNotifications(
 
 const log = createLogger('manager-notifications');
 
-/** Publish durable completion before starting the optional Webhook delivery. */
-export function publishGoalTaskCompletion(cwd: string, runner: Pick<TaskRunner, 'hasPreparedPrHead'>, task: TaskInfo,
-  goalId: string, runSlug: string, result: GoalTaskResult, signal?: AbortSignal): Promise<void> | undefined {
-  saveManagerEvent(cwd, { kind: 'completion', goalId, taskName: task.name, runSlug, result });
+/** Sends the optional prepared-PR notice. The completion event itself is saved by the durable publication path. */
+export function notifyPreparedGoalTaskCompletion(cwd: string, runner: Pick<TaskRunner, 'hasPreparedPrHead'>, task: TaskInfo,
+  goalId: string, result: GoalTaskResult, signal?: AbortSignal): Promise<void> | undefined {
   const data = task.data;
   if (!result.success || result.interrupted || result.mergeOutcome !== 'prepared' || result.preparedPrHeadSha === undefined
     || data?.merge_task !== true || data.merge_until !== 'prepare' || data.goal_id !== goalId || data.pr_number === undefined
@@ -82,6 +81,13 @@ export function publishGoalTaskCompletion(cwd: string, runner: Pick<TaskRunner, 
   return sendPreparedGoalPrNotification(cwd, runner, target, signal).catch((error: unknown) => {
     log.error('Cannot notify that goal PR preparation completed', { goalId, error: sanitizeSensitiveText(getErrorMessage(error)) });
   });
+}
+
+/** Publish durable completion before starting the optional Webhook delivery. */
+export function publishGoalTaskCompletion(cwd: string, runner: Pick<TaskRunner, 'hasPreparedPrHead'>, task: TaskInfo,
+  goalId: string, runSlug: string, result: GoalTaskResult, signal?: AbortSignal): Promise<void> | undefined {
+  saveManagerEvent(cwd, { kind: 'completion', goalId, taskName: task.name, runSlug, result });
+  return notifyPreparedGoalTaskCompletion(cwd, runner, task, goalId, result, signal);
 }
 
 async function sendPreparedGoalPrNotification(cwd: string, runner: Pick<TaskRunner, 'hasPreparedPrHead'>, target: {
