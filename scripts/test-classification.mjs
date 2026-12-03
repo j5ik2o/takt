@@ -519,6 +519,7 @@ export const lightNamedIntegrationTestFiles = Object.freeze([
   'src/__tests__/manager-conversation-client.integration.test.ts',
   'src/__tests__/manager-conversation-sequential-reads.integration.test.ts',
   'src/__tests__/manager-conversation-service.integration.test.ts',
+  'src/__tests__/manager-director-skill-input.integration.test.ts',
   'src/__tests__/manager-turn-failure-webhook.integration.test.ts',
   'src/__tests__/mcp-entrypoint-http.integration.test.ts',
   'src/__tests__/mcp-scope-lint.integration.test.ts',
