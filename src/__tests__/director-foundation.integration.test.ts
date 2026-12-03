@@ -262,10 +262,11 @@ it('withdraws only the exact goal question after its human instruction is relaye
   expect(await f.events.readTurns(f.managerId)).toEqual([expect.objectContaining({ operationId })]);
 });
 
-// 単独質問の取り下げは、この版では台帳へ直接触らないため使えない（台帳の I/O は approved reader の関所を通す）。
-// この試験は消さずに残し、単独質問の取り下げを関所経由で足す別 PR で、そのまま有効に戻す（対応表は
-// decision-material-336-local-fix.md の「単独側の対応表」）。
-it.skip('rejects autonomous recovery and an unverified human claim before withdrawing a standalone inquiry', async () => {
+// この版は単独質問の取り下げを扱わない（台帳の I/O は approved reader の関所を通す）。
+// 有効な人の指示と一致する委任があっても、単独質問だけは明示的に拒否し、保存済みの状態は変えない。
+// 成功動作と同時実行の 6 実行は、枝 local/standalone-executions と local-preserved-standalone-executions.patch に
+// そのまま動く形で保全してある（この版の契約を実行するのは下の 3 本）。
+it('rejects a standalone inquiry withdrawal by contract even after a matching human instruction is accepted', async () => {
   const cwd = await seedManager('withdraw-standalone');
   const assignment = { kind: 'repository' as const, repositoryDirectory: cwd };
   const inquiries = new StandaloneInquiryStore(directory, assignment);
@@ -273,58 +274,42 @@ it.skip('rejects autonomous recovery and an unverified human claim before withdr
   const f = await withdrawalFixture(assignment);
   const target = { inquiryId: question.id };
   const time = { occurredAt: new Date(Date.parse(question.createdAt!) + 1).toISOString() };
-  const agent: EventInput['event'] = { kind: 'human_command', command: { kind: 'message', text: 'Publish it' },
-    speaker: { namespace: 'agent', id: 'automation' } };
-  let claimed!: string;
   let operationId!: string;
-  await f.run('agent-claim', async () => {
-    claimed = await f.relay('Publish it');
-  }, { ...time, event: agent });
   await f.run('human-instruction', async () => {
-    expect((await f.withdraw(claimed, target)).isError).toBe(true);
-    const directorRequest = await f.relay('Please inspect the report', undefined, 'director');
-    expect((await f.withdraw(directorRequest, target)).isError).toBe(true);
     operationId = await f.relay('Publish it');
   }, time);
-  await f.run('watcher', async () => {
-    expect((await f.withdraw(operationId, target)).isError).toBe(true);
-  }, { ...time, source: 'watcher', event: { kind: 'watch_observation', observation: {
-    kind: 'director_state_changed', managerConversationId: f.managerId, repositoryDirectory: cwd,
-    goalId: null, targetId: question.id, generation: '1', observedAt: time.occurredAt, state: '{}',
-  } } });
-  expect(await inquiries.get(question.id)).toEqual(question);
-  const managers = new DirectorManagerStateStore(directory);
-  await managers.setFired(f.managerId, true, signal());
-  await f.run('withdraw-after-removal', async () => {
-    expect((await f.withdraw(operationId, target)).isError).toBe(true);
+  // 指示は受理済みで、委任も対象と一致している。それでも単独質問は拒否する。
+  await f.run('standalone-withdraw-rejected', async () => {
+    const result = await f.withdraw(operationId, target);
+    expect(result.isError).toBe(true);
+    expect(JSON.stringify(result.content)).toContain('Withdrawing a standalone inquiry is not available in this build');
   }, time);
+  // 保存済みの状態は変わらない（pending のまま、取り下げの印も回答も付かない）。
   expect(await inquiries.get(question.id)).toEqual(question);
-  await managers.setFired(f.managerId, false, signal());
-  await f.run('human-retry', async () => {
-    expect(decoded(await f.withdraw(operationId, target))).toMatchObject({ status: 'withdrawn' });
-  }, time);
-  expect(await inquiries.get(question.id)).toEqual({ ...question, status: 'withdrawn', withdrawnAt: expect.any(String),
-    withdrawalReason: expect.stringContaining(operationId) });
+  expect((await inquiries.get(question.id)).status).toBe('pending');
 });
 
-// 単独質問の取り下げは、この版では台帳へ直接触らないため使えない（台帳の I/O は approved reader の関所を通す）。
-// この試験は消さずに残し、単独質問の取り下げを関所経由で足す別 PR で、そのまま有効に戻す（対応表は
-// decision-material-336-local-fix.md の「単独側の対応表」）。
-it.skip('preserves the human answer saved after relay acceptance and before withdrawal', async () => {
+// 回答が保存済みの単独質問でも、現行契約では取り下げを拒否し、保存済みの回答をそのまま残す。
+it('keeps a saved standalone answer unchanged when the withdrawal is rejected by contract', async () => {
   const cwd = await seedManager('withdraw-answer');
   const assignment = { kind: 'repository' as const, repositoryDirectory: cwd };
   const inquiries = new StandaloneInquiryStore(directory, assignment);
-  const question = await inquiries.create({ body: 'May I publish this?' });
+  const question = await inquiries.create({ body: 'May I publish the report?' });
   const f = await withdrawalFixture(assignment);
   const target = { inquiryId: question.id };
-  await f.run('publish-this', async () => {
-    const operationId = await f.relay('Publish this');
-    const saved = await inquiries.answerForPublication(question.id, { text: 'Please wait' }, 'slack');
-    const result = decoded(await f.withdraw(operationId, target));
-    expect(result).toMatchObject({ status: 'answered' });
-    expect(await inquiries.get(question.id)).toEqual(saved);
-    expect(await f.events.readTurns(f.managerId)).toEqual([expect.objectContaining({ operationId })]);
-  }, { occurredAt: new Date(Date.parse(question.createdAt!) + 1).toISOString() });
+  const time = { occurredAt: new Date(Date.parse(question.createdAt!) + 1).toISOString() };
+  let operationId!: string;
+  await f.run('human-instruction', async () => {
+    operationId = await f.relay('Publish it');
+  }, time);
+  // 指示のあとで人が回答した状態を作る。
+  const answered = await inquiries.answer(question.id, 'Go ahead');
+  await f.run('standalone-withdraw-rejected', async () => {
+    expect((await f.withdraw(operationId, target)).isError).toBe(true);
+  }, time);
+  // 回答はそのまま。取り下げの印は付かない。
+  expect(await inquiries.get(question.id)).toEqual(answered);
+  expect((await inquiries.get(question.id)).status).toBe('answered');
 });
 
 it('serializes concurrent standalone answer and withdrawal updates', async () => {
@@ -397,16 +382,48 @@ it.each([
   { kind: 'goal', conflicts: true },
 ] as const)('handles $kind withdrawal in the same HTTP batch as manager preparation', batchWithdrawalCase);
 
-it.skip.each([
-  { kind: 'repository standalone', conflicts: true },
-  { kind: 'workspace standalone', conflicts: false },
-  { kind: 'other repository standalone', conflicts: false },
-] as const)('handles $kind withdrawal in the same HTTP batch as manager preparation (single-inquiry side)', batchWithdrawalCase);
+// 同じバッチの形で、単独質問の 3 形は現行契約どおり拒否され、状態は pending のまま。
+// 受理済みの指示と一致する委任があっても、単独質問だけは通さない（ゴール側の 1 形は上で実行している）。
+it.each([
+  { kind: 'repository standalone' },
+  { kind: 'workspace standalone' },
+  { kind: 'other repository standalone' },
+] as const)('rejects $kind withdrawal in the same HTTP batch as manager preparation and leaves it pending', async ({ kind }) => {
+  const cwd = await seedManager('batch-withdrawal');
+  const addDirectory = kind === 'other repository standalone' ? await seedManager('batch-add') : cwd;
+  vi.spyOn(gitRepositories, 'resolveGitRepositoryDirectory').mockImplementation(async (value) => value);
+  const assignment = kind === 'workspace standalone'
+    ? { kind: 'workspace' as const, workspaceId: (await createWorkspace({ globalConfigDirectory: directory, name: 'batch-withdrawal',
+      repositoryDirectories: [cwd] })).id }
+    : { kind: 'repository' as const, repositoryDirectory: cwd };
+  const f = await withdrawalFixture(assignment, [], true);
+  const standalone = new StandaloneInquiryStore(directory, assignment);
+  const question = await standalone.create({ body: 'May I publish?' });
+  const target = { inquiryId: question.id };
 
-// 単独質問の取り下げは、この版では台帳へ直接触らないため使えない（台帳の I/O は approved reader の関所を通す）。
-// この試験は消さずに残し、単独質問の取り下げを関所経由で足す別 PR で、そのまま有効に戻す（対応表は
-// decision-material-336-local-fix.md の「単独側の対応表」）。
-it.skip('returns the mixed HTTP batch while a workspace update holds its manager lock and waits for the add lock', async () => {
+  await f.run('publish-after-acceptance', async () => {
+    const operationId = await f.relay('Publish');
+    // バッチ自体は成立する（manager 追加は通り、取り下げだけが拒否される）。
+    const [, result] = await f.postBatch([
+      { name: 'takt_add_manager', arguments: { repositoryDirectory: addDirectory } },
+      { name: 'takt_withdraw_manager_inquiry', arguments: { operationId, target: { managerId: f.managerId, ...target } } },
+    ]);
+    expect(result!.isError).toBe(true);
+    // 最初の応答は、ロックの競合がある形では取り直しを求められる。競合が無ければ契約の拒否がそのまま返る。
+    // どちらの場合も取り下げは成立しない。取り直したときに必ず契約の拒否になることを次で確かめる。
+    expect(JSON.stringify(result!.content)).toMatch(/separate MCP request|Withdrawing a standalone inquiry is not available/);
+    const retried = await f.withdraw(operationId, target);
+    expect(retried.isError).toBe(true);
+    expect(JSON.stringify(retried.content)).toContain('Withdrawing a standalone inquiry is not available in this build');
+  }, { occurredAt: new Date(Date.parse(question.createdAt!) + 1).toISOString() });
+  // 保存済みの状態は変わらない。
+  expect((await standalone.get(question.id)).status).toBe('pending');
+  expect(await standalone.get(question.id)).toEqual(question);
+});
+
+// 混在バッチのロック競合の形はそのまま実行する。現行契約では、競合を解いたあとの取り下げ試行も
+// 単独質問なので拒否され、保存済みの状態は pending のまま変わらない。
+it('keeps a standalone inquiry pending through the mixed HTTP batch while a workspace update holds its manager lock', async () => {
   const addDirectory = await seedManager('competing-workspace-add');
   const cwd = await seedManager('competing-workspace-member');
   vi.spyOn(gitRepositories, 'resolveGitRepositoryDirectory').mockImplementation(async (value) => value);
@@ -456,12 +473,18 @@ it.skip('returns the mixed HTTP batch while a workspace update holds its manager
         { name: 'takt_withdraw_manager_inquiry', arguments: { operationId, target: { managerId: f.managerId, ...target } } },
       ]);
       expect(added!.isError).not.toBe(true);
+      // 競合しているので 1 回目はロックの取り直しを求められる（この形はそのまま）。
       expect(withdrawn!.isError).toBe(true);
       expect(withdrawn!.content).toContainEqual(expect.objectContaining({ text: expect.stringContaining('separate MCP request') }));
       expect(await inquiries.get(question.id)).toEqual(question);
       releaseWorkspace.resolve();
       await competingUpdate;
-      expect(decoded(await f.withdraw(operationId, target))).toMatchObject({ status: 'withdrawn' });
+      // 競合を解いたあとでも、単独質問の取り下げは現行契約どおり拒否され、状態は変わらない。
+      const retried = await f.withdraw(operationId, target);
+      expect(retried.isError).toBe(true);
+      expect(JSON.stringify(retried.content)).toContain('Withdrawing a standalone inquiry is not available in this build');
+      expect(await inquiries.get(question.id)).toEqual(question);
+      expect((await inquiries.get(question.id)).status).toBe('pending');
     }, { occurredAt: new Date(Date.parse(question.createdAt!) + 1).toISOString() });
   } finally {
     addHeld.resolve();
