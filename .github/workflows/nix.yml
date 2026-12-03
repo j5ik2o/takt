@@ -35,6 +35,24 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
           persist-credentials: false
+      - name: Verify the pull request merge after a base change
+        if: ${{ github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.base }}
+        shell: bash
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          actual_commit="$(git rev-parse --verify HEAD)"
+          # Read the raw headers because checkout can be shallow.
+          actual_parents="$(git cat-file commit "$actual_commit" | sed -n '1,/^$/s/^parent //p')"
+          expected_parents="$(printf '%s\n%s' "$PR_BASE_SHA" "$PR_HEAD_SHA")"
+          if [[ -z "$PR_BASE_SHA" || -z "$PR_HEAD_SHA" ||
+                "$actual_commit" != "$GITHUB_SHA" || "$actual_parents" != "$expected_parents" ]]; then
+            echo "::error::The checkout does not match the pull request event's merge SHA and parents."
+            printf 'Expected %s with parents %s %s\n' "$GITHUB_SHA" "$PR_BASE_SHA" "$PR_HEAD_SHA"
+            printf 'Checked out %s with parents:\n%s\n' "$actual_commit" "$actual_parents"
+            exit 1
+          fi
       - uses: DeterminateSystems/nix-installer-action@21a544727d0c62386e78b4befe52d19ad12692e3
       - run: nix flake check -L
       - run: nix build .#default -L
