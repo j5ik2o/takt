@@ -24,7 +24,7 @@ concurrency:
 # Skipped jobs on text edits must use distinct check names.
 jobs:
   flake:
-    name: ${{ github.event.action == 'edited' && !github.event.changes.base && 'PR text edit / ' || '' }}Build and test Nix flake
+    name: ${{ github.event.action == 'edited' && !github.event.changes.base && 'PR text edit / ' || '' }}Build and test Nix flake (${{ matrix.os }})
     if: ${{ github.event.action != 'edited' || github.event.changes.base }}
     runs-on: ${{ matrix.os }}
     strategy:
