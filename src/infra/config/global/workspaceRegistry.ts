@@ -3,7 +3,7 @@ import { lstat, readFile, readdir } from 'node:fs/promises';
 import { basename, isAbsolute, join } from 'node:path';
 import { z } from 'zod';
 import { writePrivateFile } from '../../daemon/privateFile.js';
-import { createLogger } from '../../../shared/utils/debug.js';
+import { warn } from '../../../shared/ui/LogManager.js';
 import { resolveGitRepositoryDirectory } from '../../task/repositoryDirectory.js';
 import { conversationId } from '../../conversations/identity.js';
 import { withManagerLifecycleLock } from '../../conversations/managerLifecycleLock.js';
@@ -11,7 +11,6 @@ import { withRepositoryAssignmentLocks } from '../../conversations/assignmentLoc
 
 const WORKSPACE_FILE_NAME = 'workspace.json';
 const MAX_WORKSPACE_FILE_BYTES = 1024 * 1024;
-const log = createLogger('workspace-registry');
 const WorkspaceIdSchema = z.uuid();
 const WorkspaceSchema = z.object({
   id: WorkspaceIdSchema,
@@ -111,10 +110,8 @@ export async function readWorkspaceRegistry(
       if (workspace !== undefined) workspaces.push(workspace);
     } catch (error) {
       if (strict) throw error;
-      log.warn('Skipped invalid workspace entry', {
-        workspaceId: entry.name,
-        reason: safeWorkspaceRegistryReason(error),
-      });
+      // daemon からも読むので、debug の口ではなく端末の警告を使う。
+      warn(`Skipped invalid workspace entry ${entry.name}: ${safeWorkspaceRegistryReason(error)}`);
     }
   }
   return workspaces;

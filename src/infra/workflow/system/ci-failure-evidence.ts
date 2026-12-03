@@ -51,7 +51,6 @@ async function saveIndex(
       signal?.throwIfAborted();
       // #256/#292: a logless job never counts as usable evidence, even when a provider marked it
       // cancelledBySibling. The mark is dropped here so the saved index and the verdict agree.
-      if (job.cancelledBySibling === true && !job.log?.trim()) { /* insufficient: fall through */ }
       if (!job.log?.trim()) {
         if (!unavailable.some((item) => item.name === check.name && item.url === job.url)) {
           addUnavailable({ name: check.name, url: job.url, reason: 'Failed job log is missing' });
@@ -119,15 +118,13 @@ export async function saveCiFailureEvidence(
   const view = resolve(canonicalDirectory) === resolve(viewDirectory)
     ? canonical
     : await saveIndex(canonical.failure, viewDirectory, fixRounds, rerunCount, recoveryError, signal);
-  const cancelledBySibling = view.failure.checks.flatMap(({ jobs }) => jobs).filter((job) => job.cancelledBySibling === true).length;
   const external = view.failure.external?.length ?? 0;
   const notes = [
-    ...(cancelledBySibling === 0 ? [] : [`${cancelledBySibling} failed job(s) are marked cancelledBySibling: cancelled mid-execution after a sibling job in the same run failed (such as fail-fast), so no failure log exists. Judge the sibling failure log, and do not treat them as passed.`]),
     ...(external === 0 ? [] : [`${external} failed check(s) are listed under external: they have no Actions log and cannot be diagnosed or rerun here. They remain failed; judge the other checks on their own evidence.`]),
   ];
   return { failure: view.failure, logCount: view.logCount,
     promptEvidence: [
-      `PR #${failure.number}; HEAD ${failure.headSha}; complete=${view.failure.complete}; checks=${view.failure.checks.length}; unique job logs=${view.logCount}; cancelled by sibling jobs=${cancelledBySibling}; external checks=${external}; unavailable=${view.failure.unavailable.length}; fixRounds=${fixRounds}; rerunCount=${rerunCount}.`,
+      `PR #${failure.number}; HEAD ${failure.headSha}; complete=${view.failure.complete}; checks=${view.failure.checks.length}; unique job logs=${view.logCount}; external checks=${external}; unavailable=${view.failure.unavailable.length}; fixRounds=${fixRounds}; rerunCount=${rerunCount}.`,
       ...notes,
       `Evidence index: ${view.manifestPath}`,
     ].join('\n'),

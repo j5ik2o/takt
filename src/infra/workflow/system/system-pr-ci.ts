@@ -167,10 +167,8 @@ export async function resolvePrCiFailure(
     evidenceVerdict: !failure.complete ? 'insufficient' as const : logCount > 0 ? 'logged' as const : 'rerun-only' as const,
     details: JSON.stringify({
       checks: failure.checks.map(({ name, run, jobs }) => ({
-        name, run, jobs: jobs.map(({ id, name: jobName, url, cancelledBySibling }) => ({
-          id, name: jobName, url,
-          ...(cancelledBySibling === true ? { cancelledBySibling } : {}),
-        })),
+        // #256/#292: the cancelledBySibling mark is never published as evidence.
+        name, run, jobs: jobs.map(({ id, name: jobName, url }) => ({ id, name: jobName, url })),
       })),
       ...(failure.external === undefined ? {} : { external: failure.external }),
       unavailable: failure.unavailable,
