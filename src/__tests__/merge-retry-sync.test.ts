@@ -1,16 +1,20 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { synchronizeRetryPrHead } from '../features/merge/retry-sync.js';
+import { GitProcessExitUnconfirmedError } from '../infra/task/clone-exec.js';
 import { MergeFinalizeError } from '../infra/task/git-merge-gate.js';
 
 const doubles = vi.hoisted(() => ({ git: vi.fn(), owned: vi.fn(), suppress: vi.fn(),
-  capture: vi.fn(), validate: vi.fn(), resolver: vi.fn(), start: vi.fn(), finalize: vi.fn(), finish: vi.fn() }));
-vi.mock('../infra/task/clone-exec.js', () => ({ runGitCommandAbortable: doubles.git }));
+  capture: vi.fn(), validate: vi.fn(), resolver: vi.fn(), start: vi.fn(), finalize: vi.fn(), finish: vi.fn(), retain: vi.fn() }));
+vi.mock('../infra/task/clone-exec.js', async (original) => ({
+  ...await original<typeof import('../infra/task/clone-exec.js')>(),
+  runGitCommandAbortable: doubles.git,
+}));
 vi.mock('../infra/task/git-merge-environment.js', () => ({ suppressMergeDrivers: doubles.suppress }));
 vi.mock('../infra/service/syncConflictFiles.js', () => ({ captureSyncConflictFiles: doubles.capture }));
 vi.mock('../infra/service/runSyncConflictResolver.js', () => ({ runSyncConflictResolver: doubles.resolver }));
 vi.mock('../infra/task/git-merge-gate.js', async (original) => ({
   ...await original<typeof import('../infra/task/git-merge-gate.js')>(),
-  acquireMergeLease: vi.fn(() => ({ release: vi.fn() })),
+  acquireMergeLease: vi.fn(() => ({ release: vi.fn(), retain: doubles.retain })),
   canAbortStartedMerge: doubles.owned,
   finalizeCleanMerge: vi.fn(),
   captureMergeStart: doubles.start, finalizeMergeCommit: doubles.finalize, finishPublishedMerge: doubles.finish,
@@ -113,7 +117,8 @@ describe('synchronizeRetryPrHead', () => {
       headRef: 'refs/heads/feature', knownRemoteHeadSha: 'known', isFork: true,
       environment: {}, operations, abortSignal: controller.signal })).rejects.toThrow('fork PR');
     expect(doubles.resolver).not.toHaveBeenCalled();
-    expect(doubles.git).toHaveBeenCalledWith('/clone', ['merge', '--abort'], undefined, environment);
+    expect(doubles.git).toHaveBeenCalledWith('/clone', ['merge', '--abort'],
+      undefined, environment, undefined, { confirmGroupExit: true });
   });
 
   it('validates AI edits, then finalizes through the merge gate with the merge start and the same safe environment', async () => {
@@ -123,7 +128,7 @@ describe('synchronizeRetryPrHead', () => {
     expect(doubles.validate).toHaveBeenCalledOnce();
     expect(doubles.start).toHaveBeenCalledWith('/clone', 'remote', environment);
     expect(doubles.git).toHaveBeenCalledWith('/clone', ['merge', '--no-ff', '--no-edit', '--no-autostash', '--no-commit', 'remote'],
-      controller.signal, environment, undefined, { waitForCloseOnAbort: true });
+      controller.signal, environment, undefined, { confirmGroupExit: true });
     expect(doubles.finalize).toHaveBeenCalledWith('/clone', {
       env: environment, lease: expect.any(Object), signal: controller.signal, start: { head: 'local', ref: 'refs/heads/feature', mergeHead: 'remote' },
     });
@@ -144,7 +149,8 @@ describe('synchronizeRetryPrHead', () => {
     startConflict();
     doubles.finalize.mockImplementation(() => { throw new MergeFinalizeError('abortable', 'pre-commit hook failed'); });
     await expect(run()).rejects.toThrow('pre-commit hook failed');
-    expect(doubles.git).toHaveBeenCalledWith('/clone', ['merge', '--abort'], undefined, environment);
+    expect(doubles.git).toHaveBeenCalledWith('/clone', ['merge', '--abort'],
+      undefined, environment, undefined, { confirmGroupExit: true });
   });
 
   it('finishes only the cleanup of an earlier published retry merge before checking for an unfinished merge', async () => {
@@ -166,9 +172,36 @@ describe('synchronizeRetryPrHead', () => {
     startConflict();
     doubles.resolver.mockImplementation(async () => { controller.abort(new Error('cancelled')); return { status: 'done' }; });
     await expect(run()).rejects.toThrow('cancelled');
-    expect(doubles.git).toHaveBeenCalledWith('/clone', ['merge', '--abort'], undefined, environment);
+    expect(doubles.git).toHaveBeenCalledWith('/clone', ['merge', '--abort'],
+      undefined, environment, undefined, { confirmGroupExit: true });
     expect(doubles.validate).not.toHaveBeenCalled();
     expect(merging).toBe(false);
+  });
+
+  it('holds the lease and leaves the merge alone when process exit is unconfirmed', async () => {
+    startConflict();
+    const error = new GitProcessExitUnconfirmedError(new Error('fixture timeout'));
+    mergeFailure = error;
+
+    await expect(run()).rejects.toBe(error);
+
+    expect(doubles.retain).toHaveBeenCalledOnce();
+    expect(doubles.owned).not.toHaveBeenCalled();
+    expect(doubles.resolver).not.toHaveBeenCalled();
+    expect(doubles.git.mock.calls.some(([, args]) => args[1] === '--abort')).toBe(false);
+  });
+
+  it('holds the lease when the abort Git process group cannot be confirmed stopped', async () => {
+    startConflict();
+    doubles.resolver.mockRejectedValue(new Error('resolver unavailable'));
+    const normal = doubles.git.getMockImplementation()!;
+    doubles.git.mockImplementation(async (cwd, args, ...rest) => {
+      if (args[1] === '--abort') throw new GitProcessExitUnconfirmedError(new Error('fixture timeout'));
+      return normal(cwd, args, ...rest);
+    });
+
+    await expect(run()).rejects.toThrow('resolver unavailable; merge abort failed: Could not confirm');
+    expect(doubles.retain).toHaveBeenCalledOnce();
   });
 
   it('retains both resolution and abort failures for the caller', async () => {
