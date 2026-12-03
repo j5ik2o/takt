@@ -34,12 +34,19 @@ vi.mock('../infra/task/gitRepositoryDirectory.js', async (original) => {
   return { ...actual, resolveGitRepositoryDirectory: vi.fn(actual.resolveGitRepositoryDirectory) };
 });
 
+// takt_get_github_item の未割当経路は外部の GitHub を読む。ここでは外部通信をモックし、
+// 呼出し回数も観測できるようにする（実ネットワークへは出さない）。
+const githubCommands = vi.hoisted(() => ({ runPrCommand: vi.fn() }));
+vi.mock('../infra/github/pr-command.js', () => githubCommands);
+
 let sandbox: ScopeSandbox;
 let project: string;
 let managerId: string;
 let questions: [string, string];
 
 beforeEach(async () => {
+  // 外部読取りの模擬はケースごとに数え直す（前のケースの呼出しを持ち越さない）。
+  githubCommands.runPrCommand.mockReset();
   sandbox = createScopeSandbox();
   project = sandbox.repository('project');
   git(project, 'remote', 'add', 'origin', 'https://github.com/scope-fixture/project.git');
@@ -121,6 +128,7 @@ describe('director の全登録は director の要求を通る', () => {
     const calls = Object.entries(directorCalls());
     expect(calls.map(([name]) => name).sort()).toEqual([...DIRECTOR_TOOL_NAMES].sort());
     const observed: { tool: string; events: ObservedApproval[] }[] = [];
+    const githubResponses = new Map<string, Record<string, unknown>>();
     await withDirector(directorActions(), async (client, events) => {
       for (const [name, input] of calls) {
         const before = events.length;
@@ -129,16 +137,30 @@ describe('director の全登録は director の要求を通る', () => {
         // それ以外で落ちるのは試験の足場の誤り。
         const idleMissingRecord = name === 'takt_get_director_history' && resultText(result).includes('No saved director notification');
         expect(result.isError ?? false, `${name}: ${resultText(result)}`).toBe(idleMissingRecord);
+        if (name === 'takt_get_github_item') githubResponses.set(name, JSON.parse(resultText(result)) as Record<string, unknown>);
         observed.push({ tool: name, events: events.slice(before) });
       }
     });
 
-    expect(observed.map(({ tool, events }) => ({
+    // 承認を発行するのは「割当なしと確定した」ときだけ（裁定 a）。この試験の takt_get_github_item の入力は
+    // 割当済みのリポジトリなので、承認は 0 件で、外部の GitHub も読まない。それ以外の道具は従来どおり
+    // 1 要求につき 1 件の承認を出し、要求 ID は呼出しごとに違う。
+    const approving = (tool: string) => tool !== 'takt_get_github_item';
+    expect(observed.filter(({ tool }) => approving(tool)).map(({ tool, events }) => ({
       tool,
       reportedTools: [...new Set(events.map((event) => event.tool))],
       requestIds: new Set(events.map((event) => event.requestId)).size,
-    }))).toEqual(observed.map(({ tool }) => ({ tool, reportedTools: [tool], requestIds: 1 })));
-    expect(new Set(observed.map(({ events }) => events[0]!.requestId)).size).toBe(observed.length);
+    }))).toEqual(observed.filter(({ tool }) => approving(tool)).map(({ tool }) => ({ tool, reportedTools: [tool], requestIds: 1 })));
+
+    // 割当済みの takt_get_github_item: 応答は assigned、承認 0 件、外部読取り 0 回。
+    const githubItem = observed.find(({ tool }) => tool === 'takt_get_github_item')!;
+    expect(githubItem.events).toEqual([]);
+    expect(githubResponses.get('takt_get_github_item')).toMatchObject({ kind: 'assigned', managerIds: [managerId] });
+    expect(githubCommands.runPrCommand).not.toHaveBeenCalled();
+
+    // 承認を出した道具の要求 ID は、呼出しごとにすべて異なる（重複防止）。
+    const approvingRequestIds = observed.filter(({ tool }) => approving(tool)).map(({ events }) => events[0]!.requestId);
+    expect(new Set(approvingRequestIds).size).toBe(approvingRequestIds.length);
 
     const registry = await loadScopeModule(SCOPE_MODULES.registry);
     expect(registry).toMatchObject({ MCP_TOOL_REGISTRATIONS: expect.any(Array) });
@@ -146,12 +168,37 @@ describe('director の全登録は director の要求を通る', () => {
     const directorServer = registrations.find((entry) => entry.name === 'takt_add_manager')!.server;
     for (const { tool, events } of observed) {
       const purpose = registrations.find((entry) => entry.server === directorServer && entry.name === tool)?.purpose;
-      expect(events.map((event) => event.purpose), tool).toContain(purpose);
+      expect(purpose, tool).toBeDefined();
+      // 承認を出した道具は、登録表の用途で出している（割当済みの takt_get_github_item は 0 件なので対象外）。
+      if (approving(tool)) expect(events.map((event) => event.purpose), tool).toContain(purpose);
       for (const event of events) {
         expect(APPROVAL_KINDS, tool).toContain(event.kind);
         expect(event.target, tool).toBeTypeOf('object');
       }
     }
+  });
+
+  it('割当のない takt_get_github_item は、照合の後に用途 get の承認を 1 件だけ出し、GitHub を 1 回だけ読む', async () => {
+    const url = 'https://github.com/unassigned-owner/unassigned-repo/issues/7';
+    githubCommands.runPrCommand.mockResolvedValueOnce(JSON.stringify({ number: 7, url, title: 'Issue', state: 'OPEN' }));
+    const observed: ObservedApproval[] = [];
+    await withDirector(directorActions(), async (client, events) => {
+      const result = await client.callTool({ name: 'takt_get_github_item', arguments: { url } });
+      expect(result.isError ?? false, resultText(result)).toBe(false);
+      expect(JSON.parse(resultText(result))).toMatchObject({ kind: 'issue', result: { number: 7, url } });
+      observed.push(...events);
+    });
+
+    // 承認は 1 件だけ。用途は登録名から決まった get。要求 ID は 1 つで、道具の名前も一致する。
+    expect(observed.map(({ tool, purpose }) => ({ tool, purpose })))
+      .toEqual([{ tool: 'takt_get_github_item', purpose: 'get' }]);
+    expect(new Set(observed.map(({ requestId }) => requestId)).size).toBe(1);
+    expect(APPROVAL_KINDS).toContain(observed[0]!.kind);
+    expect(observed[0]!.target).toBeTypeOf('object');
+
+    // 外部読取りは 1 回だけ（issue の詳細を 1 回引く）。
+    expect(githubCommands.runPrCommand).toHaveBeenCalledOnce();
+    expect(githubCommands.runPrCommand.mock.calls[0]?.[0]).toEqual(['issue', 'view', url, '--json', expect.any(String)]);
   });
 
   it.each(['all', 'read-only', 'manager', undefined] as const)(
