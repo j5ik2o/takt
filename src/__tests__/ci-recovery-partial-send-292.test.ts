@@ -1,7 +1,7 @@
 // #292 stage 2: per-action outcomes for a partial rerun and a partial multi-destination push. The rerun provider,
 // commit/push effect and trial ledger are exercised at their real boundaries; only the Git/GitHub command runner
 // and commit effect are stubs. No network, Git remote, or external action is used.
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
@@ -68,15 +68,27 @@ function serviceFixture() {
 
 describe('#292 partial send outcomes', () => {
   let roots: string[];
+
+  function createCleanClone(): string {
+    const clone = mkdtempSync(join(tmpdir(), 'takt-ci-partial-clone-'));
+    roots.push(clone);
+    const gitDir = join(clone, '.git');
+    mkdirSync(gitDir);
+    writeFileSync(join(gitDir, 'index'), '');
+    return clone;
+  }
+
   beforeEach(() => {
     roots = [];
     vi.clearAllMocks();
-    mocks.execFileSync.mockImplementation((_file: string, args: string[]) => {
-      if (args.includes('symbolic-ref')) return 'feature/pr\n';
-      // No merge is in progress in the clone (commit_and_push stops before committing when one is).
-      if (args.includes('MERGE_HEAD')) throw Object.assign(new Error('no merge'), { status: 1 });
-      if (args.includes('rev-parse')) return `${headSha}\n`;
-      return '';
+    mocks.execFileSync.mockImplementation((_file: string, args: string[], { cwd }: { cwd: string }) => {
+      const gitDir = join(cwd, '.git');
+      if (args[0] === 'symbolic-ref' && args[1] === '--short') return 'feature/pr\n';
+      if (args[0] === 'rev-parse' && args[1] === '--absolute-git-dir') return gitDir;
+      if (args[0] === 'rev-parse' && args[1] === '--git-path' && args[2]) return join(gitDir, args[2]);
+      if (args[0] === 'rev-parse' && args[1] === 'HEAD') return `${headSha}\n`;
+      if (args[0] === 'ls-files' && args[1] === '-u') return '';
+      throw new Error(`unexpected Git command: ${args.join(' ')}`);
     });
   });
   afterEach(() => { for (const root of roots) rmSync(root, { recursive: true, force: true }); });
@@ -146,7 +158,7 @@ describe('#292 partial send outcomes', () => {
       if (args[1] === '/b') throw new Error('push denied');
     });
 
-    const result = await actual.commitAndPushEffect({ cwd: '/clone', projectCwd: '/project',
+    const result = await actual.commitAndPushEffect({ cwd: createCleanClone(), projectCwd: '/project',
       prExecutionContext: { prNumber: 123, headBranch: 'feature/pr', baseBranch: 'main', headSha,
         headRepositoryUrl: '/remote', headRepositoryPushUrls: ['/a', '/b', '/c'] } } as never, { pr: 123 });
 
@@ -208,7 +220,7 @@ describe('#292 partial send outcomes', () => {
     });
     const authUrl = 'https://x-access-token:ghs_secret@github.com/org/repo.git';
 
-    const result = await actual.commitAndPushEffect({ cwd: '/clone', projectCwd: '/project',
+    const result = await actual.commitAndPushEffect({ cwd: createCleanClone(), projectCwd: '/project',
       prExecutionContext: { prNumber: 123, headBranch: 'feature/pr', baseBranch: 'main', headSha,
         headRepositoryUrl: '/remote', headRepositoryPushUrls: [authUrl] } } as never, { pr: 123 });
 

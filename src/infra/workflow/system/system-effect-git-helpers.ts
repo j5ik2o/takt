@@ -72,10 +72,5 @@ export function captureBaseMergeStart(cwd: string, branch: string): MergeStart {
 }
 
 export function mergeBaseBranch(cwd: string, branch: string): void {
-  runGit(cwd, buildGitMergeArgs({ kind: 'merge', ffMode: 'ff', ref: buildRemoteTrackingRef(branch), noAutostash: true }));
-}
-
-export function isMergeInProgressError(error: unknown): boolean {
-  const detail = getCommandErrorDetail(error);
-  return detail.includes('MERGE_HEAD exists') || detail.includes('You have not concluded your merge');
+  runGit(cwd, buildGitMergeArgs({ kind: 'merge', ffMode: 'ff', ref: buildRemoteTrackingRef(branch), noAutostash: true, noCommit: true }));
 }

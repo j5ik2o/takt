@@ -354,6 +354,8 @@ export const MCP_APPROVED_READER_ALLOWLIST = [
   { caller: "src/infra/task/enqueuedTaskFile.ts", callee: "src/infra/config/loaders/workflowResolver.ts", symbol: "loadWorkflowByIdentifier" },
   { caller: "src/infra/task/enqueueService.ts", callee: "node:fs", symbol: "readdirSync" },
   { caller: "src/infra/task/git-merge-gate.ts", callee: "node:fs", symbol: "readFileSync" },
+  { caller: "src/infra/task/git-merge-gate.ts", callee: "node:fs", symbol: "readdirSync" },
+  { caller: "src/infra/task/git-merge-gate.ts", callee: "node:fs", symbol: "realpathSync" },
   { caller: "src/infra/task/gitRepositoryDirectory.ts", callee: "node:fs/promises", symbol: "realpath" },
   { caller: "src/infra/task/mapper.ts", callee: "node:fs", symbol: "readFileSync" },
   { caller: "src/infra/task/process.ts", callee: "node:fs", symbol: "readFileSync" },

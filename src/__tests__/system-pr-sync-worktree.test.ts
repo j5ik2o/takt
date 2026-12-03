@@ -1,4 +1,7 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { DebugLogger } from '../shared/utils/debug.js';
 
@@ -14,6 +17,18 @@ const {
   mockRemoveClone: vi.fn(),
   mockRandomBytes: vi.fn(),
   mockResolveCloneBaseDir: vi.fn(),
+}));
+
+vi.mock('node:child_process', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('node:child_process')>()),
+  execFileSync: (_command: string, args: string[], { cwd }: { cwd: string }) => {
+    const gitDir = join(cwd, '.git');
+    if (!existsSync(gitDir)) throw new Error('Not a Git repository');
+    if (args[0] === 'rev-parse' && args[1] === '--absolute-git-dir') return gitDir;
+    if (args[0] === 'rev-parse' && args[1] === '--git-path' && args[2]) return join(gitDir, args[2]);
+    if (args[0] === 'ls-files' && args[1] === '-u') return '';
+    throw new Error(`Unexpected Git command: ${args.join(' ')}`);
+  },
 }));
 
 vi.mock('node:fs', async (importOriginal) => {
@@ -52,6 +67,8 @@ import {
   type PrSyncSession,
 } from '../infra/workflow/system/system-pr-sync-worktree.js';
 
+let cloneBaseDir: string;
+
 beforeEach(() => {
   vi.resetAllMocks();
   let randomByteValue = 1;
@@ -60,7 +77,15 @@ beforeEach(() => {
     randomByteValue += 1;
     return value;
   });
-  mockResolveCloneBaseDir.mockReturnValue('/tmp/takt-worktrees');
+  cloneBaseDir = mkdtempSync(join(tmpdir(), 'takt-pr-sync-worktrees-'));
+  mockResolveCloneBaseDir.mockReturnValue(cloneBaseDir);
+  mockCloneAndIsolate.mockImplementation((_project: string, path: string) => {
+    mkdirSync(join(path, '.git'), { recursive: true });
+  });
+});
+
+afterEach(() => {
+  rmSync(cloneBaseDir, { recursive: true, force: true });
 });
 
 describe('PR sync worktree paths', () => {
@@ -73,8 +98,10 @@ describe('PR sync worktree paths', () => {
       const first = acquirePrSyncSession(store, '/project', 816, 'takt/816/implement-review-flow');
       const second = acquirePrSyncSession(store, '/project', 827, 'takt/827/add-trace-task-metadata');
 
-      expect(first.worktreePath).toMatch(/^\/tmp\/takt-worktrees\/pr-sync-\d+-[a-f0-9]{16}$/);
-      expect(second.worktreePath).toMatch(/^\/tmp\/takt-worktrees\/pr-sync-\d+-[a-f0-9]{16}$/);
+      expect(dirname(first.worktreePath)).toBe(cloneBaseDir);
+      expect(dirname(second.worktreePath)).toBe(cloneBaseDir);
+      expect(basename(first.worktreePath)).toMatch(/^pr-sync-\d+-[a-f0-9]{16}$/);
+      expect(basename(second.worktreePath)).toMatch(/^pr-sync-\d+-[a-f0-9]{16}$/);
       expect(first.worktreePath).not.toBe(second.worktreePath);
       expect(mockCloneAndIsolate).toHaveBeenCalledWith('/project', first.worktreePath);
       expect(mockCloneAndIsolate).toHaveBeenCalledWith('/project', second.worktreePath);
@@ -116,6 +143,18 @@ describe('PR sync worktree paths', () => {
     } finally {
       log.mockRestore();
     }
+  });
+
+  it('keeps the session and directory when Git cannot verify the merge state', () => {
+    mockCloneAndIsolate.mockImplementationOnce((_project: string, path: string) => mkdirSync(path));
+    const store = new Map<number, PrSyncSession>();
+    const session = acquirePrSyncSession(store, '/project', 42, 'feature');
+
+    releasePrSyncSession(store, 42);
+
+    expect(store.get(42)).toBe(session);
+    expect(existsSync(session.worktreePath)).toBe(true);
+    expect(mockRemoveClone).not.toHaveBeenCalled();
   });
 
   it('preserves the checkout error when removing the incomplete session also fails', () => {

@@ -479,7 +479,8 @@ describe('executeWorkflow structuredCaller injection', () => {
   it('PR実行APIが同じPRとcloneのcontextおよび方式をengineへ渡す', async () => {
     const { runWorkflowExecution } = await import('../features/tasks/execute/workflowExecutionApi.js');
     const cloneCwd = join(projectCwd, 'clone');
-    mkdirSync(cloneCwd);
+    const gitDir = join(cloneCwd, '.git');
+    mkdirSync(gitDir, { recursive: true });
     writeWorkflow(projectCwd, '.takt/workflows/merge-context-test.yaml', `name: merge-context-test
 initial_step: check
 steps:
@@ -502,7 +503,19 @@ steps:
       runPathsDirectory: join(projectCwd, '.takt', 'runs'),
     });
     const received = MockWorkflowEngine.lastInstance.receivedOptions;
-    const git = vi.spyOn(childProcess, 'execFileSync').mockReturnValue('feature/pr');
+    const git = vi.spyOn(childProcess, 'execFileSync').mockImplementation((_file, args) => {
+      if (!Array.isArray(args)) throw new Error('expected Git arguments');
+      const [command, option, ref] = args;
+      if (command === 'config') throw Object.assign(new Error('no matching config'), { status: 1 });
+      if (command === 'rev-parse' && option === '--absolute-git-dir') return gitDir;
+      if (command === 'rev-parse' && option === '--git-path' && ref) return join(gitDir, ref);
+      if (command === 'rev-parse' && option === '--verify' && ref === 'HEAD^{commit}') return prExecutionContext.headSha;
+      if (command === 'rev-parse' && option === '--verify' && ref === 'refs/takt/pr-base/main^{commit}') return 'b'.repeat(40);
+      if (command === 'symbolic-ref' && option === '-q') return 'refs/heads/feature/pr';
+      if (command === 'symbolic-ref' && option === '--short') return 'feature/pr';
+      if ((command === 'ls-files' && option === '-u') || command === 'merge') return '';
+      throw new Error(`unexpected Git command: ${args.join(' ')}`);
+    });
     const environment = vi.spyOn(gitEnvironment, 'buildSafeGitEnvironment').mockResolvedValue({});
     const services = (received.systemStepServicesFactory as SystemStepServicesFactory)({
       cwd: cloneCwd, projectCwd, task: 'Review PR 123', prExecutionContext: received.prExecutionContext as typeof prExecutionContext,

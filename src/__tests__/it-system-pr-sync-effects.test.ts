@@ -76,7 +76,11 @@ vi.mock('../infra/service/syncConflictFiles.js', () => ({
 vi.mock('../infra/task/git-merge-gate.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../infra/task/git-merge-gate.js')>()),
   captureMergeStart: vi.fn(() => ({ head: 'p'.repeat(40), ref: 'refs/heads/task/test', mergeHead: 'm'.repeat(40) })),
-  finishPublishedMerge: vi.fn(() => false),
+  acquireMergeLease: vi.fn(() => ({ release: vi.fn() })),
+  assertMergeEnvironment: vi.fn(),
+  assertMergeCloneDisposable: vi.fn(),
+  canAbortStartedMerge: vi.fn(() => true),
+  finishPublishedMerge: vi.fn(() => 'clean'),
 }));
 
 vi.mock('node:child_process', async (importOriginal) => ({
@@ -423,21 +427,13 @@ describe('system workflow PR sync integration', () => {
     const onProviderStream = vi.fn();
     const textEvent = { type: 'text' as const, data: { text: 'Resolving src/file.ts' } };
     const toolEvent = { type: 'tool_output' as const, data: { tool: 'shell', output: 'git status', id: 'tool-1' } };
-    mockExecFileSync
-      .mockReturnValueOnce('')
-      .mockReturnValueOnce('')
-      .mockReturnValueOnce('')
-      .mockImplementationOnce(() => {
+    mockExecFileSync.mockImplementation((_cmd, args) => {
+      const argsArr = args as string[];
+      if (argsArr[0] === 'merge' && argsArr[1] === '--ff') {
         throw createCommandError('merge conflict', 'CONFLICT (content): Merge conflict in src/file.ts');
-      })
-      .mockReturnValueOnce('')
-      .mockReturnValueOnce('')
-      .mockReturnValueOnce('')
-      .mockReturnValueOnce('')
-      .mockImplementationOnce(() => {
-        throw createCommandError('merge conflict', 'CONFLICT (content): Merge conflict in src/file.ts');
-      })
-      .mockReturnValueOnce('');
+      }
+      return '';
+    });
     mockAgentCall.mockImplementation(async (_prompt: string, options: { onStream?: StreamCallback }) => {
       options.onStream?.(textEvent);
       options.onStream?.(toolEvent);

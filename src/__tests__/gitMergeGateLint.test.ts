@@ -24,6 +24,10 @@ it.each([
   "import { execFileSync } from 'node:child_process'; execFileSync('git', ['-c', 'merge.ff=true', '--no-pager', 'merge', 'main']);",
   "import { execFileSync } from 'node:child_process'; const args = ['-C', dir, 'merge', 'main']; execFileSync('git', args);",
   "import { execSync } from 'node:child_process'; execSync('cd repo && git -c core.x=merge merge main');",
+  `execSync('git -C "work tree" merge main');`,
+  `execSync('git -C "work & tree" merge main');`,
+  `execSync('env LC_ALL=C command git merge main');`,
+  `execSync('echo "$(git merge main)"');`,
   "import { execFileSync } from 'node:child_process'; function run() { execFileSync('git', args); } const args = ['merge', 'main']; run();",
 ])('rejects direct git merge outside gate: %s', async (code) => {
   expect(await reports(code)).not.toHaveLength(0);
@@ -49,6 +53,8 @@ it('allows buildGitMergeArgs usage, non-git merge arrays, and non-merge git comm
 
 it.each([
   "import { execSync } from 'node:child_process'; execSync('git log --grep merge');",
+  "execSync('echo git merge');",
+  `execSync('printf "%s" "text; git merge main"');`,
   "import { exec } from 'node:child_process'; exec(`git -C ${dir} log --grep merge`);",
   "import { execSync } from 'node:child_process'; execSync('git -C merge status');",
   "import { execFileSync } from 'node:child_process'; execFileSync('git', ['-C', 'merge', 'status']);",
@@ -56,6 +62,18 @@ it.each([
   "import { execFileSync } from 'node:child_process'; execFileSync('git', [sub, 'merge']);",
 ])('allows git commands whose subcommand is not merge: %s', async (code) => {
   expect(await reports(code)).toEqual([]);
+});
+
+it('uses the latest straight-line assignment to Git arguments', async () => {
+  const read = `let args = ['merge', 'main']; args = ['status']; execFileSync('git', args);`;
+  const merge = `let args = ['status']; args = ['merge', 'main']; execFileSync('git', args);`;
+  expect(await reports(read)).toEqual([]);
+  expect(await reports(merge)).toHaveLength(1);
+});
+
+it('still reports a possible merge following a conditional Git argument reassignment', async () => {
+  const source = `let args = ['merge', 'main']; if (readOnly) args = ['status']; execFileSync('git', args);`;
+  expect(await reports(source)).toHaveLength(1);
 });
 
 it('tracks merge argument arrays by binding, not by name', async () => {

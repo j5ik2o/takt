@@ -19,8 +19,13 @@ vi.mock('../infra/service/syncConflictFiles.js', () => ({
 vi.mock('../infra/task/git-merge-gate.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../infra/task/git-merge-gate.js')>()),
   captureMergeStart: vi.fn(() => ({ head: 'p'.repeat(40), ref: 'refs/heads/task/test-task', mergeHead: 'm'.repeat(40) })),
+  finalizeCleanMerge: vi.fn(),
   finalizeMergeCommit: vi.fn(),
-  finishPublishedMerge: vi.fn(() => false),
+  acquireMergeLease: vi.fn(() => ({ release: vi.fn() })),
+  assertMergeEnvironment: vi.fn(),
+  assertMergeCloneDisposable: vi.fn(),
+  canAbortStartedMerge: vi.fn(() => true),
+  finishPublishedMerge: vi.fn(async () => 'clean'),
 }));
 
 vi.mock('node:fs', async (importOriginal) => ({
@@ -343,10 +348,10 @@ describe('syncBranchWithRoot', () => {
     expect(await syncBranchWithRoot(PROJECT_DIR, task)).toBe(true);
 
     expect(mockExecFileSync).toHaveBeenCalledWith(
-      'git', ['merge', '--ff', '--no-edit', '--no-autostash', 'refs/remotes/root/sync-target'], expect.any(Object),
+      'git', ['merge', '--ff', '--no-edit', '--no-autostash', '--no-commit', 'refs/remotes/root/sync-target'], expect.any(Object),
     );
     expect(vi.mocked(finalizeMergeCommit)).toHaveBeenCalledWith(task.worktreePath, {
-      env: { SAFE_GIT: '1' }, noVerify: true,
+      env: { SAFE_GIT: '1' }, noVerify: true, lease: expect.any(Object),
       start: { head: 'p'.repeat(40), ref: 'refs/heads/task/test-task', mergeHead: 'm'.repeat(40) },
     });
   });
@@ -373,11 +378,11 @@ describe('syncBranchWithRoot', () => {
   it('finishes an earlier published merge with hooks disabled before merging again', async () => {
     const task = makeTask();
     mockExecFileSync.mockReturnValue('' as never);
-    vi.mocked(finishPublishedMerge).mockReturnValueOnce(true);
+    vi.mocked(finishPublishedMerge).mockResolvedValueOnce('cleaned');
 
     expect(await syncBranchWithRoot(PROJECT_DIR, task)).toBe(true);
 
-    expect(vi.mocked(finishPublishedMerge)).toHaveBeenCalledWith(task.worktreePath, { SAFE_GIT: '1' });
+    expect(vi.mocked(finishPublishedMerge)).toHaveBeenCalledWith(task.worktreePath, { SAFE_GIT: '1' }, expect.any(Object));
   });
 
   it('stops without merging, aborting, or pushing when finishing an earlier published merge fails', async () => {

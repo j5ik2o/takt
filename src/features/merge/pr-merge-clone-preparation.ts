@@ -4,6 +4,9 @@ import { cloneAndIsolateAbortable, runGitCommandAbortable } from '../../infra/ta
 import { buildSafeGitEnvironment } from '../../infra/task/git-environment.js';
 import { createPrCloneGitOperations } from '../../infra/workflow/system/pr-clone-git.js';
 import { toLocalBranchRef } from '../../shared/utils/gitBranchValidation.js';
+import { acquireMergeLease, assertMergeCloneDisposable, type MergeLease } from '../../infra/task/git-merge-gate.js';
+import { getErrorMessage } from '../../shared/utils/index.js';
+import { lstatOrUndefined } from '../../shared/utils/private-path-identity.js';
 import { saveCloneMeta } from '../../infra/task/clone-meta.js';
 import { acquireCloneGateForPath, type CloneGateLease } from './clone-swap-gate.js';
 import {
@@ -185,7 +188,28 @@ async function prepareReplacementUnderGate(
   if (inFlight.outcome === 'unknown') {
     return { outcome: 'held', reason: inFlight.reason };
   }
-  await assertCloneSwapEligible(input);
+  let mergeLease: MergeLease | undefined;
+  try {
+    if (lstatOrUndefined(join(input.cwd, '.git')) !== undefined) {
+      const env = await buildSafeGitEnvironment(input.cwd, { allowGitHooks: false, allowGitFilters: false });
+      mergeLease = acquireMergeLease(input.cwd, env);
+      assertMergeCloneDisposable(input.cwd, mergeLease, env);
+    }
+  } catch (error) {
+    mergeLease?.release();
+    return { outcome: 'held', reason: `Preserving PR merge clone in ${input.cwd}: ${getErrorMessage(error)}` };
+  }
+  try {
+    await assertCloneSwapEligible(input);
+    return await replaceEligibleClone(input, lease);
+  } finally {
+    mergeLease?.release();
+  }
+}
+
+async function replaceEligibleClone(
+  input: CloneSwapPreparationInput, lease: CloneGateLease,
+): Promise<CloneSwapPreparationOutcome> {
   const git = buildCloneSwapGit(input.projectCwd, input.abortSignal, input.allowGitHooks);
   const result = await swapUnpreparedPrMergeClone({
     projectDir: input.projectCwd, cwd: input.cwd, taskName: input.taskName, prNumber: input.prNumber,

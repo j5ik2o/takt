@@ -36,6 +36,9 @@ const WORD_TERMINATORS = new Set([' ', '\t', '\n', '\r', ';', '&', '|', '<', '>'
 const REDIRECTION_FD_PATTERN = /^(?:\d+|\{[A-Za-z_][A-Za-z0-9_]*\})$/u;
 const HERE_DOC_DELIMITER_PATTERN = /^[A-Za-z0-9_.-]+$/u;
 const OPEN_SUBSCRIPT_PATTERN = /\[[^\]]*$/u;
+const LEGACY_SUBSTITUTION_ESCAPE_PATTERN = /\\[$`"\\\r\n]/u;
+const ENV_SPLIT_OPTION = '--split-string';
+const ENV_SHORT_SPLIT_OPTION = /^-[0iv]*S/u;
 
 function markUnparseable(parse: ShellParse, detail: string): void {
   parse.unparseable ??= detail;
@@ -121,8 +124,8 @@ function skipHereDocBodies(
  * denied: unclosed quotes / substitutions / parentheses / parameter expansions / here-documents,
  * unquoted here-documents, here-document delimiters outside `[A-Za-z0-9_.-]+`, `<<` inside
  * arithmetic, parameter expansion, or a subscript, process substitution, arithmetic commands `((`,
- * function definitions, and (in
- * evaluateManagerBashCommand) `case`, `coproc`, `function`, and `eval`.
+ * function definitions, ambiguous escapes in legacy command substitutions, and special Bash quoting.
+ * Command evaluation also rejects `case`, `coproc`, `function`, `eval`, and split-string `env`.
  */
 function parseShellSegments(
   command: string,
@@ -167,6 +170,9 @@ function parseShellSegments(
   const parseNested = (from: number, nestedStop: ')' | '`'): number => {
     const nestedArithmetic = nestedStop === ')' && command[from - 2] === '$' && command[from] === '(';
     const end = parseShellSegments(command, from, nestedStop, parse, nestedArithmetic);
+    if (nestedStop === '`' && LEGACY_SUBSTITUTION_ESCAPE_PATTERN.test(command.slice(from, end))) {
+      markUnparseable(parse, 'escape inside legacy command substitution');
+    }
     if (pendingHereDocs.length > 0 && command.slice(from, end).includes('\n')) {
       markUnparseable(parse, 'here-document body inside a nested command');
     }
@@ -244,6 +250,9 @@ function parseShellSegments(
       }
       continue;
     }
+
+    if (ch === '$' && command[i + 1] === "'") markUnparseable(parse, 'ANSI-C quoting');
+    if (ch === '$' && command[i + 1] === '"') markUnparseable(parse, 'locale-translated quoting');
 
     if (ch === '$' && command[i + 1] === '{') {
       parameterBraceDepth += 1;
@@ -410,7 +419,7 @@ function stripReservedWords(tokens: readonly string[]): readonly string[] {
   return tokens.slice(index);
 }
 
-function unwrapCommandPrefix(tokens: readonly string[]): readonly string[] {
+function unwrapCommandPrefix(tokens: readonly string[], parse: ShellParse): readonly string[] {
   let index = 0;
   while (index < tokens.length) {
     const token = tokens[index]!;
@@ -437,7 +446,12 @@ function unwrapCommandPrefix(tokens: readonly string[]): readonly string[] {
           index += 1;
           break;
         }
-        if (arg === '-u' || arg === '--unset' || arg === '-C' || arg === '--chdir' || arg === '-S') {
+        const name = arg.split('=', 1)[0]!;
+        if (ENV_SHORT_SPLIT_OPTION.test(arg) || (name.startsWith('--s') && ENV_SPLIT_OPTION.startsWith(name))) {
+          markUnparseable(parse, 'env split-string option');
+          return [];
+        }
+        if (arg === '-u' || arg === '--unset' || arg === '-C' || arg === '--chdir') {
           index += 2;
           continue;
         }
@@ -499,7 +513,7 @@ export function evaluateManagerBashCommand(command: string): BashGitGuardDecisio
     if (body.length > 0 && UNSUPPORTED_COMMAND_WORDS.has(body[0]!)) {
       unsupportedCommand ??= `${body[0]} command`;
     }
-    const unwrapped = unwrapCommandPrefix(body);
+    const unwrapped = unwrapCommandPrefix(body, parse);
     if (unwrapped[0] === 'eval') {
       unsupportedCommand ??= 'eval command';
     }

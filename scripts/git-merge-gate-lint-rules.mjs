@@ -14,7 +14,9 @@ const GIT_GLOBAL_OPTIONS_WITH_VALUE = new Set([
 ]);
 // Stands for a word whose value is unknown statically (a template expression or a non-literal element).
 const OPAQUE_WORD = null;
-const SHELL_COMMAND_SEPARATOR = /[;&|()`\n]|\$\(/u;
+const SHELL_COMMAND_SEPARATOR = /[;&|\n]/u;
+const SHELL_PREFIX_WORDS = new Set(['if', 'then', 'elif', 'else', 'while', 'until', 'do', '!', '{', '}']);
+const SHELL_ASSIGNMENT = /^[A-Za-z_][A-Za-z_0-9]*=/u;
 
 /**
  * Returns the git subcommand named by `words` (the words after the `git` executable),
@@ -37,15 +39,36 @@ function isGitExecutableWord(word) {
   return typeof word === 'string' && (word === 'git' || word === 'git.exe' || word.endsWith('/git'));
 }
 
-function shellInvokesGitMerge(words) {
-  for (const segment of words) {
-    for (let index = 0; index < segment.length; index += 1) {
-      if (isGitExecutableWord(segment[index]) && gitSubcommand(segment.slice(index + 1)) === 'merge') {
-        return true;
-      }
+function shellCommandIndex(words) {
+  let index = 0;
+  while (typeof words[index] === 'string') {
+    const word = words[index];
+    if (SHELL_PREFIX_WORDS.has(word) || SHELL_ASSIGNMENT.test(word)) {
+      index += 1;
+      continue;
     }
+    if (word === 'command' || word === 'exec' || word === 'time' || word === 'env') {
+      index += 1;
+      if (word === 'command' && (words[index] === '-v' || words[index] === '-V')) return undefined;
+      while (typeof words[index] === 'string' && words[index].startsWith('-')) {
+        const option = words[index++];
+        if (option === '--') break;
+        if (word === 'env' && (option === '-u' || option === '--unset')) index += 1;
+        if (word === 'exec' && option === '-a') index += 1;
+      }
+      continue;
+    }
+    return index;
   }
-  return false;
+  return undefined;
+}
+
+function shellInvokesGitMerge(segments) {
+  return segments.some((words) => {
+    const index = shellCommandIndex(words);
+    return index !== undefined && isGitExecutableWord(words[index])
+      && gitSubcommand(words.slice(index + 1)) === 'merge';
+  });
 }
 
 function filenameOf(context) {
@@ -67,46 +90,80 @@ function staticStringValue(node) {
   return undefined;
 }
 
-/** Splits a static shell string (or template literal) into command segments of words. */
+/** Collects static words by command. An interpolation or substitution makes its outer word opaque. */
 function shellWords(node) {
-  if (node === null || node === undefined) return undefined;
-  let parts;
-  if (node.type === 'Literal' && typeof node.value === 'string') {
-    parts = [node.value];
-  } else if (node.type === 'TemplateLiteral') {
-    parts = [];
-    node.quasis.forEach((quasi, index) => {
-      parts.push(quasi.value.cooked ?? quasi.value.raw ?? '');
-      if (index < node.expressions.length) parts.push(OPAQUE_WORD);
-    });
+  let source;
+  if (node?.type === 'Literal' && typeof node.value === 'string') {
+    source = node.value;
+  } else if (node?.type === 'TemplateLiteral') {
+    source = node.quasis.map((quasi) => quasi.value.cooked ?? quasi.value.raw).join('\0');
   } else {
     return undefined;
   }
-  const segments = [[]];
-  let pending = '';
-  const flushWord = () => {
-    if (pending.length > 0) segments.at(-1).push(pending.replaceAll(/["']/gu, ''));
-    pending = '';
-  };
-  for (const part of parts) {
-    if (part === OPAQUE_WORD) {
-      pending += '\0';
-      continue;
-    }
-    for (const piece of part.split(/(\s+|\$\(|[;&|()`\n])/u)) {
-      if (piece === '') continue;
-      if (SHELL_COMMAND_SEPARATOR.test(piece)) {
-        flushWord();
-        segments.push([]);
-      } else if (/^\s+$/u.test(piece)) {
+
+  const segments = [];
+  function scan(start, end) {
+    let words = [];
+    let word = '';
+    let started = false;
+    let quote = '';
+    const append = (value) => {
+      started = true;
+      word += value;
+    };
+    const flushWord = () => {
+      if (started) words.push(word.includes('\0') ? OPAQUE_WORD : word);
+      word = '';
+      started = false;
+    };
+    const flushCommand = () => {
+      flushWord();
+      if (words.length > 0) segments.push(words);
+      words = [];
+    };
+
+    for (let index = start; index < source.length; index += 1) {
+      const char = source[index];
+      const next = source[index + 1];
+      if (quote === "'") {
+        if (char === quote) quote = '';
+        else append(char);
+      } else if (char === '\\' && next !== undefined
+        && (quote === '' || ['$', '`', '"', '\\', '\n'].includes(next))) {
+        if (next !== '\n') append(next);
+        index += 1;
+      } else if (char === quote) {
+        quote = '';
+      } else if (!quote && char === end) {
+        flushCommand();
+        return index;
+      } else if (char === '$' && next === '(') {
+        index = scan(index + 2, ')');
+        append('\0');
+      } else if (char === '`') {
+        index = scan(index + 1, '`');
+        append('\0');
+      } else if (quote) {
+        append(char);
+      } else if (char === '"' || char === "'") {
+        quote = char;
+        started = true;
+      } else if (char === '(') {
+        flushCommand();
+        index = scan(index + 1, ')');
+      } else if (SHELL_COMMAND_SEPARATOR.test(char)) {
+        flushCommand();
+      } else if (/\s/u.test(char)) {
         flushWord();
       } else {
-        pending += piece;
+        append(char);
       }
     }
+    flushCommand();
+    return source.length;
   }
-  flushWord();
-  return segments.map((segment) => segment.map((word) => (word.includes('\0') ? OPAQUE_WORD : word)));
+  scan(0, '');
+  return segments;
 }
 
 function arrayWords(node) {
@@ -130,6 +187,40 @@ function resolveVariable(sourceCode, identifier) {
     if (reference !== undefined) return reference.resolved;
   }
   return null;
+}
+
+/** Returns the containing statement only for a whole, unconditional binding write. */
+function directWriteStatement(reference) {
+  const { identifier } = reference;
+  const parent = identifier.parent;
+  if (parent?.type === 'VariableDeclarator' && parent.id === identifier) return parent.parent;
+  if (parent?.type === 'AssignmentExpression' && parent.operator === '=' && parent.left === identifier
+    && parent.parent?.type === 'ExpressionStatement') {
+    return parent.parent;
+  }
+  return undefined;
+}
+
+function isMergeBindingAtCall(variable, argument) {
+  const writes = variable.references.filter((reference) => reference.isWrite());
+  const call = argument.parent;
+  const statement = call?.parent;
+  const block = statement?.parent;
+  if (statement?.type === 'ExpressionStatement' && statement.expression === call
+    && (block?.type === 'Program' || block?.type === 'BlockStatement')
+    && writes.every((write) => directWriteStatement(write)?.parent === block)) {
+    // These writes and the call are sibling statements in one statement list.
+    const preceding = writes.filter((write) => write.identifier.range[0] < statement.range[0]);
+    const latest = preceding.reduce((left, right) =>
+      left.identifier.range[0] < right.identifier.range[0] ? right : left, preceding[0]);
+    const words = arrayWords(latest?.writeExpr);
+    const subcommand = words === undefined ? undefined : gitSubcommand(words);
+    if (subcommand !== undefined) return subcommand === 'merge';
+    return preceding.some((write) => isMergeArgsArray(write.writeExpr));
+  }
+
+  // A conditional or cross-scope write may reach the call, so retain known merge values.
+  return writes.some((write) => isMergeArgsArray(write.writeExpr));
 }
 
 function calleeName(node) {
@@ -166,16 +257,9 @@ const gitMergeThroughGate = {
   create(context) {
     if (isGateFile(context)) return {};
     const sourceCode = context.sourceCode;
-    const mergeArgVariables = new Set();
     const gitCallIdentifierArgs = [];
 
     return {
-      VariableDeclarator(node) {
-        if (node.id.type !== 'Identifier' || !isMergeArgsArray(node.init)) return;
-        for (const variable of sourceCode.getDeclaredVariables(node)) {
-          mergeArgVariables.add(variable);
-        }
-      },
       ArrayExpression(node) {
         if (!isMergeArgsArray(node)) return;
         const parent = node.parent;
@@ -201,7 +285,7 @@ const gitMergeThroughGate = {
       'Program:exit'() {
         for (const arg of gitCallIdentifierArgs) {
           const variable = resolveVariable(sourceCode, arg);
-          if (variable !== null && mergeArgVariables.has(variable)) {
+          if (variable !== null && isMergeBindingAtCall(variable, arg)) {
             context.report({ node: arg, messageId: 'directMergeArgs' });
           }
         }

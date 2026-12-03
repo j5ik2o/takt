@@ -73,8 +73,13 @@ vi.mock('../infra/service/syncConflictFiles.js', () => ({
 vi.mock('../infra/task/git-merge-gate.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../infra/task/git-merge-gate.js')>()),
   captureMergeStart: vi.fn(() => ({ head: 'p'.repeat(40), ref: 'refs/heads/task/test-branch', mergeHead: 'm'.repeat(40) })),
+  finalizeCleanMerge: vi.fn(),
   finalizeMergeCommit: vi.fn(),
-  finishPublishedMerge: vi.fn(() => false),
+  acquireMergeLease: vi.fn(() => ({ release: vi.fn() })),
+  assertMergeEnvironment: vi.fn(),
+  assertMergeCloneDisposable: vi.fn(),
+  canAbortStartedMerge: vi.fn(() => true),
+  finishPublishedMerge: vi.fn(async () => 'clean'),
 }));
 
 vi.mock('node:child_process', () => ({
@@ -2587,7 +2592,7 @@ describe('DefaultSystemStepServices', () => {
     );
     expect(mockExecFileSync).toHaveBeenCalledWith(
       'git',
-      ['merge', '--ff', '--no-edit', '--no-autostash', 'refs/remotes/origin/improve'],
+      ['merge', '--ff', '--no-edit', '--no-autostash', '--no-commit', 'refs/remotes/origin/improve'],
       expect.any(Object),
     );
   });
@@ -3433,7 +3438,7 @@ describe('DefaultSystemStepServices', () => {
     expect(mockExecFileSync).toHaveBeenCalledWith('git', ['merge', '--abort'], expect.any(Object));
   });
 
-  it('aborts stale merge state before retrying resolve_conflicts_with_ai', async () => {
+  it('preserves stale merge state during resolve_conflicts_with_ai', async () => {
     mockFetchPrReviewComments.mockReturnValue({
       number: 42,
       title: 'Follow-up PR',
@@ -3471,12 +3476,14 @@ describe('DefaultSystemStepServices', () => {
     );
 
     expect(result).toEqual({
-      success: true,
-      failed: false,
+      success: false,
+      failed: true,
       conflicted: false,
+      error: expect.stringContaining('MERGE_HEAD exists'),
     });
-    expect(mockExecFileSync).toHaveBeenCalledWith('git', ['merge', '--abort'], expect.any(Object));
-    expect(mockAgentCall).toHaveBeenCalled();
+    expect(mergeBaseCalls).toBe(1);
+    expect(mockExecFileSync).not.toHaveBeenCalledWith('git', ['merge', '--abort'], expect.any(Object));
+    expect(mockAgentCall).not.toHaveBeenCalled();
   });
 
   it.each([

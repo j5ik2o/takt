@@ -98,6 +98,12 @@ describe('evaluateManagerBashCommand shell syntax (#226 案F)', () => {
     'echo $((1 + 2))',
     'files=()',
     'echo "${HOME}" ${PATH:-/bin}',
+    'printf "%s" "$(git status --short)"',
+    'echo "`git status --short`"',
+    'env -i -u HOME LANG=C git status --short',
+    'printf "%s" "text $\'example\'"',
+    "printf '%s' 'text $\"example\"'",
+    'printf "%s" \\$\'example\'',
     "cat <<'EOF'\ndon't\nEOF\ngit status",
     "cat <<\\EOF\ngit push origin main\nEOF",
     'cat <<-"EOF"\n\tgit merge origin/main\n\tEOF\necho done',
@@ -133,6 +139,12 @@ describe('evaluateManagerBashCommand shell syntax (#226 案F)', () => {
     ['coproc git status', 'coproc command'],
     ['eval echo hi', 'eval command'],
     ['command eval echo hi', 'eval command'],
+    ['echo `echo \\$HOME`', 'escape inside legacy command substitution'],
+    ["printf '%s' $'ordinary text'", 'ANSI-C quoting'],
+    ['printf "%s" $"ordinary text"', 'locale-translated quoting'],
+    ["env -S 'printf hello'", 'env split-string option'],
+    ["env --split-string='printf hello'", 'env split-string option'],
+    ["env -iS 'printf hello'", 'env split-string option'],
   ])('denies syntax the guard does not model: %j', (command, detail) => {
     const decision = evaluateManagerBashCommand(command);
     expect(decision.allowed).toBe(false);

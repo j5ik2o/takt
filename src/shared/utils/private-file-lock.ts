@@ -135,7 +135,7 @@ interface TryAcquireResult {
   removedOwn?: boolean;
 }
 
-function tryAcquirePrivateFileLock(lockPath: string): TryAcquireResult {
+function tryAcquirePrivateFileLock(lockPath: string, recover = true): TryAcquireResult {
   const holder: LockHolder = { pid: process.pid, token: randomUUID() };
   const content = JSON.stringify(holder);
   try {
@@ -169,6 +169,7 @@ function tryAcquirePrivateFileLock(lockPath: string): TryAcquireResult {
       throw error;
     }
   }
+  if (!recover) return {};
   let removedOwn = false;
   try { removedOwn = recoverUnchangedDeadHolder(lockPath); } catch (error) {
     // A holder can release the lock between the recovery snapshot's stat and open.
@@ -230,17 +231,19 @@ export interface PrivateFileLockHandle {
 /**
  * Try once without waiting. Returns the held lock, or a timeout error when another holder has it;
  * a batched caller keeps that item for the next attempt instead of queueing.
+ * Set recover to false when the holder's child processes can outlive it.
  */
 export function tryAcquirePrivateFileLockHandle(
   lockPath: string,
+  options: { readonly recover?: boolean } = {},
 ): PrivateFileLockHandle | { readonly acquired: false; readonly reason: Error } {
   ensurePrivateDirectory(dirname(lockPath));
-  const result = tryAcquirePrivateFileLock(lockPath);
+  const result = tryAcquirePrivateFileLock(lockPath, options.recover);
   if (result.acquired === undefined) {
     return { acquired: false, reason: new PrivateFileLockTimeoutError(lockPath) };
   }
   const acquired = result.acquired;
-  return { acquired: true, release: () => releasePrivateFileLock(lockPath, acquired) };
+  return { acquired: true, release: () => releasePrivateFileLock(lockPath, acquired, options.recover) };
 }
 
 export function runPrivateFileExclusive<Result>(
@@ -254,12 +257,13 @@ export function runPrivateFileExclusive<Result>(
 function releasePrivateFileLock(
   lockPath: string,
   acquired: AcquiredPrivateFileLock,
+  recover = true,
 ): unknown {
   let removed: boolean;
   try {
     removed = removeLockIfUnchanged(lockPath, acquired);
   } catch (error) {
-    if (!(error instanceof PrivateArtifactPublicationConflictError)) {
+    if (recover && !(error instanceof PrivateArtifactPublicationConflictError)) {
       orphanedLocks.set(resolve(lockPath), acquired);
     }
     return error;

@@ -1,4 +1,7 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({ git: vi.fn(), commit: vi.fn(), resolver: vi.fn(), network: vi.fn(), environment: vi.fn(), capture: vi.fn(), validate: vi.fn(), finalize: vi.fn() }));
 vi.mock('node:child_process', () => ({ execFileSync: mocks.git }));
 vi.mock('../infra/task/git.js', () => ({ stageAndCommit: mocks.commit }));
@@ -21,18 +24,74 @@ const options: SystemStepServicesOptions = {
     headSha: 'a'.repeat(40), headRepositoryUrl: '/fork', headRepositoryPushUrls: ['/fork'] },
 };
 describe('PR clone code effects', () => {
+  const head = 'b'.repeat(40);
+  const mergeHead = 'a'.repeat(40);
+  let cloneDir: string;
+  let gitDir: string;
+  let mergeInProgress: boolean;
+  let readUnmerged: () => string;
+
+  function setMergeInProgress(inProgress: boolean): void {
+    mergeInProgress = inProgress;
+    const mergeFiles = [
+      ['MERGE_HEAD', mergeHead + '\n'],
+      ['MERGE_MSG', 'Merge main\n'],
+    ] as const;
+    for (const [name, content] of mergeFiles) {
+      const path = join(gitDir, name);
+      if (inProgress) writeFileSync(path, content);
+      else rmSync(path, { force: true });
+    }
+  }
+
+  function mockMergeConflict(mergeError: string, abortError?: string): void {
+    const git = mocks.git.getMockImplementation()!;
+    mocks.git.mockImplementation((command, args: string[], ...rest: unknown[]) => {
+      if (args[0] !== 'merge') return git(command, args, ...rest);
+      if (args[1] === '--abort') {
+        if (abortError) throw new Error(abortError);
+        setMergeInProgress(false);
+        return '';
+      }
+      setMergeInProgress(true);
+      throw new Error(mergeError);
+    });
+  }
+
   beforeEach(() => {
     vi.resetAllMocks();
+    cloneDir = mkdtempSync(join(tmpdir(), 'takt-pr-clone-effects-'));
+    gitDir = join(cloneDir, '.git');
+    mkdirSync(gitDir);
+    writeFileSync(join(gitDir, 'index'), '');
+    mergeInProgress = false;
+    readUnmerged = () => 'unmerged index';
     mocks.git.mockImplementation((_command, args: string[]) => {
-      if (args[0] === 'config') throw Object.assign(new Error('No matching config'), { status: 1 });
-      if (args[0] === 'rev-parse' && args.includes('MERGE_HEAD')) throw Object.assign(new Error('no merge'), { status: 1 });
-      return args[0] === 'symbolic-ref' ? 'feature/pr' : args[0] === 'rev-parse' ? 'b'.repeat(40) : '';
+      const [command, option, path] = args;
+      if (command === 'config') throw Object.assign(new Error('No matching config'), { status: 1 });
+      if (command === 'symbolic-ref') return option === '--short' ? 'feature/pr' : 'refs/heads/feature/pr';
+      if (command === 'ls-files') return mergeInProgress ? readUnmerged() : '';
+      if (command !== 'rev-parse') return '';
+      if (option === '--absolute-git-dir') return gitDir;
+      if (option === '--git-path' && path) return join(gitDir, path);
+      if (option === '--verify' && path === 'refs/takt/pr-base/main^{commit}') return mergeHead;
+      if (option === '-q') {
+        if (!mergeInProgress) throw Object.assign(new Error('No merge ref'), { status: 1 });
+        if (args[3] === 'MERGE_HEAD') return mergeHead;
+        if (args[3] === 'ORIG_HEAD') return head;
+      }
+      if (option === 'HEAD' || (option === '--verify' && (path === 'HEAD' || path === 'HEAD^{commit}'))) return head;
+      throw new Error(`Unexpected Git command: ${args.join(' ')}`);
     });
     mocks.commit.mockResolvedValue(undefined);
     mocks.resolver.mockResolvedValue({ status: 'done' });
     mocks.environment.mockResolvedValue({ SAFE_GIT: '1' });
     mocks.network.mockResolvedValue({ stdout: '', stderr: '' });
     mocks.capture.mockReturnValue({ validateAndStage: mocks.validate });
+  });
+
+  afterEach(() => {
+    rmSync(cloneDir, { recursive: true, force: true });
   });
 
   it('PRの取得・pushをclone内の通常Gitと設定で行う', async () => {
@@ -136,17 +195,12 @@ describe('PR clone code effects', () => {
   it('同期はbaseを同じcloneに取り込みpushを後続effectへ委ねる', async () => {
     expect(await syncPrCloneEffect(options, { pr: 123 }, false)).toMatchObject({ success: true });
     expect(mocks.network).toHaveBeenCalledWith('/clone', ['fetch', '--force', 'base', 'refs/heads/main:refs/takt/pr-base/main'], undefined,
-      expect.objectContaining({ SAFE_GIT: '1' }));
+      expect.objectContaining({ SAFE_GIT: '1' }), undefined, { waitForCloseOnAbort: true });
     expect(mocks.git.mock.calls.some(([, args]) => args[0] === 'push')).toBe(false);
     expect(mocks.resolver).not.toHaveBeenCalled();
   });
   it('競合時はmergeをabortし未解決として後続判断へ返す', async () => {
-    mocks.git.mockImplementation((_cmd, args: string[]) => {
-      if (args[0] === 'symbolic-ref') return 'feature/pr';
-      if (args[0] === 'merge' && args[1] !== '--abort') throw new Error('CONFLICT: Automatic merge failed');
-      if (args[0] === 'ls-files') return 'unmerged index';
-      return '';
-    });
+    mockMergeConflict('CONFLICT: Automatic merge failed');
     expect(await syncPrCloneEffect(options, { pr: 123 }, false)).toMatchObject({
       conflicted: true, success: false, failed: false, error: expect.stringContaining('CONFLICT: Automatic merge failed'),
     });
@@ -154,12 +208,7 @@ describe('PR clone code effects', () => {
     expect(mocks.resolver).not.toHaveBeenCalled();
   });
   it('AI解決後も競合indexが残ればcommitせず失敗する', async () => {
-    mocks.git.mockImplementation((_cmd, args: string[]) => {
-      if (args[0] === 'symbolic-ref') return 'feature/pr';
-      if (args[0] === 'merge' && args[1] !== '--abort') throw new Error('CONFLICT');
-      if (args[0] === 'ls-files') return 'unmerged index';
-      return '';
-    });
+    mockMergeConflict('CONFLICT');
     mocks.validate.mockImplementation(() => { throw new Error('Unmerged files remain after runtime staging'); });
     expect(await syncPrCloneEffect(options, { pr: 123 }, true)).toMatchObject({ success: false, conflicted: true });
     expect(mocks.resolver).toHaveBeenCalledWith({ projectCwd: '/project', cwd: '/clone', originalInstruction: 'Review PR' });
@@ -168,12 +217,7 @@ describe('PR clone code effects', () => {
   it('PR clone の競合解決へストリーム生成を渡す', async () => {
     const onStream = vi.fn();
     const createProviderStream = vi.fn(() => onStream);
-    mocks.git.mockImplementation((_cmd, args: string[]) => {
-      if (args[0] === 'symbolic-ref') return 'feature/pr';
-      if (args[0] === 'merge' && args[1] !== '--abort') throw new Error('CONFLICT');
-      if (args[0] === 'ls-files') return 'unmerged index';
-      return '';
-    });
+    mockMergeConflict('CONFLICT');
     mocks.resolver.mockImplementation(async ({ createProviderStream: createStream }) => {
       createStream('codex', 'gpt-5.4')?.({ type: 'text', data: { text: 'Resolving conflict' } });
       return { status: 'error', error: 'resolution failed' };
@@ -186,23 +230,8 @@ describe('PR clone code effects', () => {
     expect(onStream).toHaveBeenCalledWith({ type: 'text', data: { text: 'Resolving conflict' } });
   });
   it('AI解決した同じcloneの変更を安全設定でcommitする', async () => {
-    let indexReads = 0;
-    let mergeInProgress = false;
-    mocks.git.mockImplementation((_cmd, args: string[]) => {
-      if (args[0] === 'symbolic-ref') return 'feature/pr';
-      if (args[0] === 'merge' && args[1] !== '--abort') {
-        mergeInProgress = true;
-        throw new Error('CONFLICT');
-      }
-      if (args[0] === 'ls-files') return indexReads++ === 0 ? 'unmerged index' : '';
-      if (args[0] === 'rev-parse' && args[3] === 'MERGE_HEAD') {
-        if (mergeInProgress) return 'a'.repeat(40);
-        throw Object.assign(new Error('MERGE_HEAD not found'), { status: 1 });
-      }
-      if (args[0] === 'rev-parse') return 'b'.repeat(40);
-      return '';
-    });
-    mocks.finalize.mockImplementation(() => { mergeInProgress = false; });
+    mockMergeConflict('CONFLICT');
+    mocks.finalize.mockImplementation(() => { setMergeInProgress(false); });
     const allowed = { ...options, allowGitFilters: true };
     expect(await syncPrCloneEffect(allowed, { pr: 123 }, true)).toMatchObject({ success: true });
     expect(mocks.environment).toHaveBeenCalledWith('/clone', { ...allowed, allowGitFilters: false });
@@ -212,7 +241,9 @@ describe('PR clone code effects', () => {
     expect(mocks.validate.mock.invocationCallOrder[0]).toBeLessThan(mocks.finalize.mock.invocationCallOrder[0]!);
     expect(mocks.finalize).toHaveBeenCalledWith('/clone', {
       env: expect.objectContaining({ SAFE_GIT: '1' }),
-      start: { head: 'b'.repeat(40), ref: 'feature/pr', mergeHead: 'b'.repeat(40) },
+      lease: expect.objectContaining({ release: expect.any(Function) }),
+      signal: undefined,
+      start: { head, ref: 'refs/heads/feature/pr', mergeHead },
     });
     expect(mocks.commit).not.toHaveBeenCalled();
   });
@@ -222,13 +253,7 @@ describe('PR clone code effects', () => {
     ['preserve', true, false],
     ['abortable', true, true],
   ] as const)('finalizeの停止kind=%sでは競合表示=%s・abort=%sにする', async (kind, conflicted, aborted) => {
-    mocks.git.mockImplementation((_cmd, args: string[]) => {
-      if (args[0] === 'symbolic-ref') return 'feature/pr';
-      if (args[0] === 'merge' && args[1] !== '--abort') throw new Error('CONFLICT');
-      if (args[0] === 'ls-files') return 'unmerged index';
-      if (args[0] === 'rev-parse') return 'b'.repeat(40);
-      return '';
-    });
+    mockMergeConflict('CONFLICT');
     mocks.finalize.mockImplementation(() => { throw new MergeFinalizeError(kind, `stopped: ${kind}`); });
 
     expect(await syncPrCloneEffect(options, { pr: 123 }, true)).toMatchObject({
@@ -239,11 +264,7 @@ describe('PR clone code effects', () => {
   });
 
   it('進行中のmergeがあればstage・commit・pushの前に止め競合解消stepへ案内する', async () => {
-    const base = mocks.git.getMockImplementation()!;
-    mocks.git.mockImplementation((command, args: string[], ...rest: unknown[]) => {
-      if (args[0] === 'rev-parse' && args.includes('MERGE_HEAD')) return 'a'.repeat(40);
-      return base(command, args, ...rest);
-    });
+    setMergeInProgress(true);
 
     const result = await commitAndPushEffect(options, { pr: 123 });
 
@@ -275,13 +296,13 @@ describe('PR clone code effects', () => {
     const safe = { GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null',
       GIT_CONFIG_KEY_1: 'filter.test.required', GIT_CONFIG_VALUE_1: 'false' };
     mocks.environment.mockResolvedValue(safe);
-    mocks.git.mockImplementation((_cmd, args: string[]) => {
-      if (args[0] === 'symbolic-ref') return 'feature/pr';
+    const git = mocks.git.getMockImplementation()!;
+    mocks.git.mockImplementation((command, args: string[], ...rest: unknown[]) => {
       if (args[0] === 'config') return 'merge.audit.driver\0merge.nested.driver\0';
-      return '';
+      return git(command, args, ...rest);
     });
     expect(await syncPrCloneEffect(options, { pr: 123 }, false)).toMatchObject({ success: true });
-    expect(mocks.git).toHaveBeenCalledWith('git', ['merge', '--ff', '--no-edit', '--no-autostash', 'refs/takt/pr-base/main'], expect.objectContaining({
+    expect(mocks.git).toHaveBeenCalledWith('git', ['merge', '--ff', '--no-edit', '--no-autostash', '--no-commit', 'refs/takt/pr-base/main'], expect.objectContaining({
       env: { ...safe, GIT_CONFIG_COUNT: '4', GIT_CONFIG_KEY_2: 'merge.audit.driver', GIT_CONFIG_VALUE_2: 'false',
         GIT_CONFIG_KEY_3: 'merge.nested.driver', GIT_CONFIG_VALUE_3: 'false' },
     }));
@@ -289,10 +310,10 @@ describe('PR clone code effects', () => {
   });
 
   it.each([1, 128])('設定列挙のstatus=%sを該当なしと実エラーに分ける', async (status) => {
-    mocks.git.mockImplementation((_cmd, args: string[]) => {
-      if (args[0] === 'symbolic-ref') return 'feature/pr';
+    const git = mocks.git.getMockImplementation()!;
+    mocks.git.mockImplementation((command, args: string[], ...rest: unknown[]) => {
       if (args[0] === 'config') throw Object.assign(new Error('config read failed'), { status });
-      return '';
+      return git(command, args, ...rest);
     });
     const result = await syncPrCloneEffect(options, { pr: 123 }, false);
     expect(result).toMatchObject({ success: status === 1, failed: status !== 1, conflicted: false });
@@ -300,12 +321,8 @@ describe('PR clone code effects', () => {
   });
 
   it('未解決indexの読取失敗を競合なしへ変換しない', async () => {
-    mocks.git.mockImplementation((_cmd, args: string[]) => {
-      if (args[0] === 'symbolic-ref') return 'feature/pr';
-      if (args[0] === 'merge' && args[1] !== '--abort') throw new Error('merge failed');
-      if (args[0] === 'ls-files') throw new Error('index read failed');
-      return '';
-    });
+    mockMergeConflict('merge failed');
+    readUnmerged = () => { throw new Error('index read failed'); };
     expect(await syncPrCloneEffect(options, { pr: 123 }, true))
       .toMatchObject({ success: false, failed: true, error: expect.stringContaining('index read failed') });
     expect(mocks.resolver).not.toHaveBeenCalled();
@@ -313,13 +330,7 @@ describe('PR clone code effects', () => {
   });
 
   it('resolver例外とabort失敗の両方を保存する', async () => {
-    mocks.git.mockImplementation((_cmd, args: string[]) => {
-      if (args[0] === 'symbolic-ref') return 'feature/pr';
-      if (args[0] === 'merge' && args[1] !== '--abort') throw new Error('merge failed');
-      if (args[0] === 'merge') throw new Error('abort failed');
-      if (args[0] === 'ls-files') return 'unmerged index';
-      return '';
-    });
+    mockMergeConflict('merge failed', 'abort failed');
     mocks.resolver.mockRejectedValue(new Error('resolver failed'));
     const result = await syncPrCloneEffect(options, { pr: 123 }, true);
     expect(result).toMatchObject({ failed: true, conflicted: true, error: expect.stringContaining('resolver failed') });
@@ -330,13 +341,7 @@ describe('PR clone code effects', () => {
   it('AI解決しない競合でもabort失敗が元のmerge理由を失わせない', async () => {
     const mergeError = 'custom driver merge failed';
     const abortError = 'abort cleanup rejected';
-    mocks.git.mockImplementation((_cmd, args: string[]) => {
-      if (args[0] === 'symbolic-ref') return 'feature/pr';
-      if (args[0] === 'merge' && args[1] !== '--abort') throw new Error(mergeError);
-      if (args[0] === 'merge') throw new Error(abortError);
-      if (args[0] === 'ls-files') return 'unmerged index';
-      return '';
-    });
+    mockMergeConflict(mergeError, abortError);
 
     const result = await syncPrCloneEffect(options, { pr: 123 }, false);
 
@@ -351,13 +356,7 @@ describe('PR clone code effects', () => {
   it.each(['blocked', 'done'])('AIのstatus=%sで未解決の場合もabort失敗がresolver理由を失わせない', async (status) => {
     const resolverError = 'resolver left conflicts unresolved';
     const abortError = 'abort cleanup rejected';
-    mocks.git.mockImplementation((_cmd, args: string[]) => {
-      if (args[0] === 'symbolic-ref') return 'feature/pr';
-      if (args[0] === 'merge' && args[1] !== '--abort') throw new Error('custom driver merge failed');
-      if (args[0] === 'merge') throw new Error(abortError);
-      if (args[0] === 'ls-files') return 'unmerged index';
-      return '';
-    });
+    mockMergeConflict('custom driver merge failed', abortError);
     mocks.resolver.mockResolvedValue({ status, error: resolverError });
     if (status === 'done') mocks.validate.mockImplementation(() => { throw new Error(resolverError); });
 

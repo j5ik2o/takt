@@ -1,7 +1,14 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { readFileSync, readdirSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createLogger, getErrorMessage } from '../../shared/utils/index.js';
+
+import { readPrivateFileState, writeNewPrivateFileWithMode, writePrivateFile } from '../../shared/utils/private-file.js';
+import { tryAcquirePrivateFileLockHandle } from '../../shared/utils/private-file-lock.js';
+
+import { GitProcessExitUnconfirmedError, runGitCommandBytes } from './clone-exec.js';
+import { suppressMergeDrivers } from './git-merge-environment.js';
+import { lstatOrUndefined } from '../../shared/utils/private-path-identity.js';
 
 const log = createLogger('git-merge-gate');
 
@@ -13,6 +20,7 @@ export type GitMergeArgsSpec =
       readonly ffMode: GitMergeFastForwardMode;
       readonly ref: string;
       readonly noEdit?: boolean;
+      readonly noCommit?: boolean;
       /** Pass `--no-autostash` for merges that finalizeMergeCommit concludes (it refuses MERGE_AUTOSTASH). */
       readonly noAutostash?: boolean;
     }
@@ -56,23 +64,27 @@ export interface MergeStart {
 export interface FinalizeMergeCommitOptions {
   readonly env?: NodeJS.ProcessEnv;
   readonly noVerify?: boolean;
+  readonly signal?: AbortSignal;
+  /** Use native merge hooks for the conflict-free merge this operation just started. */
+  readonly automatic?: 'inherit' | 'safe';
+  readonly lease?: MergeLease;
   /** Set only when this call started the merge; without it a failure is never reported as abortable. */
   readonly start?: MergeStart;
 }
 
 /**
  * - `abortable`: nothing was published and the merge state is still the one `start` describes.
- * - `preserve`: nothing was published; the merge state must be left for the user (unknown origin,
- *   moved branch, hook-changed index, autostash, missing ORIG_HEAD).
+ * - `preserve`: publication or worktree identity could not be verified.
+ * - `busy`: another operation owns the worktree, or its lock remains for recovery.
  * - `committed`: the merge commit is on the branch but cleanup (`merge --quit`) is unfinished.
  *   Never abort, never report as a conflict, never push; calling finalize again only cleans up, except when the
  *   worktree no longer matched the published merge: then everything was left in place and a re-run does not clean up.
  */
-export type MergeFinalizeFailureKind = 'abortable' | 'preserve' | 'committed';
+export type MergeFinalizeFailureKind = 'abortable' | 'preserve' | 'committed' | 'busy';
 
 export class MergeFinalizeError extends Error {
-  constructor(readonly kind: MergeFinalizeFailureKind, message: string) {
-    super(message);
+  constructor(readonly kind: MergeFinalizeFailureKind, message: string, cause?: unknown) {
+    super(message, { cause });
     this.name = 'MergeFinalizeError';
   }
 }
@@ -98,6 +110,7 @@ export function buildGitMergeArgs(spec: GitMergeArgsSpec): string[] {
     ffFlag,
     ...(spec.noEdit === false ? [] : ['--no-edit']),
     ...(spec.noAutostash === true ? ['--no-autostash'] : []),
+    ...(spec.noCommit === true ? ['--no-commit'] : []),
     spec.ref,
   ];
 }
@@ -225,6 +238,15 @@ export function detectSingleParentTreeCollapse(
 export function assertMergePreservesBothParents(check: MergeTreeInvariantCheck): void {
   const violation = detectSingleParentTreeCollapse(check);
   if (violation === undefined) return;
+  const { cwd, env, firstParent, secondParent } = check;
+  try {
+    const nativeTree = runGitText(cwd, ['merge-tree', '--write-tree', firstParent, secondParent],
+      suppressMergeDrivers(cwd, env ?? process.env));
+    if (nativeTree === check.resultTreeOid.trim()) return;
+  } catch (error) {
+    // Status 1 reports conflicts, so this tree cannot justify accepting the staged resolution.
+    if (!isExitStatusOne(error)) throw error;
+  }
   const collapsedParent = violation.collapsedTo === 'first_parent'
     ? `${check.firstParent} (first_parent)`
     : `${check.secondParent} (second_parent)`;
@@ -276,7 +298,7 @@ function readMergeState(cwd: string, env?: NodeJS.ProcessEnv): MergeState {
   return {
     head: runGitText(cwd, ['rev-parse', '--verify', 'HEAD'], env),
     ref: currentRef(cwd, env),
-    mergeHead: tryRevParse(cwd, 'MERGE_HEAD', env),
+    mergeHead: readMergeHead(cwd, env),
     origHead: tryRevParse(cwd, 'ORIG_HEAD', env),
   };
 }
@@ -286,11 +308,72 @@ function isStartedState(state: MergeState, start: MergeStart): boolean {
     && state.head === start.head && state.ref === start.ref;
 }
 
-/**
- * Binds one finalize attempt to its worktree (W = absolute git dir), target ref (R), merge (M),
- * first parent (P = ORIG_HEAD), checked tree (T), and the commit it built (C). Written after
- * commit-tree and before the CAS; only a record whose C is on the branch lets a re-run skip to cleanup.
- */
+const OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
+const JOURNAL = 'takt-merge-reentry';
+
+function present(path: string): boolean {
+  return lstatOrUndefined(path) !== undefined;
+}
+
+function readMergeHead(cwd: string, env?: NodeJS.ProcessEnv): string | undefined {
+  const path = gitPath(cwd, 'MERGE_HEAD', env);
+  if (!present(path)) return undefined;
+  const oid = readFileSync(path, 'utf8').trimEnd();
+  if (!OID.test(oid)) throw new Error('MERGE_HEAD does not name a single commit');
+  return oid;
+}
+
+export interface MergeLease {
+  readonly retain: () => void;
+  readonly release: () => void;
+}
+
+const activeLeases = new WeakMap<MergeLease, string>();
+
+function absoluteGitDir(cwd: string, env?: NodeJS.ProcessEnv): string {
+  return runGitText(cwd, ['rev-parse', '--absolute-git-dir'], env);
+}
+
+export function acquireMergeLease(cwd: string, env?: NodeJS.ProcessEnv): MergeLease {
+  let gitDir: string;
+  let lock: ReturnType<typeof tryAcquirePrivateFileLockHandle>;
+  try {
+    gitDir = absoluteGitDir(cwd, env);
+    lock = tryAcquirePrivateFileLockHandle(resolve(gitDir, JOURNAL, 'lock'), { recover: false });
+  } catch {
+    throw new MergeFinalizeError('preserve', `Cannot establish merge ownership in ${cwd}. Keep the worktree in place.`);
+  }
+  if (!lock.acquired) {
+    throw new MergeFinalizeError('busy', `Merge worktree is in use or has a retained lock in ${cwd}.`);
+  }
+  let retained = false;
+  const lease = {
+    retain() { retained = true; },
+    release() {
+      activeLeases.delete(lease);
+      if (retained) return;
+      const error = lock.release();
+      if (error !== undefined) {
+        // A clone deletion or replacement may have removed this path under the lease.
+        try {
+          if (!present(resolve(gitDir, JOURNAL, 'lock'))) return;
+        } catch {
+          // An unreadable path still needs a diagnostic.
+        }
+        log.warn('Merge lock could not be released', { cwd });
+      }
+    },
+  };
+  activeLeases.set(lease, gitDir);
+  return lease;
+}
+
+function assertLease(cwd: string, lease: MergeLease, env?: NodeJS.ProcessEnv): string {
+  const gitDir = absoluteGitDir(cwd, env);
+  if (activeLeases.get(lease) !== gitDir) throw new Error('Merge lease does not own this worktree');
+  return gitDir;
+}
+
 interface FinalizeRecord {
   readonly gitDir: string;
   readonly ref: string;
@@ -298,69 +381,86 @@ interface FinalizeRecord {
   readonly origHead: string;
   readonly tree: string;
   readonly commit: string;
+  readonly index?: string;
+  readonly automatic?: FinalizeMergeCommitOptions['automatic'];
+}
+
+type CandidatePhase = 'prepared' | 'attempted' | 'quitting' | 'hook';
+interface Candidate {
+  readonly record: FinalizeRecord;
+  readonly phase: CandidatePhase;
 }
 
 const RECORD_FIELDS = ['gitDir', 'ref', 'mergeHead', 'origHead', 'tree', 'commit'] as const;
 
-function readRecord(path: string): FinalizeRecord | undefined {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(readFileSync(path, 'utf8'));
-  } catch {
-    return undefined;
+function readCandidate(path: string, legacy: boolean): Candidate | undefined {
+  const snapshot = readPrivateFileState(path);
+  if (!('content' in snapshot)) return undefined;
+  const parsed: unknown = JSON.parse(snapshot.content.toString('utf8'));
+  if (typeof parsed !== 'object' || parsed === null) throw new Error('Invalid merge finalize record');
+  const data = parsed as Record<string, unknown>;
+  const { gitDir, ref, mergeHead, origHead, tree, commit, index, automatic } = data;
+  const phase = legacy ? 'attempted' : data.phase;
+  if (typeof gitDir !== 'string' || typeof ref !== 'string' || !ref.startsWith('refs/heads/')
+    || typeof mergeHead !== 'string' || !OID.test(mergeHead)
+    || typeof origHead !== 'string' || !OID.test(origHead)
+    || typeof tree !== 'string' || !OID.test(tree)
+    || typeof commit !== 'string' || !OID.test(commit)
+    || (automatic !== undefined && automatic !== 'inherit' && automatic !== 'safe')
+    || (!legacy && typeof index !== 'string')
+    || (phase !== 'prepared' && phase !== 'attempted' && phase !== 'quitting' && phase !== 'hook')) {
+    throw new Error('Invalid merge finalize record');
   }
-  if (typeof parsed !== 'object' || parsed === null) return undefined;
-  const fields = parsed as Record<string, unknown>;
-  if (!RECORD_FIELDS.every((field) => typeof fields[field] === 'string')) return undefined;
-  return parsed as FinalizeRecord;
+  return { record: { gitDir, ref, mergeHead, origHead, tree, commit,
+    ...(typeof index === 'string' ? { index } : {}), automatic }, phase };
 }
 
-function writeRecord(path: string, record: FinalizeRecord): void {
-  const temporary = `${path}.${process.pid}.tmp`;
-  writeFileSync(temporary, `${JSON.stringify(record)}\n`);
-  renameSync(temporary, path);
+function sameRecord(a: FinalizeRecord, b: FinalizeRecord): boolean {
+  return RECORD_FIELDS.every((field) => a[field] === b[field]) && a.automatic === b.automatic;
 }
 
-function removeOwnRecord(path: string, commit: string): void {
-  try {
-    if (readRecord(path)?.commit === commit) unlinkSync(path);
-  } catch (error) {
-    log.info('Could not remove merge finalize record; it is ignored once the merge is concluded', {
-      path, error: getErrorMessage(error),
-    });
-  }
+function candidatePath(record: FinalizeRecord): string {
+  return resolve(record.gitDir, JOURNAL, `${record.commit}.json`);
 }
 
-function commitExists(cwd: string, oid: string, env?: NodeJS.ProcessEnv): boolean {
-  try {
-    execFileSync('git', ['cat-file', '-e', `${oid}^{commit}`], { cwd, env, stdio: 'pipe' });
-    return true;
-  } catch {
-    return false;
+function legacyPath(gitDir: string): string {
+  return resolve(gitDir, 'takt-merge-finalize');
+}
+
+function readCandidates(gitDir: string): Candidate[] {
+  const candidates = new Map<string, Candidate>();
+  for (const name of readdirSync(resolve(gitDir, JOURNAL))) {
+    if (!name.endsWith('.json') || !OID.test(name.slice(0, -5))) continue;
+    const candidate = readCandidate(resolve(gitDir, JOURNAL, name), false);
+    if (!candidate || candidate.record.gitDir !== gitDir || name !== `${candidate.record.commit}.json`) {
+      throw new Error('Merge finalize candidate identity changed');
+    }
+    candidates.set(candidate.record.commit, candidate);
   }
+  const legacy = readCandidate(legacyPath(gitDir), true);
+  if (legacy) {
+    const duplicate = candidates.get(legacy.record.commit);
+    if (legacy.record.gitDir !== gitDir || (duplicate && !sameRecord(duplicate.record, legacy.record))) {
+      throw new Error('Legacy merge finalize record identity changed');
+    }
+    if (!duplicate) candidates.set(legacy.record.commit, legacy);
+  }
+  return Array.from(candidates.values());
+}
+
+function isRecordedCommitOnBranch(cwd: string, record: FinalizeRecord, env?: NodeJS.ProcessEnv): boolean {
+  const tip = runGitText(cwd, ['rev-parse', '--verify', record.ref], env);
+  const parents = runGitText(cwd, ['rev-parse', `${record.commit}^@`], env).split('\n');
+  if (parents.length !== 2 || parents[0] !== record.origHead || parents[1] !== record.mergeHead
+    || runGitText(cwd, ['rev-parse', `${record.commit}^{tree}`], env) !== record.tree) {
+    throw new Error('Recorded merge commit has different parents or tree');
+  }
+  return isAncestor(cwd, record.commit, tip, env);
 }
 
 function writeTreeOrUndefined(cwd: string, env?: NodeJS.ProcessEnv): string | undefined {
   if (runGitText(cwd, ['ls-files', '-u'], env) !== '') return undefined;
   return runGitText(cwd, ['write-tree'], env);
-}
-
-/** Rule 2: this worktree's record names a commit built for the current merge, and it is on the branch. */
-function isRecordedCommitOnBranch(
-  cwd: string,
-  record: FinalizeRecord,
-  gitDir: string,
-  state: MergeState,
-  env?: NodeJS.ProcessEnv,
-): boolean {
-  if (record.gitDir !== gitDir || record.ref !== state.ref) return false;
-  if (record.mergeHead !== state.mergeHead || record.origHead !== state.origHead) return false;
-  if (!commitExists(cwd, record.commit, env)) return false;
-  const parents = runGitText(cwd, ['rev-parse', `${record.commit}^@`], env).split('\n');
-  if (parents.length !== 2 || parents[0] !== record.origHead || parents[1] !== record.mergeHead) return false;
-  if (runGitText(cwd, ['rev-parse', `${record.commit}^{tree}`], env) !== record.tree) return false;
-  if (!isAncestor(cwd, record.commit, state.head, env)) return false;
-  return writeTreeOrUndefined(cwd, env) === record.tree;
 }
 
 type CommitCleanupMode = 'whitespace' | 'strip' | 'verbatim';
@@ -380,10 +480,17 @@ function readCleanupMode(cwd: string, env?: NodeJS.ProcessEnv): CommitCleanupMod
 }
 
 /** Works on bytes so a message in i18n.commitEncoding reaches commit-tree unchanged. */
-function cleanMessage(cwd: string, message: Buffer, mode: CommitCleanupMode, env?: NodeJS.ProcessEnv): Buffer {
+async function cleanMessage(cwd: string, message: Buffer, mode: CommitCleanupMode, env: NodeJS.ProcessEnv | undefined, signal?: AbortSignal): Promise<Buffer> {
   if (mode === 'verbatim') return message;
   const args = mode === 'strip' ? ['stripspace', '--strip-comments'] : ['stripspace'];
-  return execFileSync('git', args, { cwd, env, input: message, stdio: 'pipe' });
+  return (await runGitCommandBytes(cwd, args, signal, env, undefined, { input: message, confirmGroupExit: true })).stdout;
+}
+
+function isEmptyCommitMessage(message: Buffer, mode: CommitCleanupMode): boolean {
+  if (mode === 'verbatim') return message.length === 0;
+  // Git treats blank lines and exact sign-off lines as empty after cleanup.
+  return message.toString('latin1').split('\n')
+    .every((line) => /^[ \t\r]*$/u.test(line) || line.startsWith('Signed-off-by: '));
 }
 
 function readGpgSign(cwd: string, env?: NodeJS.ProcessEnv): boolean {
@@ -395,108 +502,202 @@ function readGpgSign(cwd: string, env?: NodeJS.ProcessEnv): boolean {
   }
 }
 
-function runHook(cwd: string, env: NodeJS.ProcessEnv, name: string, args: readonly string[] = []): void {
-  execFileSync('git', ['hook', 'run', '--ignore-missing', name, ...(args.length > 0 ? ['--', ...args] : [])], {
-    cwd, env, stdio: 'pipe',
-  });
+async function runHook(cwd: string, env: NodeJS.ProcessEnv, name: string, args: readonly string[] = [], signal?: AbortSignal): Promise<void> {
+  await runGitCommandBytes(cwd, ['hook', 'run', '--ignore-missing', name, ...(args.length > 0 ? ['--', ...args] : [])],
+    signal, env, undefined, { confirmGroupExit: true });
 }
 
-function isSameRecord(a: FinalizeRecord | undefined, b: FinalizeRecord): boolean {
-  return a !== undefined && RECORD_FIELDS.every((field) => a[field] === b[field]);
+const QUIT_FILES = ['MERGE_HEAD', 'MERGE_MSG', 'MERGE_MODE', 'MERGE_RR', 'AUTO_MERGE'] as const;
+
+function readIndexPath(cwd: string, env?: NodeJS.ProcessEnv): string {
+  return realpathSync(gitPath(cwd, 'index', env));
 }
 
-/**
- * After the CAS: re-check that the worktree is still this attempt's (record, ref, parents, MERGE_HEAD,
- * index tree), then rerere, `merge --quit` (which drops MERGE_RR), the record, and post-commit.
- * On a mismatch nothing shared is touched: rerere, MERGE_HEAD, the index, and the record stay.
- */
-function concludePublishedMerge(
-  cwd: string,
-  hookEnv: NodeJS.ProcessEnv,
-  recordPath: string,
-  record: FinalizeRecord,
-  env?: NodeJS.ProcessEnv,
-): void {
-  const { commit, mergeHead } = record;
-  let matches: boolean;
+/** Some callers keep their normal Git environment for merge hooks and use a restricted one for finalization. */
+export function assertMergeEnvironment(cwd: string, lease: MergeLease, env: NodeJS.ProcessEnv): void {
   try {
-    matches = isSameRecord(readRecord(recordPath), record)
-      && isRecordedCommitOnBranch(
-        cwd, record, runGitText(cwd, ['rev-parse', '--absolute-git-dir'], env), readMergeState(cwd, env), env,
-      );
+    assertLease(cwd, lease);
+    if (readIndexPath(cwd) === readIndexPath(cwd, env)) return;
   } catch {
-    matches = false;
+    // A different or unreadable worktree cannot share the lease.
   }
-  if (!matches) {
-    throw new MergeFinalizeError('committed',
-      `Merge commit ${commit} was published to ${record.ref}, but the worktree no longer matches that merge `
-      + '(the checked-out ref, ORIG_HEAD, MERGE_HEAD, the index, or the finalize record changed). '
-      + 'The merge state, the index, and the record are left in place; inspect them yourself. Do not run `git merge --abort`.');
+  throw new MergeFinalizeError('preserve', `Git environments address different merge state in ${cwd}.`);
+}
+
+function readHookEnv(cwd: string, env?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return { ...(env ?? process.env), GIT_EDITOR: ':', GIT_INDEX_FILE: gitPath(cwd, 'index', env) };
+}
+
+function matchesPublishedWorktree(
+  cwd: string, candidate: Candidate, env?: NodeJS.ProcessEnv,
+): 'pending' | 'quit' | 'changed' {
+  const { record, phase } = candidate;
+  const state = readMergeState(cwd, env);
+  const index = record.index ?? realpathSync(resolve(record.gitDir, 'index'));
+  if (state.ref !== record.ref || state.origHead !== record.origHead || readIndexPath(cwd, env) !== index
+    || present(gitPath(cwd, 'MERGE_AUTOSTASH', env)) || runGitText(cwd, ['ls-files', '-u'], env) !== '') {
+    return 'changed';
   }
-  const committed = (reason: string) => new MergeFinalizeError('committed',
-    `Merge commit ${commit} is on the branch but the merge state was not cleaned up (${reason}). `
-    + 'Run the same operation again to finish cleanup, or run `git merge --quit`. Do not run `git merge --abort`.');
   try {
-    runGitText(cwd, ['rerere'], env);
+    runGitText(cwd, ['diff-index', '--cached', '--quiet', '--no-ext-diff', '--ignore-submodules=none',
+      '--ita-visible-in-index', record.tree, '--'], env);
   } catch (error) {
-    log.info('git rerere failed after the merge commit; continuing', { cwd, error: getErrorMessage(error) });
+    if (isExitStatusOne(error)) return 'changed';
+    throw error;
   }
+  if (phase !== 'hook' && state.mergeHead === record.mergeHead && present(gitPath(cwd, 'MERGE_MSG', env))
+    && present(gitPath(cwd, 'MERGE_MODE', env))) return 'pending';
+  if ((phase === 'quitting' || phase === 'hook')
+    && QUIT_FILES.every((file) => !present(gitPath(cwd, file, env)))) return 'quit';
+  return 'changed';
+}
+
+function saveCandidate(candidate: Candidate): void {
+  const path = candidatePath(candidate.record);
+  const old = readCandidate(path, false);
+  if (old && (!sameRecord(old.record, candidate.record) || old.record.index !== candidate.record.index)) {
+    throw new Error('Existing merge finalize candidate differs');
+  }
+  const content = JSON.stringify({ ...candidate.record, phase: candidate.phase });
+  if (old) writePrivateFile(path, content);
+  else writeNewPrivateFileWithMode(path, content, 0o600);
+}
+
+function retireCandidate(candidate: Candidate): void {
+  const { record } = candidate;
+  const legacy = legacyPath(record.gitDir);
+  if (readCandidate(legacy, true)?.record.commit === record.commit) unlinkSync(legacy);
+  const path = candidatePath(record);
+  if (present(path)) unlinkSync(path);
+}
+
+async function concludePublishedMerge(
+  cwd: string, candidate: Candidate, candidates: readonly Candidate[], lease: MergeLease, env?: NodeJS.ProcessEnv,
+): Promise<void> {
+  const { record } = candidate;
   try {
-    if (tryRevParse(cwd, 'MERGE_HEAD', env) !== mergeHead) throw committed('MERGE_HEAD changed after the commit');
-    execFileSync('git', ['merge', '--quit'], { cwd, env, stdio: 'pipe' });
+    const match = matchesPublishedWorktree(cwd, candidate, env);
+    if (match === 'changed') throw new Error('the ref, merge metadata, or index differs');
+    if (match === 'pending') {
+      try {
+        runGitText(cwd, ['-c', 'rerere.autoupdate=false', 'rerere'], env);
+      } catch (error) {
+        log.info('git rerere failed after the merge commit', { cwd, error: error instanceof Error ? error.name : 'unknown' });
+      }
+      const quitting: Candidate = {
+        record: { ...record, index: readIndexPath(cwd, env) }, phase: 'quitting',
+      };
+      saveCandidate(quitting);
+      if (!isRecordedCommitOnBranch(cwd, record, env) || matchesPublishedWorktree(cwd, candidate, env) !== 'pending') {
+        throw new Error('the worktree changed before cleanup');
+      }
+      runGitText(cwd, ['merge', '--quit'], env);
+      if (!isRecordedCommitOnBranch(cwd, record, env) || matchesPublishedWorktree(cwd, quitting, env) !== 'quit') {
+        throw new Error('cleanup could not be confirmed');
+      }
+      saveCandidate({ ...quitting, phase: 'hook' });
+      try {
+        if (record.automatic) {
+          await runHook(cwd, record.automatic === 'inherit' ? process.env : env ?? process.env, 'post-merge', ['0']);
+        } else {
+          await runHook(cwd, readHookEnv(cwd, env), 'post-commit');
+        }
+      } catch (error) {
+        if (error instanceof GitProcessExitUnconfirmedError) {
+          lease.retain();
+          throw error;
+        }
+        log.info('Merge completion hook failed', { cwd, error: error instanceof Error ? error.name : 'unknown' });
+      }
+    } else {
+      log.info('Recovered merge cleanup with an unknown completion hook outcome', { cwd });
+    }
+    for (const loser of candidates) {
+      if (loser.phase === 'prepared' && loser.record.ref === record.ref
+        && loser.record.origHead === record.origHead && loser.record.mergeHead === record.mergeHead
+        && loser.record.index === (record.index ?? readIndexPath(cwd, env))) retireCandidate(loser);
+    }
+    retireCandidate(candidate);
+  } catch (error) {
+    const detail = error instanceof Error && 'status' in error ? 'a Git check failed' : getErrorMessage(error);
+    throw new MergeFinalizeError('committed', `Merge commit ${record.commit} is on ${record.ref}, but cleanup stopped in ${cwd}: ${detail}. Keep the worktree in place.`);
+  }
+}
+
+type MergeReentry =
+  | { readonly kind: 'published'; readonly candidate: Candidate; readonly candidates: readonly Candidate[] }
+  | { readonly kind: 'clean' | 'unpublished' };
+
+function inspectMerge(cwd: string, lease: MergeLease, env?: NodeJS.ProcessEnv): MergeReentry {
+  try {
+    const candidates = readCandidates(assertLease(cwd, lease, env));
+    const published = candidates.filter((candidate) => candidate.phase !== 'prepared'
+      && isRecordedCommitOnBranch(cwd, candidate.record, env));
+    if (published.length > 1 || candidates.some((candidate) => candidate.phase !== 'prepared'
+      && !published.includes(candidate))) throw new Error('Merge publication is uncertain');
+    const candidate = published[0];
+    if (candidate) return { kind: 'published', candidate, candidates };
+    if (present(gitPath(cwd, 'MERGE_AUTOSTASH', env))) {
+      throw new MergeFinalizeError('preserve', `Merge autostash (MERGE_AUTOSTASH) remains in ${cwd}. Keep the worktree in place.`);
+    }
+    if (readMergeHead(cwd, env) !== undefined) {
+      const { head, origHead } = readMergeState(cwd, env);
+      if (head !== origHead || !present(gitPath(cwd, 'MERGE_MSG', env))) {
+        throw new Error('Merge start could not be verified');
+      }
+      return { kind: 'unpublished' };
+    }
+    if (QUIT_FILES.some((file) => present(gitPath(cwd, file, env)))
+      || runGitText(cwd, ['ls-files', '-u'], env) !== '') throw new Error('Incomplete merge metadata');
+    return { kind: 'clean' };
   } catch (error) {
     if (error instanceof MergeFinalizeError) throw error;
-    throw committed(getErrorMessage(error));
-  }
-  removeOwnRecord(recordPath, commit);
-  try {
-    runHook(cwd, hookEnv, 'post-commit');
-  } catch (error) {
-    log.info('post-commit hook failed; ignored like git commit', { cwd, error: getErrorMessage(error) });
+    throw new MergeFinalizeError('preserve', `Cannot verify merge state in ${cwd}. Keep the worktree in place.`, error);
   }
 }
 
-interface FinalizeContext {
-  readonly state: MergeState;
-  readonly gitDir: string;
-  readonly recordPath: string;
-  readonly hookEnv: NodeJS.ProcessEnv;
-  readonly hasAutostash: boolean;
-}
+export type MergeReentryResult = 'clean' | 'unpublished' | 'cleaned';
 
-function readFinalizeContext(cwd: string, env?: NodeJS.ProcessEnv): FinalizeContext {
-  return {
-    state: readMergeState(cwd, env),
-    gitDir: runGitText(cwd, ['rev-parse', '--absolute-git-dir'], env),
-    recordPath: gitPath(cwd, 'takt-merge-finalize', env),
-    hookEnv: {
-      ...(env ?? process.env),
-      GIT_EDITOR: ':',
-      GIT_INDEX_FILE: (env ?? process.env).GIT_INDEX_FILE ?? gitPath(cwd, 'index', env),
-    },
-    hasAutostash: existsSync(gitPath(cwd, 'MERGE_AUTOSTASH', env)),
-  };
-}
-
-/**
- * Cleanup-only entry for callers that would otherwise start a new merge or abort: when this worktree's
- * record shows the in-progress merge was already published (rule 2), finish its cleanup and return true.
- * Returns false and touches nothing in every other case. Throws MergeFinalizeError('committed') when
- * the cleanup itself fails.
- */
-export function finishPublishedMerge(cwd: string, env?: NodeJS.ProcessEnv): boolean {
-  let context: FinalizeContext;
-  let record: FinalizeRecord | undefined;
+export async function finishPublishedMerge(cwd: string, env?: NodeJS.ProcessEnv, owner?: MergeLease): Promise<MergeReentryResult> {
+  const lease = owner ?? acquireMergeLease(cwd, env);
   try {
-    context = readFinalizeContext(cwd, env);
-    if (context.state.ref === 'HEAD' || context.state.mergeHead === undefined || context.hasAutostash) return false;
-    record = readRecord(context.recordPath);
-    if (record === undefined || !isRecordedCommitOnBranch(cwd, record, context.gitDir, context.state, env)) return false;
+    const result = inspectMerge(cwd, lease, env);
+    if (result.kind !== 'published') return result.kind;
+    await concludePublishedMerge(cwd, result.candidate, result.candidates, lease, env);
+    return 'cleaned';
+  } finally {
+    if (!owner) lease.release();
+  }
+}
+
+/** Deletion and replacement preserve any unfinished merge and any retained evidence. */
+export function assertMergeCloneDisposable(
+  cwd: string, lease: MergeLease, env?: NodeJS.ProcessEnv, unfinishedMergeHint?: string,
+): void {
+  const state = inspectMerge(cwd, lease, env);
+  if (state.kind !== 'clean'
+    || readCandidates(assertLease(cwd, lease, env)).length > 0) {
+    const hint = state.kind === 'unpublished' && unfinishedMergeHint ? ` ${unfinishedMergeHint}` : '';
+    throw new MergeFinalizeError('preserve', `Merge evidence remains in ${cwd}. Keep the clone in place.${hint}`);
+  }
+}
+
+export function canAbortStartedMerge(
+  cwd: string, start: MergeStart, lease: MergeLease, env?: NodeJS.ProcessEnv,
+): boolean {
+  try {
+    return inspectMerge(cwd, lease, env).kind === 'unpublished'
+      && !present(gitPath(cwd, 'MERGE_AUTOSTASH', env))
+      && isStartedState(readMergeState(cwd, env), start);
   } catch {
     return false;
   }
-  concludePublishedMerge(cwd, context.hookEnv, context.recordPath, record, env);
-  return true;
+}
+
+export async function finalizeCleanMerge(
+  cwd: string, options: FinalizeMergeCommitOptions & { readonly automatic: 'inherit' | 'safe'; readonly start: MergeStart },
+): Promise<void> {
+  if (readMergeHead(cwd, options.env) !== undefined) await finalizeMergeCommit(cwd, options);
 }
 
 /**
@@ -505,16 +706,35 @@ export function finishPublishedMerge(cwd: string, env?: NodeJS.ProcessEnv): bool
  * concludes on a branch it checked out itself, so a detached HEAD is refused before anything is written.
  * Hooks, message cleanup, signing, rerere, and post-commit follow `git commit --no-edit`. Throws MergeFinalizeError only.
  */
-export function finalizeMergeCommit(cwd: string, options: FinalizeMergeCommitOptions = {}): void {
-  const { env, start } = options;
-  const preserve = (message: string) => new MergeFinalizeError('preserve', message);
-  let context: FinalizeContext;
+export async function finalizeMergeCommit(cwd: string, options: FinalizeMergeCommitOptions = {}): Promise<void> {
+  const lease = options.lease ?? acquireMergeLease(cwd, options.env);
   try {
-    context = readFinalizeContext(cwd, env);
-  } catch (error) {
-    throw preserve(`Cannot finalize merge commit: ${getErrorMessage(error)}`);
+    await finalizeOwnedMerge(cwd, options, lease);
+  } finally {
+    if (!options.lease) lease.release();
   }
-  const { state, gitDir, recordPath, hookEnv } = context;
+}
+
+async function finalizeOwnedMerge(cwd: string, options: FinalizeMergeCommitOptions, lease: MergeLease): Promise<void> {
+  const { env, start, signal, automatic } = options;
+  const commitEnv = automatic === 'inherit' ? process.env : env;
+  const preserve = (message: string) => new MergeFinalizeError('preserve', message);
+  if (await finishPublishedMerge(cwd, env, lease) === 'cleaned') return;
+  let state: MergeState;
+  let gitDir: string;
+  let hookEnv: NodeJS.ProcessEnv;
+  let hasAutostash: boolean;
+  try {
+    state = readMergeState(cwd, env);
+    gitDir = assertLease(cwd, lease, env);
+    if (automatic === 'inherit') assertMergeEnvironment(cwd, lease, env ?? process.env);
+    hookEnv = automatic
+      ? { ...(commitEnv ?? process.env), GIT_EDITOR: ':', GIT_INDEX_FILE: runGitText(cwd, ['rev-parse', '--git-path', 'index'], commitEnv) }
+      : readHookEnv(cwd, env);
+    hasAutostash = present(gitPath(cwd, 'MERGE_AUTOSTASH', env));
+  } catch {
+    throw preserve(`Cannot verify merge state in ${cwd}`);
+  }
   const { mergeHead, origHead } = state;
   if (state.ref === 'HEAD') {
     throw preserve('Cannot finalize merge commit: HEAD is detached, and a merge is concluded only on a named branch. '
@@ -526,23 +746,12 @@ export function finalizeMergeCommit(cwd: string, options: FinalizeMergeCommitOpt
     throw preserve('Cannot finalize merge commit: ORIG_HEAD is not present, so the merge start is unknown. '
       + 'The merge state is left in place.');
   }
-  if (context.hasAutostash) {
+  if (hasAutostash) {
     throw preserve('Cannot finalize merge commit: the merge has an autostash (MERGE_AUTOSTASH). '
       + 'Commit or stash the working tree changes, then run `git merge --abort` (which restores the autostash) '
       + 'and merge again. The merge state is left in place.');
   }
 
-  const record = readRecord(recordPath);
-  let alreadyPublished: boolean;
-  try {
-    alreadyPublished = record !== undefined && isRecordedCommitOnBranch(cwd, record, gitDir, state, env);
-  } catch (error) {
-    throw preserve(`Cannot finalize merge commit: ${getErrorMessage(error)}`);
-  }
-  if (alreadyPublished && record !== undefined) {
-    concludePublishedMerge(cwd, hookEnv, recordPath, record, env);
-    return;
-  }
   if (state.head !== origHead) {
     throw preserve('Cannot finalize merge commit: the branch moved after the merge started, MERGE_HEAD was '
       + 'integrated by another operation, or the finalize record names another commit. The merge state is left '
@@ -553,14 +762,14 @@ export function finalizeMergeCommit(cwd: string, options: FinalizeMergeCommitOpt
       + 'The merge state is left in place.');
   }
 
-  const prePublishFailure = (message: string): MergeFinalizeError => {
-    if (start === undefined) return preserve(message);
+  const prePublishFailure = (message: string, cause?: unknown): MergeFinalizeError => {
+    if (start === undefined) return new MergeFinalizeError('preserve', message, cause);
     try {
-      if (isStartedState(readMergeState(cwd, env), start)) return new MergeFinalizeError('abortable', message);
+      if (canAbortStartedMerge(cwd, start, lease, env)) return new MergeFinalizeError('abortable', message, cause);
     } catch {
       // Unknown state: keep it.
     }
-    return preserve(`${message}; the merge state no longer matches the merge this operation started and is left in place`);
+    return new MergeFinalizeError('preserve', `${message}; the merge state no longer matches the merge this operation started and is left in place`, cause);
   };
   const indexChanged = (when: string) => preserve(`Cannot finalize merge commit: the index changed ${when}, `
     + 'so the checked tree is no longer what would be committed. The merge state and the index are left as they are; '
@@ -568,40 +777,80 @@ export function finalizeMergeCommit(cwd: string, options: FinalizeMergeCommitOpt
 
   let published: FinalizeRecord;
   let reflogMessage: string;
+  let originalIndex: { path: string; contents: Buffer } | undefined;
+  const originalMetadata = new Map<string, Buffer | undefined>();
   try {
     if (runGitText(cwd, ['ls-files', '-u'], env) !== '') {
       throw prePublishFailure('Cannot finalize merge commit: unmerged files remain');
     }
     const tree = runGitText(cwd, ['write-tree'], env);
+    const index = readIndexPath(cwd, env);
+    originalIndex = { path: index, contents: readFileSync(index) };
+    for (const name of ['MERGE_MODE', 'MERGE_MSG', 'MERGE_RR', 'AUTO_MERGE']) {
+      const path = gitPath(cwd, name, env);
+      originalMetadata.set(path, present(path) ? readFileSync(path) : undefined);
+    }
+    signal?.throwIfAborted();
     assertMergePreservesBothParents({ cwd, env, firstParent: origHead, secondParent: mergeHead, resultTreeOid: tree });
 
     if (options.noVerify !== true) {
-      runHook(cwd, hookEnv, 'pre-commit');
-      if (writeTreeOrUndefined(cwd, env) !== tree) throw indexChanged('in the pre-commit hook');
+      await runHook(cwd, hookEnv, automatic ? 'pre-merge-commit' : 'pre-commit', [], signal);
+      if (writeTreeOrUndefined(cwd, env) !== tree) throw indexChanged('in the first merge hook');
     }
-    const editMessagePath = gitPath(cwd, 'COMMIT_EDITMSG', env);
-    writeFileSync(editMessagePath, readFileSync(gitPath(cwd, 'MERGE_MSG', env)));
-    runHook(cwd, hookEnv, 'prepare-commit-msg', [editMessagePath, 'merge']);
-    if (options.noVerify !== true) runHook(cwd, hookEnv, 'commit-msg', [editMessagePath]);
+    const mergeMessagePath = gitPath(cwd, 'MERGE_MSG', env);
+    const editMessagePath = automatic ? mergeMessagePath : gitPath(cwd, 'COMMIT_EDITMSG', env);
+    const mergeMessage = readFileSync(mergeMessagePath);
+    const hookMessage = automatic && mergeMessage.at(-1) === 10 ? mergeMessage.subarray(0, -1) : mergeMessage;
+    writeFileSync(editMessagePath, hookMessage);
+    if (automatic) originalMetadata.set(mergeMessagePath, hookMessage);
+    const hookPath = automatic ? runGitText(cwd, ['rev-parse', '--git-path', 'MERGE_MSG'], commitEnv) : editMessagePath;
+    await runHook(cwd, hookEnv, 'prepare-commit-msg', [hookPath, 'merge'], signal);
+    if (options.noVerify !== true) await runHook(cwd, hookEnv, 'commit-msg', [hookPath], signal);
     if (writeTreeOrUndefined(cwd, env) !== tree) throw indexChanged('in a commit hook');
 
-    const message = cleanMessage(cwd, readFileSync(editMessagePath), readCleanupMode(cwd, env), env);
-    if (message.toString('latin1').trim() === '') throw prePublishFailure('Cannot finalize merge commit: empty commit message');
-    reflogMessage = `commit (merge): ${message.toString('utf8').split('\n', 1)[0] ?? ''}`;
-    const commit = execFileSync('git', [
-      'commit-tree', ...(readGpgSign(cwd, env) ? ['-S'] : []), '-p', origHead, '-p', mergeHead, '-F', '-', tree,
-    ], { cwd, env, input: message, encoding: 'utf8', stdio: 'pipe' }).trim();
-    published = { gitDir, ref: state.ref, mergeHead, origHead, tree, commit };
-    writeRecord(recordPath, published);
+    const cleanupMode = readCleanupMode(cwd, commitEnv);
+    const message = await cleanMessage(cwd, readFileSync(editMessagePath), cleanupMode, commitEnv, signal);
+    if (isEmptyCommitMessage(message, cleanupMode)) throw prePublishFailure('Cannot finalize merge commit: empty commit message');
+    const subject = message.toString('utf8').split('\n', 1)[0] ?? '';
+    reflogMessage = automatic ? `merge: ${subject}` : `commit (merge): ${subject}`;
+    const { stdout } = await runGitCommandBytes(cwd, [
+      'commit-tree', ...(readGpgSign(cwd, commitEnv) ? ['-S'] : []), '-p', origHead, '-p', mergeHead, '-F', '-', tree,
+    ], signal, commitEnv, undefined, { input: message, confirmGroupExit: true });
+    const commit = stdout.toString('utf8').trim();
+    if (!OID.test(commit)) throw new Error('Git did not return a merge commit object ID');
+    published = { gitDir, ref: state.ref, mergeHead, origHead, tree, commit, index, automatic };
 
     const beforeSwap = readMergeState(cwd, env);
-    if (beforeSwap.mergeHead !== mergeHead || beforeSwap.origHead !== origHead || beforeSwap.ref !== state.ref) {
+    if (beforeSwap.head !== origHead || beforeSwap.mergeHead !== mergeHead || beforeSwap.origHead !== origHead || beforeSwap.ref !== state.ref) {
       throw prePublishFailure('Cannot finalize merge commit: the merge state changed while finalizing');
     }
-    if (writeTreeOrUndefined(cwd, env) !== tree) throw indexChanged('while finalizing');
+    if (readIndexPath(cwd, env) !== index || writeTreeOrUndefined(cwd, env) !== tree
+      || present(gitPath(cwd, 'MERGE_AUTOSTASH', env))) throw indexChanged('while finalizing');
+    signal?.throwIfAborted();
+    saveCandidate({ record: published, phase: 'prepared' });
   } catch (error) {
+    if (error instanceof GitProcessExitUnconfirmedError) {
+      lease.retain();
+      throw new MergeFinalizeError('preserve', error.message, error);
+    }
+    if (originalIndex && !(error instanceof MergeFinalizeError)) {
+      try {
+        if (readIndexPath(cwd, env) !== originalIndex.path
+          || !readFileSync(originalIndex.path).equals(originalIndex.contents)) throw indexChanged('while finalizing');
+      } catch {
+        throw new MergeFinalizeError('preserve', indexChanged('while finalizing').message, error);
+      }
+    }
     if (error instanceof MergeFinalizeError) throw error;
-    throw prePublishFailure(getErrorMessage(error));
+    try {
+      for (const [path, contents] of originalMetadata) {
+        const unchanged = contents === undefined ? !present(path) : readFileSync(path).equals(contents);
+        if (!unchanged) throw new Error('Merge metadata changed');
+      }
+    } catch {
+      throw new MergeFinalizeError('preserve', `Merge metadata changed while finalizing in ${cwd}. Keep the worktree in place.`, error);
+    }
+    throw prePublishFailure(getErrorMessage(error), error);
   }
   // The CAS names the checked ref itself, so a HEAD switched to another branch after the check above
   // cannot redirect it; updating the branch HEAD points to also writes HEAD's reflog, like `git commit`.
@@ -609,12 +858,21 @@ export function finalizeMergeCommit(cwd: string, options: FinalizeMergeCommitOpt
   // On a branch, a HEAD switched inside that window (or the branch then checked out by another worktree) is
   // caught only by concludePublishedMerge, after the commit is published to the checked branch.
   try {
-    execFileSync('git', ['update-ref', '-m', reflogMessage, state.ref, published.commit, origHead], {
-      cwd, env, stdio: 'pipe',
-    });
-  } catch (error) {
-    throw prePublishFailure(`Cannot finalize merge commit: ${state.ref} moved before the merge commit was published `
-      + `(${getErrorMessage(error)})`);
+    saveCandidate({ record: published, phase: 'attempted' });
+  } catch {
+    throw preserve(`Cannot record the merge publication attempt in ${cwd}`);
   }
-  concludePublishedMerge(cwd, hookEnv, recordPath, published, env);
+  try {
+    await runGitCommandBytes(cwd, ['update-ref', '-m', reflogMessage, state.ref, published.commit, origHead],
+      undefined, env, undefined, { confirmGroupExit: true });
+  } catch (error) {
+    // A failed response can follow a successful ref update.
+    if (error instanceof GitProcessExitUnconfirmedError) {
+      lease.retain();
+      const outcome = inspectMerge(cwd, lease, env);
+      throw new MergeFinalizeError(outcome.kind === 'published' ? 'committed' : 'preserve', error.message, error);
+    }
+  }
+  if (await finishPublishedMerge(cwd, env, lease) === 'cleaned') return;
+  throw preserve(`Cannot verify the merge publication outcome in ${cwd}`);
 }

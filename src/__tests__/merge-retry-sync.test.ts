@@ -2,15 +2,17 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { synchronizeRetryPrHead } from '../features/merge/retry-sync.js';
 import { MergeFinalizeError } from '../infra/task/git-merge-gate.js';
 
-const doubles = vi.hoisted(() => ({ git: vi.fn(), exists: vi.fn(), suppress: vi.fn(),
+const doubles = vi.hoisted(() => ({ git: vi.fn(), owned: vi.fn(), suppress: vi.fn(),
   capture: vi.fn(), validate: vi.fn(), resolver: vi.fn(), start: vi.fn(), finalize: vi.fn(), finish: vi.fn() }));
-vi.mock('node:fs', async (original) => ({ ...await original<typeof import('node:fs')>(), existsSync: doubles.exists }));
 vi.mock('../infra/task/clone-exec.js', () => ({ runGitCommandAbortable: doubles.git }));
 vi.mock('../infra/task/git-merge-environment.js', () => ({ suppressMergeDrivers: doubles.suppress }));
 vi.mock('../infra/service/syncConflictFiles.js', () => ({ captureSyncConflictFiles: doubles.capture }));
 vi.mock('../infra/service/runSyncConflictResolver.js', () => ({ runSyncConflictResolver: doubles.resolver }));
 vi.mock('../infra/task/git-merge-gate.js', async (original) => ({
   ...await original<typeof import('../infra/task/git-merge-gate.js')>(),
+  acquireMergeLease: vi.fn(() => ({ release: vi.fn() })),
+  canAbortStartedMerge: doubles.owned,
+  finalizeCleanMerge: vi.fn(),
   captureMergeStart: doubles.start, finalizeMergeCommit: doubles.finalize, finishPublishedMerge: doubles.finish,
 }));
 
@@ -29,16 +31,15 @@ describe('synchronizeRetryPrHead', () => {
     vi.resetAllMocks();
     head = 'local'; target = 'remote'; mergeBase = 'common'; merging = false; conflict = false;
     mergeFailure = undefined; controller = new AbortController();
-    doubles.exists.mockImplementation(() => merging);
+    doubles.owned.mockImplementation(() => merging);
     doubles.suppress.mockReturnValue(environment);
     doubles.capture.mockReturnValue({ validateAndStage: doubles.validate });
     doubles.resolver.mockResolvedValue({ status: 'done' });
     doubles.start.mockReturnValue({ head: 'local', ref: 'refs/heads/feature', mergeHead: 'remote' });
-    doubles.finish.mockReturnValue(false);
+    doubles.finish.mockImplementation(() => merging ? 'unpublished' : 'clean');
     doubles.finalize.mockImplementation(() => { merging = false; conflict = false; head = 'merged'; });
     doubles.git.mockImplementation(async (_cwd: string, args: string[]) => {
-      if (args[0] === 'rev-parse') return { stdout: args.includes('--git-path') ? '.git/MERGE_HEAD'
-        : args[1] === 'HEAD' ? head : target };
+      if (args[0] === 'rev-parse') return { stdout: args[1] === 'HEAD' ? head : target };
       if (args[0] === 'merge-base') return { stdout: args[1] === '--is-ancestor' ? ''
         : args[1] === args[2] || head === 'merged' ? args[1] : mergeBase };
       if (args[0] === 'ls-files') return { stdout: conflict ? 'unmerged' : '' };
@@ -121,10 +122,10 @@ describe('synchronizeRetryPrHead', () => {
     expect(doubles.capture).toHaveBeenCalledWith('/clone', environment);
     expect(doubles.validate).toHaveBeenCalledOnce();
     expect(doubles.start).toHaveBeenCalledWith('/clone', 'remote', environment);
-    expect(doubles.git).toHaveBeenCalledWith('/clone', ['merge', '--no-ff', '--no-edit', '--no-autostash', 'remote'],
-      controller.signal, environment);
+    expect(doubles.git).toHaveBeenCalledWith('/clone', ['merge', '--no-ff', '--no-edit', '--no-autostash', '--no-commit', 'remote'],
+      controller.signal, environment, undefined, { waitForCloseOnAbort: true });
     expect(doubles.finalize).toHaveBeenCalledWith('/clone', {
-      env: environment, start: { head: 'local', ref: 'refs/heads/feature', mergeHead: 'remote' },
+      env: environment, lease: expect.any(Object), signal: controller.signal, start: { head: 'local', ref: 'refs/heads/feature', mergeHead: 'remote' },
     });
     expect(doubles.git.mock.calls.some(([, args]) => args[0] === 'commit')).toBe(false);
     expect(doubles.validate.mock.invocationCallOrder[0]).toBeLessThan(doubles.finalize.mock.invocationCallOrder[0]!);
@@ -148,7 +149,7 @@ describe('synchronizeRetryPrHead', () => {
 
   it('finishes only the cleanup of an earlier published retry merge before checking for an unfinished merge', async () => {
     merging = true;
-    doubles.finish.mockImplementation(() => { merging = false; head = 'merged'; return true; });
+    doubles.finish.mockImplementation(() => { merging = false; head = 'merged'; return 'cleaned'; });
     // The published merge already contains the PR head, so every merge-base with it is the PR head.
     const normal = doubles.git.getMockImplementation()!;
     doubles.git.mockImplementation(async (cwd, args, ...rest) => {
@@ -156,7 +157,7 @@ describe('synchronizeRetryPrHead', () => {
       return normal(cwd, args, ...rest);
     });
     expect(await run()).toBe('merged');
-    expect(doubles.finish).toHaveBeenCalledWith('/clone', environment);
+    expect(doubles.finish).toHaveBeenCalledWith('/clone', environment, expect.any(Object));
     expect(doubles.git.mock.calls.some(([, args]) => args[0] === 'merge')).toBe(false);
     expect(doubles.resolver).not.toHaveBeenCalled();
   });
