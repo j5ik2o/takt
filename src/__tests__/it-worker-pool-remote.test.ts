@@ -1,12 +1,13 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { createServer, connect, type Socket } from 'node:net';
 import { chmodSync, renameSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import fs from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createServer as createHttpServer, request } from 'node:http';
 import { RemoteTaskLifecycle } from '../infra/task/remoteTaskLifecycle.js';
 import { runRemoteWorker } from '../features/workerPool/remoteWorker.js';
 import { tmpdir } from 'node:os';
-import { createRequire } from 'node:module';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { expect, it, vi } from 'vitest';
 import { startDaemon } from '../features/daemon/runDaemon.js';
@@ -53,8 +54,14 @@ function readScannedText(path: string, taskQueueLockPath: string | undefined): s
   try {
     return readFileSync(path, 'utf8');
   } catch (error) {
-    // TaskStore releases this lock by unlinking it; the file only holds process identity.
-    if (path === taskQueueLockPath && privateFile.hasCode(error, 'ENOENT')) return undefined;
+    if (taskQueueLockPath !== undefined && privateFile.hasCode(error, 'ENOENT')) {
+      // TaskStore unlinks the lock on release and file-lock.ts unlinks its temporary file after publication.
+      const lockPrefix = `${taskQueueLockPath}.`;
+      if (path === taskQueueLockPath || (path.startsWith(lockPrefix)
+        && /^[1-9]\d*\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp$/.test(path.slice(lockPrefix.length)))) {
+        return undefined;
+      }
+    }
     throw error;
   }
 }
@@ -74,6 +81,58 @@ function filesContaining(directory: string, value: string, taskQueueLockPath?: s
     return entry.isFile() && readScannedText(path, taskQueueLockPath)?.includes(value) ? [path] : [];
   });
 }
+
+const lockScanTmpSuffix = '50366.00000000-0000-4000-8000-000000000229.tmp';
+
+it.each([
+  { name: 'lock and temporary file are present' },
+  { name: 'lock vanishes', file: 'tasks.yaml.lock' },
+  { name: 'lock temporary file vanishes', file: `tasks.yaml.lock.${lockScanTmpSuffix}` },
+  { name: 'ordinary file vanishes', file: 'config.yaml', error: 'ENOENT' },
+  { name: 'other lock temporary file vanishes', file: `other.lock.${lockScanTmpSuffix}`, error: 'ENOENT' },
+  { name: 'similar temporary file vanishes', file: `tasks.yaml.lock.${lockScanTmpSuffix}.bak`, error: 'ENOENT' },
+  { name: 'malformed lock temporary file vanishes', file: 'tasks.yaml.lock.50366.not-a-uuid.tmp', error: 'ENOENT' },
+  { name: 'lock temporary file vanishes without a lock path', file: `tasks.yaml.lock.${lockScanTmpSuffix}`, noLockPath: true, error: 'ENOENT' },
+  { name: 'lock temporary file is unreadable', file: `tasks.yaml.lock.${lockScanTmpSuffix}`, error: 'EACCES' },
+  { name: 'lock temporary file becomes a directory', file: `tasks.yaml.lock.${lockScanTmpSuffix}`, error: 'EISDIR' },
+])('scans stored text when $name', ({ file, noLockPath, error }) => {
+  const directory = mkdtempSync(join(tmpdir(), 'takt-lock-scan-'));
+  const lock = join(directory, 'tasks.yaml.lock');
+  const temporary = `${lock}.${lockScanTmpSuffix}`;
+  const target = file === undefined ? undefined : join(directory, file);
+  const lockPath = noLockPath ? undefined : lock;
+  const read = fs.readFileSync;
+  const spy = vi.spyOn(fs, 'readFileSync').mockImplementation((...args: Parameters<typeof fs.readFileSync>) => {
+    if (target !== undefined && args[0] === target) {
+      if (error === 'EACCES') throw Object.assign(new Error('Unreadable test file'), { code: error });
+      fs.unlinkSync(target);
+      if (error === 'EISDIR') mkdirSync(target);
+    }
+    return read(...args);
+  });
+  syncBuiltinESMExports();
+  const marker = 'artificial-scan-marker';
+  const remaining = [lock, temporary].filter((path) => path !== target);
+  try {
+    for (const scan of [
+      () => expect(filesContaining(directory, marker, lockPath).sort()).toEqual(remaining),
+      () => expect(storedText(directory, lockPath).split('\n').filter(Boolean).sort()).toEqual(
+        remaining.map((path) => `${marker} ${path}`),
+      ),
+    ]) {
+      for (const path of new Set([lock, temporary, target ?? lock])) {
+        rmSync(path, { recursive: true, force: true });
+        writeFileSync(path, `${marker} ${path}`);
+      }
+      if (error === undefined) scan();
+      else expect(scan).toThrow(expect.objectContaining({ code: error }));
+    }
+  } finally {
+    spy.mockRestore();
+    syncBuiltinESMExports();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
 
 it('keeps communication failures retryable while returning a terminal reason for authentication rejection', async () => {
   const token = 'private-test-token';
