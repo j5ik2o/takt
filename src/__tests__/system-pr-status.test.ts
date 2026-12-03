@@ -7,10 +7,21 @@ import { parse as parseYaml } from 'yaml';
 import { createDefaultSystemStepServices } from '../infra/workflow/system/DefaultSystemStepServices.js';
 import type { WorkflowEffect, WorkflowSystemInput } from '../core/models/types.js';
 import type { PrCiFailure } from '../core/workflow/system/pr-ci.js';
+import { PrStatusTimeoutError, type PrStatus } from '../core/workflow/system/pr-execution-context.js';
 import { normalizeWorkflowConfig } from '../infra/config/loaders/workflowParser.js';
 import { createInitialState } from '../core/workflow/engine/state-manager.js';
 import { buildRunPaths } from '../core/workflow/run/run-paths.js';
 import { evaluateWhenExpression } from '../core/workflow/evaluation/when-evaluator.js';
+
+const ghCommand = vi.hoisted(() => vi.fn());
+vi.mock('node:child_process', async (importOriginal) => {
+  const original = await importOriginal<typeof import('node:child_process')>();
+  const { promisify } = await import('node:util');
+  const execFile = (file: string, ...args: unknown[]) =>
+    file === 'gh' ? ghCommand(file, ...args) : Reflect.apply(original.execFile, undefined, [file, ...args]);
+  Object.defineProperty(execFile, promisify.custom, { value: Reflect.get(original.execFile, promisify.custom) });
+  return { ...original, execFile };
+});
 
 let failFirstEvidenceWrite = false;
 vi.mock('node:fs/promises', async (importOriginal) => {
@@ -28,6 +39,8 @@ vi.mock('node:fs/promises', async (importOriginal) => {
 describe('PR status system input target ownership', () => {
   const fetchPrStatus = vi.fn();
   const findExistingPr = vi.fn();
+  const headSha = 'a'.repeat(40);
+  const changedHeadSha = 'b'.repeat(40);
   beforeEach(() => {
     vi.resetAllMocks();
     findExistingPr.mockReturnValue({ number: 999, url: 'https://github.com/org/repo/pull/999' });
@@ -88,6 +101,67 @@ describe('PR status system input target ownership', () => {
       cache: new Map(), resolvedBindings: new Map(), prStatusFetchOptions,
     });
     expect(fetchPrStatus).toHaveBeenCalledWith(123, '/project', prStatusFetchOptions);
+  });
+
+  function resolveCacciaStatus() {
+    const config = normalizeWorkflowConfig({ name: 'check', initial_step: 'wait', steps: [
+      { name: 'wait', mode: 'system', rules: [{ condition: 'when(true)', next: 'COMPLETE' }] },
+    ] }, '/project');
+    const state = createInitialState(config, { provider: 'mock', projectCwd: '/project' });
+    state.effectResults.set('caccia', { caccia: { headSha, outcome: 'skipped', skipReason: 'no_review_threads' } });
+    return services(true).resolveSystemInput({
+      type: 'pr_status', source: 'current_pr', as: 'status', recheck_caccia_from: 'caccia',
+    }, state, 'wait', {
+      cache: new Map(), resolvedBindings: new Map(),
+      prStatusFetchOptions: { timeoutMs: 1000, signal: new AbortController().signal },
+    });
+  }
+
+  const passedStatus: PrStatus = { number: 123, headSha, ci: { finished: true, passed: true },
+    mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', reviewDecision: 'APPROVED', merged: false };
+
+  function replyToGh(args: string[], output: unknown) {
+    ghCommand.mockImplementationOnce((_file, actualArgs, _options, callback) => {
+      expect(actualArgs.slice(0, args.length)).toEqual(args);
+      callback(null, JSON.stringify(output));
+    });
+  }
+
+  function replyWithChangedReviewHead() {
+    replyToGh(['pr', 'view', '123'], { url: 'https://github.com/org/repo/pull/123', headRefOid: headSha });
+    replyToGh(['api', 'graphql'], { data: { repository: { pullRequest: { headRefOid: changedHeadSha,
+      reviewThreads: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } },
+    } } } });
+  }
+
+  it('スレッドの取得中にheadが変わると新headのCI状態を返す', async () => {
+    const refreshedStatus = { ...passedStatus, headSha: changedHeadSha, ci: { finished: false, passed: false } };
+    fetchPrStatus.mockResolvedValueOnce(passedStatus).mockResolvedValueOnce(refreshedStatus);
+    replyWithChangedReviewHead();
+
+    await expect(resolveCacciaStatus()).resolves.toMatchObject({ ...refreshedStatus, hasLateCodeRabbitReviewThreads: false });
+    expect(fetchPrStatus).toHaveBeenCalledTimes(2);
+    expect(fetchPrStatus.mock.calls[1]?.[2]).toMatchObject({ signal: fetchPrStatus.mock.calls[0]?.[2].signal });
+    expect(fetchPrStatus.mock.calls[1]?.[2].timeoutMs).toBeGreaterThan(0);
+    expect(fetchPrStatus.mock.calls[1]?.[2].timeoutMs).toBeLessThanOrEqual(1000);
+  });
+
+  it('スレッド照会でheadが変わりPR状態に旧headが残る間はCI待機を再試行する', async () => {
+    fetchPrStatus.mockResolvedValue(passedStatus);
+    replyWithChangedReviewHead();
+
+    await expect(resolveCacciaStatus()).rejects.toBeInstanceOf(PrStatusTimeoutError);
+    expect(fetchPrStatus).toHaveBeenCalledTimes(2);
+  });
+
+  it('スレッド照会のCLIが期限切れになるとCI待機を再試行する', async () => {
+    fetchPrStatus.mockResolvedValue(passedStatus);
+    ghCommand.mockImplementationOnce((_file, _args, _options, callback) => {
+      callback(Object.assign(new Error('gh timed out'), { killed: true, signal: 'SIGKILL' }), '');
+    });
+
+    await expect(resolveCacciaStatus()).rejects.toBeInstanceOf(PrStatusTimeoutError);
+    expect(fetchPrStatus).toHaveBeenCalledOnce();
   });
 });
 
@@ -651,7 +725,11 @@ describe('CI failure system input and rerun effect', () => {
 
 
   describe('外部の失敗チェックを含む証拠', () => {
+    const run = failure().checks[0]!.run;
+    const cancelledBySiblingJob = { id: 22, name: 'e2e', url: `${run.url}/job/22`, cancelledBySibling: true };
     const external = [{ name: 'third-party', url: 'https://ci.example.test/builds/1' }];
+    const mixedWithFailFast = (): PrCiFailure => ({ ...failure(),
+      checks: [...failure().checks, { name: 'e2e', run, jobs: [cancelledBySiblingJob] }] });
 
     it('外部の失敗チェックを不足証拠にせず、索引・調査prompt・停止コメント用の情報へ区別して渡す', async () => {
       const h = fixture();
@@ -677,7 +755,10 @@ describe('CI failure system input and rerun effect', () => {
     it('外部の失敗チェックがない証拠のpromptには区別の注記を足さない', async () => {
       const h = fixture();
       const result = await h.service.resolveSystemInput(input, h.state) as { promptEvidence: string };
+      // #256/#292: 兄弟失敗の取消を件数で知らせる欄は持たない。
+      expect(result.promptEvidence).not.toContain('cancelled by sibling');
       expect(result.promptEvidence).toContain('external checks=0');
+      expect(result.promptEvidence).not.toContain('cancelledBySibling');
       expect(result.promptEvidence.split('\n')).toHaveLength(2);
     });
 
@@ -691,6 +772,58 @@ describe('CI failure system input and rerun effect', () => {
       expect(await h.service.executeEffect(effect, { type: 'rerun_ci', pr: 123, failure: collected }, h.state))
         .toMatchObject({ success: true });
       expect(h.rerunPrCi).toHaveBeenCalledOnce();
+    });
+
+    // 上流 #2163 は fail-fast の取消を証拠から外す。フォークの #256/#292 は、ログ本文の無い失敗 job を
+    // どの経路でも不足にするため、兄弟のログがあっても不足のまま再実行しない。
+    it('兄弟jobの失敗で取り消されたjobは、ログが無ければ不足証拠にして再実行しない', async () => {
+      const h = fixture();
+      h.fetchPrCiFailure.mockResolvedValue(mixedWithFailFast());
+
+      const result = await h.service.resolveSystemInput(input, h.state) as PrCiFailure & {
+        promptEvidence: string; details: string;
+      };
+      expect(result).toMatchObject({ complete: false,
+        unavailable: [{ name: 'e2e', url: `${run.url}/job/22`, reason: expect.any(String) }] });
+      const [summary, ...notes] = result.promptEvidence.split('\n').slice(0, -1);
+      for (const count of ['complete=false', 'unique job logs=1', 'unavailable=1']) {
+        expect(summary).toContain(count);
+      }
+      expect(result.promptEvidence).not.toContain('cancelled by sibling');
+      expect(notes.some((note) => note.includes('cancelledBySibling'))).toBe(false);
+      const index = JSON.parse(readFileSync(/^Evidence index: (.+)$/m.exec(result.promptEvidence)![1]!, 'utf8')) as {
+        complete: boolean; unavailable: unknown[];
+        checks: Array<{ jobs: Array<{ id: number; logPath: string | null }> }>;
+      };
+      expect(index).toMatchObject({ complete: false });
+      expect(JSON.parse(result.details).checks[1].jobs[0]).not.toHaveProperty('cancelledBySibling');
+
+      h.state.systemContexts.set('wait_ci', { status: { headSha } });
+      h.state.systemContexts.set('collect_ci_failure', { failure: result });
+      h.state.structuredOutputs.set('investigate_ci', { verdict: 'external', summary: 'Transient runner failure' });
+      h.state.currentStep = 'rerun_ci';
+      expect(await h.service.executeEffect(effect, { type: 'rerun_ci', pr: 123, failure: result }, h.state))
+        .toMatchObject({ success: false });
+      expect(h.rerunPrCi).not.toHaveBeenCalled();
+    });
+
+    it('同じrunに兄弟失敗ログがないcancelledBySiblingだけの証拠は不完全のまま再実行しない', async () => {
+      const h = fixture();
+      const orphanCancelled: PrCiFailure = { ...failure(), checks: [{ name: 'e2e', run, jobs: [cancelledBySiblingJob] }] };
+      h.fetchPrCiFailure.mockResolvedValue(orphanCancelled);
+
+      const collected = await h.service.resolveSystemInput(input, h.state) as PrCiFailure;
+      expect(collected).toMatchObject({ complete: false,
+        unavailable: [{ name: 'e2e', url: `${run.url}/job/22`, reason: expect.any(String) }] });
+      h.state.systemContexts.set('wait_ci', { status: { headSha } });
+      h.state.structuredOutputs.set('investigate_ci', { verdict: 'external', summary: 'Runner outage' });
+      h.state.currentStep = 'rerun_ci';
+
+      for (const evidence of [collected, orphanCancelled]) {
+        expect(await h.service.executeEffect(effect, { type: 'rerun_ci', pr: 123, failure: evidence }, h.state))
+          .toMatchObject({ success: false });
+      }
+      expect(h.rerunPrCi).not.toHaveBeenCalled();
     });
   });
 

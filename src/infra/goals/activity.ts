@@ -1,8 +1,14 @@
 import type { Goal } from './schema.js';
-import type { TaskRecord } from '../task/schema.js';
 
 type GoalActivity = Pick<Goal, 'id' | 'status' | 'executionStatus'>;
-type MergeTaskActivity = Pick<TaskRecord, 'goal_id' | 'merge_task' | 'status'>;
+
+// daemon から到達するので、task/schema を読まずに、使う列だけを持つ形をここに書く
+// （task/schema は barrel 経由で同期 fs を引き込む）。
+interface MergeTaskActivity {
+  readonly goal_id?: string;
+  readonly merge_task?: boolean;
+  readonly status: string;
+}
 
 export function isGoalFinished(goal: Pick<Goal, 'status' | 'executionStatus'>): boolean {
   return goal.status === 'completed' || goal.executionStatus === 'aborted';

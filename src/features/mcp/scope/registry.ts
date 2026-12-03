@@ -92,6 +92,7 @@ const DIRECTOR_TOOL_NAMES = [
   'takt_escalate_goal_question',
   'takt_fire_manager',
   'takt_get_director_history',
+  'takt_get_github_item',
   'takt_get_goal',
   'takt_get_goal_question',
   'takt_list_director_history',
@@ -102,6 +103,7 @@ const DIRECTOR_TOOL_NAMES = [
   'takt_notify_human',
   'takt_set_goal_question_route',
   'takt_tell_manager',
+  'takt_withdraw_manager_inquiry',
 ] as const;
 
 export const MCP_TOOL_REGISTRATIONS: readonly McpToolRegistration[] = [

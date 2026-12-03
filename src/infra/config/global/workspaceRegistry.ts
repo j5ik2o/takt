@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { lstat, mkdir, readFile, readdir } from 'node:fs/promises';
+import { lstat, readFile, readdir } from 'node:fs/promises';
 import { basename, isAbsolute, join } from 'node:path';
 import { z } from 'zod';
-import { createLogger } from '../../../shared/utils/debug.js';
-import { writeFileAtomic } from '../project/sessionStore.js';
+import { writePrivateFile } from '../../daemon/privateFile.js';
+import { warn } from '../../../shared/ui/LogManager.js';
 import { resolveGitRepositoryDirectory } from '../../task/repositoryDirectory.js';
 import { conversationId } from '../../conversations/identity.js';
 import { withManagerLifecycleLock } from '../../conversations/managerLifecycleLock.js';
@@ -11,7 +11,6 @@ import { withRepositoryAssignmentLocks } from '../../conversations/assignmentLoc
 
 const WORKSPACE_FILE_NAME = 'workspace.json';
 const MAX_WORKSPACE_FILE_BYTES = 1024 * 1024;
-const log = createLogger('workspace-registry');
 const WorkspaceIdSchema = z.uuid();
 const WorkspaceSchema = z.object({
   id: WorkspaceIdSchema,
@@ -28,15 +27,15 @@ function workspaceDirectory(globalConfigDirectory: string, id: string): string {
   return join(globalConfigDirectory, 'workspaces', WorkspaceIdSchema.parse(id));
 }
 
-async function writeWorkspace(globalConfigDirectory: string, workspace: Workspace): Promise<Workspace> {
+async function writeWorkspace(globalConfigDirectory: string, workspace: Workspace, signal: AbortSignal): Promise<Workspace> {
   const parsed = WorkspaceSchema.parse(workspace);
   const serialized = `${JSON.stringify(parsed, null, 2)}\n`;
   if (Buffer.byteLength(serialized, 'utf8') > MAX_WORKSPACE_FILE_BYTES) {
     throw new Error('Invalid workspace configuration: file too large');
   }
   const directory = workspaceDirectory(globalConfigDirectory, parsed.id);
-  await mkdir(directory, { recursive: true, mode: 0o700 });
-  writeFileAtomic(join(directory, WORKSPACE_FILE_NAME), serialized, 0o600);
+  // 上流 #2133 が writeWorkspace に signal を渡す契約へ変えたため、書き込みは上流の writePrivateFile に揃える。
+  await writePrivateFile(join(directory, WORKSPACE_FILE_NAME), serialized, signal);
   return parsed;
 }
 
@@ -111,10 +110,8 @@ export async function readWorkspaceRegistry(
       if (workspace !== undefined) workspaces.push(workspace);
     } catch (error) {
       if (strict) throw error;
-      log.warn('Skipped invalid workspace entry', {
-        workspaceId: entry.name,
-        reason: safeWorkspaceRegistryReason(error),
-      });
+      // daemon からも読むので、debug の口ではなく端末の警告を使う。
+      warn(`Skipped invalid workspace entry ${entry.name}: ${safeWorkspaceRegistryReason(error)}`);
     }
   }
   return workspaces;
@@ -143,11 +140,28 @@ export async function createWorkspace(options: {
   readonly repositoryDirectories: readonly string[];
 }): Promise<Workspace> {
   const repositoryDirectories = [...new Set(await Promise.all(options.repositoryDirectories.map(resolveGitRepositoryDirectory)))];
-  const workspace = WorkspaceSchema.parse({ id: randomUUID(), name: options.name, repositoryDirectories });
-  return withRepositoryAssignmentLocks(options.globalConfigDirectory, repositoryDirectories, new AbortController().signal, async () => {
-    for (const directory of repositoryDirectories) await assertUnassigned(options.globalConfigDirectory, directory, workspace.id);
-    return writeWorkspace(options.globalConfigDirectory, workspace);
-  });
+  const signal = new AbortController().signal;
+  return withRepositoryAssignmentLocks(options.globalConfigDirectory, repositoryDirectories, signal,
+    () => publishWorkspace(options.globalConfigDirectory, options.name, repositoryDirectories, signal));
+}
+
+async function publishWorkspace(globalConfigDirectory: string, name: string, repositoryDirectories: readonly string[], signal: AbortSignal): Promise<Workspace> {
+  signal.throwIfAborted();
+  const workspace = WorkspaceSchema.parse({ id: randomUUID(), name, repositoryDirectories });
+  for (const directory of repositoryDirectories) await assertUnassigned(globalConfigDirectory, directory, workspace.id);
+  signal.throwIfAborted();
+  return writeWorkspace(globalConfigDirectory, workspace, signal);
+}
+
+// The director retains assignment locks until its response completes; reacquiring them here would deadlock.
+export async function getOrCreateWorkspaceForRepositories(globalConfigDirectory: string, canonicalRepositories: readonly string[],
+  signal: AbortSignal): Promise<Workspace> {
+  signal.throwIfAborted();
+  const requested = new Set(canonicalRepositories);
+  const existing = (await readWorkspaceRegistry(globalConfigDirectory)).find(workspace =>
+    workspace.repositoryDirectories.length === requested.size && workspace.repositoryDirectories.every(directory => requested.has(directory)));
+  signal.throwIfAborted();
+  return existing ?? publishWorkspace(globalConfigDirectory, generateWorkspaceName(canonicalRepositories), canonicalRepositories, signal);
 }
 
 export function generateWorkspaceName(repositoryDirectories: readonly string[]): string {
@@ -180,6 +194,6 @@ async function updateWorkspace(globalConfigDirectory: string, id: string, reposi
   return withManagerLifecycleLock(globalConfigDirectory, managerId, signal, () => withRepositoryAssignmentLocks(globalConfigDirectory, repositories, signal, async () => {
     const workspace = await requireWorkspace(globalConfigDirectory, id);
     const updated = await update(workspace);
-    return updated === workspace ? workspace : writeWorkspace(globalConfigDirectory, updated);
+    return updated === workspace ? workspace : writeWorkspace(globalConfigDirectory, updated, signal);
   }));
 }

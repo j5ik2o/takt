@@ -9,7 +9,7 @@ import { runGoalGit, resolveGoalBranchSha, goalGitText } from '../goals/git-comm
 import { TaskStore } from './store.js';
 import type { TaskRecord } from './schema.js';
 import { resolveTaskContent } from './mapper.js';
-import { appendPendingCompletionPublication, buildTerminalTaskRecord } from './taskRecordMutations.js';
+import { appendPendingCompletionPublication, buildTerminalTaskRecord, resumesLocalRun } from './taskRecordMutations.js';
 import { sanitizeSensitiveText } from '../../shared/utils/sensitiveText.js';
 import { sanitizeRemoteFailureReason } from '../../core/worker-pool/remoteFailure.js';
 import { RemoteExecutionStore } from './remoteExecutionStore.js';
@@ -23,7 +23,6 @@ import { TaskStoppedError } from './taskStop.js';
 import { publishAndClearPendingMark } from './goalCompletionPublication.js';
 import { clearCompletionPublicationPendingFromStore } from './taskLifecycleService.js';
 import { toTaskState } from './mapper.js';
-import { resumesLocalRun } from './taskRecordMutations.js';
 import { classifyRemotePreparationError } from '../../features/workerPool/remoteExecutionInput.js';
 import type { TaskState } from './types.js';
 import { warn } from '../../shared/ui/index.js';
@@ -271,6 +270,7 @@ export class RemoteTaskLifecycle {
     const saved = withGoalExecutionLock(this.cwd, () => this.store.update((current) => {
       const task = current.tasks.find((task) => task.name === request.taskName);
       if (task?.status !== 'pending' || task.goal_id !== record.goal_id || task.deletion !== undefined || task.merge_task === true
+        || resumesLocalRun(task)
         || current.tasks.filter((task) => task.status === 'running').length >= concurrency) return undefined;
       const currentPrevious = task.remote_assignment;
       if (currentPrevious?.retryReservation && (currentPrevious.workerId !== request.workerId

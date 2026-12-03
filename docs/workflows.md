@@ -871,6 +871,8 @@ No inactivity timeout applies. On POSIX, timeout or cancellation sends SIGTERM t
         next: resolve_conflicts
 ```
 
+A `merge_pr` effect can supply `head_sha` as a template reference to the verified commit. The PR clone HEAD must equal that SHA. TAKT asks GitHub to merge that same SHA.
+
 `delay_before_ms` waits the given number of milliseconds before the step executes — useful for polling loops such as `wait_before_next_scan` in the builtin workflow.
 
 System steps pair with agent-step `structured_output`. An agent step declares `structured_output: { schema_ref: <name> }`, where `<name>` references the top-level `schemas:` map, and its validated output is available to rules as `when(structured.<step>.<field> ...)` and to effects as `{structured:step.field}`. `structured_output` itself belongs on agent steps, not system steps.
@@ -1375,7 +1377,7 @@ Before rerunning, TAKT fetches the current PR HEAD and rejects evidence for a di
 
 `comment_pr` accepts optional `body_format: plain_text`. It encloses the entire interpolated body in a code block whose backtick delimiter is longer than any backtick sequence in the body. CI recovery stop and push-failure comments use this format so check/job names, investigation summaries and errors remain literal text. Without this option the body is passed through as Markdown.
 
-For CI recovery, `pr_ci_failure` takes `source: current_pr` and a full `head_sha` state reference. The result identifies the PR by `number` and `headSha`. The `complete` field indicates whether the evidence is complete, `checks` holds the evidence, and `unavailable` explains any gaps. The result also includes `fixRounds`, `rerunCount`, and a `details` string for comments. The `logCount` field counts saved job logs. The builtin workflows require at least one saved log to start a fix.
+For CI recovery, `pr_ci_failure` takes `source: current_pr` and a full `head_sha` state reference. The result identifies the PR by `number` and `headSha`. A job cancelled mid-execution in the same failed run with empty `--log-failed` output stays in `checks` with `cancelledBySibling: true` and does not count as missing evidence only when it has no failed steps (every step concluded as `success`, `cancelled`, `skipped`, or `neutral`), a failed sibling job's completion timestamp falls between this job's start and completion times, the job's Check Run annotations confirm a fail-fast cancellation, and a failure log was collected for that sibling; any other cancellation whose cause cannot be verified remains in `unavailable`. The `complete` field indicates whether the evidence is complete, `checks` holds the evidence, and `unavailable` explains any gaps. The result also includes `fixRounds`, `rerunCount`, and a `details` string for comments. The `logCount` field counts saved job logs. The builtin workflows require at least one saved log to start a fix.
 
 TAKT collects every failed job in each Actions run it reads, including jobs that no check points to. The `checks` field includes run, attempt, and job information along with any log contents retrieved. A check that points to a failed job carries evidence for that job. Other Actions checks carry evidence for the run's failed jobs. Every failed job without log contents is recorded in `unavailable`, including jobs cancelled before starting or because a sibling job failed. `complete` is `true` only when there is at least one failed Actions job, every failed job has log contents, and no other evidence is unavailable. Failed external checks without Actions logs are recorded in `external` and have no effect on whether the other checks have complete evidence. When the workflow resumes, TAKT replaces the saved failure evidence with a value that has `complete: false`.
 
@@ -1384,6 +1386,10 @@ The `rerun_ci` effect takes `pr` and a full `failure` reference. It deduplicates
 ### Caccia system effect
 
 On GitHub, the effect checks unresolved threads started by `coderabbitai` after verifying the starting head. If no matching threads exist, it returns `skipped` with `skipReason: no_review_threads` without waiting for a review. The merge workflow continues to `wait_ci`, which waits for CI on the returned head. With matching threads, the existing review loop runs. Standalone `takt caccia` and automatic post-PR Caccia retain their initial review waits.
+
+The built-in merge and review workflows set `pr_status.recheck_caccia_from` to the name of the Caccia step. When Caccia succeeded or skipped with `no_review_threads`, this input checks for unresolved threads again after CI passes for the same head and the PR can proceed. If `hasLateCodeRabbitReviewThreads` is `true`, the workflow returns to Caccia and waits for CI on the new head if Caccia pushes a fix.
+
+If a recheck times out, the workflow retries within the existing CI wait limit. If the PR head changes during the thread lookup, the workflow fetches the PR status again. A status response that still reports the old head also consumes a CI wait retry.
 
 The effect requires a matching isolated PR execution context from `takt merge` or an `enqueue_task mode: from_pr` task. `pr` accepts a positive integer or a full template reference; it cannot be an embedded string. The effect reads the existing `caccia.enabled`, `wait_timeout_ms`, `max_iterations`, and `workflow` settings. Disabled or unset configuration skips the CodeRabbit review wait. Standalone `takt caccia <PR>` remains available regardless of `enabled`.
 

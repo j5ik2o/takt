@@ -6,7 +6,7 @@ import type { TaskStatus } from './schema.js';
 import { TaskStore } from './store.js';
 import type { GoalTaskSetupGuard } from './goalTaskSetupGuard.js';
 import { TaskLifecycleService, type PrMergeTaskInput, type TaskClaimResult } from './taskLifecycleService.js';
-import { TaskQueryService } from './taskQueryService.js';
+import { TaskQueryService, type PreparedPrHead } from './taskQueryService.js';
 import { TaskDeletionService, type TaskDeletionCleanup } from './taskDeletionService.js';
 import { TaskExceedService, type ExceedTaskOptions, type RequeueExceededTaskOptions } from './taskExceedService.js';
 import type { RunResumeSource } from '../../core/workflow/run/run-meta.js';
@@ -270,6 +270,10 @@ export class TaskRunner {
 
   listTaskStateItems(): TaskState[] {
     return this.query.listTaskStateItems();
+  }
+
+  hasPreparedPrHead(target: PreparedPrHead): boolean {
+    return this.query.hasPreparedPrHead(target);
   }
 
   listFailedTasks(): TaskListItem[] {

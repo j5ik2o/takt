@@ -208,6 +208,7 @@ export interface WorkflowExecutionResult {
   workflowHasCaccia?: boolean;
   /** The terminal failure came from a Caccia GitHub timeout. */
   cacciaGitHubTimedOut?: true;
+  preparedPrHeadSha?: string;
   reason?: string;
   retryable?: boolean;
   lastStep?: string;
