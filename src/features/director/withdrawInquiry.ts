@@ -9,7 +9,6 @@ import { withRepositoryAssignmentLocks } from '../../infra/conversations/assignm
 import { DirectorManagerStateStore } from '../../infra/director/managerState.js';
 import { GoalStore } from '../../infra/goals/store.js';
 import { withdrawGoalQuestion } from '../../infra/goals/questions.js';
-import { StandaloneInquiryStore } from '../../infra/goals/standalone-inquiries.js';
 import type { Goal, GoalQuestion } from '../../infra/goals/schema.js';
 import { DaemonRouting } from '../daemon/routing.js';
 
@@ -51,7 +50,9 @@ export async function withdrawDirectorManagerInquiry(
       if (await new DirectorManagerStateStore(configDirectory).isFired(target.managerId)
         || !await routing.permits(assignment, target.managerId)) throw new Error('Manager is outside the daemon assignment');
       if (!('cwd' in target)) {
-        return new StandaloneInquiryStore(configDirectory, assignment).withdraw(target.inquiryId, reason, validate);
+        // 単独質問の台帳は、この経路からは直接読まない（台帳の I/O は approved reader の関所を通す）。
+        // 単独質問の取り下げは別 PR で関所を経由する形にして足す。
+        throw new Error('Withdrawing a standalone inquiry is not available in this build');
       }
       const assigned = await routing.display(assignment);
       if (!assigned.repositoryDirectories.includes(target.cwd)

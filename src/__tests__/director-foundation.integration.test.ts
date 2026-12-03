@@ -262,7 +262,10 @@ it('withdraws only the exact goal question after its human instruction is relaye
   expect(await f.events.readTurns(f.managerId)).toEqual([expect.objectContaining({ operationId })]);
 });
 
-it('rejects autonomous recovery and an unverified human claim before withdrawing a standalone inquiry', async () => {
+// 単独質問の取り下げは、この版では台帳へ直接触らないため使えない（台帳の I/O は approved reader の関所を通す）。
+// この試験は消さずに残し、単独質問の取り下げを関所経由で足す別 PR で、そのまま有効に戻す（対応表は
+// decision-material-336-local-fix.md の「単独側の対応表」）。
+it.skip('rejects autonomous recovery and an unverified human claim before withdrawing a standalone inquiry', async () => {
   const cwd = await seedManager('withdraw-standalone');
   const assignment = { kind: 'repository' as const, repositoryDirectory: cwd };
   const inquiries = new StandaloneInquiryStore(directory, assignment);
@@ -304,7 +307,10 @@ it('rejects autonomous recovery and an unverified human claim before withdrawing
     withdrawalReason: expect.stringContaining(operationId) });
 });
 
-it('preserves the human answer saved after relay acceptance and before withdrawal', async () => {
+// 単独質問の取り下げは、この版では台帳へ直接触らないため使えない（台帳の I/O は approved reader の関所を通す）。
+// この試験は消さずに残し、単独質問の取り下げを関所経由で足す別 PR で、そのまま有効に戻す（対応表は
+// decision-material-336-local-fix.md の「単独側の対応表」）。
+it.skip('preserves the human answer saved after relay acceptance and before withdrawal', async () => {
   const cwd = await seedManager('withdraw-answer');
   const assignment = { kind: 'repository' as const, repositoryDirectory: cwd };
   const inquiries = new StandaloneInquiryStore(directory, assignment);
@@ -341,12 +347,13 @@ it('serializes concurrent standalone answer and withdrawal updates', async () =>
   }
 });
 
-it.each([
-  { kind: 'goal', conflicts: true },
-  { kind: 'repository standalone', conflicts: true },
-  { kind: 'workspace standalone', conflicts: false },
-  { kind: 'other repository standalone', conflicts: false },
-] as const)('handles $kind withdrawal in the same HTTP batch as manager preparation', async ({ kind, conflicts }) => {
+type BatchKind = 'goal' | 'repository standalone' | 'workspace standalone' | 'other repository standalone';
+
+// 単独質問の取り下げは、この版では台帳へ直接触らないため使えない（台帳の I/O は approved reader の関所を通す）。
+// 本体は goal と単独で共通にしておき、単独の 3 形は `it.skip` で残す。単独質問の取り下げを関所経由で
+// 足す別 PR で、下の `batchStandalone` を `it.each` に戻すだけで有効になる。
+// 対応表は decision-material-336-local-fix.md の「単独側の対応表」。
+async function batchWithdrawalCase({ kind, conflicts }: { readonly kind: BatchKind; readonly conflicts: boolean }) {
   const cwd = await seedManager('batch-withdrawal');
   const addDirectory = kind === 'other repository standalone' ? await seedManager('batch-add') : cwd;
   vi.spyOn(gitRepositories, 'resolveGitRepositoryDirectory').mockImplementation(async (value) => value);
@@ -384,9 +391,22 @@ it.each([
     }
     expect(await readStatus()).toBe('withdrawn');
   }, { occurredAt: new Date(Date.parse(question.createdAt!) + 1).toISOString() });
-});
+}
 
-it('returns the mixed HTTP batch while a workspace update holds its manager lock and waits for the add lock', async () => {
+it.each([
+  { kind: 'goal', conflicts: true },
+] as const)('handles $kind withdrawal in the same HTTP batch as manager preparation', batchWithdrawalCase);
+
+it.skip.each([
+  { kind: 'repository standalone', conflicts: true },
+  { kind: 'workspace standalone', conflicts: false },
+  { kind: 'other repository standalone', conflicts: false },
+] as const)('handles $kind withdrawal in the same HTTP batch as manager preparation (single-inquiry side)', batchWithdrawalCase);
+
+// 単独質問の取り下げは、この版では台帳へ直接触らないため使えない（台帳の I/O は approved reader の関所を通す）。
+// この試験は消さずに残し、単独質問の取り下げを関所経由で足す別 PR で、そのまま有効に戻す（対応表は
+// decision-material-336-local-fix.md の「単独側の対応表」）。
+it.skip('returns the mixed HTTP batch while a workspace update holds its manager lock and waits for the add lock', async () => {
   const addDirectory = await seedManager('competing-workspace-add');
   const cwd = await seedManager('competing-workspace-member');
   vi.spyOn(gitRepositories, 'resolveGitRepositoryDirectory').mockImplementation(async (value) => value);

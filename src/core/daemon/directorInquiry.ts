@@ -8,6 +8,6 @@ const target = z.union([
 ]);
 export const DirectorInquiryWithdrawalSchema = z.object({
   operationId: z.uuid().describe('Operation ID from the accepted human instruction sent with takt_tell_manager.'),
-  target: target.describe('For a goal question, use managerId, repository cwd, goalId and questionId. For a standalone inquiry, use managerId and inquiryId.'),
+  target: target.describe('Use managerId, repository cwd, goalId and questionId. Withdrawing a standalone inquiry with managerId and inquiryId is not available in this build.'),
 }).strict();
 export type DirectorInquiryWithdrawal = z.infer<typeof DirectorInquiryWithdrawalSchema>;

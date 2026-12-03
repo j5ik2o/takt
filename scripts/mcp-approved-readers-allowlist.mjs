@@ -54,12 +54,6 @@ export const MCP_APPROVED_READER_ALLOWLIST = [
   { caller: "src/features/director/managers.ts", callee: "node:fs/promises", symbol: "realpath" },
   { caller: "src/features/director/managers.ts", callee: "src/infra/config/global/workspaceRegistry.ts", symbol: "readWorkspaceRegistry" },
   { caller: "src/features/director/notificationTarget.ts", callee: "src/infra/goals/standalone-inquiries.ts", symbol: "StandaloneInquiryStore" },
-  // upstream #2140 の director 指示による取り下げ（withdrawInquiry.ts）が使う台帳。director の daemon 行動
-  // （goalQuestions.ts の回答などと同じ層）で、scope の読取り経路ではない。承認は mcp.ts の handler が
-  // 担当と対象の照合が通った後に issuer.issueForTool() で発行する。
-  // 暫定: 関所（scope/inquiryReaders.ts）への集約は次の回に回す。元帥の独立レビューで「allowlist の追記では
-  // なく approved reader へ寄せるべき」と指摘済み（PR #336 本文に明記）。
-  { caller: "src/features/director/withdrawInquiry.ts", callee: "src/infra/goals/standalone-inquiries.ts", symbol: "StandaloneInquiryStore" },
   { caller: "src/features/exec/facetEditor.ts", callee: "node:fs", symbol: "readFileSync" },
   { caller: "src/features/exec/presetStore.ts", callee: "node:fs", symbol: "readdirSync" },
   { caller: "src/features/exec/presetStore.ts", callee: "node:fs", symbol: "readFileSync" },
@@ -395,14 +389,11 @@ export const MCP_APPROVED_READER_ALLOWLIST = [
   { caller: "src/features/workflowSelection/index.ts", callee: "src/infra/config/loaders/workflowResolver.ts", symbol: "listStandaloneWorkflowEntries" },
   { caller: "src/infra/task/clone.ts", callee: "node:fs", symbol: "readdirSync" },
   // 上流 #2149 / #1767 の取り込みで入った読取り。フォークの関所を通さない直接の fs 呼出しなので、辺を明示して許可する。
-  { caller: "src/features/tui/skillFiles.ts", callee: "node:fs/promises", symbol: "lstat" },
   { caller: "src/features/tui/skillFiles.ts", callee: "node:fs/promises", symbol: "readFile" },
   { caller: "src/features/tui/skillFiles.ts", callee: "node:fs/promises", symbol: "readdir" },
   { caller: "src/features/tui/skillFiles.ts", callee: "node:fs/promises", symbol: "realpath" },
-  { caller: "src/infra/opencode/manager-access.ts", callee: "node:fs", symbol: "lstatSync" },
   { caller: "src/infra/opencode/manager-access.ts", callee: "node:fs", symbol: "readdirSync" },
   { caller: "src/infra/opencode/manager-clone-directories.ts", callee: "node:fs", symbol: "realpathSync" },
-  { caller: "src/infra/opencode/manager-clone-directories.ts", callee: "node:fs", symbol: "statSync" },
   { caller: "src/infra/opencode/manager-clone-ownership.ts", callee: "node:fs", symbol: "realpathSync" },
   { caller: "src/infra/task/clone-meta.ts", callee: "node:fs", symbol: "readdirSync" },
 ];
