@@ -11,10 +11,11 @@ import { publishPrFailedGoalTaskInputSchema } from './goalTaskPrRetrySchemas.js'
 import { removeGoalTaskInputSchema } from './goalTaskRemovalSchemas.js';
 import { skipManagerAutoRun } from './response.js';
 import { stopGoalTaskInputSchema } from './goalTaskStopSchemas.js';
+import { recoverGoalTaskInputSchema } from './goalTaskRecoverySchemas.js';
 import { finishGoalInputSchema } from './goalFinishSchemas.js';
 
 // 中止したゴールでも後片付けは必要なので、状態を書き換えずに終了・整理できる操作だけを通す。
-const ABORTED_GOAL_ALLOWED_TOOLS = ['withdraw_question', 'remove', 'finish_aborted'] as const;
+const ABORTED_GOAL_ALLOWED_TOOLS = ['withdraw_question', 'remove', 'finish_aborted', 'recover'] as const;
 
 const inputSchemas = {
   enqueue: enqueueGoalTaskInputSchema, integrate: mergeGoalTaskInputSchema, complete: completeGoalInputSchema,
@@ -24,6 +25,7 @@ const inputSchemas = {
   reopen: reopenGoalInputSchema, tell: tellGoalRunInputSchema,
   update_branches: updateGoalBranchesInputSchema,
   stop: stopGoalTaskInputSchema,
+  recover: recoverGoalTaskInputSchema,
   merge_pr: mergeGoalPrInputSchema,
   publish_pr: publishPrFailedGoalTaskInputSchema,
   finish_aborted: finishGoalInputSchema,
@@ -56,6 +58,7 @@ export async function goalWrite(
     }
     const options = resolveManagerNotificationOptions(input.cwd);
     const result = await action(options);
+    if (tool === 'recover') return jsonResult(result, result.result === 'refused');
     if (tool === 'question') {
       if (result.result === 'refused') return jsonResult(result, true);
       if (result.result === 'existing_supersession') {

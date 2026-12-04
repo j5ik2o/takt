@@ -65,6 +65,8 @@ import { publishPrFailedGoalTaskInputSchema } from './goalTaskPrRetrySchemas.js'
 import { removeGoalTaskInputSchema } from './goalTaskRemovalSchemas.js';
 import { removeTaktGoalTask } from './goalTaskRemovalOperations.js';
 import { stopGoalTaskInputSchema } from './goalTaskStopSchemas.js';
+import { recoverGoalTaskInputSchema } from './goalTaskRecoverySchemas.js';
+import { recoverTaktGoalTask } from './goalTaskRecoveryOperations.js';
 import { stopTaktGoalTask } from './goalTaskStopOperations.js';
 import { tellTaktGoalRun } from './goalTellOperations.js';
 import { answerTaktGoalQuestion, askTaktGoalQuestion, listTaktGoalQuestions, getTaktGoalQuestion, withdrawTaktGoalQuestion } from './goalQuestionOperations.js';
@@ -163,7 +165,7 @@ export const TAKT_MCP_MANAGER_TOOL_NAMES = [
   'takt_requeue_goal_task', 'takt_retry_goal_task',
   'takt_publish_pr_failed_goal_task',
   'takt_remove_goal_task',
-  'takt_stop_goal_task', 'takt_wait_command',
+  'takt_stop_goal_task', 'takt_recover_goal_task', 'takt_wait_command',
   'takt_merge_goal_task', 'takt_complete_goal', 'takt_check_goal_completion',
   'takt_reopen_goal', 'takt_update_goal_branches',
   'takt_merge_goal_pr',
@@ -639,6 +641,11 @@ export function createTaktMcpServer(
       description: 'Save a stop request for one running goal task. From one task item returned by takt_list_tasks, pass its name value as taskName and use its goalId and executionId. Requires a live owner PID. If an owner start time is saved, the current start time must be available and match it. Without a saved start time, matching goalId, taskName and executionId, running status, and a live owner PID are sufficient. Rejects mismatched or ended executions and unavailable current start time when a saved start time exists. The worker observes the request and aborts itself; running status is kept until it finishes and saves a failed result with the task stop reason.',
       inputSchema: stopGoalTaskInputSchema,
     }, (input, extra) => operation(input.cwd, 'Goal task stop failed', (deps) => stopTaktGoalTask(projectInput(input, deps), deps, turnSignal(extra.signal)), false));
+    registerTool('takt_recover_goal_task', {
+      title: 'Recover an interrupted goal task',
+      description: 'Recover one running execution whose local owner is confirmed dead. Use a local MCP server on the same host and PID namespace as the owner. Pass cwd, goalId, taskName (the name from takt_list_tasks), and executionId. Saves an interrupted failure and preserves the clone and retry checkpoint. Repeating the request returns already_settled for the same finished execution. Compare the reported local refs and inspect the clone before requeueing or retrying. The tool does not check worktree dirtiness or remote state, or start the daemon.',
+      inputSchema: recoverGoalTaskInputSchema,
+    }, (input, extra) => operation(input.cwd, 'Goal task recovery failed', (deps) => recoverTaktGoalTask(projectInput(input, deps), deps, turnSignal(extra.signal)), false));
     registerTool('takt_remove_goal_task', {
       title: 'Remove goal work',
       description: 'Cancel pending goal work or remove the record of stopped or merged work with a required reason. The local work clone directory is not deleted; when it still exists, worktreeKept returns its location, with a path only when it is verified inside the worktree directory, and keptCloneNotes lists what to check before the user deletes it. If the remote worker retains the task workspace, the result reports worktreeKept: { remoteWorker: true }. Running tasks are rejected. Set discardUnmerged true to explicitly discard an unintegrated completed result. Pending tasks may be cancelled while the goal is paused. Responses fit 64 KiB, with explicit truncation. Read removal records with takt_list_goal_work_log offset/limit, and full reasons with takt_get_goal path workLog.summary, recordId and textOffset/maxBytes. Confirm task absence with takt_list_tasks offset/limit.',

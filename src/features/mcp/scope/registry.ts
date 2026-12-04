@@ -63,6 +63,7 @@ const NORMAL_TOOL_NAMES = [
   'takt_publish_pr_failed_goal_task',
   'takt_record_epic_verification_result',
   'takt_record_goal_work_log',
+  'takt_recover_goal_task',
   'takt_refresh_epic_targets',
   'takt_reject_goal_proposal',
   'takt_reject_goal_registration',

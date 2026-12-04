@@ -2,7 +2,7 @@ import { TaskRecordSchema, type TaskFileData, type TaskRecord, type TaskFailure 
 import type { TaskInfo, TaskResult, TaskState } from './types.js';
 import { resolveTaskContent, toTaskInfo, toTaskState } from './mapper.js';
 import { cleanupTaskSpecDirectory, prepareTaskSpecDirectory, type PreparedTaskSpecDirectory } from './enqueueService.js';
-import { TaskStore } from './store.js';
+import { TaskStore, type TaskUpdateOutcome } from './store.js';
 import { isFileLockTimeoutError } from '../fs/file-lock.js';
 import { firstLine, nowIso } from './naming.js';
 import { slugify } from '../../shared/utils/slug.js';
@@ -173,6 +173,18 @@ function removeMatchingPendingCompletion(
     pending_completion_publications: retained.length === 0 ? undefined : retained,
   };
 }
+
+export type ObservedExecution = Pick<TaskRecord, 'name' | 'goal_id' | 'status' | 'execution_id'
+  | 'owner_pid' | 'owner_start_time' | 'remote_assignment' | 'merge_task' | 'worktree_path'
+  | 'merge_clone_prepared' | 'merge_clone_prepared_operation_id'> & { status: 'running'; execution_id: string; owner_pid: number };
+
+export type InterruptedExecutionSave =
+  | (Omit<Extract<TaskUpdateOutcome, { kind: 'written' }>, 'kind'> & { kind: 'recovered' })
+  | { kind: 'lost'; current: TaskRecord | undefined };
+
+export type MarkClearOutcome =
+  | (Omit<Extract<TaskUpdateOutcome, { kind: 'written' }>, 'kind' | 'record'> & { kind: 'cleared' })
+  | { kind: 'already_absent' | 'kept_reserved' | 'record_missing' };
 
 export class TaskLifecycleService {
   constructor(
@@ -908,28 +920,7 @@ export class TaskLifecycleService {
           const candidate = candidateByName.get(task.name);
           if (candidate === undefined || !matchesInterruptedCandidate(task, candidate)) return task;
           const reason = 'Task was interrupted before this TAKT run started. Requeue it explicitly to run again.';
-          let retryMetadata: ResolvedTaskRetryMetadata;
-          try {
-            retryMetadata = this.readTerminalRetryMetadata(task);
-          } catch (error) {
-            // 補助情報の読込失敗で回復を止めず、保存済みの再試行情報を保持する。
-            retryMetadata = { preserveExisting: true };
-            this.onWarning?.(sanitizeSensitiveText(`Cannot read retry metadata for interrupted task ${task.name}: ${getErrorMessage(error)}`));
-          }
-          const completed = appendPendingCompletionPublication(buildTerminalTaskRecord(task, {
-            status: 'failed',
-            completed_at: nowIso(),
-            owner_pid: null,
-            failure: { error: reason },
-            ...(task.goal_id === undefined ? {} : {
-              run_slug: task.run_slug ?? `setup-${randomUUID()}`,
-              completion: {
-                success: false, interrupted: true, workflowResult: 'error',
-                branch: task.branch, failureReason: reason,
-                shaUnavailableReason: 'Execution process stopped before saving its result',
-              },
-            }),
-          }, retryMetadata), task.goal_id !== undefined);
+          const completed = this.buildInterruptedRecord(task, reason);
           recovered.push(completed);
           return completed;
         });
@@ -963,6 +954,58 @@ export class TaskLifecycleService {
     identity: { goalId?: string; status: TaskRecord['status']; runSlug?: string; executionId?: string },
   ): TaskRecord | undefined {
     return clearCompletionPublicationPendingFromStore(this.store, taskName, identity);
+  }
+
+  saveInterruptedExecution(observed: ObservedExecution, reason: string): InterruptedExecutionSave {
+    const outcome = this.store.updateTask(observed.name, (current) => {
+      if (current === undefined || !matchesRunningTaskExecution(current, observed)
+        || current.merge_task !== observed.merge_task
+        || current.worktree_path !== observed.worktree_path
+        || current.merge_clone_prepared !== observed.merge_clone_prepared
+        || current.merge_clone_prepared_operation_id !== observed.merge_clone_prepared_operation_id) {
+        return undefined;
+      }
+      return this.buildInterruptedRecord(current, reason);
+    });
+    return outcome.kind === 'written'
+      ? { ...outcome, kind: 'recovered' } : { kind: 'lost', current: outcome.current };
+  }
+
+  clearCompletionPublicationPendingOnly(
+    taskName: string, identity: Parameters<typeof removeMatchingPendingCompletion>[1],
+  ): MarkClearOutcome {
+    const outcome = this.store.updateTask(taskName, (task) =>
+      task === undefined || task.deletion !== undefined ? undefined : removeMatchingPendingCompletion(task, identity));
+    if (outcome.kind === 'written') {
+      return { kind: 'cleared', persistence: outcome.persistence, warnings: outcome.warnings };
+    }
+    if (outcome.current === undefined) return { kind: 'record_missing' };
+    return { kind: outcome.current.deletion === undefined ? 'already_absent' : 'kept_reserved' };
+  }
+
+  private buildInterruptedRecord(task: TaskRecord, reason: string): TaskRecord {
+    let retryMetadata: ResolvedTaskRetryMetadata;
+    try {
+      retryMetadata = this.readTerminalRetryMetadata(task);
+    } catch (error) {
+      // 補助情報の読込失敗で回復を止めず、保存済みの再試行情報を保持する。
+      retryMetadata = { preserveExisting: true };
+      this.onWarning?.(sanitizeSensitiveText(`Cannot read retry metadata for interrupted task ${task.name}: ${getErrorMessage(error)}`));
+    }
+    return appendPendingCompletionPublication(buildTerminalTaskRecord(task, {
+      status: 'failed',
+      completed_at: nowIso(),
+      owner_pid: null,
+      failure: { error: reason },
+      ...(task.goal_id === undefined ? {} : {
+        run_slug: task.run_slug ?? `setup-${randomUUID()}`,
+        completion: {
+          success: false, interrupted: true, workflowResult: 'error',
+          branch: task.branch, failureReason: reason,
+          shaUnavailableReason: 'Execution process stopped before saving its result',
+        },
+      }),
+    }, retryMetadata), task.goal_id !== undefined);
   }
 
   private readTerminalRetryMetadata(task: TaskRecord): ResolvedTaskRetryMetadata {

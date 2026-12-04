@@ -488,6 +488,7 @@ export const lightNamedIntegrationTestFiles = Object.freeze([
   'src/__tests__/it-goal-completion-instruct.test.ts',
   'src/__tests__/it-goal-completion-remote.test.ts',
   'src/__tests__/it-goal-task-claim.test.ts',
+  'src/__tests__/it-goal-task-recovery.test.ts',
   'src/__tests__/it-goal-task-stop.test.ts',
   'src/__tests__/it-handoff-progress.test.ts',
   'src/__tests__/it-interactive-esc-menu-routes.test.ts',
@@ -561,6 +562,8 @@ export const lightIntegrationTestFiles = Object.freeze([
 ]);
 
 export const heavyParallelIntegrationTestFiles = Object.freeze([
+  'src/__tests__/it-goal-task-recovery-reconcile.test.ts',
+  'src/__tests__/it-goal-task-recovery-builtin-kill.test.ts',
   'src/__tests__/mcp-list-git-count.integration.test.ts',
   // Checks retained, unpublished commits in real Git clones during batch cleanup.
   'src/__tests__/it-mcp-task-cleanup.test.ts',
