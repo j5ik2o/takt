@@ -340,6 +340,328 @@ describe('PR status acquisition', () => {
     });
   });
 
+  describe('fail-fastによる実行途中取消のjob', () => {
+    const run = 'https://github.com/org/repo/actions/runs/10';
+    const actionsCheck = (name: string, jobId: number, conclusion = 'FAILURE') => ({
+      ...check('COMPLETED', conclusion), name, detailsUrl: `${run}/job/${jobId}` });
+    const job = (
+      databaseId: number,
+      name: string,
+      conclusion: string,
+      steps?: unknown[],
+      timestamps: { startedAt?: string | null; completedAt?: string | null } = {},
+    ) => ({
+      databaseId, name, url: `${run}/job/${databaseId}`, status: 'completed', conclusion,
+      ...timestamps,
+      ...(steps === undefined ? {} : { steps }) });
+    const ranStep = [{ name: 'Run tests', status: 'completed', conclusion: 'failure', number: 1 }];
+    const cancelledMidSteps = [
+      { name: 'Set up job', status: 'completed', conclusion: 'success', number: 1 },
+      { name: 'Run tests', status: 'completed', conclusion: 'cancelled', number: 2 },
+      { name: 'Post checkout', status: 'completed', conclusion: 'skipped', number: 3 },
+      { name: 'Complete job', status: 'completed', conclusion: 'success', number: 4 },
+    ];
+    const failFastAnnotations = [
+      { path: '.github', annotation_level: 'failure', message: 'The strategy configuration was canceled because "test.unit" failed' },
+      { path: '.github', annotation_level: 'failure', message: 'The operation was canceled.' },
+    ];
+    const concurrencyAnnotations = [
+      { path: '.github', annotation_level: 'failure', message: 'Canceling since a higher priority waiting request for ci-branch exists' },
+      { path: '.github', annotation_level: 'failure', message: 'The operation was canceled.' },
+    ];
+    const timeoutAnnotations = [
+      { path: '.github', annotation_level: 'failure', message: 'The job running on runner GitHub Actions 1 has exceeded the maximum execution time of 60 minutes.' },
+      { path: '.github', annotation_level: 'failure', message: 'The operation was canceled.' },
+    ];
+
+    function install(
+      checks: readonly unknown[],
+      jobs: readonly unknown[],
+      logs: Record<number, string | Error> = {},
+      runOverrides: Record<string, unknown> = {},
+      annotationsByJob: Record<number, unknown[] | Error> = {},
+    ) {
+      response.mockImplementation(() => {
+        const args = execFile.mock.calls.at(-1)?.[1] as string[];
+        if (args[0] === 'pr') return JSON.stringify(status([...checks]));
+        if (args[0] === 'api') {
+          const match = /\/check-runs\/(\d+)\/annotations/.exec(args.find((arg) => arg.includes('/annotations')) ?? '');
+          const jobAnnotations = match ? annotationsByJob[Number(match[1])] ?? [] : [];
+          if (jobAnnotations instanceof Error) throw jobAnnotations;
+          // `gh api --paginate --slurp` returns one array per 100-item page.
+          const pages: unknown[][] = [];
+          for (let index = 0; index < jobAnnotations.length; index += 100) pages.push(jobAnnotations.slice(index, index + 100));
+          return JSON.stringify(args.includes('--paginate') && args.includes('--slurp') ? pages : jobAnnotations);
+        }
+        if (args.includes('--log-failed')) {
+          const log = logs[Number(args[args.indexOf('--job') + 1])] ?? '';
+          if (log instanceof Error) throw log;
+          return log;
+        }
+        return JSON.stringify({ databaseId: 10, url: run, headSha: 'a'.repeat(40), attempt: 1,
+          status: 'completed', conclusion: 'failure', ...runOverrides, jobs });
+      });
+    }
+
+    // 上流 #2163 は fail-fast の取消を注釈で確かめて証拠から外す。フォークの #256/#292 は
+    // ログ本文の無い失敗 job をどの経路でも不足にするため、取消の注釈があっても不足のままにする。
+    it.each([
+      ['失敗チェックが先', [actionsCheck('unit', 20), actionsCheck('e2e', 22, 'CANCELLED')]],
+      ['取消チェックが先', [actionsCheck('e2e', 22, 'CANCELLED'), actionsCheck('unit', 20)]],
+    ] as const)('fail-fastで実行途中に取り消されたjobのログが空なら、同じrunの失敗jobと時系列・fail-fast注釈が一致しても証拠欠落にする（%s）', async (_label, checks) => {
+      install(checks, [
+        job(20, 'unit', 'failure', ranStep, { startedAt: '2026-10-05T12:00:00Z', completedAt: '2026-10-05T12:01:00Z' }),
+        job(22, 'e2e', 'cancelled', cancelledMidSteps, { startedAt: '2026-10-05T12:00:00Z', completedAt: '2026-10-05T12:01:05Z' }),
+      ], { 20: 'expected 2 to equal 3', 22: '' }, {}, { 22: failFastAnnotations });
+
+      const evidence = await failureEvidence() as PrCiFailure;
+      expect(evidence).toMatchObject({ complete: false,
+        unavailable: [{ name: 'e2e', url: `${run}/job/22`, reason: expect.any(String) }] });
+      const unitCheck = evidence.checks.find(({ name }) => name === 'unit');
+      const e2eCheck = evidence.checks.find(({ name }) => name === 'e2e');
+      expect(unitCheck?.jobs).toEqual([
+        { id: 20, name: 'unit', url: `${run}/job/20`, log: 'expected 2 to equal 3' },
+      ]);
+      expect(e2eCheck?.jobs).toEqual([{ id: 22, name: 'e2e', url: `${run}/job/22` }]);
+      expect(e2eCheck?.jobs[0]).not.toHaveProperty('cancelledBySibling');
+      expect(e2eCheck?.jobs[0]).not.toHaveProperty('log');
+      expect(execFile.mock.calls.some(([, args]) => (args as string[]).some((arg) => arg.includes('/annotations')))).toBe(false);
+    });
+
+    it('取消jobの注釈が100件を超えても、注釈を読まずにログの空を証拠欠落にする', async () => {
+      const noise = Array.from({ length: 100 }, (_, index) => ({
+        path: '.github', annotation_level: 'warning', message: `Node.js 20 deprecation notice ${index}` }));
+      install([actionsCheck('unit', 20), actionsCheck('e2e', 22, 'CANCELLED')], [
+        job(20, 'unit', 'failure', ranStep, { startedAt: '2026-10-05T12:00:00Z', completedAt: '2026-10-05T12:01:00Z' }),
+        job(22, 'e2e', 'cancelled', cancelledMidSteps, { startedAt: '2026-10-05T12:00:00Z', completedAt: '2026-10-05T12:01:05Z' }),
+      ], { 20: 'expected 2 to equal 3', 22: '' }, {}, { 22: [...noise, failFastAnnotations[0]!] });
+
+      const evidence = await failureEvidence() as PrCiFailure;
+      expect(evidence).toMatchObject({ complete: false,
+        unavailable: [{ name: 'e2e', url: `${run}/job/22`, reason: expect.any(String) }] });
+      const e2eJob = evidence.checks.find(({ name }) => name === 'e2e')?.jobs[0];
+      expect(e2eJob).toMatchObject({ id: 22 });
+      expect(e2eJob).not.toHaveProperty('cancelledBySibling');
+      expect(e2eJob).not.toHaveProperty('log');
+      expect(execFile.mock.calls.some(([, args]) => (args as string[]).some((arg) => arg.includes('/annotations')))).toBe(false);
+    });
+
+    it('run単位の失敗チェックにfail-fast取消jobが混在すれば、兄弟失敗のログとfail-fast注釈があっても不完全にする', async () => {
+      install([{ ...check('COMPLETED', 'FAILURE'), name: 'CI', detailsUrl: run }], [
+        job(20, 'unit', 'failure', ranStep, { startedAt: '2026-10-05T12:00:00Z', completedAt: '2026-10-05T12:01:00Z' }),
+        job(22, 'e2e', 'cancelled', cancelledMidSteps, { startedAt: '2026-10-05T12:00:00Z', completedAt: '2026-10-05T12:01:05Z' }),
+      ], { 20: 'expected 2 to equal 3', 22: '' }, {}, { 22: failFastAnnotations });
+
+      expect(await failureEvidence()).toMatchObject({ complete: false,
+        unavailable: [{ name: 'CI', url: `${run}/job/22`, reason: expect.any(String) }],
+        checks: [{ name: 'CI', jobs: [
+          { id: 20, log: 'expected 2 to equal 3' },
+          { id: 22 },
+        ] }] });
+    });
+
+    it('fail-fast条件を満たす取消jobでも--log-failedに本文があればログを保持する', async () => {
+      install([actionsCheck('unit', 20), actionsCheck('e2e', 22, 'CANCELLED')], [
+        job(20, 'unit', 'failure', ranStep, { startedAt: '2026-10-05T12:00:00Z', completedAt: '2026-10-05T12:01:00Z' }),
+        job(22, 'e2e', 'cancelled', cancelledMidSteps, { startedAt: '2026-10-05T12:00:00Z', completedAt: '2026-10-05T12:01:05Z' }),
+      ], { 20: 'expected 2 to equal 3', 22: 'The operation was canceled.' }, {}, { 22: failFastAnnotations });
+
+      const evidence = await failureEvidence() as PrCiFailure;
+      expect(evidence).toMatchObject({ complete: true, unavailable: [],
+        checks: [
+          { name: 'unit', jobs: [{ id: 20, name: 'unit', url: `${run}/job/20`, log: 'expected 2 to equal 3' }] },
+          { name: 'e2e', jobs: [{ id: 22, name: 'e2e', url: `${run}/job/22`, log: 'The operation was canceled.' }] },
+        ] });
+      // ログ本文があるので、取消の印は付けない（#292 の job 単位の照合）。
+      expect(evidence.checks.find(({ name }) => name === 'e2e')?.jobs[0]).not.toHaveProperty('cancelledBySibling');
+    });
+
+    it.each([
+      ['run自体がcancelled（concurrency取消後に集計jobが失敗した形）',
+        [actionsCheck('unit', 20), actionsCheck('e2e', 22, 'CANCELLED')],
+        [
+          job(20, 'unit', 'failure', ranStep, { startedAt: '2026-10-05T12:01:10Z', completedAt: '2026-10-05T12:01:13Z' }),
+          job(22, 'e2e', 'cancelled', cancelledMidSteps, { startedAt: '2026-10-05T12:00:00Z', completedAt: '2026-10-05T12:01:05Z' }),
+        ],
+        { 20: 'aggregate failed', 22: '' },
+        { conclusion: 'cancelled' },
+        { 22: concurrencyAnnotations }],
+      ['run自体がcancelled（時刻が重なっていても外部取消）',
+        [actionsCheck('unit', 20), actionsCheck('e2e', 22, 'CANCELLED')],
+        [
+          job(20, 'unit', 'failure', ranStep, { startedAt: '2026-10-05T12:00:00Z', completedAt: '2026-10-05T12:01:00Z' }),
+          job(22, 'e2e', 'cancelled', cancelledMidSteps, { startedAt: '2026-10-05T12:00:00Z', completedAt: '2026-10-05T12:01:05Z' }),
+        ],
+        { 20: 'expected 2 to equal 3', 22: '' },
+        { conclusion: 'cancelled' },
+        { 22: failFastAnnotations }],
+      ['runはfailureだがjob単位concurrencyで取り消された',
+        [actionsCheck('unit', 20), actionsCheck('e2e', 22, 'CANCELLED')],
+        [
+          job(20, 'unit', 'failure', ranStep, { startedAt: '2026-10-05T12:00:00Z', completedAt: '2026-10-05T12:01:00Z' }),
+          job(22, 'e2e', 'cancelled', cancelledMidSteps, { startedAt: '2026-10-05T12:00:00Z', completedAt: '2026-10-05T12:02:00Z' }),
+        ],
+        { 20: 'expected 2 to equal 3', 22: '' },
+        { conclusion: 'failure' },
+        { 22: concurrencyAnnotations }],
+      ['runはfailureだが取消jobがtimeoutで終了した',
+        [actionsCheck('unit', 20), actionsCheck('e2e', 22, 'CANCELLED')],
+        [
+          job(20, 'unit', 'failure', ranStep, { startedAt: '2026-10-05T12:00:00Z', completedAt: '2026-10-05T12:01:00Z' }),
+          job(22, 'e2e', 'cancelled', cancelledMidSteps, { startedAt: '2026-10-05T12:00:00Z', completedAt: '2026-10-05T13:00:00Z' }),
+        ],
+        { 20: 'expected 2 to equal 3', 22: '' },
+        { conclusion: 'failure' },
+        { 22: timeoutAnnotations }],
+      ['fail-fastを示す注釈がなく時刻の重なりだけ',
+        [actionsCheck('unit', 20), actionsCheck('e2e', 22, 'CANCELLED')],
+        [
+          job(20, 'unit', 'failure', ranStep, { startedAt: '2026-10-05T12:00:00Z', completedAt: '2026-10-05T12:01:00Z' }),
+          job(22, 'e2e', 'cancelled', cancelledMidSteps, { startedAt: '2026-10-05T12:00:00Z', completedAt: '2026-10-05T12:01:05Z' }),
+        ],
+        { 20: 'expected 2 to equal 3', 22: '' },
+        { conclusion: 'failure' },
+        { 22: [{ path: '.github', annotation_level: 'failure', message: 'The operation was canceled.' }] }],
+      ['注釈取得APIが権限エラーで失敗した',
+        [actionsCheck('unit', 20), actionsCheck('e2e', 22, 'CANCELLED')],
+        [
+          job(20, 'unit', 'failure', ranStep, { startedAt: '2026-10-05T12:00:00Z', completedAt: '2026-10-05T12:01:00Z' }),
+          job(22, 'e2e', 'cancelled', cancelledMidSteps, { startedAt: '2026-10-05T12:00:00Z', completedAt: '2026-10-05T12:01:05Z' }),
+        ],
+        { 20: 'expected 2 to equal 3', 22: '' },
+        { conclusion: 'failure' },
+        { 22: new Error('HTTP 403: Resource not accessible') }],
+      ['同じrunにfailureの兄弟jobがない',
+        [actionsCheck('e2e', 22, 'CANCELLED')],
+        [
+          job(22, 'e2e', 'cancelled', cancelledMidSteps, { startedAt: '2026-10-05T12:00:00Z', completedAt: '2026-10-05T12:01:05Z' }),
+        ],
+        { 22: '' },
+        { conclusion: 'failure' },
+        { 22: failFastAnnotations }],
+      ['兄弟jobの失敗より前に取消jobが終了している',
+        [actionsCheck('unit', 20), actionsCheck('e2e', 22, 'CANCELLED')],
+        [
+          job(20, 'unit', 'failure', ranStep, { startedAt: '2026-10-05T12:00:00Z', completedAt: '2026-10-05T12:02:00Z' }),
+          job(22, 'e2e', 'cancelled', cancelledMidSteps, { startedAt: '2026-10-05T12:00:00Z', completedAt: '2026-10-05T12:01:00Z' }),
+        ],
+        { 20: 'expected 2 to equal 3', 22: '' },
+        { conclusion: 'failure' },
+        { 22: failFastAnnotations }],
+      ['兄弟jobの失敗より後に取消jobが開始している',
+        [actionsCheck('unit', 20), actionsCheck('e2e', 22, 'CANCELLED')],
+        [
+          job(20, 'unit', 'failure', ranStep, { startedAt: '2026-10-05T12:00:00Z', completedAt: '2026-10-05T12:01:00Z' }),
+          job(22, 'e2e', 'cancelled', cancelledMidSteps, { startedAt: '2026-10-05T12:01:30Z', completedAt: '2026-10-05T12:02:00Z' }),
+        ],
+        { 20: 'expected 2 to equal 3', 22: '' },
+        { conclusion: 'failure' },
+        { 22: failFastAnnotations }],
+      ['取消job自身のstepにfailureがある',
+        [actionsCheck('unit', 20), actionsCheck('e2e', 22, 'CANCELLED')],
+        [
+          job(20, 'unit', 'failure', ranStep, { startedAt: '2026-10-05T12:00:00Z', completedAt: '2026-10-05T12:01:00Z' }),
+          job(22, 'e2e', 'cancelled', ranStep, { startedAt: '2026-10-05T12:00:00Z', completedAt: '2026-10-05T12:01:05Z' }),
+        ],
+        { 20: 'expected 2 to equal 3', 22: '' },
+        { conclusion: 'failure' },
+        { 22: failFastAnnotations }],
+      ['取消jobの時刻が欠落している',
+        [actionsCheck('unit', 20), actionsCheck('e2e', 22, 'CANCELLED')],
+        [
+          job(20, 'unit', 'failure', ranStep, { startedAt: '2026-10-05T12:00:00Z', completedAt: '2026-10-05T12:01:00Z' }),
+          job(22, 'e2e', 'cancelled', cancelledMidSteps),
+        ],
+        { 20: 'expected 2 to equal 3', 22: '' },
+        { conclusion: 'failure' },
+        { 22: failFastAnnotations }],
+      ['兄弟失敗jobのログを取得できていない（本命失敗のログ欠落）',
+        [actionsCheck('unit', 20), actionsCheck('e2e', 22, 'CANCELLED')],
+        [
+          job(20, 'unit', 'failure', ranStep, { startedAt: '2026-10-05T12:00:00Z', completedAt: '2026-10-05T12:01:00Z' }),
+          job(22, 'e2e', 'cancelled', cancelledMidSteps, { startedAt: '2026-10-05T12:00:00Z', completedAt: '2026-10-05T12:01:05Z' }),
+        ],
+        { 20: '', 22: '' },
+        { conclusion: 'failure' },
+        { 22: failFastAnnotations }],
+      ['取消jobの--log-failedが権限エラーで失敗した',
+        [actionsCheck('unit', 20), actionsCheck('e2e', 22, 'CANCELLED')],
+        [
+          job(20, 'unit', 'failure', ranStep, { startedAt: '2026-10-05T12:00:00Z', completedAt: '2026-10-05T12:01:00Z' }),
+          job(22, 'e2e', 'cancelled', cancelledMidSteps, { startedAt: '2026-10-05T12:00:00Z', completedAt: '2026-10-05T12:01:05Z' }),
+        ],
+        { 20: 'expected 2 to equal 3', 22: new Error('HTTP 403: Resource not accessible') },
+        { conclusion: 'failure' },
+        { 22: failFastAnnotations }],
+    ] as const)('原因不明・条件不一致の実行途中取消（%s）は証拠欠落として止める', async (_label, checks, jobs, logs, runOverrides, annotationsByJob) => {
+      install([...checks], [...jobs], logs as Record<number, string | Error>, runOverrides, annotationsByJob as Record<number, unknown[] | Error>);
+
+      const evidence = await failureEvidence() as PrCiFailure;
+      expect(evidence).toMatchObject({ complete: false,
+        unavailable: expect.arrayContaining([
+          expect.objectContaining({ name: 'e2e', url: `${run}/job/22`, reason: expect.any(String) }),
+        ]) });
+      const e2eJob = evidence.checks.find(({ name }) => name === 'e2e')?.jobs.find(({ id }) => id === 22);
+      expect(e2eJob).not.toHaveProperty('cancelledBySibling');
+    });
+
+    it('別runの失敗jobは取消jobのfail-fast根拠にしない', async () => {
+      const otherRun = 'https://github.com/org/repo/actions/runs/11';
+      response.mockImplementation(() => {
+        const args = execFile.mock.calls.at(-1)?.[1] as string[];
+        if (args[0] === 'pr') {
+          return JSON.stringify(status([
+            actionsCheck('unit', 20),
+            { ...check('COMPLETED', 'CANCELLED'), name: 'e2e', detailsUrl: `${otherRun}/job/30` },
+          ]));
+        }
+        if (args.includes('--log-failed')) {
+          return args[args.indexOf('--job') + 1] === '20' ? 'expected 2 to equal 3' : '';
+        }
+        if (args[2] === '10') {
+          return JSON.stringify({ databaseId: 10, url: run, headSha: 'a'.repeat(40), attempt: 1,
+            status: 'completed', conclusion: 'failure', jobs: [
+              job(20, 'unit', 'failure', ranStep, { startedAt: '2026-10-05T12:00:00Z', completedAt: '2026-10-05T12:01:00Z' }),
+            ] });
+        }
+        return JSON.stringify({ databaseId: 11, url: otherRun, headSha: 'a'.repeat(40), attempt: 1,
+          status: 'completed', conclusion: 'failure', jobs: [{
+            databaseId: 30, name: 'e2e', url: `${otherRun}/job/30`, status: 'completed', conclusion: 'cancelled',
+            startedAt: '2026-10-05T12:00:00Z', completedAt: '2026-10-05T12:01:05Z', steps: cancelledMidSteps,
+          }] });
+      });
+
+      const evidence = await failureEvidence() as PrCiFailure;
+      expect(evidence).toMatchObject({ complete: false,
+        unavailable: [{ name: 'e2e', url: `${otherRun}/job/30`, reason: expect.any(String) }] });
+      expect(evidence.checks.find(({ name }) => name === 'e2e')?.jobs[0]).not.toHaveProperty('cancelledBySibling');
+    });
+    // 上流 #2163 の `gh api --paginate --slurp` の契約は、上流では注釈を読む経路でしか固定されていない。
+    // フォークは注釈を読まないため、この契約を固定する試験が無かった（`--paginate` / `--slurp` を外しても
+    // 既存の試験は全緑のまま）。注釈を読む実装が入り直したときに page 2 以降を取りこぼさないよう、
+    // 「注釈 API を呼んだなら必ず 2 つのフラグが付く」をここで固定する。
+    it('注釈を読む実装が入ったときに備え、注釈 API の呼び出しは--paginate と--slurp を伴う契約を固定する', async () => {
+      // 101 件の注釈（100 件が page 1、1 件が page 2）。
+      const noise = Array.from({ length: 100 }, (_, index) => ({
+        path: '.github', annotation_level: 'warning', message: `Node.js 20 deprecation notice ${index}` }));
+      install([actionsCheck('unit', 20), actionsCheck('e2e', 22, 'CANCELLED')], [
+        job(20, 'unit', 'failure', ranStep, { startedAt: '2026-10-05T12:00:00Z', completedAt: '2026-10-05T12:01:00Z' }),
+        job(22, 'e2e', 'cancelled', cancelledMidSteps, { startedAt: '2026-10-05T12:00:00Z', completedAt: '2026-10-05T12:01:05Z' }),
+      ], { 20: 'expected 2 to equal 3', 22: '' }, {}, { 22: [...noise, failFastAnnotations[0]!] });
+
+      await failureEvidence();
+
+      const annotationCalls = execFile.mock.calls
+        .map(([, args]) => args as string[])
+        .filter((args) => args.some((arg) => arg.includes('/check-runs/') && arg.includes('/annotations')));
+      // 注釈 API が呼ばれたなら、必ず --paginate と --slurp を伴う（page 2 以降を取りこぼさない）。
+      for (const args of annotationCalls) {
+        expect(args).toEqual(expect.arrayContaining(['--paginate', '--slurp']));
+        expect(args).toContain('--hostname');
+      }
+    });
+  });
+
   it.each(['', 'HTTP 403: Resource not accessible by integration'])('ログ不足%jを完全な証拠や外部要因へ変換しない', async (log) => {
     installFailureResponses([{ ...check('COMPLETED', 'FAILURE'),
       detailsUrl: 'https://github.com/org/repo/actions/runs/10/job/20' }], 'a'.repeat(40), log);
@@ -512,7 +834,7 @@ describe('PR status acquisition', () => {
       expect(e2eCheck?.jobs[0]).not.toHaveProperty('notStarted');
       expect(e2eCheck?.jobs[0]).not.toHaveProperty('cancelledBySibling');
       expect(e2eCheck?.jobs[0]).not.toHaveProperty('log');
-      expect(apiCalls()).toEqual([]);
+      expect(execFile.mock.calls.some(([, args]) => (args as string[]).some((arg) => arg.includes('/annotations')))).toBe(false);
     });
 
     it('取消jobに注釈が何件あっても、注釈を読まずにログの空を証拠欠落にする', async () => {
@@ -530,7 +852,7 @@ describe('PR status acquisition', () => {
       expect(e2eJob).toMatchObject({ id: 22 });
       expect(e2eJob).not.toHaveProperty('cancelledBySibling');
       expect(e2eJob).not.toHaveProperty('log');
-      expect(apiCalls()).toEqual([]);
+      expect(execFile.mock.calls.some(([, args]) => (args as string[]).some((arg) => arg.includes('/annotations')))).toBe(false);
     });
 
     it('run単位の失敗チェックにfail-fast取消jobが混在すれば、兄弟失敗のログがあっても不完全にする', async () => {
@@ -727,12 +1049,28 @@ describe('PR status acquisition', () => {
       expect(evidence.checks.find(({ name }) => name === 'e2e')?.jobs[0]).not.toHaveProperty('cancelledBySibling');
     });
 
+    // #292: a check that names a job must be matched to that job. A missing job cannot be replaced by
+    // another failed job of the same run, and a successful job contradicts the failed check.
     it.each([
       ['runのattemptに存在しないjobを指す', `${run}/job/23`],
       ['成功したjobを指す', `${run}/job/22`],
-      ['databaseIdではない番号の/jobs/形式で指す', `${run}/jobs/7`],
-    ] as const)('失敗チェックが%s場合はrunの失敗jobを証拠にする', async (_label, detailsUrl) => {
-      install([{ ...check('COMPLETED', 'FAILURE'), name: 'deploy', detailsUrl }],
+    ] as const)('失敗チェックが%s場合、対象を照合できないためrunの失敗jobで代用せず証拠不足にする',
+      async (_label, detailsUrl) => {
+        install([{ ...check('COMPLETED', 'FAILURE'), name: 'deploy', detailsUrl }],
+          [job(20, 'unit', 'failure', ranStep), job(22, 'lint', 'success', ranStep)], { 20: 'expected 2 to equal 3' });
+
+        const evidence = await failureEvidence() as PrCiFailure;
+        expect(evidence).toMatchObject({ complete: false,
+          unavailable: [{ name: 'deploy', url: detailsUrl, reason: expect.any(String) }] });
+        // The named check is not backed by another failed job. The sibling job remains a separate
+        // run-level entry because the attempt's other failed jobs are still evaluated.
+        expect(evidence.checks.find(({ name }) => name === 'deploy')).toBeUndefined();
+        expect(evidence.checks).toEqual([{ name: 'unit', run: { id: 10, attempt: 1, headSha: 'a'.repeat(40),
+          url: run }, jobs: [{ id: 20, name: 'unit', url: `${run}/job/20`, log: 'expected 2 to equal 3' }] }]);
+      });
+
+    it('databaseIdではない番号の/jobs/形式で指すcheckはrunだけを指すものとして正当な失敗jobを集める', async () => {
+      install([{ ...check('COMPLETED', 'FAILURE'), name: 'deploy', detailsUrl: `${run}/jobs/7` }],
         [job(20, 'unit', 'failure', ranStep), job(22, 'lint', 'success', ranStep)], { 20: 'expected 2 to equal 3' });
 
       expect(await failureEvidence()).toMatchObject({ complete: true, unavailable: [],
@@ -839,7 +1177,7 @@ describe('PR status acquisition', () => {
         expect(unavailableUrls(evidence)).toEqual([`${run}/job/87`]);
         expect(evidence.checks[0]!.jobs[0]).not.toHaveProperty('notStarted');
         expect(logReads()).toContain(87);
-        expect(apiCalls()).toEqual([]);
+        expect(execFile.mock.calls.some(([, args]) => (args as string[]).some((arg) => arg.includes('/annotations')))).toBe(false);
       });
 
       it('取り消されてstepが空のjobにログがあれば、そのログを証拠にして完全にする', async () => {
@@ -883,7 +1221,7 @@ describe('PR status acquisition', () => {
         expect(unavailableUrls(evidence)).toEqual([`${run}/job/30`, `${run}/job/32`]);
         expect(evidence.checks.find(({ name }) => name === 'build')?.jobs).toMatchObject([{ id: 30 }]);
         expect(evidence.checks.find(({ name }) => name === 'test')?.jobs[0]).not.toHaveProperty('cancelledBySibling');
-        expect(apiCalls()).toEqual([]);
+        expect(execFile.mock.calls.some(([, args]) => (args as string[]).some((arg) => arg.includes('/annotations')))).toBe(false);
       });
 
       it('fail-fastの注釈が指すjobにログがあっても、取り消されたjobの空ログは不足にする', async () => {
@@ -1119,6 +1457,33 @@ describe('PR status acquisition', () => {
     });
     expect(await provider.rerunPrCi(evidence, '/project')).toMatchObject({ success: false,
       runs: [{ id: 10, attempt: 1 }, { id: 11, attempt: 1 }], error: expect.any(String) });
+    expect(execFile.mock.calls.filter(([, args]) => args[1] === 'rerun').map(([, args]) => args))
+      .toEqual([['run', 'rerun', '10', '--failed'], ['run', 'rerun', '11', '--failed']]);
+  });
+
+  // #292 N6: one rerun budget is shared by all runs; a failed or unknown send stops the rest.
+  it('複数runの途中で送信結果が不明になれば、残りのrunを送らず全対象と失敗を返す（対照）', async () => {
+    const provider = new GitHubProvider();
+    const headSha = 'a'.repeat(40);
+    const evidence: PrCiFailure = { number: 123, headSha, complete: true, unavailable: [],
+      checks: [10, 11, 12].map((id) => ({ name: 'unit', run: { id, attempt: 1, headSha,
+        url: `https://github.com/org/repo/actions/runs/${id}` },
+        jobs: [{ id: id + 10, name: 'unit', url: `https://github.com/org/repo/actions/runs/${id}/job/${id + 10}`,
+          log: 'runner outage' }] })) };
+    response.mockImplementation(() => {
+      const args = execFile.mock.calls.at(-1)?.[1] as string[];
+      if (args[0] === 'pr') return JSON.stringify({ number: 123, headRefOid: headSha });
+      if (args[1] === 'rerun') {
+        if (args[2] === '11') throw Object.assign(new Error('request timed out'), { code: 'ETIMEDOUT' });
+        return '';
+      }
+      const id = Number(args[2]);
+      return JSON.stringify({ databaseId: id, url: `https://github.com/org/repo/actions/runs/${id}`,
+        headSha, attempt: 1, status: 'completed', conclusion: 'failure', jobs: [] });
+    });
+
+    expect(await provider.rerunPrCi(evidence, '/project')).toMatchObject({ success: false, failed: true,
+      runs: [{ id: 10, attempt: 1 }, { id: 11, attempt: 1 }, { id: 12, attempt: 1 }], error: expect.any(String) });
     expect(execFile.mock.calls.filter(([, args]) => args[1] === 'rerun').map(([, args]) => args))
       .toEqual([['run', 'rerun', '10', '--failed'], ['run', 'rerun', '11', '--failed']]);
   });

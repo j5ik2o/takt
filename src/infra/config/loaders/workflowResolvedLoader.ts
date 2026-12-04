@@ -3,6 +3,7 @@ import type { WorkflowCallArgValue, WorkflowConfig } from '../../../core/models/
 import type { WorkflowSystemCommandsConfig } from '../../../core/models/config-types.js';
 import type { WorkflowCallArgResolutionPolicy } from './workflowCallableArgResolver.js';
 import { loadWorkflowFromFile, loadWorkflowFromFileForDiscovery } from './workflowFileLoader.js';
+import { getWorkflowReadPort } from './workflowReadPort.js';
 import {
   resolveWorkflowTrustInfo,
   type WorkflowTrustInfo,
@@ -24,6 +25,13 @@ export interface WorkflowResolvedLoaderOptions {
 
 function resolveResourceRoot(resourceRoot: string | undefined): string | undefined {
   if (resourceRoot === undefined) return undefined;
+  const readPort = getWorkflowReadPort();
+  if (readPort !== undefined) {
+    if (!readPort.directoryExists(resourceRoot)) {
+      throw new Error(`Workflow resource root must be a directory and must not be a symlink: ${resourceRoot}`);
+    }
+    return readPort.realpath(resourceRoot);
+  }
   const stats = lstatSync(resourceRoot);
   if (stats.isSymbolicLink() || !stats.isDirectory()) {
     throw new Error(`Workflow resource root must be a directory and must not be a symlink: ${resourceRoot}`);
@@ -48,7 +56,8 @@ export function loadWorkflowFileWithResolutionOptions(
   filePath: string,
   options: WorkflowResolvedLoaderOptions,
 ): WorkflowConfig {
-  const canonicalFilePath = realpathSync(filePath);
+  const readPort = getWorkflowReadPort();
+  const canonicalFilePath = readPort !== undefined ? readPort.realpath(filePath) : realpathSync(filePath);
   const trustInfo = resolveWorkflowTrustInfo({
     filePath: canonicalFilePath,
     projectCwd: options.projectCwd,

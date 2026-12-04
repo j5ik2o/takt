@@ -7,12 +7,12 @@ import type { WorkflowState } from '../core/models/types.js';
 import type { WorkflowExecutionRequest } from '../features/tasks/execute/workflowExecutionApi.js';
 
 const mocks = vi.hoisted(() => ({
-  details: vi.fn(), status: vi.fn(), merge: vi.fn(), config: vi.fn(), clone: vi.fn(), git: vi.fn(),
+  details: vi.fn(), status: vi.fn(), merge: vi.fn(), config: vi.fn(), clone: vi.fn(), git: vi.fn(), gitSync: vi.fn(),
   operations: { fetch: vi.fn(), push: vi.fn() }, workflow: vi.fn(), caccia: vi.fn(),
   reviewStatus: vi.fn(),
 }));
 vi.mock('node:child_process', async (original) => ({
-  ...await original<typeof import('node:child_process')>(), execFileSync: vi.fn(() => 'a'.repeat(40)),
+  ...await original<typeof import('node:child_process')>(), execFileSync: mocks.gitSync,
 }));
 vi.mock('../infra/git/index.js', () => ({ getGitProvider: () => ({
   checkCliStatus: () => ({ available: true }), fetchPrDetails: mocks.details, fetchPrStatus: mocks.status,
@@ -66,7 +66,20 @@ describe('Merge workflows own Caccia execution', () => {
     mocks.status.mockResolvedValue({ merged: true });
     mocks.config.mockImplementation((_cwd: string, key: string) => key === 'caccia' ? { enabled: true }
       : key === 'worktreeDir' ? join(project, '.takt', 'worktrees') : false);
-    mocks.clone.mockImplementation(async (_source: string, target: string) => { mkdirSync(target, { recursive: true }); });
+    mocks.clone.mockImplementation(async (_source: string, target: string) => {
+      const gitDir = join(target, '.git');
+      mkdirSync(gitDir, { recursive: true });
+      writeFileSync(join(gitDir, 'index'), '');
+    });
+    mocks.gitSync.mockImplementation((_file: string, args: string[], { cwd }: { cwd: string }) => {
+      const gitDir = join(cwd, '.git');
+      if (args[0] === 'config') throw Object.assign(new Error('no matching config'), { status: 1 });
+      if (args[0] === 'rev-parse' && args[1] === '--absolute-git-dir') return gitDir;
+      if (args[0] === 'rev-parse' && args[1] === '--git-path' && args[2]) return join(gitDir, args[2]);
+      if (args[0] === 'rev-parse' && args[1] === 'HEAD') return cloneHead;
+      if (args[0] === 'ls-files' && args[1] === '-u') return '';
+      throw new Error(`unexpected Git command: ${args.join(' ')}`);
+    });
     mocks.git.mockImplementation(async (cwd: string, args: string[]) => {
       if (args[0] === 'config' && args[1] === '--get') {
         return { stdout: args[2] === 'remote.origin.url' ? '/head' : '/project' };
@@ -114,7 +127,7 @@ describe('Merge workflows own Caccia execution', () => {
         changeSummary: { filesChanged: 0, additions: 0, deletions: 0,
           files: [], truncated: false, totalsTruncated: false } } });
     const runner = new TaskRunner(project);
-    const worktreePath = join(project, 'merge-clone');
+    const worktreePath = join(project, '.takt', 'worktrees', '20260101T0000-merge-pr-123-0123456789abcdef');
     runner.enqueuePrMergeTask({ goalId, prUrl, prNumber: details.number, headBranch: details.headBranch,
       baseBranch: details.baseBranch, headSha, headRepositoryUrl: details.headRepositoryUrl,
       headRepositoryPushUrls: details.headRepositoryPushUrls, until, workflow: 'custom-merge',

@@ -12,6 +12,7 @@ import {
   type CentralWorktreeOwnership,
 } from '../../infra/task/index.js';
 import { getWorkflowDescription, loadWorkflowByIdentifier } from '../../infra/config/index.js';
+import { buildGitMergeArgs } from '../../infra/task/git-merge-gate.js';
 import { createPullRequestSafely, getGitProvider } from '../../infra/git/index.js';
 import type {
   CentralTaskRecord,
@@ -694,7 +695,7 @@ function tryCentralMerge(
   repository: CentralTaskRepository,
 ): void {
   const branch = ensureCentralRootBranch(projectDirectory, task, repository);
-  runCentralGit(projectDirectory, ['merge', '--squash', branch], 'Try merge failed');
+  runCentralGit(projectDirectory, buildGitMergeArgs({ kind: 'squash', ref: branch }), 'Try merge failed');
 }
 
 async function mergeCentralTask(
@@ -707,7 +708,7 @@ async function mergeCentralTask(
   if (branch === baseBranch(projectDirectory, task)) {
     throw new CentralTaskActionError('Refusing to merge the project base branch', 409);
   }
-  runCentralGit(projectDirectory, ['merge', '--no-edit', branch], 'Merge failed');
+  runCentralGit(projectDirectory, buildGitMergeArgs({ kind: 'merge', ffMode: 'ff', ref: branch }), 'Merge failed');
   await repository.deleteTask(task.taskId, task.generation, {
     cleanup: () => cleanupCentralResources(
       projectDirectory,

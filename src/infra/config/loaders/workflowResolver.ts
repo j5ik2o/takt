@@ -20,6 +20,7 @@ import {
   type NamedWorkflowLookupDir,
 } from './workflowLookupDirectories.js';
 import { loadWorkflowFileWithResolutionOptions } from './workflowResolvedLoader.js';
+import { getWorkflowReadPort } from './workflowReadPort.js';
 import { getRepertoireDir } from '../paths.js';
 import { loadGlobalConfig } from '../global/globalConfig.js';
 import { loadProjectConfig } from '../project/projectConfig.js';
@@ -54,7 +55,9 @@ export interface WorkflowLookupOptions {
 interface InternalWorkflowLookupOptions extends WorkflowLookupOptions {
   callableArgs?: Record<string, WorkflowCallArgValue>;
   parentTrustInfo?: WorkflowTrustInfo;
+  parentSourcePath?: string;
   skipWorkflowCallContractValidation?: boolean;
+  isWorkflowCall?: boolean;
 }
 
 export type {
@@ -130,8 +133,13 @@ function loadWorkflowFromPath(
   parentTrustInfo?: WorkflowTrustInfo,
   resourceRoot?: string,
   workflowSystemCommandsPolicy?: WorkflowSystemCommandsConfig,
+  parentSourcePath?: string,
+  isWorkflowCall?: boolean,
 ): WorkflowConfig | null {
-  const resolvedPath = resolvePath(filePath, basePath);
+  const readPort = getWorkflowReadPort();
+  const resolvedPath = readPort !== undefined && isWorkflowCall === true
+    ? readPort.assertWorkflowCallPathAllowed(filePath, parentSourcePath, parentTrustInfo?.source, basePath)
+    : resolvePath(filePath, basePath);
   return loadWorkflowFromResolvedPath(
     resolvedPath,
     projectCwd,
@@ -152,7 +160,12 @@ function loadWorkflowFromResolvedPath(
   resourceRoot?: string,
   workflowSystemCommandsPolicy?: WorkflowSystemCommandsConfig,
 ): WorkflowConfig | null {
-  if (!existsSync(resolvedPath)) {
+  const readPort = getWorkflowReadPort();
+  if (readPort !== undefined) {
+    if (!readPort.assertRegularFileOrAbsent(resolvedPath, projectCwd)) {
+      return null;
+    }
+  } else if (!existsSync(resolvedPath)) {
     return null;
   }
 
@@ -273,6 +286,10 @@ function loadRepertoireWorkflowByRef(
 ): WorkflowConfig | null {
   const scopeRef = parseScopeRef(identifier);
   const workflowsDir = join(getRepertoireDir(), `@${scopeRef.owner}`, scopeRef.repo, 'workflows');
+  const readPort = getWorkflowReadPort();
+  if (readPort !== undefined && !readPort.checkManagedWorkflowDir(workflowsDir, 'repertoire')) {
+    return null;
+  }
   const filePath = resolveWorkflowFile(workflowsDir, scopeRef.name);
   return filePath
     ? loadWorkflowFileWithResolutionOptions(filePath, {
@@ -338,6 +355,8 @@ function loadWorkflowByIdentifierInternal(
         options?.parentTrustInfo,
         options?.resourceRoot,
         workflowSystemCommandsPolicy,
+        options?.parentSourcePath,
+        options?.isWorkflowCall,
       )
       : loadWorkflowFromLookupDirs(
         identifier,
@@ -374,7 +393,7 @@ export function loadWorkflowByIdentifierForWorkflowCall(
   projectCwd: string,
   options: InternalWorkflowLookupOptions,
 ): WorkflowConfig | null {
-  return loadWorkflowByIdentifierInternal(identifier, projectCwd, options);
+  return loadWorkflowByIdentifierInternal(identifier, projectCwd, { ...options, isWorkflowCall: true });
 }
 
 export function loadAllWorkflowsWithSources(

@@ -3,6 +3,7 @@ import { unlinkSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import {
   ensurePrivateDirectory,
+  isPublishedPrivateArtifactError,
   PrivateArtifactContentWriteFailedError,
   PrivateArtifactPublicationConflictError,
   readPrivateFileState,
@@ -134,7 +135,7 @@ interface TryAcquireResult {
   removedOwn?: boolean;
 }
 
-function tryAcquirePrivateFileLock(lockPath: string): TryAcquireResult {
+function tryAcquirePrivateFileLock(lockPath: string, recover = true): TryAcquireResult {
   const holder: LockHolder = { pid: process.pid, token: randomUUID() };
   const content = JSON.stringify(holder);
   try {
@@ -142,6 +143,9 @@ function tryAcquirePrivateFileLock(lockPath: string): TryAcquireResult {
       writeNewPrivateFileWithMode(lockPath, content, LOCK_MODE);
     } catch (error) {
       // Only a failed unpublished temporary artifact is safe to retry.
+      if (isPublishedPrivateArtifactError(error)) {
+        throw error;
+      }
       if (((error as NodeJS.ErrnoException).code === 'ENOSPC')
         || error instanceof PrivateArtifactContentWriteFailedError) {
         throw new PrivateFileLockAcquisitionError(error instanceof Error ? error.message : String(error), 'ENOSPC', (error as NodeJS.ErrnoException).errno, { cause: error });
@@ -157,11 +161,15 @@ function tryAcquirePrivateFileLock(lockPath: string): TryAcquireResult {
     orphanedLocks.delete(resolve(lockPath));
     return { acquired: { state: acquired.state, content } };
   } catch (error) {
+    if (isPublishedPrivateArtifactError(error)) {
+      throw error;
+    }
     if (!(error instanceof PrivateArtifactPublicationConflictError)
       && !String(error).includes('already exists')) {
       throw error;
     }
   }
+  if (!recover) return {};
   let removedOwn = false;
   try { removedOwn = recoverUnchangedDeadHolder(lockPath); } catch (error) {
     // A holder can release the lock between the recovery snapshot's stat and open.
@@ -214,6 +222,30 @@ export async function runPrivateFileExclusiveAsync<Result>(
   }
 }
 
+/** One held lock and exactly the file it created, so release removes only what this call took. */
+export interface PrivateFileLockHandle {
+  readonly acquired: true;
+  readonly release: () => unknown;
+}
+
+/**
+ * Try once without waiting. Returns the held lock, or a timeout error when another holder has it;
+ * a batched caller keeps that item for the next attempt instead of queueing.
+ * Set recover to false when the holder's child processes can outlive it.
+ */
+export function tryAcquirePrivateFileLockHandle(
+  lockPath: string,
+  options: { readonly recover?: boolean } = {},
+): PrivateFileLockHandle | { readonly acquired: false; readonly reason: Error } {
+  ensurePrivateDirectory(dirname(lockPath));
+  const result = tryAcquirePrivateFileLock(lockPath, options.recover);
+  if (result.acquired === undefined) {
+    return { acquired: false, reason: new PrivateFileLockTimeoutError(lockPath) };
+  }
+  const acquired = result.acquired;
+  return { acquired: true, release: () => releasePrivateFileLock(lockPath, acquired, options.recover) };
+}
+
 export function runPrivateFileExclusive<Result>(
   lockPath: string,
   action: () => Result,
@@ -225,12 +257,13 @@ export function runPrivateFileExclusive<Result>(
 function releasePrivateFileLock(
   lockPath: string,
   acquired: AcquiredPrivateFileLock,
+  recover = true,
 ): unknown {
   let removed: boolean;
   try {
     removed = removeLockIfUnchanged(lockPath, acquired);
   } catch (error) {
-    if (!(error instanceof PrivateArtifactPublicationConflictError)) {
+    if (recover && !(error instanceof PrivateArtifactPublicationConflictError)) {
       orphanedLocks.set(resolve(lockPath), acquired);
     }
     return error;

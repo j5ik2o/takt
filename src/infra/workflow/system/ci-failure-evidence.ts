@@ -49,6 +49,8 @@ async function saveIndex(
     }
     for (const job of check.jobs) {
       signal?.throwIfAborted();
+      // #256/#292: a logless job never counts as usable evidence, even when a provider marked it
+      // cancelledBySibling. The mark is dropped here so the saved index and the verdict agree.
       if (!job.log?.trim()) {
         if (!unavailable.some((item) => item.name === check.name && item.url === job.url)) {
           addUnavailable({ name: check.name, url: job.url, reason: 'Failed job log is missing' });
@@ -71,7 +73,10 @@ async function saveIndex(
     checks.push({ name: check.name, run: check.run, jobs });
   }
   const complete = failure.complete && unavailable.length === 0 && checks.length > 0;
-  const indexedFailure = { ...failure, complete, unavailable };
+  // #292 common verdict from this same saved set: logs present -> `logged`; resolved with none -> `rerun-only`;
+  // any missing, unknown or conflicting evidence -> `insufficient`. `refresh_ci` routes on it.
+  const evidenceVerdict = !complete ? 'insufficient' as const : saved.size > 0 ? 'logged' as const : 'rerun-only' as const;
+  const indexedFailure = { ...failure, complete, unavailable, evidenceVerdict };
   const manifest = JSON.stringify({
     number: failure.number, headSha: failure.headSha, complete, fixRounds, rerunCount,
     recoveryError, checks, ...(failure.external === undefined ? {} : { external: failure.external }), unavailable,

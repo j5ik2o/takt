@@ -8,6 +8,7 @@ import { putOwnBinFirstOnProcessPath } from '../../shared/utils/own-bin-path.js'
 import { startTaktMcpHttpConnection, type TaktMcpHttpConnection } from '../../infra/mcp/serverHttpTransport.js';
 
 import { MANAGER_ASSIGNMENT_ENV, managerAssignmentSchema } from '../../features/manager/assignment.js';
+import { freezeMcpRoot, type FrozenMcpRoot } from '../../features/mcp/mcpRoot.js';
 import { resolveGitRepositoryDirectory } from '../../infra/task/repositoryDirectory.js';
 
 export type TaktMcpToolSet = 'all' | 'read-only' | 'manager';
@@ -71,14 +72,22 @@ function resolveHttpToken(argv: readonly string[]): string | undefined {
   return value;
 }
 
-async function createServerOptions(options: TaktMcpServerSettingsOptions) {
+async function createServerOptions(options: TaktMcpServerSettingsOptions): Promise<{
+  readonly toolSet: TaktMcpToolSet;
+  readonly managerAssignment: ReturnType<typeof managerAssignmentSchema.parse> | undefined;
+  readonly allowedProjectRoot: FrozenMcpRoot;
+  readonly includeReferenceMarkers: boolean;
+}> {
+  const allowedProjectRoot = freezeMcpRoot(process.cwd());
   const rawAssignment = process.env[MANAGER_ASSIGNMENT_ENV];
   const managerAssignment = options.toolSet !== 'manager' ? undefined
     : rawAssignment === undefined
-      ? { kind: 'repository' as const, repositoryDirectory: await resolveGitRepositoryDirectory(process.cwd()) }
+      ? { kind: 'repository' as const, repositoryDirectory: await resolveGitRepositoryDirectory(allowedProjectRoot.path) }
       : managerAssignmentSchema.parse(JSON.parse(rawAssignment));
   return {
-    toolSet: options.toolSet, managerAssignment,
+    toolSet: options.toolSet,
+    managerAssignment,
+    allowedProjectRoot,
     includeReferenceMarkers: options.includeReferenceMarkers,
   };
 }

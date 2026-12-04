@@ -7,11 +7,14 @@ import { hasCacciaEffect } from '../../../core/workflow/workflow-step-traversal.
 import { getAllParallelSubSteps } from '../../../core/models/index.js';
 import { workflowEntryMatchesWorkflow } from '../../../core/workflow/workflow-reference.js';
 import { ManagedProviderInstallRequiredError } from '../../../infra/managed-providers/loader.js';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { resolveConfigValues } from '../../../infra/config/resolveConfigValue.js';
 import { resolveTaskRepositoryIdentityEnv } from '../../../infra/git/repository-env.js';
 import { getLabel } from '../../../shared/i18n/index.js';
-import type { AgentResponse, WorkflowConfig, WorkflowStep } from '../../../core/models/index.js';
+import type { AgentResponse, WorkflowConfig, WorkflowState, WorkflowStep } from '../../../core/models/index.js';
+import { getWorkflowTrustInfo } from '../../../infra/config/loaders/workflowTrustSource.js';
+import { DEFAULT_PR_PREPARE_WORKFLOW } from '../../merge/settings.js';
 import type { WorkflowExecutionResult, WorkflowExecutionOptions } from './types.js';
 import { createDefaultSystemStepServices } from '../../../infra/workflow/system/DefaultSystemStepServices.js';
 import { createDefaultStructuredOutputNormalizers } from '../../../infra/workflow/structured-output/followup-task-normalizer.js';
@@ -98,6 +101,21 @@ import { sanitizeTerminalText } from '../../../shared/utils/text.js';
 import { closeOpenCodeServersForExternalDirectories } from '../../../infra/opencode/server-pool.js';
 
 export type { WorkflowExecutionResult, WorkflowExecutionOptions };
+
+function readPreparedPrHead(state: WorkflowState): string | undefined {
+  if (state.status !== 'completed') return undefined;
+  const caccia = state.effectResults.get('caccia')?.caccia;
+  const status = state.systemContexts.get('wait_ci')?.status;
+  if (typeof caccia !== 'object' || caccia === null || !('headSha' in caccia) || typeof caccia.headSha !== 'string'
+    || !('outcome' in caccia) || typeof status !== 'object' || status === null
+    || !('headSha' in status) || status.headSha !== caccia.headSha
+    || !('ci' in status) || typeof status.ci !== 'object' || status.ci === null
+    || !('passed' in status.ci) || status.ci.passed !== true) return undefined;
+  if (caccia.outcome !== 'success' && !(caccia.outcome === 'skipped' && 'skipReason' in caccia
+    && (caccia.skipReason === 'no_review_threads' || caccia.skipReason === 'config_disabled'
+      || caccia.skipReason === 'github_unavailable'))) return undefined;
+  return caccia.headSha;
+}
 
 function warnUnconsumedLiveInstructions(
   out: ReturnType<typeof createOutputFns>,
@@ -262,6 +280,10 @@ async function executeWorkflowInternal(
     ...(options.resumeSource === undefined
       ? {}
       : { resumeSource: options.resumeSource }),
+    ...(options.resumePoint === undefined ? {} : { resumePoint: options.resumePoint }),
+    ...(prContext === undefined
+      ? {}
+      : { recoveryTarget: { repository: `pr:${prContext.prNumber}`, prNumber: prContext.prNumber } }),
   });
   const resumeLineage: WorkflowExecutionResumeLineage =
     availableSourceLineage ?? resolveWorkflowExecutionResumeLineage(
@@ -270,6 +292,26 @@ async function executeWorkflowInternal(
       options.resumeSource,
       options.runPathsDirectory,
     );
+  // #292: a repeated request that resolved to the current tip's saved terminal result never starts an engine and
+  // never rewrites a bundle or record; the saved result is returned as it was written.
+  if (activeRun.confirmedResult !== undefined) {
+    const saved = activeRun.confirmedResult;
+    return {
+      success: saved.success,
+      ...(saved.interrupted === undefined ? {} : { interrupted: saved.interrupted }),
+      ...(saved.reason === undefined ? {} : { reason: saved.reason }),
+      ...(saved.lastStep === undefined ? {} : { lastStep: saved.lastStep }),
+      ...(saved.lastMessage === undefined ? {} : { lastMessage: saved.lastMessage }),
+      ...(saved.runDirectory === undefined ? {} : { runDirectory: saved.runDirectory }),
+      ...(saved.reportDirectory === undefined ? {} : { reportDirectory: saved.reportDirectory }),
+      ...(saved.ndjsonLogPath === undefined ? {} : { ndjsonLogPath: saved.ndjsonLogPath }),
+      ...(saved.workflowHasCaccia === undefined ? {} : { workflowHasCaccia: saved.workflowHasCaccia }),
+      // Marked as reused so the outer task processing never re-fires its post-processing or finish hook for it.
+      ...(activeRun.confirmedEvidence === undefined ? {} : { reusedConfirmedResult: {
+        ...activeRun.confirmedEvidence, targetSlug: activeRun.runSlug } }),
+      runPaths: activeRun.runPaths,
+    };
+  }
   const artifactResumeSource = resumeLineage.artifactResumeSource;
   const publishedResumeSource = resumeLineage.publishedResumeSource;
   let bootstrap: WorkflowExecutionBootstrap;
@@ -278,16 +320,29 @@ async function executeWorkflowInternal(
   let runtimeReportDiagnostics: ReturnType<typeof validateWorkflowReportReferences>;
   const bootstrapFailureOut = createOutputFns(undefined, options.outputMode);
   try {
-    // Prepared after beginRun so an unresolvable workflow_call still leaves run meta and logs.
-    const preparedBundle = options.preparedWorkflowBundle ?? prepareWorkflowExecutionBundle({
-      rootWorkflow: workflowConfig,
-      workflowCallResolver: liveWorkflowCallResolver,
-      projectCwd: options.projectCwd,
-      lookupCwd: cwd,
-      centralExecution: options.runPathsDirectory !== undefined,
-    });
-    publishWorkflowExecutionBundle(activeRun.runPaths, preparedBundle);
-    executionBundle = loadWorkflowExecutionBundle(activeRun.runPaths);
+    // Reopened targets with an existing saved bundle validate and load that bundle directly without re-reading
+    // live workspace files that may have moved or been deleted since initial publication.
+    if (activeRun.reopenedTarget !== undefined && existsSync(activeRun.runPaths.workflowBundleAbs)) {
+      try {
+        executionBundle = loadWorkflowExecutionBundle(activeRun.runPaths);
+      } catch (error) {
+        throw new Error(
+          `Workflow execution bundle for reopened run "${activeRun.runPaths.slug}" failed validation`,
+          { cause: error },
+        );
+      }
+    } else {
+      // Prepared after beginRun so an unresolvable workflow_call still leaves run meta and logs.
+      const preparedBundle = options.preparedWorkflowBundle ?? prepareWorkflowExecutionBundle({
+        rootWorkflow: workflowConfig,
+        workflowCallResolver: liveWorkflowCallResolver,
+        projectCwd: options.projectCwd,
+        lookupCwd: cwd,
+        centralExecution: options.runPathsDirectory !== undefined,
+      });
+      publishWorkflowExecutionBundle(activeRun.runPaths, preparedBundle, activeRun.reopenedTarget);
+      executionBundle = loadWorkflowExecutionBundle(activeRun.runPaths);
+    }
     const bundledWorkflowConfig = executionBundle.rootWorkflow;
     const workflowCallResolver = executionBundle.workflowCallResolver;
     const diagnostics = validateWorkflowReportReferences(bundledWorkflowConfig, workflowCallResolver, {
@@ -318,6 +373,7 @@ async function executeWorkflowInternal(
       },
       activeRun.bootstrap,
       resumeLineage,
+      activeRun.reopenedTarget,
     );
   } catch (bootstrapError) {
     const liveIntervention = cwd === options.projectCwd
@@ -654,8 +710,13 @@ async function executeWorkflowInternal(
         finalState.status === 'aborted'
         && eventBridge.state.abortKind === 'iteration_limit'
         && eventBridge.state.exceededInfo != null;
+      const preparedPrHeadSha = options.cacciaExecutionSource === 'merge' && options.preparedWorkflowBundle === undefined
+        && workflowConfig.name === DEFAULT_PR_PREPARE_WORKFLOW
+        && getWorkflowTrustInfo(workflowConfig, options.projectCwd).source === 'builtin'
+        ? readPreparedPrHead(finalState) : undefined;
       executionResult = {
         interrupted: eventBridge.getStagedAbort()?.status === 'aborted',
+        ...(preparedPrHeadSha === undefined ? {} : { preparedPrHeadSha }),
         success: finalState.status === 'completed',
         workflowHasCaccia: [...startedWorkflows].some((workflow) => hasCacciaEffect(workflow.steps)),
         reason: eventBridge.state.failure?.error ?? eventBridge.state.abortReason,
@@ -667,6 +728,7 @@ async function executeWorkflowInternal(
         runDirectory: bootstrap.runPaths.runRootAbs,
         reportDirectory: bootstrap.runPaths.reportsAbs,
         ndjsonLogPath: bootstrap.ndjsonLogPath,
+        runPaths: bootstrap.runPaths,
         exceeded: isIterationLimitExceeded,
         ...(isIterationLimitExceeded ? { exceededInfo: eventBridge.state.exceededInfo } : {}),
       };
@@ -749,6 +811,9 @@ async function executeWorkflowInternal(
             ...(terminalPublication.reason === undefined
               ? {}
               : { reason: terminalPublication.reason }),
+            ...(executionResult?.workflowHasCaccia === undefined
+              ? {}
+              : { workflowHasCaccia: executionResult.workflowHasCaccia }),
           },
           terminalPublication,
         );

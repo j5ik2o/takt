@@ -105,12 +105,21 @@ it('does not spawn another automatic run when initial task processing fails with
     const moduleUrl = (path: string) => pathToFileURL(join(process.cwd(), 'dist', path)).href;
     const hook = join(cwd, 'startup-failure-hook.mjs');
     const launchMarker = join(cwd, 'unexpected-relaunch');
+    const failureMarker = join(cwd, 'injected-startup-read');
     writeFileSync(hook, `
 import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { writeFileSync } from 'node:fs';
-import { TaskRunner } from ${JSON.stringify(moduleUrl('infra/task/runner.js'))};
-TaskRunner.prototype.failInterruptedRunningTasks = () => { throw new Error('injected initial processing failure'); };
+import { TaskStore } from ${JSON.stringify(moduleUrl('infra/task/store.js'))};
+const fail = () => {
+  writeFileSync(${JSON.stringify(failureMarker)}, 'reached startup recovery');
+  throw new Error('injected initial processing failure');
+};
+const read = TaskStore.prototype.read;
+TaskStore.prototype.read = function (...args) {
+  if (/TaskLifecycleService\\.(failInterruptedRunningTasks|staleInterruptedTaskCandidates)/u.test(new Error().stack ?? '')) fail();
+  return read.apply(this, args);
+};
 const spawn = childProcess.spawn;
 childProcess.spawn = (command, args, options) => {
   if (args.includes('run')) {
@@ -123,10 +132,11 @@ syncBuiltinESMExports();
 `);
     const child = spawnSync(process.execPath, [join(process.cwd(), 'dist/app/cli/index.js'), 'run'], {
       cwd, encoding: 'utf8', timeout: 20000,
-      env: { ...process.env, NODE_OPTIONS: `--import ${pathToFileURL(hook).href}` },
+      env: { ...process.env, NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --import ${pathToFileURL(hook).href}` },
     });
     expect(child.error).toBeUndefined();
-    expect(child.status).toBe(1);
+    expect({ status: child.status, injected: existsSync(failureMarker), relaunched: existsSync(launchMarker) })
+      .toEqual({ status: 1, injected: true, relaunched: false });
     expect(child.stdout + child.stderr).toContain('injected initial processing failure');
     expect(existsSync(launchMarker)).toBe(false);
     expect(runner.listAllTaskItems().map(({ name, kind }) => ({ name, kind }))).toEqual([

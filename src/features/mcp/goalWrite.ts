@@ -34,7 +34,14 @@ export async function goalWrite(
   errorContext: string, tool: keyof typeof inputSchemas,
 ) {
   try {
-    inputSchemas[tool].parse(input);
+    const parsedInput = inputSchemas[tool].safeParse(input);
+    if (!parsedInput.success) {
+      const detail = parsedInput.error.issues
+        .map((issue) => issue.message)
+        .filter((message) => message.length > 0)
+        .join('; ');
+      throw new Error(detail || 'invalid data format');
+    }
     assertCwdAllowedByMcpRoot(input.cwd, deps.allowedProjectRoot);
     const store = new GoalStore(input.cwd);
     const previous = await store.get(input.goalId);
@@ -48,10 +55,19 @@ export async function goalWrite(
     }
     const options = resolveManagerNotificationOptions(input.cwd);
     const result = await action(options);
+    const current = await store.get(input.goalId);
+    const prBodyFailed = tool === 'complete' && typeof result.pullRequestBodyError === 'string';
+    const previousPr = previous.pullRequest;
+    const reconciledPr = tool === 'complete' && !prBodyFailed
+      && result.status === 'awaiting_merge' && current.status === 'awaiting_merge'
+      && previousPr !== undefined && current.pullRequest?.number === previousPr.number
+      && current.pullRequest.url === previousPr.url
+      && previous.notifications?.some((notice) => notice.prFailure !== undefined);
     if (tool !== 'publish_pr' || typeof result.workLogError !== 'string') {
-      await sendSavedGoalNotifications(input.cwd, previous, await store.get(input.goalId), options.webhookUrl);
+      await sendSavedGoalNotifications(input.cwd, previous, current, options.webhookUrl,
+        ...(reconciledPr ? [true] as const : [] as const));
     }
-    return jsonResult(result, (tool === 'complete' && typeof result.pullRequestBodyError === 'string')
+    return jsonResult(result, prBodyFailed
       || (tool === 'remove' && typeof result.workLogError === 'string'));
   } catch (error) { return errorResult(errorContext, error); }
 }

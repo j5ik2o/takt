@@ -27,7 +27,9 @@ import type { TaskExecutionOptions } from './types.js';
 import { CLAIM_RETRY_INTERVAL_MS, claimTasksWithGoalCompletions, isClaimLockTimeoutFailure, publishTaskCompletion, showSetupFailureWarning, TaskClaimLockUnavailableError } from './claimTasks.js';
 import { PendingSetupFailures } from './pendingSetupFailures.js';
 import { runTaskFinishHooksForStates } from './taskFinishHook.js';
+import { isPublishedPrivateArtifactError } from '../../../shared/utils/private-file.js';
 import { checkQueuedTaskProviders, checkPendingTaskProviders } from './providerPreflight.js';
+import { acquireSavedPrMergeCloneGate } from './prMergeCloneClaimGate.js';
 import { resolveCompletionAttemptRef } from '../../../infra/task/goalCompletionContract.js';
 
 const log = createLogger('worker-pool');
@@ -124,6 +126,7 @@ export async function runWithWorkerPool(
   const taskAbortController = shutdownSignals === undefined ? new AbortController() : undefined;
   const schedulingSignal = shutdownSignals?.schedulingSignal ?? schedulingController!.signal;
   const taskAbortSignal = shutdownSignals?.taskAbortSignal ?? taskAbortController!.signal;
+  const notificationSignal = AbortSignal.any([schedulingSignal, taskAbortSignal]);
   const shutdownManager = shutdownSignals === undefined ? new ShutdownManager({
     callbacks: {
       onGraceful: () => {
@@ -144,6 +147,7 @@ export async function runWithWorkerPool(
 
   const queue = [...initialTasks];
   const active = new Map<Promise<boolean>, TaskInfo>();
+  const pendingNotifications = new Set<Promise<void>>();
   const colorCounter = { value: 0 };
   let preparationFailure: { error: unknown } | undefined;
   let claimRetryAt: number | undefined;
@@ -187,6 +191,10 @@ export async function runWithWorkerPool(
       }
     } catch (error) {
       if (schedulingSignal.aborted && error === schedulingSignal.reason) return;
+      if (isPublishedPrivateArtifactError(error)) {
+        reportPreparationFailure(error);
+        return;
+      }
       const code = error instanceof TaskClaimLockUnavailableError
         ? error.code : isClaimLockTimeoutFailure(error) ? 'TIMEOUT' : undefined;
       const lock = error instanceof TaskClaimLockUnavailableError ? error.lock : 'tasks.yaml';
@@ -228,8 +236,8 @@ export async function runWithWorkerPool(
     while (mode === 'watch' || queue.length > 0 || active.size > 0 || claimRetryAt !== undefined) {
       if (!schedulingSignal.aborted && preparationFailure === undefined) {
         if (queue.length > 0) shutdownSignals?.onTasksClaimed?.();
-        fillSlots(queue, active, concurrency, taskRunner, cwd, taskExecutionOptions, runOptions,
-          schedulingSignal, taskAbortSignal, colorCounter);
+        fillSlots(queue, active, pendingNotifications, concurrency, taskRunner, cwd, taskExecutionOptions, runOptions,
+          schedulingSignal, taskAbortSignal, notificationSignal, colorCounter);
         if ((selfSigintOnce || selfSigintTwice) && !selfSigintInjected && active.size > 0) {
           selfSigintInjected = true;
           process.emit('SIGINT');
@@ -295,7 +303,7 @@ export async function runWithWorkerPool(
           }
           const failed = !settled.result
             && (schedulingSignal.aborted || preparationFailure !== undefined
-              || !tryAutoRequeueFailedTask(taskRunner, cwd, task, runOptions));
+              || !await tryAutoRequeueFailedTask(taskRunner, cwd, task, runOptions));
           if (mode === 'run') {
             executedTaskNames.push(task.name);
             if (settled.result) successCount++;
@@ -309,6 +317,8 @@ export async function runWithWorkerPool(
   } finally {
     // The caller owns the project lock until every task has finished saving.
     await Promise.allSettled([...active.keys()]);
+    // The CLI exits after this command returns. Finish sending saved notifications without occupying task slots.
+    await Promise.allSettled([...pendingNotifications]);
     shutdownManager?.cleanup();
   }
 
@@ -350,7 +360,7 @@ async function claimAvailableTasks(
   let newTasks: TaskInfo[] = [];
   let setupFailedTasks: TaskState[] = [];
   try {
-    ({ tasks: newTasks, setupFailedTasks } = claimTasksWithGoalCompletions(
+    ({ tasks: newTasks, setupFailedTasks } = await claimTasksWithGoalCompletions(
       taskRunner, freeSlots, cwd, signal, false, pending,
     ));
     await runTaskFinishHooksForStates(cwd, setupFailedTasks, undefined, pending);
@@ -400,6 +410,7 @@ export function attemptAutoRequeueTask(
   cwd: string,
   taskName: string,
   maxAttempts: number,
+  cloneGate?: unknown,
 ): boolean {
   if (maxAttempts <= 0) {
     return false;
@@ -409,6 +420,7 @@ export function attemptAutoRequeueTask(
     result = taskRunner.autoRequeueFailedTask(taskName, {
       maxAttempts,
       restartOnlyAborts: createAutoRequeueRestartCheck(cwd),
+      ...(cloneGate === undefined ? {} : { cloneGate }),
     });
   } catch (error) {
     if (error instanceof ActiveTaskTargetConflictError) return false;
@@ -426,17 +438,33 @@ export function attemptAutoRequeueTask(
   return false;
 }
 
-function tryAutoRequeueFailedTask(
+async function tryAutoRequeueFailedTask(
   taskRunner: TaskRunner,
   cwd: string,
   task: TaskInfo,
   runOptions: RunWorkerOptions | undefined,
-): boolean {
+): Promise<boolean> {
   const maxAttempts = runOptions?.autoRequeueMaxAttempts;
   if (maxAttempts === undefined) {
     return false;
   }
-  return attemptAutoRequeueTask(taskRunner, cwd, task.name, maxAttempts);
+  // #294: a saved PR merge clone's gate is taken before the retry is written, and the retry keeps
+  // it in the same store update; a competing holder leaves the task failed for the next attempt.
+  const gate = task.data?.merge_task === true && task.worktreePath !== undefined
+    ? await acquireSavedPrMergeCloneGate(cwd, {
+      merge_task: true, worktree_path: task.worktreePath,
+      ...(task.data.merge_clone_prepared === undefined ? {} : { merge_clone_prepared: task.data.merge_clone_prepared }),
+      ...(task.data.merge_clone_prepared_operation_id === undefined
+        ? {} : { merge_clone_prepared_operation_id: task.data.merge_clone_prepared_operation_id }),
+    })
+    : undefined;
+  if (gate?.outcome === 'held') return false;
+  try {
+    return attemptAutoRequeueTask(taskRunner, cwd, task.name, maxAttempts,
+      gate?.outcome === 'acquired' ? gate.lease : undefined);
+  } finally {
+    await gate?.release();
+  }
 }
 
 function formatAutoRequeueSkipReason(reason: AutoRequeueSkipReason): string {
@@ -463,6 +491,7 @@ function formatAutoRequeueSkipReason(reason: AutoRequeueSkipReason): string {
 function fillSlots(
   queue: TaskInfo[],
   active: Map<Promise<boolean>, TaskInfo>,
+  pendingNotifications: Set<Promise<void>>,
   concurrency: number,
   taskRunner: TaskRunner,
   cwd: string,
@@ -470,6 +499,7 @@ function fillSlots(
   runOptions: RunWorkerOptions | undefined,
   schedulingSignal: AbortSignal,
   taskAbortSignal: AbortSignal,
+  notificationSignal: AbortSignal,
   colorCounter: { value: number },
 ): void {
   while (!schedulingSignal.aborted && active.size < concurrency && queue.length > 0) {
@@ -517,6 +547,14 @@ function fillSlots(
             ...(result.executionId === undefined ? {} : { executionId: result.executionId }),
             completion: result.completion,
           });
+          // The completion event above is the durable record; this adds the optional prepared-PR notice (#2136).
+          const { notifyPreparedGoalTaskCompletion } = await import('../../manager/notifications.js');
+          const notification = notifyPreparedGoalTaskCompletion(cwd, taskRunner, task, goalId, result.completion, notificationSignal);
+          if (notification !== undefined) {
+            pendingNotifications.add(notification);
+            const settled = () => pendingNotifications.delete(notification);
+            void notification.then(settled, settled);
+          }
           return result.success;
         });
     active.set(promise, task);

@@ -46,6 +46,20 @@ export interface TaskFinishHookOptions {
   onAggregatedWarning?: (message: string) => void;
 }
 
+/**
+ * How one task's finish hook ended. `ran` is the only state in which the configured hook was confirmed to finish;
+ * `not-configured` means there was nothing to run; the rest are unknowns a caller must not treat as completed.
+ */
+export type TaskFinishHookOutcome =
+  | 'ran'
+  | 'not-configured'
+  | 'not-run'
+  | 'failed'
+  | 'unconfirmed';
+
+/** Receives the hook outcome of this execution; only a proven completion may be recorded as such. */
+export type TaskFinishHookOutcomeSink = (outcome: TaskFinishHookOutcome) => void;
+
 type LostHookPhase = 'config-read' | 'named-read' | 'execution-read' | 'hook-call';
 
 function isTerminal(state: TaskState | undefined): state is TaskState & { status: TerminalStatus } {
@@ -189,7 +203,7 @@ function buildHookEnv(projectCwd: string, state: TaskState & { status: TerminalS
  * both notices as before; only the runner's explicit "not started" result becomes the fixed reason.
  */
 type HookOutcome =
-  | { readonly kind: 'ran' }
+  | { readonly kind: 'ran'; readonly succeeded: boolean }
   /** The runner reports the child did not start; `detail` is the reason its standalone notice shows. */
   | { readonly kind: 'not-started'; readonly detail?: string };
 
@@ -211,7 +225,7 @@ async function callHook(
   });
   if (result.exitCode === 0 && !result.timedOut && result.error === undefined) {
     log.debug('Task finish hook completed', { taskName, status: state.status });
-    return { kind: 'ran' };
+    return { kind: 'ran', succeeded: true };
   }
   const reason = result.timedOut ? `timed out after ${hook.timeoutMs} ms`
     : result.error !== undefined ? result.error.message
@@ -229,7 +243,7 @@ async function callHook(
     taskName, status: state.status, reason, stderr: result.stderr,
   });
   emitHookFailureNotice(taskName, reason, options);
-  return { kind: 'ran' };
+  return { kind: 'ran', succeeded: false };
 }
 
 async function runHook(
@@ -240,44 +254,46 @@ async function runHook(
   options: TaskFinishHookOptions | undefined,
   beforeReadFailed = false,
   beforeReadError?: unknown,
-): Promise<void> {
+): Promise<TaskFinishHookOutcome> {
   let items: TaskState[];
   try {
     items = await readTaskStateItemsWithRetry(taskRunner);
   } catch (error) {
     try {
       const existingHook = loadProjectConfig(projectCwd).taskFinishHook;
-      if (existingHook === undefined) return;
+      if (existingHook === undefined) return 'not-configured';
     } catch {
       // Hook presence is unknown, so the lost hook is reported below.
     }
     reportLostHook([taskName], error, 'execution-read');
-    return;
+    return 'unconfirmed';
   }
   const state = items.find((item) => item.name === taskName);
-  if (!isTerminal(state) || terminalStamp(state) === stampBefore) return;
+  if (!isTerminal(state) || terminalStamp(state) === stampBefore) return 'not-configured';
   let hook: TaskFinishHookConfig | undefined;
   try {
     hook = loadProjectConfig(projectCwd).taskFinishHook;
   } catch (error) {
     reportLostHook([taskName], error, 'config-read');
-    return;
+    return 'unconfirmed';
   }
-  if (hook === undefined) return;
+  if (hook === undefined) return 'not-configured';
   try {
+    // callHook reports a failed hook itself and never throws; the outcome is taken from its result instead.
     const outcome = await callHook(projectCwd, hook, state, options);
     if (outcome.kind === 'not-started') {
       // The normal completion path had its own notice before the aggregated warning split the
       // runner's pre-start result out of `callHook`; restore it with the same options.
       emitHookFailureNotice(taskName, outcome.detail ?? HOOK_COULD_NOT_START, options);
+      return 'failed';
     }
+    if (!outcome.succeeded) return 'failed';
   } catch (error) {
     reportLostHook([taskName], error, 'hook-call');
-    return;
+    return 'unconfirmed';
   }
-  if (beforeReadFailed) {
-    reportUnconfirmedPreRead(taskName, beforeReadError);
-  }
+  if (beforeReadFailed) reportUnconfirmedPreRead(taskName, beforeReadError);
+  return beforeReadFailed ? 'unconfirmed' : 'ran';
 }
 
 /**
@@ -469,7 +485,9 @@ export async function withTaskFinishHook<T>(
   projectCwd: string,
   taskRunner: TaskRunner,
   taskName: string,
-  execute: () => Promise<T>,
+  execute: (
+    hookOutcome: (sink: (outcome: TaskFinishHookOutcome) => void) => void,
+  ) => Promise<T>,
   options?: TaskFinishHookOptions,
 ): Promise<T> {
   let stampBefore: string | undefined;
@@ -483,13 +501,22 @@ export async function withTaskFinishHook<T>(
     beforeReadError = error;
     log.error('Task state was unreadable before execution', { taskName, error: getErrorMessage(error) });
   }
+  // The hook runs only after the execution returns, so its outcome is delivered to a callback the execution installs
+  // and that is invoked here, before this function returns. A caller may only record a completed hook from it.
+  let outcomeSink: ((outcome: TaskFinishHookOutcome) => void) | undefined;
   try {
-    return await execute();
+    return await execute((sink) => { outcomeSink = sink; });
   } finally {
+    let outcome: TaskFinishHookOutcome = 'unconfirmed';
     try {
-      await runHook(projectCwd, taskRunner, taskName, stampBefore, options, beforeReadFailed, beforeReadError);
+      outcome = await runHook(projectCwd, taskRunner, taskName, stampBefore, options, beforeReadFailed, beforeReadError);
     } catch (error) {
       reportLostHook([taskName], error, 'hook-call');
+    }
+    try {
+      outcomeSink?.(outcome);
+    } catch {
+      // Reporting the outcome must never change the execution's result.
     }
   }
 }

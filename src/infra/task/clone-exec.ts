@@ -11,6 +11,7 @@ import {
 import { loadProjectConfig } from '../config/index.js';
 import { isTaskAbortError, TASK_EXECUTION_ABORTED_MESSAGE } from './clone-errors.js';
 import { buildChildProcessEnv } from '../../shared/utils/child-process-env.js';
+import { terminatePosixProcessTree, waitForPosixProcessGroupExit } from '../../shared/utils/spawn.js';
 import { trackCacciaCloneGit } from './caccia-git-processes.js';
 
 const log = createLogger('clone');
@@ -385,17 +386,42 @@ function terminateProcessGroup(child: ReturnType<typeof spawn>, signal: NodeJS.S
   return child.kill(signal);
 }
 
-export function runGitCommandAbortable(
+export class GitProcessExitUnconfirmedError extends Error {
+  constructor(cause: unknown) {
+    super('Could not confirm that the Git process group exited', { cause });
+  }
+}
+
+interface GitCommandOptions {
+  readonly ownerCwd?: string;
+  readonly waitForCloseOnAbort?: boolean;
+  readonly confirmGroupExit?: boolean;
+  readonly input?: Buffer;
+}
+
+export async function runGitCommandAbortable(
   gitCwd: string,
   args: string[],
   abortSignal?: AbortSignal,
   env?: NodeJS.ProcessEnv,
   timeoutMs?: number,
-  options: { ownerCwd?: string } = {},
+  options?: GitCommandOptions,
 ): Promise<{ stdout: string; stderr: string }> {
+  const result = await runGitCommandBytes(gitCwd, args, abortSignal, env, timeoutMs, options);
+  return { stdout: result.stdout.toString('utf8'), stderr: result.stderr };
+}
+
+export function runGitCommandBytes(
+  gitCwd: string,
+  args: string[],
+  abortSignal?: AbortSignal,
+  env?: NodeJS.ProcessEnv,
+  timeoutMs?: number,
+  options: GitCommandOptions = {},
+): Promise<{ stdout: Buffer; stderr: string }> {
   return new Promise((resolve, reject) => {
     if (abortSignal?.aborted) {
-      reject(new Error(TASK_EXECUTION_ABORTED_MESSAGE));
+      reject(options.confirmGroupExit ? abortSignal.reason : new Error(TASK_EXECUTION_ABORTED_MESSAGE));
       return;
     }
 
@@ -415,8 +441,10 @@ export function runGitCommandAbortable(
       }
     };
 
-    let stdout = '';
-    let stderr = '';
+    const stdout: Buffer[] = [];
+    const stderr: Buffer[] = [];
+    let streamError: Error | undefined;
+    let stopping = false;
     let settled = false;
     let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
     let timeoutKillTimer: ReturnType<typeof setTimeout> | undefined;
@@ -437,10 +465,10 @@ export function runGitCommandAbortable(
       }
       settled = true;
       cleanup();
-      resolve({ stdout, stderr });
+      resolve({ stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr).toString('utf8') });
     };
 
-    const rejectOnce = (error: Error, terminateChild = false): void => {
+    const rejectOnce = (error: unknown, terminateChild = false): void => {
       if (settled) {
         return;
       }
@@ -452,7 +480,33 @@ export function runGitCommandAbortable(
       reject(error);
     };
 
+    const stopAndConfirm = async (error: unknown): Promise<void> => {
+      if (stopping) return;
+      stopping = true;
+      try {
+        if (child.pid !== undefined) {
+          if (process.platform === 'win32') {
+            terminate('SIGKILL');
+            throw new Error('Process group confirmation is unavailable on Windows');
+          }
+          await terminatePosixProcessTree(child.pid);
+        }
+      } catch (cause) {
+        error = new GitProcessExitUnconfirmedError(cause);
+        child.unref();
+      } finally {
+        child.stdout.destroy();
+        child.stderr.destroy();
+        child.stdin.destroy();
+        rejectOnce(error);
+      }
+    };
+
     const onAbort = (): void => {
+      if (options.confirmGroupExit) {
+        void stopAndConfirm(abortSignal?.reason);
+        return;
+      }
       terminate('SIGINT');
       const killTimer = setTimeout(() => {
         if (!settled) {
@@ -460,10 +514,14 @@ export function runGitCommandAbortable(
         }
       }, 500);
       killTimer.unref?.();
-      rejectOnce(new Error(TASK_EXECUTION_ABORTED_MESSAGE));
+      if (!options.waitForCloseOnAbort) rejectOnce(new Error(TASK_EXECUTION_ABORTED_MESSAGE));
     };
 
     const onTimeout = (): void => {
+      if (options.confirmGroupExit) {
+        void stopAndConfirm(new Error(`Git command timed out after ${timeoutMs} ms`));
+        return;
+      }
       timeoutKillTimer = setTimeout(() => {
         terminate('SIGKILL');
       }, 500);
@@ -473,12 +531,17 @@ export function runGitCommandAbortable(
 
     abortSignal?.addEventListener('abort', onAbort, { once: true });
     child.stdout?.on('data', (chunk) => {
-      stdout += chunk.toString('utf-8');
+      stdout.push(chunk);
     });
     child.stderr?.on('data', (chunk) => {
-      stderr += chunk.toString('utf-8');
+      stderr.push(chunk);
     });
     const guardTeardown = guardChildProcessStreams(child, (error, source) => {
+      if (options.confirmGroupExit) {
+        streamError ??= error;
+        if (source === 'stdout' || source === 'stderr') void stopAndConfirm(error);
+        return;
+      }
       rejectOnce(
         source === 'process'
           ? error
@@ -486,7 +549,17 @@ export function runGitCommandAbortable(
         source !== 'process',
       );
     });
-    child.on('close', (code) => {
+    if (options.confirmGroupExit || options.input !== undefined) child.stdin.end(options.input);
+    child.on('close', async (code, signal) => {
+      if (options.confirmGroupExit && !stopping && child.pid !== undefined && process.platform !== 'win32') {
+        try {
+          await waitForPosixProcessGroupExit(child.pid);
+        } catch (cause) {
+          if (!stopping) rejectOnce(new GitProcessExitUnconfirmedError(cause));
+          return;
+        }
+      }
+      if (stopping) return;
       if (timeoutKillTimer) {
         clearTimeout(timeoutKillTimer);
       }
@@ -494,12 +567,16 @@ export function runGitCommandAbortable(
         rejectOnce(new Error(TASK_EXECUTION_ABORTED_MESSAGE));
         return;
       }
-      if (code === 0) {
+      if (code === 0 && !streamError) {
         resolveOnce();
         return;
       }
-      const message = stderr.trim() || `git ${args[0]} exited with code ${code}`;
-      rejectOnce(Object.assign(new Error(message), { status: code }));
+      if (code === 0 && streamError) {
+        rejectOnce(streamError);
+        return;
+      }
+      const message = Buffer.concat(stderr).toString('utf8').trim() || `git ${args[0]} exited with code ${code}`;
+      rejectOnce(Object.assign(new Error(message, { cause: streamError }), { status: code, signal }));
     });
 
     if (timeoutMs !== undefined) {

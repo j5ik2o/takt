@@ -3,6 +3,7 @@ import {
   materializeCloneHeadToRootBranch,
   relayPushCloneToOrigin,
 } from '../../task/index.js';
+import { buildGitMergeArgs, captureMergeStart, type MergeStart } from '../../task/git-merge-gate.js';
 import { getCommandErrorDetail } from './system-git-context.js';
 
 function assertFetchableBranchName(branch: string): void {
@@ -38,7 +39,7 @@ function fetchOriginTrackingRef(projectCwd: string, branch: string): void {
 
 export function abortMerge(worktreePath: string): string | undefined {
   try {
-    runGit(worktreePath, ['merge', '--abort']);
+    runGit(worktreePath, buildGitMergeArgs({ kind: 'abort' }));
     return undefined;
   } catch (error) {
     return getCommandErrorDetail(error);
@@ -63,14 +64,13 @@ export function fetchRemoteBranch(projectCwd: string, worktreePath: string, bran
 }
 
 export function fastForwardPrBranch(cwd: string, branch: string): void {
-  runGit(cwd, ['merge', '--ff-only', buildRemoteTrackingRef(branch)]);
+  runGit(cwd, buildGitMergeArgs({ kind: 'merge', ffMode: 'ff-only', ref: buildRemoteTrackingRef(branch) }));
+}
+
+export function captureBaseMergeStart(cwd: string, branch: string): MergeStart {
+  return captureMergeStart(cwd, buildRemoteTrackingRef(branch));
 }
 
 export function mergeBaseBranch(cwd: string, branch: string): void {
-  runGit(cwd, ['merge', '--ff', '--no-edit', buildRemoteTrackingRef(branch)]);
-}
-
-export function isMergeInProgressError(error: unknown): boolean {
-  const detail = getCommandErrorDetail(error);
-  return detail.includes('MERGE_HEAD exists') || detail.includes('You have not concluded your merge');
+  runGit(cwd, buildGitMergeArgs({ kind: 'merge', ffMode: 'ff', ref: buildRemoteTrackingRef(branch), noAutostash: true, noCommit: true }));
 }

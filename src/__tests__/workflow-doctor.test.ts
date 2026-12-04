@@ -2540,6 +2540,115 @@ steps:
     expect(mockError).toHaveBeenCalledWith(expect.stringContaining(reason));
   });
 
+  it.each([
+    ['enable_builtin_workflows: false\n', 'excluded because enable_builtin_workflows is false'],
+    ['disabled_builtins:\n  - development-core\n', 'excluded because disabled_builtins lists "development-core"'],
+  ])('reports a workflow_call to an excluded builtin as an error (config %j)', async (config, reason) => {
+    writeFileSync(join(process.env.TAKT_CONFIG_DIR!, 'config.yaml'), config, 'utf-8');
+    invalidateAllResolvedConfigCache();
+    writeWorkflow(projectDir, '.takt/workflows/builtin-caller.yaml', `name: builtin-caller
+initial_step: develop
+steps:
+  - name: develop
+    kind: workflow_call
+    call: development-core
+    rules:
+      - condition: COMPLETE
+        next: COMPLETE
+`);
+
+    await expect(doctorWorkflowCommand(['builtin-caller'], projectDir)).rejects.toThrow('Workflow validation failed');
+
+    expect(mockSuccess).not.toHaveBeenCalled();
+    expect(mockError).toHaveBeenCalledWith(expect.stringContaining('call: development-core'));
+    expect(mockError).toHaveBeenCalledWith(expect.stringContaining(reason));
+  });
+
+  it('reports a workflow_call to a nonexistent workflow when builtins are disabled', async () => {
+    writeFileSync(join(process.env.TAKT_CONFIG_DIR!, 'config.yaml'), 'enable_builtin_workflows: false\n', 'utf-8');
+    invalidateAllResolvedConfigCache();
+    writeWorkflow(projectDir, '.takt/workflows/missing-caller.yaml', `name: missing-caller
+initial_step: run
+steps:
+  - name: run
+    kind: workflow_call
+    call: no-such-workflow
+    rules:
+      - condition: COMPLETE
+        next: COMPLETE
+`);
+
+    await expect(doctorWorkflowCommand(['missing-caller'], projectDir)).rejects.toThrow('Workflow validation failed');
+
+    expect(mockSuccess).not.toHaveBeenCalled();
+    expect(mockError).toHaveBeenCalledWith(expect.stringContaining('call: no-such-workflow'));
+    expect(mockError).toHaveBeenCalledWith(expect.stringContaining('no builtin workflow has this name'));
+  });
+
+  it('surfaces invalid workflow_call identifier errors before reporting not found', async () => {
+    writeWorkflow(projectDir, '.takt/workflows/invalid-id-caller.yaml', `name: invalid-id-caller
+initial_step: run
+steps:
+  - name: run
+    kind: workflow_call
+    call: a//b
+    rules:
+      - condition: COMPLETE
+        next: COMPLETE
+`);
+
+    await expect(doctorWorkflowCommand(['invalid-id-caller'], projectDir)).rejects.toThrow('Workflow validation failed');
+
+    expect(mockSuccess).not.toHaveBeenCalled();
+    expect(mockError).toHaveBeenCalledWith(expect.stringContaining('cannot call invalid workflow identifier "a//b"'));
+  });
+
+  it('reports recursive workflow_call cycles instead of unresolved target errors', async () => {
+    writeWorkflow(projectDir, '.takt/workflows/cycle-a.yaml', `name: cycle-a
+initial_step: call-b
+steps:
+  - name: call-b
+    kind: workflow_call
+    call: cycle-b
+    rules:
+      - condition: COMPLETE
+        next: COMPLETE
+`);
+    writeWorkflow(projectDir, '.takt/workflows/cycle-b.yaml', `name: cycle-b
+initial_step: call-a
+steps:
+  - name: call-a
+    kind: workflow_call
+    call: cycle-a
+    rules:
+      - condition: COMPLETE
+        next: COMPLETE
+`);
+
+    await expect(doctorWorkflowCommand(['cycle-a'], projectDir)).rejects.toThrow('Workflow validation failed');
+
+    expect(mockSuccess).not.toHaveBeenCalled();
+    expect(mockError).toHaveBeenCalledWith(expect.stringContaining('recursive workflow_call cycle detected'));
+  });
+
+  it('reports an unresolved scoped workflow_call target with repertoire search detail', async () => {
+    writeWorkflow(projectDir, '.takt/workflows/scoped-caller.yaml', `name: scoped-caller
+initial_step: run
+steps:
+  - name: run
+    kind: workflow_call
+    call: "@missing-owner/missing-pkg/missing-wf"
+    rules:
+      - condition: COMPLETE
+        next: COMPLETE
+`);
+
+    await expect(doctorWorkflowCommand(['scoped-caller'], projectDir)).rejects.toThrow('Workflow validation failed');
+
+    expect(mockSuccess).not.toHaveBeenCalled();
+    expect(mockError).toHaveBeenCalledWith(expect.stringContaining('searched: installed repertoire packages'));
+  });
+
   it('rejects named builtin workflow targets when the builtin is individually disabled', async () => {
     writeFileSync(
       join(process.env.TAKT_CONFIG_DIR!, 'config.yaml'),

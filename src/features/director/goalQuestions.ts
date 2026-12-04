@@ -1,4 +1,5 @@
 import type { AcceptedEvent } from '../../core/daemon/events.js';
+import { isDirectorHumanInstruction } from '../../core/daemon/directorAuthorization.js';
 import { GoalStore } from '../../infra/goals/store.js';
 import { answerGoalQuestionForPublication } from '../../infra/goals/answer-publication.js';
 import { escalateGoalQuestion, setGoalQuestionRoute } from '../../infra/goals/questions.js';
@@ -15,8 +16,7 @@ export async function assertDirectorGoalTarget(configDirectory: string, target: 
 
 /** 経路の変更が今の人の指示によることを確かめる。変更そのものより前に、発行側からも呼べる形に切り出す。 */
 export function assertDirectorGoalQuestionRouteInstruction(origin: DirectorMessageOrigin, event: AcceptedEvent): void {
-  if (origin !== 'human' || event.event.kind !== 'human_command' || event.event.command.kind !== 'message'
-    || event.event.speaker.namespace === 'agent' || !['tui', 'slack'].includes(event.source)) {
+  if (origin !== 'human' || !isDirectorHumanInstruction(event)) {
     throw new Error('A current human instruction is required to change the question route');
   }
 }

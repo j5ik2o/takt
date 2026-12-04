@@ -10,8 +10,10 @@ import { ensureManagerRun } from '../manager/autoRun.js';
 import { enqueueTask } from '../../infra/task/enqueueService.js';
 import { saveEnqueuedTaskFile } from '../../infra/task/enqueuedTaskFile.js';
 import { resolveGitRepositoryDirectory } from '../../infra/task/repositoryDirectory.js';
-import { listWorkflows, loadWorkflowByIdentifier } from '../../infra/config/index.js';
 import { assertCwdAllowedByMcpRoot, errorResult, jsonResult, type McpOperationDependencies } from './operations.js';
+import { approvalInvalidError } from './scope/publicDiagnostics.js';
+import { listApprovedWorkflows, readApprovedWorkflowConfig, withApprovedConfigReadPort } from './scope/readers.js';
+import { isSameCanonicalPath } from '../../shared/utils/pathBoundary.js';
 import type { EnqueueGoalTaskInput, ListGoalsInput } from './schemas.js';
 import { TaskRunner } from '../../infra/task/runner.js';
 import { join } from 'node:path';
@@ -50,16 +52,20 @@ export async function enqueueTaktGoalTask(input: EnqueueGoalTaskInput, deps: Mcp
         if (deps.managerWorkflows !== undefined && !deps.managerWorkflows.some(({ name }) => name === input.workflow)) {
           throw new Error(`Workflow "${input.workflow}" is not allowed for manager tasks. Allowed workflows: ${deps.managerWorkflows.map(({ name }) => name).join(', ') || '(none)'}. Configure manager.workflows in project .takt/config.yaml or global .takt/config.yaml under your home directory (or config.yaml in TAKT_CONFIG_DIR).`);
         }
-        if (loadWorkflowByIdentifier(input.workflow, input.cwd) === null) throw new Error(`Workflow not found: ${input.workflow}`);
+        if (deps.workflowApproval === undefined || deps.configApproval === undefined) {
+          throw approvalInvalidError();
+        }
+        const approvedWorkflow = readApprovedWorkflowConfig(deps.workflowApproval, deps.configApproval, { identifier: input.workflow });
         signal.throwIfAborted();
-        const created = await enqueueTask({
+        const created = await withApprovedConfigReadPort(deps.configApproval, () => enqueueTask({
           cwd: input.cwd, task: taskContent, workflow: input.workflow,
+          resolvedWorkflow: approvedWorkflow,
           ...(input.runtimeAssignment === undefined ? {} : { runtimeAssignment: input.runtimeAssignment }),
           goalId: goal.id, goalPurpose: input.purpose,
           ...(input.workKey === undefined ? {} : { goalWorkKey: input.workKey }),
           worktree: true, autoPr: input.autoPr ?? false, shouldPublishBranchToOrigin: input.shouldPublishBranchToOrigin ?? false,
           taskContext: { baseBranch: goal.branch }, abortSignal: signal,
-        }, saveTaskFile);
+        }, saveTaskFile));
         enqueued = true;
         await store.update(goal.id, (current) => appendGoalWorkLog(current, {
           summary: `Submitted ${created.taskName}: ${input.purpose}`,
@@ -77,11 +83,12 @@ export async function enqueueTaktGoalTask(input: EnqueueGoalTaskInput, deps: Mcp
 export function listTaktWorkflows(input: ListGoalsInput, deps: McpOperationDependencies) {
   try {
     assertCwdAllowedByMcpRoot(input.cwd, deps.allowedProjectRoot);
-    const workflows = deps.managerWorkflows ?? listWorkflows(input.cwd).map((name) => {
-      const workflow = loadWorkflowByIdentifier(name, input.cwd);
-      if (workflow === null) throw new Error(`Workflow not found: ${name}`);
-      return { name, description: workflow.description };
-    });
+    const workflows = deps.managerWorkflows ?? (() => {
+      if (deps.workflowApproval === undefined || deps.configApproval === undefined) {
+        throw approvalInvalidError();
+      }
+      return listApprovedWorkflows(deps.workflowApproval, deps.configApproval, {});
+    })();
     const offset = input.offset ?? 0;
     return pagedResult('workflows', workflows.slice(offset, offset + (input.limit ?? 50)), workflows.length, offset);
   } catch (error) { return errorResult('Workflow list failed', error); }
@@ -101,7 +108,7 @@ export async function createTaktGoal(input: GoalCreateInput, deps: McpOperationD
     assertCwdAllowedByMcpRoot(input.cwd, deps.allowedProjectRoot);
     signal.throwIfAborted();
     const root = await resolveGitRepositoryDirectory(input.cwd);
-    if (await realpath(input.cwd) !== root) {
+    if (!isSameCanonicalPath(await realpath(input.cwd), root)) {
       throw new Error(`cwd must be the Git repository root: ${root}`);
     }
     const configDirectory = getGlobalConfigDir();

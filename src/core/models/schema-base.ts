@@ -172,9 +172,14 @@ const KiroEffortSchema = z.enum(['low', 'medium', 'high', 'xhigh', 'max'], {
   error: (issue) => `Invalid Kiro effort ${JSON.stringify(issue.input)}; expected low, medium, high, xhigh, or max`,
 });
 
+const KiroModeSchema = z.enum(['default', 'spec'], {
+  error: (issue) => `Invalid Kiro mode ${JSON.stringify(issue.input)}; expected default or spec`,
+});
+
 const KiroProviderOptionsSchema = z.object({
   agent: z.string().min(1).optional(),
   effort: KiroEffortSchema.optional(),
+  mode: KiroModeSchema.optional(),
   guards: ProviderGuardOptionsSchema.optional(),
 });
 
@@ -203,7 +208,9 @@ const AgyProviderOptionsSchema = z.object({
   add_dirs: z.array(z.string().min(1)).optional(),
   permissions: z.object(AgyPermissionsShape).strict().optional(),
   guards: ProviderGuardOptionsSchema.optional(),
-});
+}).strict();
+
+const StrictAgyProviderOptionsSchema = AgyProviderOptionsSchema;
 
 const DeepSeekReasoningEffortSchema = z.enum(['off', 'low', 'high', 'max'], {
   error: (issue) => `Invalid DeepSeek reasoning_effort ${JSON.stringify(issue.input)}; expected off, low, high, or max`,
@@ -287,7 +294,7 @@ const StrictStepProviderOptionsSchema = z.object({
   pi: PiProviderOptionsSchema.strict().optional(),
   deepseek_harness: DeepSeekHarnessProviderOptionsSchema.strict().optional(),
   devin: DevinProviderOptionsSchema.strict().optional(),
-  agy: AgyProviderOptionsSchema.strict().optional(),
+  agy: StrictAgyProviderOptionsSchema.optional(),
 }).strict().optional();
 
 /** Provider key schema for profile maps */
@@ -758,6 +765,7 @@ const NormalizedStepProviderOptionsSchema = z.object({
   kiro: z.object({
     agent: z.string().min(1).optional(),
     effort: KiroEffortSchema.optional(),
+    mode: KiroModeSchema.optional(),
     guards: z.object({
       callTimeoutMs: z.number().int().min(60_000).max(86_400_000).optional(),
     }).strict().optional(),

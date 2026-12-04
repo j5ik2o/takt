@@ -1,3 +1,18 @@
+import { parseDaemonProcessMessage, parseTurnProcessMessage, TURN_PROTOCOL_VERSION } from '../core/daemon/processProtocol.js';
+import { createDaemonDispatcher } from '../features/daemon/dispatcher.js';
+import { createDaemonStateRequests } from '../features/daemon/stateRequests.js';
+import { DaemonConversations } from '../features/daemon/conversationState.js';
+import { DaemonRouting } from '../features/daemon/routing.js';
+import { ConversationStateStore } from '../infra/daemon/conversationStateStore.js';
+import { createTurnBusiness } from '../features/daemonTurn/turnBusiness.js';
+import * as directorRuntime from '../features/director/conversationRuntime.js';
+import * as conversationService from '../features/manager/conversationService.js';
+import { ControlledTurnRunner, deferred, input } from './helpers/controlledDaemon.js';
+import * as assignmentLocks from '../infra/conversations/assignmentLock.js';
+import { withManagerLifecycleLock } from '../infra/conversations/managerLifecycleLock.js';
+import { FileAsyncLock } from '../infra/daemon/lock.js';
+import { DirectorManagerStateStore } from '../infra/director/managerState.js';
+import type { EventInput } from '../core/daemon/events.js';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -24,6 +39,7 @@ import { createTuiConversationPort } from '../features/manager/tuiConversationPo
 import { createConversationIpcServer } from '../features/daemon/conversationIpcServer.js';
 import { createDaemonConversationRuntime } from '../features/director/conversationRuntime.js';
 import { createDirectorConversationPlan } from '../features/director/conversationPlan.js';
+import { resolveFacetByName, resolveFacetByNameWithSource, resolveRefToContent } from '../infra/config/loaders/resource-resolver.js';
 import { resolveAssistantProviderModel } from '../features/interactive/assistantConfig.js';
 import { resolveNonWorkflowProviderOptions } from '../infra/config/index.js';
 import { createDirectorMcpServer, DIRECTOR_MCP_SERVER_NAME, DIRECTOR_TOOL_NAMES, DIRECTOR_TOOL_ALLOWLIST, type DirectorStateActions } from '../features/director/mcp.js';
@@ -68,6 +84,9 @@ import * as localMcp from '../features/mcp/localConnection.js';
 import type { RunMeta } from '../core/workflow/run/run-meta.js';
 import { packageVersion } from '../shared/package-info.js';
 import * as privateFiles from '../shared/utils/private-file.js';
+import * as gitRemotes from '../infra/git/detect.js';
+import * as gitRepositories from '../infra/task/gitRepositoryDirectory.js';
+import * as githubCommands from '../infra/github/pr-command.js';
 
 vi.mock('../infra/task/repositoryDirectory.js', async (original) => ({
   ...await original<typeof import('../infra/task/repositoryDirectory.js')>(), resolveGitRepositoryDirectory: async (value: string) => value,
@@ -77,7 +96,7 @@ vi.mock('../features/daemon/lifecycle.js', () => ({ ensureDaemon: vi.fn(async ()
 
 const actions = { setQuestionRoute: vi.fn(async () => ({})), authorizeAddManager: vi.fn<() => void>(), addManager: vi.fn(async () => ({ managerId: `manager-${'a'.repeat(64)}` })),
   fireManager: vi.fn(async (managerId: string) => ({ managerId })),
-  tellManager: vi.fn(async () => ({ kind: 'accepted' })), notifyHuman: vi.fn(async (message: string) => ({ id: randomUUID(), message })) };
+  tellManager: vi.fn(async () => ({ kind: 'accepted' })), withdrawManagerInquiry: vi.fn(async () => ({ status: 'withdrawn' as const })), notifyHuman: vi.fn(async (message: string) => ({ id: randomUUID(), message })) };
 let directory: string;
 const cleanups: Array<() => Promise<unknown>> = [];
 beforeEach(() => {
@@ -94,12 +113,36 @@ function decoded(result: Awaited<ReturnType<Client['callTool']>>): Record<string
   const content = result.content as Array<{ type: string; text?: string }>;
   return JSON.parse(content.find((item) => item.type === 'text')!.text!) as Record<string, unknown>;
 }
-async function connectMcp(stateActions: DirectorStateActions = actions) {
+async function connectMcp(stateActions: DirectorStateActions = actions, legacyBatch = false) {
   const connection = await startLocalMcpConnection((_request, _connection, resources) => createDirectorMcpServer(directory, stateActions, signal(), resources));
   const client = new Client({ name: 'director-test', version: '1' });
-  await client.connect(new StreamableHTTPClientTransport(new URL(connection.config.url), { requestInit: { headers: connection.config.headers } }));
+  const batchProtocol = '2025-03-26';
+  const transport = new StreamableHTTPClientTransport(new URL(connection.config.url), {
+    requestInit: { headers: connection.config.headers },
+    ...(legacyBatch ? { fetch: async (url, options) => {
+      if (typeof options?.body === 'string') {
+        const message = JSON.parse(options.body) as { method: string; params: Record<string, unknown> };
+        if (message.method === 'initialize') return fetch(url, { ...options, body: JSON.stringify({
+          ...message, params: { ...message.params, protocolVersion: batchProtocol },
+        }) });
+      }
+      return fetch(url, options);
+    } } : {}),
+  });
   cleanups.push(async () => { await client.close(); await connection.dispose(); });
-  return { client };
+  await client.connect(transport);
+  const postBatch = async (calls: Array<{ name: string; arguments: Record<string, unknown> }>) => {
+    expect(transport.protocolVersion).toBe(batchProtocol);
+    const response = await fetch(connection.config.url, { method: 'POST', headers: {
+      ...connection.config.headers, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream',
+      'Mcp-Session-Id': transport.sessionId!, 'MCP-Protocol-Version': batchProtocol,
+    }, body: JSON.stringify(calls.map((params, index) => ({ jsonrpc: '2.0', id: index + 100, method: 'tools/call', params }))),
+    signal: AbortSignal.timeout(10000) });
+    expect(response.status).toBe(200);
+    const replies = await response.json() as Array<{ id: number; result: Awaited<ReturnType<Client['callTool']>> }>;
+    return replies.sort((left, right) => left.id - right.id).map(({ result }) => result);
+  };
+  return { client, postBatch };
 }
 async function seedManager(name: string) {
   const repository = join(directory, name);
@@ -114,6 +157,442 @@ function humanRouteEvent(): AcceptedEvent {
     event: { kind: 'human_command', command: { kind: 'message', text: 'Please change the question route' },
       speaker: { namespace: 'tui-user', id: 'human' } } };
 }
+
+async function withdrawalFixture(assignment: { kind: 'repository'; repositoryDirectory: string } | { kind: 'workspace'; workspaceId: string },
+  others: readonly { kind: 'repository'; repositoryDirectory: string }[] = [], legacyBatch = false) {
+  const director = { kind: 'daemon' as const };
+  const directorId = conversationId(director);
+  const managerId = conversationId(assignment);
+  const events = new FileEventStore(directory);
+  const routing = new DaemonRouting(directory);
+  const store = new ConversationStateStore(directory);
+  const conversations = new DaemonConversations(store, routing, new DaemonNotifications(directory), async () => {},
+    (error) => { throw error; }, events);
+  await Promise.all([director, assignment, ...others].map((owner) => conversations.ensure(owner)));
+  const runner = new ControlledTurnRunner();
+  const dispatcher = await createDaemonDispatcher({ store: events, conversations, runner,
+    stateRequests: createDaemonStateRequests({ conversations, ingress: { accept: (event) => dispatcher.accept(event) },
+      connectedPorts: () => [] }),
+    resources: { close: () => conversations.close() }, limits: { maxPendingEvents: 32, maxPendingBytes: 1024 * 1024 },
+    onFailure: ({ error }) => { throw error; } });
+  runner.bus = dispatcher;
+  cleanups.push(async () => { await dispatcher.control({ kind: 'stop' }); });
+
+  let stateActions!: DirectorStateActions;
+  let operate: () => Promise<void>;
+  vi.spyOn(directorRuntime, 'createDaemonConversationRuntime').mockImplementationOnce((_directory, value) => {
+    stateActions = value;
+    return { async resolve() { throw new Error('Provider execution is outside this test'); }, async close() {} };
+  });
+  vi.spyOn(conversationService, 'createConversationTurnService').mockReturnValueOnce({ async execute() {
+    await operate();
+    return { kind: 'completed', result: { kind: 'reply', message: 'done' } };
+  } });
+  const business = await createTurnBusiness(directory, director);
+  cleanups.push(() => business.close());
+  const { client, postBatch } = await connectMcp(stateActions, legacyBatch);
+
+  const tool = (name: string, args: Record<string, unknown>) => client.callTool({ name, arguments: args });
+  const relay = async (text: string, cwd?: string, origin: 'human' | 'director' = 'human') => {
+    const result = await tool('takt_tell_manager', { managerId, text, origin, ...(cwd === undefined ? {} : { cwd }) });
+    expect(result.isError).not.toBe(true);
+    const saved = decoded(result);
+    expect(saved).toMatchObject({ kind: 'accepted', managerId, operationId: expect.any(String) });
+    return saved.operationId as string;
+  };
+  const withdraw = (operationId: string, target: Record<string, unknown>) =>
+    tool('takt_withdraw_manager_inquiry', { operationId, target: { managerId, ...target } });
+  const run = async (eventId: string, action: () => Promise<void>, event: Partial<Pick<EventInput, 'source' | 'event' | 'occurredAt'>> = {}) => {
+    const submission = await dispatcher.accept({ ...input(eventId, directorId), occurredAt: '2026-11-18T12:00:00Z', ...event });
+    expect(submission.kind).toBe('accepted');
+    const active = await vi.waitFor(() => {
+      const started = runner.calls.find(({ input }) => input.event.eventId === eventId);
+      expect(started).toBeDefined();
+      return started!;
+    });
+    const envelope = { protocolVersion: TURN_PROTOCOL_VERSION, launchId: 'director-inquiry-withdrawal', turn: active.turn, requestId: 'request' };
+    operate = action;
+    try {
+      await business.execute(active.input, { signal: active.signal, progress() {}, async request(value, signal) {
+        const request = parseTurnProcessMessage({ ...envelope, kind: 'daemon_request', request: value }, envelope.launchId);
+        if (request.kind !== 'daemon_request') throw new Error('Expected daemon request');
+        const reply = await dispatcher.request(active.turn, request.request, signal ?? active.signal);
+        const response = parseDaemonProcessMessage({ ...envelope, kind: 'daemon_reply', reply }, envelope.launchId);
+        if (response.kind !== 'daemon_reply') throw new Error('Expected daemon reply');
+        return response.reply;
+      } });
+    } finally { await runner.finish(active); }
+  };
+  return { managerId, events, relay, withdraw, run, postBatch };
+}
+
+it('withdraws only the exact goal question after its human instruction is relayed', async () => {
+  const a = await seedManager('withdraw-a');
+  const b = await seedManager('withdraw-b');
+  const c = await seedManager('withdraw-c');
+  const workspace = await createWorkspace({ globalConfigDirectory: directory, name: 'withdraw', repositoryDirectories: [a, b] });
+  const otherAssignment = { kind: 'repository' as const, repositoryDirectory: c };
+  const f = await withdrawalFixture({ kind: 'workspace', workspaceId: workspace.id }, [otherAssignment]);
+  const prior = { ...createInquiry({ body: 'May I merge this PR?', questionType: 'permission' }), createdAt: '2026-11-18T11:59:00Z' };
+  const later = { ...createInquiry({ body: 'May I delete the deployment?' }), createdAt: '2026-11-18T12:01:00Z' };
+  const goals = [a, b, c].map((cwd) => new GoalStore(cwd));
+  const goal = { ...goalRecord(), questions: [prior, later] };
+  await Promise.all(goals.map((store) => store.create(goal)));
+  const target = { cwd: a, goalId: goal.id, questionId: prior.id };
+  let operationId!: string;
+
+  await f.run('merge-the-pr', async () => {
+    operationId = await f.relay('Merge the saved PR', a);
+    for (const [op, ref] of [[randomUUID(), target], [operationId, { ...target, cwd: b }],
+      [operationId, { ...target, cwd: c, managerId: conversationId(otherAssignment) }],
+      [operationId, { ...target, questionId: later.id }]] as const) {
+      expect((await f.withdraw(op, ref)).isError).toBe(true);
+    }
+    expect(decoded(await f.withdraw(operationId, target))).toMatchObject({ status: 'withdrawn' });
+  });
+  await f.run('retry-the-withdrawal', async () => {
+    expect(decoded(await f.withdraw(operationId, target))).toMatchObject({ status: 'withdrawn' });
+  }, { source: 'slack' });
+
+  const [updated, sameIds, otherManager] = await Promise.all(goals.map((store) => store.get(goal.id)));
+  expect(updated!.questions).toEqual([{ ...prior, status: 'withdrawn', withdrawnAt: expect.any(String),
+    withdrawalReason: expect.stringContaining(operationId) }, later]);
+  expect(sameIds!.questions).toEqual(goal.questions);
+  expect(otherManager!.questions).toEqual(goal.questions);
+  expect(await f.events.readTurns(f.managerId)).toEqual([expect.objectContaining({ operationId })]);
+});
+
+// この版は単独質問の取り下げを扱わない（台帳の I/O は approved reader の関所を通す）。
+// 有効な人の指示と一致する委任があっても、単独質問だけは明示的に拒否し、保存済みの状態は変えない。
+// 成功動作と同時実行の 6 実行は、枝 local/standalone-executions と local-preserved-standalone-executions.patch に
+// そのまま動く形で保全してある（この版の契約を実行するのは下の 3 本）。
+it('rejects a standalone inquiry withdrawal by contract even after a matching human instruction is accepted', async () => {
+  const cwd = await seedManager('withdraw-standalone');
+  const assignment = { kind: 'repository' as const, repositoryDirectory: cwd };
+  const inquiries = new StandaloneInquiryStore(directory, assignment);
+  const question = await inquiries.create({ body: 'May I publish the standalone report?' });
+  const f = await withdrawalFixture(assignment);
+  const target = { inquiryId: question.id };
+  const time = { occurredAt: new Date(Date.parse(question.createdAt!) + 1).toISOString() };
+  let operationId!: string;
+  await f.run('human-instruction', async () => {
+    operationId = await f.relay('Publish it');
+  }, time);
+  // 指示は受理済みで、委任も対象と一致している。それでも単独質問は拒否する。
+  await f.run('standalone-withdraw-rejected', async () => {
+    const result = await f.withdraw(operationId, target);
+    expect(result.isError).toBe(true);
+    expect(JSON.stringify(result.content)).toContain('Withdrawing a standalone inquiry is not available in this build');
+  }, time);
+  // 保存済みの状態は変わらない（pending のまま、取り下げの印も回答も付かない）。
+  expect(await inquiries.get(question.id)).toEqual(question);
+  expect((await inquiries.get(question.id)).status).toBe('pending');
+});
+
+// 回答が保存済みの単独質問でも、現行契約では取り下げを拒否し、保存済みの回答をそのまま残す。
+it('keeps a saved standalone answer unchanged when the withdrawal is rejected by contract', async () => {
+  const cwd = await seedManager('withdraw-answer');
+  const assignment = { kind: 'repository' as const, repositoryDirectory: cwd };
+  const inquiries = new StandaloneInquiryStore(directory, assignment);
+  const question = await inquiries.create({ body: 'May I publish the report?' });
+  const f = await withdrawalFixture(assignment);
+  const target = { inquiryId: question.id };
+  const time = { occurredAt: new Date(Date.parse(question.createdAt!) + 1).toISOString() };
+  let operationId!: string;
+  await f.run('human-instruction', async () => {
+    operationId = await f.relay('Publish it');
+  }, time);
+  // 指示のあとで人が回答した状態を作る。
+  const answered = await inquiries.answer(question.id, 'Go ahead');
+  await f.run('standalone-withdraw-rejected', async () => {
+    expect((await f.withdraw(operationId, target)).isError).toBe(true);
+  }, time);
+  // 回答はそのまま。取り下げの印は付かない。
+  expect(await inquiries.get(question.id)).toEqual(answered);
+  expect((await inquiries.get(question.id)).status).toBe('answered');
+});
+
+it('serializes concurrent standalone answer and withdrawal updates', async () => {
+  const cwd = await seedManager('withdraw-concurrent');
+  const assignment = { kind: 'repository' as const, repositoryDirectory: cwd };
+  const store = new StandaloneInquiryStore(directory, assignment);
+  const question = await store.create({ body: 'May I publish this?' });
+  const [withdrawn, answered] = await Promise.allSettled([
+    store.withdraw(question.id, 'Superseded by the instruction'),
+    new StandaloneInquiryStore(directory, assignment).answerForPublication(question.id, 'Please wait', 'slack'),
+  ]);
+  const saved = await store.get(question.id);
+  expect(withdrawn).toEqual({ status: 'fulfilled', value: saved });
+  if (answered.status === 'fulfilled') {
+    expect(saved).toEqual(answered.value);
+    expect(saved).toMatchObject({ status: 'answered', answerPublicationPending: true });
+  } else {
+    expect(saved).toMatchObject({ status: 'withdrawn' });
+    expect(saved.answer).toBeUndefined();
+  }
+});
+
+type BatchKind = 'goal' | 'repository standalone' | 'workspace standalone' | 'other repository standalone';
+
+// 単独質問の取り下げは、この版では台帳へ直接触らないため使えない（台帳の I/O は approved reader の関所を通す）。
+// この本体は、ゴール質問の混在バッチ（下の goal の it.each）がそのまま実行する。
+// 単独質問の 3 形は it.skip ではなく、現行契約を実行する試験（明示的に拒否され、状態と回答が変わらない）に
+// 置き換えてある。成功動作と同時実行を検査していた元の 6 実行は、枝 local/standalone-executions と
+// パッチ local-preserved-standalone-executions.patch にコードごと保全している。
+// 対応表は decision-material-336-b3.md の「定義と実行ケースの対応表」と「元の 6 実行の保全」。
+async function batchWithdrawalCase({ kind, conflicts }: { readonly kind: BatchKind; readonly conflicts: boolean }) {
+  const cwd = await seedManager('batch-withdrawal');
+  const addDirectory = kind === 'other repository standalone' ? await seedManager('batch-add') : cwd;
+  vi.spyOn(gitRepositories, 'resolveGitRepositoryDirectory').mockImplementation(async (value) => value);
+  const assignment = kind === 'workspace standalone'
+    ? { kind: 'workspace' as const, workspaceId: (await createWorkspace({ globalConfigDirectory: directory, name: 'batch-withdrawal',
+      repositoryDirectories: [cwd] })).id }
+    : { kind: 'repository' as const, repositoryDirectory: cwd };
+  const f = await withdrawalFixture(assignment, [], true);
+  const goal = new GoalStore(cwd);
+  const standalone = new StandaloneInquiryStore(directory, assignment);
+  const goalRecordWithQuestion = { ...goalRecord(), questions: [createInquiry({ body: 'May I publish?' })] };
+  if (kind === 'goal') await goal.create(goalRecordWithQuestion);
+  const question = kind === 'goal' ? goalRecordWithQuestion.questions[0]! : await standalone.create({ body: 'May I publish?' });
+  const target = kind === 'goal' ? { cwd, goalId: goalRecordWithQuestion.id, questionId: question.id } : { inquiryId: question.id };
+  const readStatus = async () => kind === 'goal'
+    ? (await goal.get(goalRecordWithQuestion.id))?.questions?.find(({ id }) => id === question.id)?.status
+    : (await standalone.get(question.id)).status;
+
+  await f.run('publish-after-acceptance', async () => {
+    const operationId = await f.relay('Publish', kind === 'goal' ? cwd : undefined);
+    const [added, result] = await f.postBatch([
+      { name: 'takt_add_manager', arguments: { repositoryDirectory: addDirectory } },
+      { name: 'takt_withdraw_manager_inquiry', arguments: { operationId, target: { managerId: f.managerId, ...target } } },
+    ]);
+    expect(added!.isError).not.toBe(true);
+    const expectedManager = addDirectory === cwd ? f.managerId : conversationId({ kind: 'repository', repositoryDirectory: addDirectory });
+    expect(decoded(added!)).toMatchObject({ managerId: expectedManager });
+    if (conflicts) {
+      expect(result!.isError).toBe(true);
+      expect(result!.content).toContainEqual(expect.objectContaining({ text: expect.stringContaining('separate MCP request') }));
+      expect(await readStatus()).toBe('pending');
+      expect(decoded(await f.withdraw(operationId, target))).toMatchObject({ status: 'withdrawn' });
+    } else {
+      expect(decoded(result!)).toMatchObject({ status: 'withdrawn' });
+    }
+    expect(await readStatus()).toBe('withdrawn');
+  }, { occurredAt: new Date(Date.parse(question.createdAt!) + 1).toISOString() });
+}
+
+it.each([
+  { kind: 'goal', conflicts: true },
+] as const)('handles $kind withdrawal in the same HTTP batch as manager preparation', batchWithdrawalCase);
+
+// 同じバッチの形で、単独質問の 3 形は現行契約どおり拒否され、状態は pending のまま。
+// 受理済みの指示と一致する委任があっても、単独質問だけは通さない（ゴール側の 1 形は上で実行している）。
+it.each([
+  { kind: 'repository standalone' },
+  { kind: 'workspace standalone' },
+  { kind: 'other repository standalone' },
+] as const)('rejects $kind withdrawal in the same HTTP batch as manager preparation and leaves it pending', async ({ kind }) => {
+  const cwd = await seedManager('batch-withdrawal');
+  const addDirectory = kind === 'other repository standalone' ? await seedManager('batch-add') : cwd;
+  vi.spyOn(gitRepositories, 'resolveGitRepositoryDirectory').mockImplementation(async (value) => value);
+  const assignment = kind === 'workspace standalone'
+    ? { kind: 'workspace' as const, workspaceId: (await createWorkspace({ globalConfigDirectory: directory, name: 'batch-withdrawal',
+      repositoryDirectories: [cwd] })).id }
+    : { kind: 'repository' as const, repositoryDirectory: cwd };
+  const f = await withdrawalFixture(assignment, [], true);
+  const standalone = new StandaloneInquiryStore(directory, assignment);
+  const question = await standalone.create({ body: 'May I publish?' });
+  const target = { inquiryId: question.id };
+
+  await f.run('publish-after-acceptance', async () => {
+    const operationId = await f.relay('Publish');
+    // バッチ自体は成立する（manager 追加は通り、取り下げだけが拒否される）。
+    const [, result] = await f.postBatch([
+      { name: 'takt_add_manager', arguments: { repositoryDirectory: addDirectory } },
+      { name: 'takt_withdraw_manager_inquiry', arguments: { operationId, target: { managerId: f.managerId, ...target } } },
+    ]);
+    expect(result!.isError).toBe(true);
+    // 最初の応答は、ロックの競合がある形では取り直しを求められる。競合が無ければ契約の拒否がそのまま返る。
+    // どちらの場合も取り下げは成立しない。取り直したときに必ず契約の拒否になることを次で確かめる。
+    expect(JSON.stringify(result!.content)).toMatch(/separate MCP request|Withdrawing a standalone inquiry is not available/);
+    const retried = await f.withdraw(operationId, target);
+    expect(retried.isError).toBe(true);
+    expect(JSON.stringify(retried.content)).toContain('Withdrawing a standalone inquiry is not available in this build');
+  }, { occurredAt: new Date(Date.parse(question.createdAt!) + 1).toISOString() });
+  // 保存済みの状態は変わらない。
+  expect((await standalone.get(question.id)).status).toBe('pending');
+  expect(await standalone.get(question.id)).toEqual(question);
+});
+
+// 混在バッチのロック競合の形はそのまま実行する。現行契約では、競合を解いたあとの取り下げ試行も
+// 単独質問なので拒否され、保存済みの状態は pending のまま変わらない。
+it('keeps a standalone inquiry pending through the mixed HTTP batch while a workspace update holds its manager lock', async () => {
+  const addDirectory = await seedManager('competing-workspace-add');
+  const cwd = await seedManager('competing-workspace-member');
+  vi.spyOn(gitRepositories, 'resolveGitRepositoryDirectory').mockImplementation(async (value) => value);
+  const workspace = await createWorkspace({ globalConfigDirectory: directory, name: 'competing-workspace', repositoryDirectories: [cwd] });
+  const assignment = { kind: 'workspace' as const, workspaceId: workspace.id };
+  const f = await withdrawalFixture(assignment, [], true);
+  const inquiries = new StandaloneInquiryStore(directory, assignment);
+  const question = await inquiries.create({ body: 'May I publish?' });
+
+  const workspaceHeld = deferred<void>();
+  const addHeld = deferred<void>();
+  const workspaceWaiting = deferred<void>();
+  const releaseWorkspace = deferred<void>();
+  const workspaceSignal = signal();
+  const repositoryLock = join(directory, 'conversations', 'assignment-locks',
+    `${conversationId({ kind: 'repository', repositoryDirectory: addDirectory })}.lock`);
+  const acquire = FileAsyncLock.prototype.acquire;
+  vi.spyOn(FileAsyncLock.prototype, 'acquire').mockImplementation(function (this: FileAsyncLock, path, options) {
+    const pending = acquire.call(this, path, options);
+    if (path === repositoryLock && options.signal === workspaceSignal) workspaceWaiting.resolve();
+    return pending;
+  });
+  const acquireAssignments = assignmentLocks.acquireRepositoryAssignmentLocks;
+  vi.spyOn(assignmentLocks, 'acquireRepositoryAssignmentLocks').mockImplementation(async (...args) => {
+    const release = await acquireAssignments(...args);
+    addHeld.resolve();
+    await workspaceWaiting.promise;
+    return release;
+  });
+
+  const competingUpdate = withManagerLifecycleLock(directory, f.managerId, workspaceSignal, async () => {
+    workspaceHeld.resolve();
+    await addHeld.promise;
+    try {
+      await assignmentLocks.withRepositoryAssignmentLocks(directory, [addDirectory], workspaceSignal, async () => {});
+    } finally { await releaseWorkspace.promise; }
+  });
+  void competingUpdate.catch((error: unknown) => workspaceHeld.reject(error));
+
+  try {
+    await workspaceHeld.promise;
+    await f.run('publish-with-batch-contention', async () => {
+      const operationId = await f.relay('Publish');
+      const target = { inquiryId: question.id };
+      const [added, withdrawn] = await f.postBatch([
+        { name: 'takt_add_manager', arguments: { repositoryDirectory: addDirectory } },
+        { name: 'takt_withdraw_manager_inquiry', arguments: { operationId, target: { managerId: f.managerId, ...target } } },
+      ]);
+      expect(added!.isError).not.toBe(true);
+      // 競合しているので 1 回目はロックの取り直しを求められる（この形はそのまま）。
+      expect(withdrawn!.isError).toBe(true);
+      expect(withdrawn!.content).toContainEqual(expect.objectContaining({ text: expect.stringContaining('separate MCP request') }));
+      expect(await inquiries.get(question.id)).toEqual(question);
+      releaseWorkspace.resolve();
+      await competingUpdate;
+      // 競合を解いたあとでも、単独質問の取り下げは現行契約どおり拒否され、状態は変わらない。
+      const retried = await f.withdraw(operationId, target);
+      expect(retried.isError).toBe(true);
+      expect(JSON.stringify(retried.content)).toContain('Withdrawing a standalone inquiry is not available in this build');
+      expect(await inquiries.get(question.id)).toEqual(question);
+      expect((await inquiries.get(question.id)).status).toBe('pending');
+    }, { occurredAt: new Date(Date.parse(question.createdAt!) + 1).toISOString() });
+  } finally {
+    addHeld.resolve();
+    releaseWorkspace.resolve();
+    await competingUpdate;
+  }
+});
+
+it('looks up only unassigned GitHub items through read-only queries', async () => {
+  const assigned = await seedManager('assigned');
+  const origin = vi.spyOn(gitRemotes, 'getOriginRemoteUrl');
+  origin.mockImplementation((cwd) => cwd === assigned ? 'git@github.com:OWNER/Assigned.git' : undefined);
+  const run = vi.spyOn(githubCommands, 'runPrCommand');
+  const { client } = await connectMcp();
+  const lookup = (url: string, view?: 'reviews' | 'ci') =>
+    client.callTool({ name: 'takt_get_github_item', arguments: { url, ...(view === undefined ? {} : { view }) } });
+  expect(decoded(await lookup('https://github.com/owner/assigned/issues/12'))).toEqual({
+    kind: 'assigned', managerIds: [conversationId({ kind: 'repository', repositoryDirectory: assigned })],
+  });
+  origin.mockImplementation((cwd) => cwd === assigned ? 'ssh://git@ssh.github.com:443/OWNER/Assigned.git' : undefined);
+  expect(decoded(await lookup('https://github.com/owner/assigned/pull/13', 'ci'))).toEqual({
+    kind: 'assigned', managerIds: [conversationId({ kind: 'repository', repositoryDirectory: assigned })],
+  });
+  expect((await lookup('https://another.example/owner/repo/issues/12')).isError).toBe(true);
+  expect(run).not.toHaveBeenCalled();
+  const issue = 'https://github.com/owner/other/issues/12';
+  run.mockResolvedValueOnce(JSON.stringify({ number: 12, url: issue, title: 'Issue', state: 'OPEN' }));
+  expect(decoded(await lookup(issue))).toMatchObject({ kind: 'issue', result: { number: 12, url: issue, state: 'OPEN' } });
+  expect(run.mock.calls[0]?.[0]).toEqual(['issue', 'view', issue, '--json', expect.any(String)]);
+
+  const pr = 'https://github.com/owner/other/pull/13';
+  const head = 'a'.repeat(40);
+  run.mockResolvedValueOnce(JSON.stringify({ number: 13, url: pr, headRefOid: head, reviewDecision: 'CHANGES_REQUESTED' }));
+  expect(decoded(await lookup(pr, 'reviews'))).toMatchObject({ kind: 'reviews', result: { number: 13, headRefOid: head, reviewDecision: 'CHANGES_REQUESTED' } });
+  run.mockResolvedValueOnce(JSON.stringify({ number: 13, url: pr, headRefOid: head, state: 'OPEN', mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN',
+    reviewDecision: null, statusCheckRollup: [{ __typename: 'CheckRun', name: 'CI', status: 'COMPLETED', conclusion: 'SUCCESS' }] }));
+  expect(decoded(await lookup(pr, 'ci'))).toMatchObject({ kind: 'ci', url: pr, result: { headSha: head, ci: { finished: true, passed: true } } });
+  expect(run.mock.calls.slice(1).map(([args]) => args.slice(0, 4))).toEqual([
+    ['pr', 'view', pr, '--json'], ['pr', 'view', pr, '--json'],
+  ]);
+});
+
+// 差し戻し条件 3 の対照: githubLookup の Fail-First の順序（割当なしと確定してから承認を発行し、
+// 外部の読取りへ出る）を、承認の発行回数と GitHub 呼出し回数で観測する。
+// 期待: 割当あり → 承認 0 / 確認エラー → 承認 0 / 正当な未割当 → 承認 1 かつ GitHub 1。
+async function connectMcpObservingApprovals(observed: Array<{ tool: string; kind: string; purpose: string }>) {
+  const connection = await startLocalMcpConnection((_request, _connection, resources) =>
+    createDirectorMcpServer(directory, actions, signal(), resources, undefined, (event) => {
+      observed.push({ tool: event.tool, kind: event.kind, purpose: event.purpose });
+    }));
+  const client = new Client({ name: 'director-approval-test', version: '1' });
+  const transport = new StreamableHTTPClientTransport(new URL(connection.config.url), {
+    requestInit: { headers: connection.config.headers },
+  });
+  cleanups.push(async () => { await client.close(); await connection.dispose(); });
+  await client.connect(transport);
+  return client;
+}
+
+const lookupApprovals = (observed: Array<{ tool: string }>) =>
+  observed.filter(({ tool }) => tool === 'takt_get_github_item').length;
+
+// 差し戻し条件 3 の対照 3 本。配線を共有し、ケースごとに新しい全局ディレクトリで走らせる。
+async function lookupWithObservedApprovals(setup: {
+  registerAssigned?: boolean; registerUnreadable?: boolean;
+}) {
+  let assigned: string | undefined;
+  if (setup.registerAssigned === true) assigned = await seedManager('lookup-assigned');
+  if (setup.registerUnreadable === true) {
+    // 登録したあとにディレクトリを消し、割当の確認がエラーになる登録を作る。
+    const unreadable = join(directory, 'lookup-unreadable');
+    mkdirSync(unreadable, { recursive: true });
+    await registerProject({ globalConfigDirectory: directory, projectDirectory: unreadable, command: 'manager', managerUsed: true });
+    rmSync(unreadable, { recursive: true, force: true });
+  }
+  const origin = vi.spyOn(gitRemotes, 'getOriginRemoteUrl');
+  origin.mockImplementation((cwd) => cwd !== undefined && cwd === assigned ? 'git@github.com:owner/repo.git' : undefined);
+  const run = vi.spyOn(githubCommands, 'runPrCommand');
+  const observed: Array<{ tool: string; kind: string; purpose: string }> = [];
+  const client = await connectMcpObservingApprovals(observed);
+  return { run, observed, lookup: (url: string) => client.callTool({ name: 'takt_get_github_item', arguments: { url } }) };
+}
+
+it('issues no approval for takt_get_github_item when the item belongs to an assigned manager', async () => {
+  const { run, observed, lookup } = await lookupWithObservedApprovals({ registerAssigned: true });
+  expect(decoded(await lookup('https://github.com/owner/repo/issues/12'))).toMatchObject({ kind: 'assigned' });
+  expect(lookupApprovals(observed)).toBe(0);
+  expect(run).not.toHaveBeenCalled();
+});
+
+it('issues no approval for takt_get_github_item when the assignments cannot all be verified', async () => {
+  const { run, observed, lookup } = await lookupWithObservedApprovals({ registerUnreadable: true });
+  expect((await lookup('https://github.com/owner/repo/issues/12')).isError).toBe(true);
+  expect(lookupApprovals(observed)).toBe(0);
+  expect(run).not.toHaveBeenCalled();
+});
+
+it('issues exactly one approval for takt_get_github_item for a confirmed unassigned item and then reads GitHub once', async () => {
+  const { run, observed, lookup } = await lookupWithObservedApprovals({});
+  const url = 'https://github.com/owner/other/issues/12';
+  run.mockResolvedValueOnce(JSON.stringify({ number: 12, url, title: 'Issue', state: 'OPEN' }));
+  expect(decoded(await lookup(url))).toMatchObject({ kind: 'issue', result: { number: 12 } });
+  expect(lookupApprovals(observed)).toBe(1);
+  expect(run).toHaveBeenCalledOnce();
+});
+
 
 it('changes the question route only in a real human turn and preserves existing questions and answers across both changes', async () => {
   const repository = await seedManager('routing');
@@ -300,6 +779,9 @@ it('exposes saved director delegations and notifications with complete text thro
   expect(await call(listName, { kind: 'delegations' })).toMatchObject({
     delegations: [{ operationId: delegated.operationId }, { operationId: later.operationId }],
   });
+  expect(await call(listName, { kind: 'delegations', order: 'newest_first', limit: 1 })).toMatchObject({
+    delegations: [{ operationId: later.operationId }], totalCount: 2, nextOffset: 1,
+  });
   expect(await call(listName, { kind: 'notifications', managerResultsOnly: true })).toMatchObject({
     totalCount: 3,
     notifications: [
@@ -472,6 +954,22 @@ it('reads human answered history through director tools with question paging and
     .toMatchObject({ content: 'の回答', offset: 9 });
   expect((await client.callTool({ name: 'takt_get_goal', arguments: { ...args, cwd: join(directory, 'unassigned'), path: 'questions' } })).isError).toBe(true);
   expect(readFileSync(file, 'utf8')).toBe(saved);
+});
+
+it.each(['ja', 'en'] as const)('assembles the current %s director instructions and policy into the system prompt', (language) => {
+  writeFileSync(join(directory, 'config.yaml'), `provider: mock\nlanguage: ${language}\n`);
+  invalidateGlobalConfigCache(); invalidateAllResolvedConfigCache();
+  const plan = createDirectorConversationPlan(directory, {});
+  const context = { projectDir: directory, lang: language };
+  const instructionSource = resolveFacetByNameWithSource('director', 'instructions', context);
+  const instructions = instructionSource === undefined ? undefined
+    : resolveRefToContent('director', { director: instructionSource }, directory, 'instructions', context);
+  const policy = resolveFacetByName('director', 'policies', context);
+  expect(instructions).toBeDefined();
+  expect(policy).toBeDefined();
+  expect(plan.systemPrompt).toContain(instructions!.trim());
+  expect(plan.systemPrompt).toContain(policy!.trim());
+  expect(plan.ctx.lang).toBe(language);
 });
 
 it('uses global assistant settings and runtime profiles and rejects providers without strict tool support', () => {

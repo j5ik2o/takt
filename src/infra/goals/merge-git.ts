@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { toLocalBranchRef } from '../../shared/utils/gitBranchValidation.js';
 import { createLogger } from '../../shared/utils/debug.js';
 import { goalGitText, isGoalCommitIncluded, resolveGoalBranchSha, runGoalGit } from './git-command.js';
+import { buildGitMergeArgs } from '../task/git-merge-gate.js';
 
 const log = createLogger('goal-merge');
 
@@ -45,13 +46,13 @@ export async function mergeGoalBranch(
     }
     await goalGitText(clone, ['fetch', '--no-tags', '--no-write-fetch-head', '--', cwd, targetSha, sourceSha], signal);
     await goalGitText(clone, ['checkout', '--detach', targetSha], signal);
-    const merge = await runGoalGit(clone, ['merge', '--no-ff', '--no-edit', sourceSha], 4096, signal, [0, 1]);
+    const merge = await runGoalGit(clone, buildGitMergeArgs({ kind: 'merge', ffMode: 'no-ff', ref: sourceSha }), 4096, signal, [0, 1]);
     if (merge.code !== 0) {
       const unresolved = await runGoalGit(clone, ['diff', '--no-ext-diff', '--no-textconv', '--name-only', '--diff-filter=U', '-z'], 8 * 1024 * 1024, signal);
       if (unresolved.truncated) throw new Error('Conflict file list exceeds the complete-output limit');
       const conflicts = unresolved.output.toString('utf8').split('\0').filter(Boolean);
       if (conflicts.length === 0) throw new Error(`Git merge failed without conflict files: ${merge.output.toString('utf8')}`);
-      await goalGitText(clone, ['merge', '--abort'], signal);
+      await goalGitText(clone, buildGitMergeArgs({ kind: 'abort' }), signal);
       return { status: 'conflict', conflicts };
     }
     const sha = await goalGitText(clone, ['rev-parse', 'HEAD'], signal);

@@ -2,6 +2,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { encodeWorktreePath } from '../../../infra/config/project/sessionStore.js';
+import { buildGitMergeArgs } from '../../../infra/task/git-merge-gate.js';
 import { getLabel } from '../../../shared/i18n/index.js';
 import { info, success, error as logError, warn } from '../../../shared/ui/index.js';
 import { createLogger, getErrorMessage } from '../../../shared/utils/index.js';
@@ -59,7 +60,7 @@ export function tryMergeBranch(projectDir: string, target: BranchActionTarget): 
   const branch = resolveTargetBranch(target);
 
   try {
-    execFileSync('git', ['merge', '--squash', branch], {
+    execFileSync('git', buildGitMergeArgs({ kind: 'squash', ref: branch }), {
       cwd: projectDir,
       encoding: 'utf-8',
       stdio: 'pipe',
@@ -91,7 +92,7 @@ export function mergeBranch(projectDir: string, target: BranchActionTarget): boo
       info(`${branch} is already merged, skipping merge.`);
       log.info('Branch already merged, cleanup only', { branch });
     } else {
-      execFileSync('git', ['merge', '--no-edit', branch], {
+      execFileSync('git', buildGitMergeArgs({ kind: 'merge', ffMode: 'ff', ref: branch }), {
         cwd: projectDir,
         encoding: 'utf-8',
         stdio: 'pipe',

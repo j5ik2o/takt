@@ -82,6 +82,16 @@ function thrown(action: () => unknown): unknown {
   throw new Error('the action did not throw');
 }
 
+/** The claim is async now (#294: it takes clone gates first), so a refusal arrives as a rejection. */
+async function thrownAsync(action: () => Promise<unknown>): Promise<unknown> {
+  try {
+    await action();
+  } catch (error) {
+    return error;
+  }
+  throw new Error('the action did not throw');
+}
+
 const signal = () => new AbortController().signal;
 
 beforeEach(() => {
@@ -102,7 +112,7 @@ describe('the claim that saved a setup failure reports it', () => {
   it.each([
     ['a tasks.yaml lock timeout', () => new Error(TASKS_LOCK_TIMEOUT)],
     ['ENOSPC', () => new PrivateFileLockAcquisitionError('no space left on device', 'ENOSPC', -28, { cause: new Error('ENOSPC') })],
-  ])('returns the claimed task when tasks.yaml cannot be read after the claim (%s)', (_label, failure) => {
+  ])('returns the claimed task when tasks.yaml cannot be read after the claim (%s)', async (_label, failure) => {
     const dir = project();
     const runner = new TaskRunner(dir);
     const runnable = addRunnable(runner);
@@ -114,7 +124,7 @@ describe('the claim that saved a setup failure reports it', () => {
       return read();
     });
 
-    const result = claimTasksWithGoalCompletions(runner, 1, dir, signal());
+    const result = await Promise.resolve(claimTasksWithGoalCompletions(runner, 1, dir, signal()));
 
     expect(result.tasks.map((task) => task.name)).toEqual([runnable.name]);
     expect(listTaskStateItems).toHaveBeenCalledOnce();
@@ -123,19 +133,21 @@ describe('the claim that saved a setup failure reports it', () => {
 
   // High 2a (d2bd16a30): two processes read the same pending task; only the one whose claim saved
   // the setup failure reports it.
-  it('reports a setup failure saved by another claim between the read and the claim only once', () => {
+  it('reports a setup failure saved by another claim between the read and the claim only once', async () => {
     const dir = project();
     const a = new TaskRunner(dir);
     const b = new TaskRunner(dir);
     const broken = addBroken(a);
-    let fromB: ReturnType<typeof claimTasksWithGoalCompletions> | undefined;
+    let fromB: Awaited<ReturnType<typeof claimTasksWithGoalCompletions>> | undefined;
     const claimA = a.claimNextTasks.bind(a);
     vi.spyOn(a, 'claimNextTasks').mockImplementation((...args) => {
-      fromB = claimTasksWithGoalCompletions(b, 1, dir, signal());
+      const inner = claimTasksWithGoalCompletions(b, 1, dir, signal());
+      if (inner instanceof Promise) void inner.then((result) => { fromB = result; });
+      else fromB = inner;
       return claimA(...args);
     });
 
-    const fromA = claimTasksWithGoalCompletions(a, 1, dir, signal());
+    const fromA = await Promise.resolve(claimTasksWithGoalCompletions(a, 1, dir, signal()));
 
     // #169: the claim returns the saved states instead of the names; the names checked are the same.
     expect(fromB?.setupFailedTasks.map((task) => task.name)).toEqual([broken.name]);
@@ -146,7 +158,7 @@ describe('the claim that saved a setup failure reports it', () => {
 
   // High 2b (d2bd16a30): a goal task added after the first read and saved as failed by this claim
   // is reported.
-  it('reports a setup failure of a goal task added between the read and the claim', () => {
+  it('reports a setup failure of a goal task added between the read and the claim', async () => {
     const dir = project();
     const runner = new TaskRunner(dir);
     let late: TaskInfo | undefined;
@@ -156,21 +168,21 @@ describe('the claim that saved a setup failure reports it', () => {
       return claim(...args);
     });
 
-    const result = claimTasksWithGoalCompletions(runner, 1, dir, signal());
+    const result = await Promise.resolve(claimTasksWithGoalCompletions(runner, 1, dir, signal()));
 
     // #169: the claim returns the saved states instead of the names; the names checked are the same.
     expect(result.setupFailedTasks.map((task) => task.name)).toEqual([late!.name]);
     expect(save).toHaveBeenCalledOnce();
   });
 
-  it('keeps the claim and warns when the manager notification cannot be written', () => {
+  it('keeps the claim and warns when the manager notification cannot be written', async () => {
     const dir = project();
     const runner = new TaskRunner(dir);
     const runnable = addRunnable(runner);
     const broken = addBroken(runner);
     save.mockImplementationOnce(() => { throw new Error('ENOSPC: no space left on device, write'); });
 
-    const result = claimTasksWithGoalCompletions(runner, 2, dir, signal());
+    const result = await Promise.resolve(claimTasksWithGoalCompletions(runner, 2, dir, signal()));
 
     expect(result.tasks.map((task) => task.name)).toEqual([runnable.name]);
     // #169: the claim returns the saved states instead of the names; the names checked are the same.
@@ -184,7 +196,7 @@ describe('the claim that saved a setup failure reports it', () => {
     expect(warning).toContain('no space left on device');
   });
 
-  it('returns the claimed task when onSetupFailed throws, and still reports every setup failure', () => {
+  it('returns the claimed task when onSetupFailed throws, and still reports every setup failure', async () => {
     const dir = project();
     const onWarning = vi.fn();
     const runner = new TaskRunner(dir, { onWarning });
@@ -202,7 +214,7 @@ describe('the claim that saved a setup failure reports it', () => {
     expect(reportFailures[0]).toContain(first.name);
   });
 
-  it('returns the claimed task when both onSetupFailed and onWarning throw', () => {
+  it('returns the claimed task when both onSetupFailed and onWarning throw', async () => {
     const dir = project();
     // Only the warning about the failed report throws: it is the one given after the write.
     const runner = new TaskRunner(dir, {
@@ -218,7 +230,7 @@ describe('the claim that saved a setup failure reports it', () => {
 });
 
 describe('claim lock failures', () => {
-  it('turns a goal-execution.lock timeout before the write into a retryable claim failure', () => {
+  it('turns a goal-execution.lock timeout before the write into a retryable claim failure', async () => {
     const dir = project();
     const runner = new TaskRunner(dir);
     const pending = addRunnable(runner);
@@ -243,7 +255,7 @@ describe('claim lock failures', () => {
     ['the goal-execution.lock ownership changes before release', 'goal', () => new Error('Private file lock ownership changed before release: .takt/goal-execution.lock')],
     ['the goal-execution.lock release fails with EIO', 'goal', () => Object.assign(new Error('EIO: i/o error, unlink \'.takt/goal-execution.lock\''), { code: 'EIO' })],
     ['a private file lock timeout is thrown after the write', 'goal', () => new PrivateFileLockTimeoutError('.takt/goal-execution.lock')],
-  ] as const)('keeps the claim when a lock release fails after the write: %s', (_label, where, failure) => {
+  ] as const)('keeps the claim when a lock release fails after the write: %s', async (_label, where, failure) => {
     const dir = project();
     // #169 (設計レビュー 中-2): the warning goes to onWarning, so it is received and counted here.
     const onWarning = vi.fn();
@@ -260,7 +272,7 @@ describe('claim lock failures', () => {
     }
 
     // #169: no error comes out of the claim, so it is not retried either.
-    const result = claimTasksWithGoalCompletions(runner, 1, dir, signal());
+    const result = await Promise.resolve(claimTasksWithGoalCompletions(runner, 1, dir, signal()));
 
     expect(result.tasks.map((task) => task.name)).toEqual([runnable.name]);
     expect(onWarning).toHaveBeenCalledOnce();
@@ -273,7 +285,7 @@ describe('claim lock failures', () => {
 
   // #169 (設計レビュー 中-2): a goal-execution.lock timeout inside the update callback (the write has
   // started but not finished) is thrown as it is: not retried, not warned, and nothing is saved.
-  it('throws a private file lock timeout from inside the update callback as it is, without a warning', () => {
+  it('throws a private file lock timeout from inside the update callback as it is, without a warning', async () => {
     const dir = project();
     const onWarning = vi.fn();
     const runner = new TaskRunner(dir, { onWarning });
@@ -295,7 +307,7 @@ describe('claim lock failures', () => {
   });
 
   // #169 試験の2: a setup failure saved by a claim whose lock release then fails is still reported.
-  it.each(['store', 'goal'] as const)('reports a setup failure saved by a claim whose %s lock release fails', (where) => {
+  it.each(['store', 'goal'] as const)('reports a setup failure saved by a claim whose %s lock release fails', async (where) => {
     const dir = project();
     const onWarning = vi.fn();
     const runner = new TaskRunner(dir, { onWarning });
@@ -311,7 +323,7 @@ describe('claim lock failures', () => {
       });
     }
 
-    const result = claimTasksWithGoalCompletions(runner, 2, dir, signal());
+    const result = await Promise.resolve(claimTasksWithGoalCompletions(runner, 2, dir, signal()));
 
     expect(result.tasks.map((task) => task.name)).toEqual([runnable.name]);
     expect(result.setupFailedTasks.map((task) => [task.name, task.status])).toEqual([[broken.name, 'failed']]);
@@ -329,7 +341,7 @@ describe('claim combinations of two processes', () => {
   const faults = ['none', 'read after the claim times out', 'notification write throws', 'goal-execution.lock times out'] as const;
   const cases = orders.flatMap((order) => additions.flatMap((addition) => faults.map((fault) => ({ order, addition, fault }))));
 
-  it.each(cases)('$order, late task $addition, fault: $fault', ({ order, addition, fault }) => {
+  it.each(cases)('$order, late task $addition, fault: $fault', async ({ order, addition, fault }) => {
     const dir = project();
     const a = new TaskRunner(dir);
     const b = new TaskRunner(dir);
@@ -338,11 +350,14 @@ describe('claim combinations of two processes', () => {
     const addLate = () => { addBroken(new TaskRunner(dir), 'Late broken goal work'); };
     if (addition === 'at start') addLate();
 
-    type Outcome = { result?: ReturnType<typeof claimTasksWithGoalCompletions>; error?: unknown };
+    type ClaimResult = Awaited<ReturnType<typeof claimTasksWithGoalCompletions>>;
+    type Outcome = { result?: ClaimResult; error?: unknown };
     const outcomes: Record<'A' | 'B', Outcome> = { A: {}, B: {} };
     const run = (name: 'A' | 'B', runner: TaskRunner) => {
       try {
-        outcomes[name].result = claimTasksWithGoalCompletions(runner, 3, dir, signal());
+        const claim = claimTasksWithGoalCompletions(runner, 3, dir, signal());
+        if (claim instanceof Promise) throw new Error('a saved PR merge clone makes the claim asynchronous');
+        outcomes[name].result = claim;
       } catch (error) {
         outcomes[name].error = error;
       }
@@ -428,7 +443,7 @@ const failGoalTaskSetup = (runner: TaskRunner, taskName: string, reason: (task: 
 const UNAVAILABLE = 'Cannot select runtime assignment "gone". No assignments are defined.';
 
 describe('saving a pending goal task as a setup failure (#235)', () => {
-  it('saves the failure with the completion mark, returns its state, and warns once', () => {
+  it('saves the failure with the completion mark, returns its state, and warns once', async () => {
     const dir = project();
     const seen: string[] = [];
     const runner = new TaskRunner(dir, { onWarning: (warning) => seen.push(warning) });
@@ -451,7 +466,7 @@ describe('saving a pending goal task as a setup failure (#235)', () => {
   });
 
   it.each(['the reason is undefined', 'the task is not pending', 'the task has a deletion reservation', 'the task has no goal'] as const)(
-    'writes nothing and returns undefined when %s', (condition) => {
+    'writes nothing and returns undefined when %s', async (condition) => {
       const dir = project();
       const seen: string[] = [];
       const runner = new TaskRunner(dir, { onWarning: (warning) => seen.push(warning) });
@@ -473,7 +488,7 @@ describe('saving a pending goal task as a setup failure (#235)', () => {
       expect(seen).toEqual([]);
     });
 
-  it('lets a goal-execution.lock timeout out as it is, without reading the reason or changing tasks.yaml', () => {
+  it('lets a goal-execution.lock timeout out as it is, without reading the reason or changing tasks.yaml', async () => {
     const dir = project();
     const runner = new TaskRunner(dir);
     const broken = addBroken(runner);

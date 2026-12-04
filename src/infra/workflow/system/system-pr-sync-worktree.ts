@@ -2,6 +2,8 @@ import * as fs from 'node:fs';
 import type { SystemStepRuntimeState } from '../../../core/workflow/system/system-step-services.js';
 import { createLogger, getErrorMessage } from '../../../shared/utils/index.js';
 import { cloneAndIsolate } from '../../task/clone-exec.js';
+import { acquireMergeLease, assertMergeCloneDisposable, type MergeLease } from '../../task/git-merge-gate.js';
+import { createGitEnvironment } from '../../task/git-environment-settings.js';
 import { createPrSyncWorktreePath } from '../../task/clone-path.js';
 import { resolveCloneBaseDir } from '../../task/index.js';
 import { checkoutWorktreeBranchFromOrigin } from './system-effect-git-helpers.js';
@@ -13,15 +15,19 @@ export interface PrSyncSession {
   readonly projectCwd: string;
   readonly branch: string;
   readonly worktreePath: string;
+  preserveOnRelease?: boolean;
+  removalFailed?: boolean;
 }
 
 const log = createLogger('system-pr-sync-worktree');
 
-function removePrSyncClone(worktreePath: string): void {
+function removePrSyncClone(worktreePath: string): boolean {
   try {
     fs.rmSync(worktreePath, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+    return true;
   } catch (error) {
     log.warn('Failed to remove the PR sync clone; leaving it in place', { worktreePath, error: getErrorMessage(error) });
+    return false;
   }
 }
 
@@ -74,6 +80,9 @@ export function acquirePrSyncSession(
     if (existingSession.projectCwd !== projectCwd || existingSession.branch !== branch) {
       throw new Error(`PR sync session mismatch for PR #${prNumber}`);
     }
+    if (existingSession.removalFailed) {
+      throw new Error(`Cannot reuse a PR sync clone after failed removal: ${existingSession.worktreePath}.`);
+    }
     return existingSession;
   }
 
@@ -88,8 +97,23 @@ export function releasePrSyncSession(store: Map<number, PrSyncSession>, prNumber
     return;
   }
 
-  store.delete(prNumber);
-  removePrSyncClone(session.worktreePath);
+  const { worktreePath } = session;
+  if (session.preserveOnRelease) {
+    log.warn('Preserving PR sync clone', { worktreePath });
+    return;
+  }
+  let lease: MergeLease | undefined;
+  try {
+    const env = createGitEnvironment(false);
+    lease = acquireMergeLease(worktreePath, env);
+    assertMergeCloneDisposable(worktreePath, lease, env);
+    if (removePrSyncClone(worktreePath)) store.delete(prNumber);
+    else session.removalFailed = true;
+  } catch (error) {
+    log.warn('Preserving PR sync clone', { worktreePath, error: getErrorMessage(error) });
+  } finally {
+    lease?.release();
+  }
 }
 
 export function releaseAllPrSyncSessions(store: Map<number, PrSyncSession>): void {
