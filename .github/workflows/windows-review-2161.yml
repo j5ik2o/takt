@@ -23,7 +23,7 @@ jobs:
         shell: pwsh
         run: |
           $candidate = '6d89ab385dd208dabf66834cf2bd2dbe3c51fe8c'
-          if ((git rev-parse 'HEAD^') -ne $candidate) {
+          if ((git rev-parse 'HEAD~2') -ne $candidate) {
             throw 'Unexpected candidate ancestry'
           }
           git diff --exit-code $candidate HEAD -- . ':(exclude).github/workflows/windows-review-2161.yml'
@@ -46,10 +46,21 @@ jobs:
           --config vitest.config.it.parallel.ts src/__tests__/clone-metadata-central.test.ts
           --testNamePattern 'central clone metadata cleanup'
       - name: Check the test type-check registration
-        run: >-
-          node node_modules/vitest/vitest.mjs run --reporter=verbose --maxWorkers=1
-          --config vitest.config.it.heavy.parallel.ts src/__tests__/releaseVerificationWiring.test.ts
-          --testNamePattern 'regression suites in the test type check'
+        shell: pwsh
+        run: |
+          @'
+          import assert from 'node:assert/strict';
+          import ts from 'typescript';
+
+          const { error, config } = ts.readConfigFile('tsconfig.tests.json', ts.sys.readFile);
+          assert.equal(error, undefined);
+          for (const file of ['canonical-path-boundary.test.ts', 'pathBoundary.test.ts', 'mcp-path-scope.test.ts']) {
+            assert.ok(config.include.includes(`src/__tests__/${file}`), file);
+            console.log(`PASS: ${file} is explicitly included in the test type check`);
+          }
+          '@ | node --input-type=module -
+          if ($LASTEXITCODE -ne 0) { throw 'Test type-check registration failed' }
+          npm run test:types
       - name: Check clone cleanup with a real substituted drive
         shell: pwsh
         run: |
