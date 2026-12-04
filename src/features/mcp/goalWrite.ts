@@ -12,6 +12,9 @@ import { removeGoalTaskInputSchema } from './goalTaskRemovalSchemas.js';
 import { stopGoalTaskInputSchema } from './goalTaskStopSchemas.js';
 import { finishGoalInputSchema } from './goalFinishSchemas.js';
 
+// Internal response marker used by the MCP operation wrapper before serialization.
+export const skipManagerAutoRun = Symbol('skipManagerAutoRun');
+
 // 中止したゴールでも後片付けは必要なので、状態を書き換えずに終了・整理できる操作だけを通す。
 const ABORTED_GOAL_ALLOWED_TOOLS = ['withdraw_question', 'remove', 'finish_aborted'] as const;
 
@@ -55,6 +58,12 @@ export async function goalWrite(
     }
     const options = resolveManagerNotificationOptions(input.cwd);
     const result = await action(options);
+    if (tool === 'question') {
+      if (result.result === 'refused') return jsonResult(result, true);
+      if (result.result === 'existing_supersession') {
+        return { ...jsonResult(result), [skipManagerAutoRun]: true };
+      }
+    }
     const current = await store.get(input.goalId);
     const prBodyFailed = tool === 'complete' && typeof result.pullRequestBodyError === 'string';
     const previousPr = previous.pullRequest;

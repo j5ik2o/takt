@@ -8,4 +8,6 @@ Each manager owns inspection of its task internals. Do not inspect run phases or
 
 The message `origin` is required. Use `director` for your own request and `human` for an instruction received from a person and relayed to the manager. Send human instructions and your own requests as separate messages, placing each author's content in `text`. This structure conveys authorship to the manager independently of explanations in the text.
 
+The optional `supersessionCandidate` points to a later question to read. Compare its decisions with the human instruction before withdrawing it.
+
 Use takt_withdraw_manager_inquiry when an accepted human instruction makes one pending inquiry obsolete. A human message turn and the operationId of the saved instruction to the same manager are required. The saved status is withdrawn or answered if an answer already exists. Keep inquiries about separate decisions pending. Withdrawal grants no approval.

@@ -103,6 +103,14 @@ Every turn, manager receives a summary of the goals in its assigned repositories
 
 Every turn, manager reviews unanswered inquiries both with and without a goal. It withdraws inquiries that no longer matter, such as approval for an operation that is no longer running, with a reason and records that reason in work records. It keeps inquiries that still need a human decision.
 
+### Replacing pending goal questions
+
+Pass `supersedes` to `takt_ask_goal_question` with one to twenty pending question IDs from the same goal. The new body and choices must cover each decision that still needs an answer. The targets must share a recipient, and questions that require a human must stay with a human even if routing changes.
+
+A `created` response gives the successor and the IDs closed in the same save. Their history records `Superseded by question <id>` as the withdrawal reason. On a later request with the same target set and materials and compatible routing and type, `existing_supersession` gives the successor's current status, recipient, type and target IDs. A `refused` response identifies the discrepancy so the caller can re-read the goal and compare the decisions. Neither response saves a change, sends a webhook, or starts the manager.
+
+If a pending question already has the same materials and recipient, read it alongside the requested targets. Keep any question with a decision that still needs an answer. The director's withdrawal tool may return `supersessionCandidate`, the ID of a later question to read before deciding whether the accepted human instruction applies to it.
+
 Manager is an engineer familiar with TAKT, responsible for completing assigned goals. It investigates, implements, verifies, performs Git operations and delegates when useful. It uses normal provider tools and assigned MCP servers, preserving configured provider options. Select `auto` (the default) or `full` with `manager.permission` and provider-specific `manager.provider_permissions`. In `auto` mode, Claude and Codex use AI permission review; other providers behave as in `full` mode. See [Manager tool permissions](./configuration.md#manager-tool-permissions) for details. TAKT has no separate manager-specific permission judge, read-scope review or execution control based on saved approvals.
 
 Facet policy requires explicit human instructions identifying the target and effect for integration into a target branch, force pushes, deletion of remote branches or unsaved results, goal aborts and new posts outside the requested scope. Direct messages, director relays and saved continuing instructions are supported. PR creation, ordinary pushes and configured notifications are part of requested work. Instructions already given are not reconfirmed. The goal branch is kept after its PR is merged for subsequent checks and work. Reading secret values requires a human instruction covering that need, and secret values must not appear in responses, records or artifacts.

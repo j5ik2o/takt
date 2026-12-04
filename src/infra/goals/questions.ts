@@ -2,10 +2,14 @@ import { GoalQuestionSchema, GoalInquiryInputSchema, type Goal, type GoalAnswerI
 import { createInquiry, withdrawInquiry, answerInquiry } from './inquiry.js';
 import { questionRecipient } from './question-routing.js';
 
+export function createGoalQuestion(goal: Goal, input: GoalQuestionInput, now?: string): GoalQuestion {
+  const parsed = GoalInquiryInputSchema.parse(input);
+  return createInquiry({ ...parsed, recipient: questionRecipient(parsed.questionType, goal.questionRoute) }, now);
+}
+
 export function addGoalQuestion(goal: Goal, input: GoalQuestionInput): { goal: Goal; questionId: string } {
   if (goal.status === 'completed' || goal.executionStatus === 'aborted') throw new Error('Goal is finished. New questions cannot be added.');
-  const parsed = GoalInquiryInputSchema.parse(input);
-  const question = createInquiry({ ...parsed, recipient: questionRecipient(parsed.questionType, goal.questionRoute) });
+  const question = createGoalQuestion(goal, input);
   if (goal.questions?.some((candidate) => candidate.id === question.id)) throw new Error('Question ID already exists');
   return { goal: { ...goal, questions: [...(goal.questions ?? []), question] }, questionId: question.id };
 }

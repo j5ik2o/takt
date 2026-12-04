@@ -8,6 +8,7 @@ import { withManagerLifecycleLock } from '../../infra/conversations/managerLifec
 import { withRepositoryAssignmentLocks } from '../../infra/conversations/assignmentLock.js';
 import { DirectorManagerStateStore } from '../../infra/director/managerState.js';
 import { GoalStore } from '../../infra/goals/store.js';
+import { supersessionCandidate } from '../../infra/goals/supersession.js';
 import { withdrawGoalQuestion } from '../../infra/goals/questions.js';
 import type { Goal, GoalQuestion } from '../../infra/goals/schema.js';
 import { DaemonRouting } from '../daemon/routing.js';
@@ -18,10 +19,28 @@ function findGoalQuestion(goal: Goal, questionId: string): GoalQuestion {
   return question;
 }
 
+function latestCandidate(goal: Goal, question: GoalQuestion): string | undefined {
+  const visited = new Set([question.id]);
+  let current = supersessionCandidate(goal, question);
+  while (current !== undefined) {
+    if (visited.has(current.id)) return undefined;
+    visited.add(current.id);
+    const next = supersessionCandidate(goal, current);
+    if (next === undefined) return current.id;
+    current = next;
+  }
+  return undefined;
+}
+
+export type DirectorInquiryWithdrawalResult = {
+  status: 'answered' | 'withdrawn';
+  supersessionCandidate?: string;
+};
+
 export async function withdrawDirectorManagerInquiry(
   configDirectory: string, { operationId, target }: DirectorInquiryWithdrawal, turn: AcceptedEvent, signal: AbortSignal,
   failIfAssignmentLocked: boolean,
-): Promise<{ status: 'answered' | 'withdrawn' }> {
+): Promise<DirectorInquiryWithdrawalResult> {
   if (!isDirectorHumanInstruction(turn)) throw new Error('Withdrawing a manager inquiry requires a human message turn');
 
   const relay = await new FileEventStore(configDirectory).readDirectorDelegationEvent(operationId, signal);
@@ -42,11 +61,11 @@ export async function withdrawDirectorManagerInquiry(
   const reason = `Superseded by human instruction relayed in operation ${operationId}`;
   const routing = new DaemonRouting(configDirectory);
   const lockOptions: FileLockContentionOptions | undefined = failIfAssignmentLocked ? { failIfLocked: true } : undefined;
-  const question = await withManagerLifecycleLock(configDirectory, target.managerId, signal, async () => {
+  return withManagerLifecycleLock(configDirectory, target.managerId, signal, async () => {
     const assignment = (await routing.assignments()).find((item) => conversationId(item) === target.managerId);
     if (assignment === undefined || assignment.kind === 'daemon') throw new Error('Manager is outside the daemon assignment');
     const cwd = 'cwd' in target ? target.cwd : assignment.kind === 'repository' ? assignment.repositoryDirectory : undefined;
-    const withdraw = async (): Promise<GoalQuestion> => {
+    const withdraw = async (): Promise<DirectorInquiryWithdrawalResult> => {
       if (await new DirectorManagerStateStore(configDirectory).isFired(target.managerId)
         || !await routing.permits(assignment, target.managerId)) throw new Error('Manager is outside the daemon assignment');
       if (!('cwd' in target)) {
@@ -63,10 +82,11 @@ export async function withdrawDirectorManagerInquiry(
         validate(findGoalQuestion(current, target.questionId));
         return withdrawGoalQuestion(current, target.questionId, reason);
       });
-      return findGoalQuestion(goal, target.questionId);
+      const question = findGoalQuestion(goal, target.questionId);
+      if (question.status === 'pending') throw new Error('The inquiry is still pending');
+      const candidate = latestCandidate(goal, question);
+      return { status: question.status, ...(candidate === undefined ? {} : { supersessionCandidate: candidate }) };
     };
     return cwd === undefined ? withdraw() : withRepositoryAssignmentLocks(configDirectory, [cwd], signal, withdraw, lockOptions);
   }, lockOptions);
-  if (question.status === 'pending') throw new Error('The inquiry is still pending');
-  return { status: question.status };
 }

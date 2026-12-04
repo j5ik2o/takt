@@ -29,6 +29,7 @@ import { createWorkspace } from '../infra/config/global/workspaceRegistry.js';
 import { FileEventStore } from '../infra/daemon/eventStore.js';
 import { DaemonNotifications, managerResultNotificationId } from '../infra/daemon/notifications.js';
 import { conversationId } from '../infra/conversations/identity.js';
+import { planSupersede, prepareSupersede, supersededReason } from '../infra/goals/supersession.js';
 import { createInquiry } from '../infra/goals/inquiry.js';
 import { StandaloneInquiryStore } from '../infra/goals/standalone-inquiries.js';
 import { goalRecord } from './helpers/goal-fixtures.js';
@@ -260,6 +261,50 @@ it('withdraws only the exact goal question after its human instruction is relaye
   expect(sameIds!.questions).toEqual(goal.questions);
   expect(otherManager!.questions).toEqual(goal.questions);
   expect(await f.events.readTurns(f.managerId)).toEqual([expect.objectContaining({ operationId })]);
+});
+
+it.each(['director first', 'supersession first', 'legacy cycle'])('handles goal question withdrawal with %s', async (order) => {
+  const cwd = await seedManager('withdraw-supersession');
+  const f = await withdrawalFixture({ kind: 'repository', repositoryDirectory: cwd });
+  const store = new GoalStore(cwd);
+  const now = '2026-11-18T11:59:00.000Z';
+  const prior = createInquiry({ body: 'How should A finish?' }, now);
+  const prepare = (goal: Goal, id: string, body: string) =>
+    planSupersede(goal, prepareSupersede(goal, { body }, [id], now), now);
+  const first = prepare({ ...goalRecord(), questions: [prior] }, prior.id, 'How should A finish and C resume?');
+  if (first.kind !== 'created') throw new Error('Expected first replacement');
+  const second = prepare(first.goal, first.successor.id, 'How should A finish and C proceed?');
+  if (second.kind !== 'created') throw new Error('Expected second replacement');
+  const cycle = [
+    { ...prior, status: 'withdrawn' as const, withdrawnAt: now, withdrawalReason: supersededReason(first.successor.id) },
+    { ...first.successor, status: 'withdrawn' as const, withdrawnAt: now, withdrawalReason: supersededReason(prior.id) },
+  ];
+  await store.create(order === 'supersession first' ? second.goal : {
+    ...goalRecord(), questions: order === 'legacy cycle' ? cycle : [prior],
+  });
+
+  await f.run('withdraw-old-question', async () => {
+    const operationId = await f.relay('Keep A paused', cwd);
+    const result = await f.withdraw(operationId, { cwd, goalId: first.goal.id, questionId: prior.id });
+    expect(result.isError).not.toBe(true);
+    const response = decoded(result);
+    expect(response).toMatchObject({ status: 'withdrawn' });
+    const saved = await store.get(first.goal.id);
+    if (order === 'supersession first') {
+      expect(response.supersessionCandidate).toBe(second.successor.id);
+      expect(saved.questions).toEqual(second.goal.questions);
+      expect(saved.questions?.at(-1)?.status).toBe('pending');
+    } else {
+      expect(response).not.toHaveProperty('supersessionCandidate');
+      if (order === 'director first') {
+        expect(prepare(saved, prior.id, first.successor.body)).toMatchObject({
+          kind: 'refused', refusal: { cause: 'withdrawn_otherwise' },
+        });
+      } else {
+        expect(saved.questions).toEqual(cycle);
+      }
+    }
+  });
 });
 
 // この版は単独質問の取り下げを扱わない（台帳の I/O は approved reader の関所を通す）。

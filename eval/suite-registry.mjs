@@ -200,6 +200,11 @@ const CLASSIFICATIONS = [
     suites: ['interactive-topic-boundary'],
   },
   {
+    tier: 'active',
+    reason: 'ゴールの質問を置き換える際に、未決の人の判断を残せるか測る',
+    suites: ['goal-question-supersession'],
+  },
+  {
     tier: 'retained',
     reason: '同期された初期差分の由来と今回の変更との因果関係を日英で比較する個別診断',
     suites: ['synced-config-review-scope-ja', 'synced-config-review-scope-en'],
@@ -794,6 +799,7 @@ const PREPARE_TARGET_OVERRIDES = {
     'replan-external-confirmation-basis-not-applicable',
   ],
   'interactive-topic-boundary': [],
+  'goal-question-supersession': [],
   'completion-scope-structured': [],
   'phase3-follow-input': [],
   'write-tests-routing': [],

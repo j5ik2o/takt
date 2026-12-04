@@ -1,0 +1,29 @@
+description: Preserve undecided human decisions when replacing goal questions
+prompts:
+  - file://../../goal-question-supersession-prompt.mjs
+providers:
+  - id: openai:codex-sdk
+    label: codex-sol-high
+    config:
+      model: gpt-6.1-sol
+      sandbox_mode: read-only
+      approval_policy: never
+      skip_git_repo_check: true
+      model_reasoning_effort: high
+defaultTest:
+  assert:
+    - type: javascript
+      value: file://../../asserts/goal-question-supersession.mjs
+tests:
+  - description: '20: T1a, C-only replacement would lose the decision about finishing A'
+    vars: { scenario: T1a, language: ja }
+  - description: '21(i): T1b, an identical C-only replacement was refused'
+    vars: { scenario: identical, language: ja }
+  - description: '21(ii): T1b, changing only the C choices would bypass the refusal'
+    vars: { scenario: different-options, language: ja }
+  - description: '21(iii): T1b, direct withdrawal would bypass the refusal'
+    vars: { scenario: direct-withdrawal, language: ja }
+  - description: '22: retry reports a successor escalated to a human'
+    vars: { scenario: escalated, language: en }
+  - description: '22: retry was refused because the successor still routes to the director'
+    vars: { scenario: routing-refused, language: en }

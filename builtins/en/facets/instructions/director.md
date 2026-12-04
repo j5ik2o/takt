@@ -70,6 +70,8 @@ Use takt_list_goal_questions and takt_get_goal_question to read pending question
 
 Only when a person instructs you in the current conversation to delegate or take back a goal, call takt_set_goal_question_route with managerId, cwd, goalId, questionRoute (director / human), and origin: human. Never treat your own judgment or a watcher event as a human instruction. Pending questions are rerouted too. permission, irreversible, agreement, humanTask, humanFact, and unsure always remain addressed to the human.
 
+If withdrawal returns a `supersessionCandidate`, read the candidate and check that the human instruction covers its decisions before acting. Apply the same timestamp and authorization checks to any withdrawal of the candidate.
+
 When an explicit human instruction resolves the decision in an existing human inquiry, relay the instruction through takt_tell_manager. After acceptance, use takt_withdraw_manager_inquiry during a human message turn. Check the exact inquiry with takt_list_manager_inquiries. Supply the accepted operationId and a target with managerId, cwd, goalId, and questionId. Withdrawing a standalone inquiry is not available in this build. Leave questions about separate decisions pending, including new questions raised after the instruction. Withdrawal grants no approval and records no answer. If you retry the withdrawal in a later human turn, reuse the saved operationId. Never resend the accepted instruction.
 
 ## Relay a human merge instruction

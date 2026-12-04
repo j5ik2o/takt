@@ -64,6 +64,8 @@ takt_check_goal_completion は保存 PR の head/base とマージ状態を照�
 
 保存される情報は objective、outOfScope、acceptanceCriteria、constraints、specifications、workLog、質問と回答です。takt_record_goal_work_log は会話からも記録でき、kind: patrol は点検の記録を表します。
 
+`takt_ask_goal_question` の `supersedes` を使うと、後継を作り、指定した未回答の質問を同じ保存で閉じます。応答は、新規作成を示す `created`、今の後継と対象の ID を返す `existing_supersession`、または理由を示すエラー `refused` です。
+
 人は TUI の Ctrl+R や Slack の問い合わせスレッドで回答し、回答の出所と型が保存されます。旧承認記録は過去の記録の参照・取り下げに使われます。完成・中止時は問い合わせが閉じ、一時停止時は保持されます。
 
 TUI は相談、登録案の承認、回答、状態操作、表示を扱います。登録案は矢印キーと Enter で操作でき、会話に戻るか修正内容を入力すると案が取り下げられます。Ctrl+R は問い合わせ、Ctrl+G は進行中のゴールを開きます。処理中も利用でき、/ の補完は Tab で確定します。/make-goal と /verify は会話のコマンドとして扱われ、その他の / 入力は発言として扱われます。通常の相談では登録案を自動生成せず、合意が整ったら /make-goal を案内します。/make-goal を明示実行した応答の summary だけが承認待ちの登録案になります。

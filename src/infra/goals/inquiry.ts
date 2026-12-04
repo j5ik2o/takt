@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { sanitizeSensitiveText } from '../../shared/utils/sensitiveText.js';
 import { GoalAnswerInputSchema, GoalInquiryInputSchema, GoalQuestionSchema, type GoalAnswerInput, type GoalQuestion, type GoalQuestionInput, type GoalQuestionRoute } from './schema.js';
 
-export function createInquiry(input: GoalQuestionInput): GoalQuestion {
+export function createInquiry(input: GoalQuestionInput, createdAt = new Date().toISOString()): GoalQuestion {
   const id = randomUUID();
   const parsed = GoalInquiryInputSchema.parse(input);
   const operation = parsed.operation === undefined ? undefined : {
@@ -11,14 +11,14 @@ export function createInquiry(input: GoalQuestionInput): GoalQuestion {
     args: sanitizeSensitiveText(parsed.operation.args),
   };
   return GoalQuestionSchema.parse({
-    ...parsed, ...(operation === undefined ? {} : { operation }), id, status: 'pending', createdAt: new Date().toISOString(),
+    ...parsed, ...(operation === undefined ? {} : { operation }), id, status: 'pending', createdAt,
   });
 }
 
-export function withdrawInquiry(question: GoalQuestion, reason?: string): GoalQuestion {
+export function withdrawInquiry(question: GoalQuestion, reason?: string, withdrawnAt = new Date().toISOString()): GoalQuestion {
   if (question.status !== 'pending') return question;
   return GoalQuestionSchema.parse({
-    ...question, status: 'withdrawn', ...(reason === undefined ? {} : { withdrawalReason: reason }), withdrawnAt: new Date().toISOString(),
+    ...question, status: 'withdrawn', ...(reason === undefined ? {} : { withdrawalReason: reason }), withdrawnAt,
   });
 }
 
