@@ -38,7 +38,7 @@ it.skipIf(process.platform === 'win32')('recovers a killed builtin attempt throu
     invalidateGlobalConfigCache();
     cpSync(fileURLToPath(new URL('../../e2e/fixtures/workflows/mock-single-step.yaml', import.meta.url)), join(workflows, 'hold.yaml'));
     writeFileSync(join(cwd, '.takt', 'config.yaml'), 'provider: mock\nmanager:\n  auto_run: true\n');
-    writeFileSync(scenario, JSON.stringify([{ status: 'done', content: 'Done', delayMs: 60_000 }]));
+    writeFileSync(scenario, JSON.stringify([{ status: 'done', content: 'Done', delay_ms: 60_000 }]));
     git(cwd, 'init', '-b', 'main');
     git(cwd, 'config', 'user.name', 'Test');
     git(cwd, 'config', 'user.email', 'test@example.invalid');
