@@ -22,7 +22,7 @@ jobs:
       - name: Verify the candidate tree
         shell: pwsh
         run: |
-          $candidate = 'b5a41188b311cec91c0fab65ed5895e18abfb13d'
+          $candidate = '1267060756763a6b15dbf92dec530a46f5c34cd6'
           if ((git rev-parse 'HEAD^2') -ne $candidate) {
             throw 'Unexpected candidate ancestry'
           }
