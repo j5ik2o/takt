@@ -52,7 +52,7 @@ describe('PR custom merge drivers and conflict recovery', () => {
   });
   afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); rmSync(root, { recursive: true, force: true }); });
   const git = (args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: 'pipe' }).trim();
-  function setup(source: string, recursive = false, filterKind?: 'smudge' | 'process') {
+  function setup(source: string, recursive = false, filterKind?: 'smudge' | 'process', overlapping = false) {
     git(['init', '-b', 'main']); git(['config', 'user.name', 'Driver Test']); git(['config', 'user.email', 'test@example.test']);
     writeFileSync(join(cwd, '.gitattributes'), `code.txt merge=audit${filterKind ? ' filter=probe' : ''}\n`);
     writeFileSync(join(cwd, 'code.txt'), 'one\nmiddle\nthree\n');
@@ -62,7 +62,7 @@ describe('PR custom merge drivers and conflict recovery', () => {
     writeFileSync(join(cwd, 'code.txt'), 'HEAD\nmiddle\nthree\n'); git(['commit', '-am', 'head']);
     const a = git(['rev-parse', 'HEAD']);
     git(['checkout', 'main']);
-    writeFileSync(join(cwd, 'code.txt'), 'one\nmiddle\nBASE\n'); git(['commit', '-am', 'base']);
+    writeFileSync(join(cwd, 'code.txt'), overlapping ? 'BASE\nmiddle\nthree\n' : 'one\nmiddle\nBASE\n'); git(['commit', '-am', 'base']);
     const b = git(['rev-parse', 'HEAD']);
     if (recursive) {
       const commit = (content: string, parents: string[]) => {
@@ -709,8 +709,8 @@ describe('PR custom merge drivers and conflict recovery', () => {
     restored(h.head, h.original);
   });
 
-  it.each(['resolved', 'unresolved', 'error', 'abort', 'deleted', 'marker', 'binary', 'staged'])('直接resolverの%s結果からcommitまたはabortする', async (outcome) => {
-    const h = setup('local', false, 'process');
+  it.each(['resolved', 'unresolved', 'unresolved-disjoint', 'error', 'abort', 'deleted', 'marker', 'binary', 'staged'])('直接resolverの%s結果からcommitまたはabortする', async (outcome) => {
+    const h = setup('local', false, 'process', outcome === 'unresolved');
     const controller = new AbortController();
     const fake = fauxProvider({ provider: 'takt-driver-test', models: [{ id: 'test' }] });
     const create = ModelRuntime.create.bind(ModelRuntime);
@@ -753,10 +753,10 @@ describe('PR custom merge drivers and conflict recovery', () => {
     }
   }, 30_000);
 
-  it('AIがHEADと同じ内容で競合を解消した場合もmerge commitを作成する', async () => {
+  it.each([false, true])('AIがHEADを選んだ単一パスの競合を検証する (競合外の編集=%s)', async (independentEdit) => {
     const h = setup('unconfigured');
     git(['checkout', 'main']);
-    writeFileSync(join(cwd, 'code.txt'), 'BASE\nmiddle\nBASE\n');
+    writeFileSync(join(cwd, 'code.txt'), independentEdit ? 'BASE\nmiddle\nBASE\n' : 'BASE\nmiddle\nthree\n');
     git(['commit', '-am', 'conflicting base']);
     git(['checkout', 'feature/pr']);
 
@@ -783,7 +783,12 @@ describe('PR custom merge drivers and conflict recovery', () => {
 
     const result = await syncPrCloneEffect(h.options, { pr: 123 }, true);
 
-    expect(result).toMatchObject({ success: true, conflicted: false });
+    if (independentEdit) {
+      expect(result).toMatchObject({ success: false, failed: true, conflicted: true, error: expect.stringContaining('Refusing destructive merge') });
+      restored(h.head, h.original);
+      return;
+    }
+    expect(result, String(result.error ?? '')).toMatchObject({ success: true, conflicted: false });
     expect(git(['ls-files', '-u'])).toBe('');
     expect(existsSync(join(cwd, '.git', 'MERGE_HEAD'))).toBe(false);
     expect(git(['rev-list', '--parents', '-n', '1', 'HEAD']).split(' ')).toHaveLength(3);

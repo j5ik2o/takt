@@ -178,9 +178,10 @@ function changedPathsBetween(
   return new Set(names.split('\0').filter(Boolean));
 }
 
-function readRegularMergeBlob(cwd: string, commit: string, path: string, env: NodeJS.ProcessEnv): { mode: string; bytes: Buffer } | undefined {
-  const entry = runGitText(cwd, ['ls-tree', '--full-tree', '-z', commit, '--', `:(top,literal)${path}`], env);
-  const match = /^(100644|100755) blob ([0-9a-f]+)\t/u.exec(entry);
+function readMergeBlob(cwd: string, commit: string, path: string, env: NodeJS.ProcessEnv): { mode: string; bytes: Buffer } | null | undefined {
+  const entry = runGitText(cwd, ['--literal-pathspecs', 'ls-tree', '--full-tree', '-z', commit, '--', path], env);
+  if (entry === '') return null;
+  const match = /^(100644|100755|120000) blob ([0-9a-f]+)\t/u.exec(entry);
   if (!match) return undefined;
   const bytes = execFileSync('git', ['cat-file', 'blob', match[2]!], { cwd, env, stdio: 'pipe' });
   return { mode: match[1]!, bytes };
@@ -201,10 +202,16 @@ function keepsNonconflictingChanges(
   if (discardedPaths.size !== 1 || !discardedPaths.has(path) || !changedPathsBetween(cwd, base, keptParent, env).has(path)) return false;
   const remainingPaths = changedPathsBetween(cwd, simulatedTree, keptParent, env);
   if (remainingPaths.size > 1 || (remainingPaths.size === 1 && !remainingPaths.has(path))) return false;
-  const kept = readRegularMergeBlob(cwd, keptParent, path, env);
-  const ancestor = readRegularMergeBlob(cwd, base, path, env);
-  const discarded = readRegularMergeBlob(cwd, discardedParent, path, env);
-  if (!kept || !ancestor || !discarded || kept.mode !== ancestor.mode || discarded.mode !== ancestor.mode) return false;
+  const kept = readMergeBlob(cwd, keptParent, path, env);
+  const ancestor = readMergeBlob(cwd, base, path, env);
+  const discarded = readMergeBlob(cwd, discardedParent, path, env);
+  if (!ancestor || kept === undefined || discarded === undefined) return false;
+  // A verified modify/delete conflict has no separate text hunks on the deleting side.
+  if (kept === null || discarded === null) return kept !== discarded;
+  if (kept.mode !== ancestor.mode || discarded.mode !== ancestor.mode) return false;
+  // Git resolves symlink targets and binary blobs as whole values. Use Git's
+  // NUL-byte probe length so regular text still goes through the hunk check.
+  if (kept.mode === '120000' || [kept, ancestor, discarded].some(({ bytes }) => bytes.subarray(0, 8000).includes(0))) return true;
 
   const dir = mkdtempSync(resolve(tmpdir(), 'takt-merge-blob-'));
   const files = ['kept', 'base', 'discarded'].map((name) => resolve(dir, name));
