@@ -41,7 +41,13 @@ if (process.env[ISOLATION_ROOT_ENV] !== undefined) {
 }
 const isolationRoot = isolateUserDirectoriesForTestRun();
 
-process.exitCode = run(process.execPath, [vitestPath, ...vitestArgs]);
+const result = spawnSync(process.execPath, [vitestPath, ...vitestArgs], { stdio: 'inherit' });
+if (result.error !== undefined) {
+  console.error(`[takt] Heavy IT could not run Vitest: ${result.error.code ?? result.error.message}`);
+} else if (result.status !== 0) {
+  console.error(`[takt] Heavy IT Vitest exited with status=${result.status} signal=${result.signal}`);
+}
+process.exitCode = result.status ?? 1;
 
 const leftovers = await terminateLeftoverTurnProcesses(fileURLToPath(new URL('..', import.meta.url)), { isolationRoot });
 if (leftovers.length > 0) {
