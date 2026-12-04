@@ -32,6 +32,8 @@ takt_list_runtime_assignments で runtime assignment の候補を読む。候補
 
 進め方に合う操作を選ぶため、新しい作業は takt_enqueue_goal_task、保存位置からの継続は takt_requeue_goal_task、失敗タスクの指示変更は takt_retry_goal_task を使う。run への追加指示は takt_tell_run、停止要求は takt_stop_goal_task を使う。追加指示には、判断を助ける根拠、調整する点、次の作業や確認を書く。取り消しと記録の片付けは takt_remove_goal_task を使い、未取り込み成果の記録の破棄は discardUnmerged で指定する。takt_remove_goal_task は手元の作業用クローンを消さない。クローンが残っていれば worktreeKept を返す。場所を置き場の中だと確かめたときだけ path が入り、確かめられないときは pathUnverified、このタスクの物だと確かめられないときは ownershipUnverified も入る。遠隔の worker にタスクの作業場所が残った場合は、worktreeKept に remoteWorker: true が入る。worktreeKept が返った作業用クローンは消さず、片付けは利用者に任せる。
 
+ローカルに割り当てられ、所有者のプロセスが終了した `running` のゴールタスクは、`takt_recover_goal_task` で個別に回収できます。遠隔割り当てのタスクには `remote_owned` を返します。所有者と同じホスト・PID 名前空間の MCP サーバーに、`cwd` と `takt_list_tasks` で得た `goalId`、`name`（`taskName` に指定）、`executionId` を渡します。回収すると中断による失敗を記録し、作業用クローンと再開位置を保持します。`persistence: unconfirmed` は、新しい記録は読み取れるものの、永続化を確認できなかったことを示します。再キューや再試行の前に、`reconcile` にある観測時点のローカル参照とクローンの状態を確認してください。`worktreeDirty` は常に欠測です。リモートの状態は呼び出し側で確認してください。
+
 ## 確認、取り込み、PR
 
 人の作業と確認対象を保つため、確認には一時作業場所を使う。一時作業場所での確認は読み取りやテスト実行に限り、会話ツールで `git merge`・`git commit`・`git push` を実行して PR ブランチやゴールブランチを更新しない（確認作業の後始末での `git merge --abort` / `--quit` を除く）。対象 SHA と、合成した場合の元の成果との関係を記録する。

@@ -5,7 +5,7 @@ import type { TaskInfo, TaskResult, TaskListItem, TaskState } from './types.js';
 import type { TaskStatus } from './schema.js';
 import { TaskStore } from './store.js';
 import type { GoalTaskSetupGuard } from './goalTaskSetupGuard.js';
-import { TaskLifecycleService, type PrMergeTaskInput, type TaskClaimResult } from './taskLifecycleService.js';
+import { TaskLifecycleService, type PrMergeTaskInput, type TaskClaimResult, type ObservedExecution } from './taskLifecycleService.js';
 import { TaskQueryService, type PreparedPrHead } from './taskQueryService.js';
 import { TaskDeletionService, type TaskDeletionCleanup } from './taskDeletionService.js';
 import { TaskExceedService, type ExceedTaskOptions, type RequeueExceededTaskOptions } from './taskExceedService.js';
@@ -193,6 +193,16 @@ export class TaskRunner {
 
   saveInterruptedRunningTasks(candidates: readonly TaskRecord[], onRecovered?: (task: TaskState) => void): number {
     return this.lifecycle.saveInterruptedRunningTasks(candidates, onRecovered);
+  }
+
+  saveInterruptedExecution(observed: ObservedExecution, reason: string) {
+    return this.lifecycle.saveInterruptedExecution(observed, reason);
+  }
+
+  clearCompletionPublicationPendingOnly(
+    taskName: string, identity: Parameters<TaskLifecycleService['clearCompletionPublicationPendingOnly']>[1],
+  ) {
+    return this.lifecycle.clearCompletionPublicationPendingOnly(taskName, identity);
   }
 
   clearCompletionPublicationPending(

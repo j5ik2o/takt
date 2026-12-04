@@ -70,7 +70,7 @@ export function finishGoalCompletionPublication(
   clear: { readonly ok: true } | { readonly ok: false; readonly error: string },
 ): GoalCompletionPublicationResult {
   if (delivery.kind === 'retry_needed') {
-    if (entry.quiet !== true) {
+    if (entry.quiet === undefined) {
       warn(`Goal task ${sanitizeTerminalText(entry.taskName)} (goal ${entry.goalId ?? 'unknown'}, run ${entry.runSlug ?? 'unknown'}) was saved as ${entry.status} in .takt/tasks.yaml, but the manager was not notified: ${delivery.error}; ${entry.durable === true ? 'its completion record stays and the daemon will resend it' : 'no durable record was kept for a resend'}`);
     }
     log.error('Goal task completion notification failed', { taskName: entry.taskName, goalId: entry.goalId, error: delivery.error });
@@ -78,7 +78,9 @@ export function finishGoalCompletionPublication(
   }
   if (delivery.kind === 'published') {
     if (!clear.ok) {
-      warn(`Goal task ${sanitizeTerminalText(entry.taskName)} (goal ${entry.goalId ?? 'unknown'}) was saved as ${entry.status} in .takt/tasks.yaml and the manager was notified, but clearing its completion publication record failed; the daemon will resend it: ${clear.error}`);
+      if (entry.quiet !== true) {
+        warn(`Goal task ${sanitizeTerminalText(entry.taskName)} (goal ${entry.goalId ?? 'unknown'}) was saved as ${entry.status} in .takt/tasks.yaml and the manager was notified, but clearing its completion publication record failed; the daemon will resend it: ${clear.error}`);
+      }
       log.error('Clearing the completion publication record failed', { taskName: entry.taskName, goalId: entry.goalId, error: clear.error });
     }
     return {
@@ -90,7 +92,9 @@ export function finishGoalCompletionPublication(
     };
   }
   if (!clear.ok) {
-    warn(`Goal task ${sanitizeTerminalText(entry.taskName)} (goal ${entry.goalId ?? 'unknown'}) saved as ${entry.status} in .takt/tasks.yaml does not need a manager notice (the goal is aborted, completed, or deleted), but clearing its completion publication record failed; the daemon will clean it up: ${clear.error}`);
+    if (entry.quiet !== true) {
+      warn(`Goal task ${sanitizeTerminalText(entry.taskName)} (goal ${entry.goalId ?? 'unknown'}) saved as ${entry.status} in .takt/tasks.yaml does not need a manager notice (the goal is aborted, completed, or deleted), but clearing its completion publication record failed; the daemon will clean it up: ${clear.error}`);
+    }
     log.error('Clearing the inactive-goal completion publication record failed', { taskName: entry.taskName, goalId: entry.goalId, reason: delivery.reason, error: clear.error });
   } else {
     log.info('Skipped a completion notice for an inactive goal', { taskName: entry.taskName, goalId: entry.goalId, reason: delivery.reason });

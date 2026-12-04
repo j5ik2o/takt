@@ -310,6 +310,7 @@ describe('deterministic stdio MCP server fixture (MCP-INTEGRATION-TESTS)', () =>
         'takt_publish_pr_failed_goal_task',
         'takt_remove_goal_task',
         'takt_stop_goal_task',
+        'takt_recover_goal_task',
         'takt_complete_goal',
         'takt_merge_goal_pr',
         'takt_reopen_goal',

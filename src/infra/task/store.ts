@@ -4,14 +4,17 @@ import { isDeepStrictEqual } from 'node:util';
 import { stringify as stringifyYaml } from 'yaml';
 import { parseYaml } from '../../shared/utils/yaml.js';
 import { isRecordedProcessAlive, withFileLock, type FileLockAcquisitionErrorHandler } from '../fs/file-lock.js';
-import { TasksFileSchema, serializeTasksFileData, type TasksFileData } from './schema.js';
+import { TasksFileSchema, serializeTasksFileData, type TaskRecord, type TasksFileData } from './schema.js';
 import { normalizePersistedTasksFile } from './taskConfigSerialization.js';
 import { createLogger } from '../../shared/utils/index.js';
 import {
   ensurePrivateDirectory,
+  isPublishedPrivateArtifactError,
   readPrivateFileState,
   writePrivateFileWithMode,
 } from '../../shared/utils/private-file.js';
+import { getErrorMessage } from '../../shared/utils/error.js';
+import { sanitizeSensitiveText } from '../../shared/utils/sensitiveText.js';
 import { UnsafePrivateArtifactPathError } from '../../shared/utils/private-path-identity.js';
 
 const log = createLogger('task-store');
@@ -85,6 +88,10 @@ export function clearTaskStoreCache(): void {
   taskStoreCache.clear();
 }
 
+export type TaskUpdateOutcome =
+  | { kind: 'written'; record: TaskRecord; persistence: 'confirmed' | 'unconfirmed'; warnings: readonly string[] }
+  | { kind: 'unchanged'; current: TaskRecord | undefined };
+
 export class TaskStore {
   private readonly tasksFile: string;
   private readonly lockFile: string;
@@ -127,6 +134,44 @@ export class TaskStore {
       options?.onWritten?.();
       return updated;
     }, options?.onAcquisitionError);
+  }
+
+  /** Replaces one existing record without clearing stale deletion reservations. */
+  updateTask(name: string, mutate: (current: TaskRecord | undefined) => TaskRecord | undefined): TaskUpdateOutcome {
+    let written: Extract<TaskUpdateOutcome, { kind: 'written' }> | undefined;
+    try {
+      return this.withLock(() => {
+        const state = this.readUnsafe();
+        const index = state.tasks.findIndex((task) => task.name === name);
+        const current = state.tasks[index];
+        const replacement = mutate(structuredClone(current));
+        if (replacement === undefined) return { kind: 'unchanged', current };
+        if (current === undefined || replacement.name !== name) {
+          throw new Error('TaskStore.updateTask requires an existing task with the same name');
+        }
+        const tasks = [...state.tasks];
+        tasks[index] = replacement;
+        const updated = TasksFileSchema.parse({ tasks });
+        this.assertDeletionsUnchanged(state, updated, undefined);
+        const record = updated.tasks[index]!;
+        const warnings: string[] = [];
+        let persistence: 'confirmed' | 'unconfirmed' = 'confirmed';
+        try {
+          this.writeUnsafe(updated);
+        } catch (error) {
+          if (!isPublishedPrivateArtifactError(error)) throw error;
+          persistence = 'unconfirmed';
+          warnings.push(sanitizeSensitiveText(`Task was written but persistence is unconfirmed: ${getErrorMessage(error)}`));
+        }
+        written = { kind: 'written', record, persistence, warnings };
+        return written;
+      });
+    } catch (error) {
+      if (written === undefined) throw error;
+      return { ...written, warnings: [...written.warnings, sanitizeSensitiveText(
+        `Task was written but releasing tasks.yaml.lock failed: ${getErrorMessage(error)}`,
+      )] };
+    }
   }
 
   private clearStaleDeletions(state: TasksFileData): TasksFileData {

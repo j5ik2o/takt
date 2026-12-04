@@ -57,7 +57,7 @@ interface RetryTaskRecordOptions {
   cloneGate?: unknown;
 }
 
-export function matchesRunningTaskExecution(current: TaskRecord, observed: TaskRecord): boolean {
+export function matchesRunningTaskExecution(current: TaskRecord, observed: Pick<TaskRecord, 'status' | 'name' | 'goal_id' | 'execution_id' | 'owner_pid' | 'owner_start_time' | 'remote_assignment'>): boolean {
   return current.status === 'running'
     && observed.status === 'running'
     && current.name === observed.name

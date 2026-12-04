@@ -40,10 +40,9 @@ export function publishGoalCompletion(cwd: string, task: TaskState): GoalComplet
  */
 export function publishAndClearPendingMark(
   clearMark: ClearPendingCompletion, cwd: string, task: TaskState,
-  options?: { readonly quiet?: boolean },
+  options?: Pick<CompletionPublicationEntry, 'quiet'>,
 ): GoalCompletionPublicationResult {
-  const entry = publicationEntry(task);
-  return publishAndClearPendingCompletion(clearMark, cwd, options?.quiet === true ? { ...entry, quiet: true } : entry);
+  return publishAndClearPendingCompletion(clearMark, cwd, { ...publicationEntry(task), quiet: options?.quiet });
 }
 
 function publicationEntry(task: TaskState): CompletionPublicationEntry {

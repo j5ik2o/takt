@@ -220,8 +220,8 @@ export interface CompletionPublicationEntry {
   readonly completion?: GoalTaskResult;
   /** Whether this attempt is still persisted in tasks.yaml (so the daemon can resend it). */
   readonly durable?: boolean;
-  /** The caller reports the retry itself (for example one aggregated warning per save). */
-  readonly quiet?: boolean;
+  /** Suppress all console warnings, or only delivery warnings when the caller reports its own retry. */
+  readonly quiet?: true | 'delivery';
 }
 
 export function completionPublicationIdentity(
