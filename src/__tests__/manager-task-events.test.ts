@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TaskRunner } from '../infra/task/runner.js';
 import { TaskStore } from '../infra/task/store.js';
-import { TaskRecordSchema, TasksFileSchema, type TasksFileData } from '../infra/task/schema.js';
+import { TaskRecordSchema, TasksFileSchema, type TaskRecord, type TasksFileData } from '../infra/task/schema.js';
 import type { TaskInfo, TaskState } from '../infra/task/types.js';
 import { goalRecord } from './helpers/goal-fixtures.js';
 const save = vi.hoisted(() => vi.fn());
@@ -47,10 +47,10 @@ it('publishes newly interrupted goal tasks while leaving older results untouched
     runSlug: 'run-a', completion, createdAt: '2026-10-06T00:00:00Z', filePath: '/project/.takt/tasks.yaml' });
   const runner = {
     listTaskStateItems: () => [record(), { ...record(), name: 'old', status: 'failed', kind: 'failed', runSlug: 'old-run' }],
-    // #294: the recovery snapshot is read first, then the selected names are saved.
+    // #294: the recovery snapshot is read first, then the selected records are saved.
     staleInterruptedTaskCandidates: () => status === 'running' ? [record()] : [],
-    saveInterruptedRunningTasks: (names: readonly string[], onRecovered?: (task: TaskState) => void) => {
-      if (!names.includes('task-a')) return 0;
+    saveInterruptedRunningTasks: (candidates: readonly TaskRecord[], onRecovered?: (task: TaskState) => void) => {
+      if (!candidates.some((task) => task.name === 'task-a')) return 0;
       status = 'failed';
       onRecovered?.(record());
       return 1;
@@ -109,9 +109,9 @@ it.each([false, true])('publishes only its own saved recovery when another calle
     listTaskStateItems: () => tasks,
     // #294: the snapshot is taken first; only the task this caller held is saved.
     staleInterruptedTaskCandidates: () => tasks.filter((task) => task.status === 'running'),
-    saveInterruptedRunningTasks: (names: readonly string[], onRecovered?: (task: TaskState) => void) => {
+    saveInterruptedRunningTasks: (candidates: readonly TaskRecord[], onRecovered?: (task: TaskState) => void) => {
       const own = tasks.find((task) => task.name === 'own' && task.status === 'running'
-        && names.includes('own'));
+        && candidates.some((candidate) => candidate.name === task.name));
       // 一覧取得と更新の間に、競合相手が other-caller を保存した状態を再現する。
       tasks = tasks.map((task) => record(task.name, 'failed'));
       if (own === undefined) return 0;
@@ -138,7 +138,7 @@ it.each(['goalId', 'completion', 'runSlug'] as const)('does not publish a recove
   const runner = {
     listTaskStateItems: () => [{ ...task, status: recovered ? 'failed' : 'running' }],
     staleInterruptedTaskCandidates: () => recovered ? [] : [{ ...task, status: 'running' }],
-    saveInterruptedRunningTasks: (_names: readonly string[], onRecovered?: (task: TaskState) => void) => {
+    saveInterruptedRunningTasks: (_candidates: readonly TaskRecord[], onRecovered?: (task: TaskState) => void) => {
       recovered = true;
       onRecovered?.(task);
       return 1;

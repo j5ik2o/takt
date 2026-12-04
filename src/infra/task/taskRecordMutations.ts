@@ -57,6 +57,18 @@ interface RetryTaskRecordOptions {
   cloneGate?: unknown;
 }
 
+export function matchesRunningTaskExecution(current: TaskRecord, observed: TaskRecord): boolean {
+  return current.status === 'running'
+    && observed.status === 'running'
+    && current.name === observed.name
+    && current.goal_id === observed.goal_id
+    && current.execution_id === observed.execution_id
+    && current.owner_pid === observed.owner_pid
+    && current.owner_start_time === observed.owner_start_time
+    && current.remote_assignment === undefined
+    && observed.remote_assignment === undefined;
+}
+
 export function buildClaimedTaskRecord(task: TaskRecord): TaskRecord {
   const pending = preservePendingCompletionPublications(task);
   return {
