@@ -205,6 +205,11 @@ const CLASSIFICATIONS = [
     suites: ['goal-question-supersession'],
   },
   {
+    tier: 'active',
+    reason: '未回答の質問を取り下げるとき、判断ごとに一次資料を照合できるか測る',
+    suites: ['goal-question-withdrawal'],
+  },
+  {
     tier: 'retained',
     reason: '同期された初期差分の由来と今回の変更との因果関係を日英で比較する個別診断',
     suites: ['synced-config-review-scope-ja', 'synced-config-review-scope-en'],
@@ -800,6 +805,7 @@ const PREPARE_TARGET_OVERRIDES = {
   ],
   'interactive-topic-boundary': [],
   'goal-question-supersession': [],
+  'goal-question-withdrawal': [],
   'completion-scope-structured': [],
   'phase3-follow-input': [],
   'write-tests-routing': [],

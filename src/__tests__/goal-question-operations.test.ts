@@ -431,7 +431,12 @@ it('reuses the matching kind when a different kind appears first with the same b
   expect(goal.notifications).toBeUndefined();
 });
 
-it.each([undefined, '  別の方法で解決しました\n'])('saves withdrawal time and optional reason %j through MCP operations', async (reason) => {
+it.each([
+  undefined,
+  '  別の方法で解決しました\n',
+  'Basis: human_instruction director-operation op-c at 2026-12-04T09:00:00Z; covers: C; C は停止のままにする。\n'
+    + 'Basis: human_instruction slack-message reply-a at 2026-12-04T09:15:00Z; covers: A; A の終了を取りやめる。',
+])('saves withdrawal time and optional reason %j through MCP operations', async (reason) => {
   const question = GoalQuestionSchema.parse({ id: '650e8400-e29b-41d4-a716-446655440001', body: '確認してください', status: 'pending' });
   goal.questions = [question];
   const before = Date.now();

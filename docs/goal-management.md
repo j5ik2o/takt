@@ -101,7 +101,25 @@ Use these tools for inquiries that do not belong to a goal.
 
 Every turn, manager receives a summary of the goals in its assigned repositories. The summary lists only goals that are not finished; for finished goals (completed or aborted) it receives only a per-repository count (`finishedGoalCount`). This keeps finished goals out of status reports, including after `/clear`. When manager needs a finished goal's contents, it reads them with `takt_list_goals` and `state: finished`. The `state` argument of `takt_list_goals` is `open` (not finished), `finished` (completed or aborted) or `all`; it defaults to `all`. `offset`, `limit` and `totalCount` apply to the filtered goals, and unreadable records are always returned as individual errors regardless of `state`.
 
-Every turn, manager reviews unanswered inquiries both with and without a goal. It withdraws inquiries that no longer matter, such as approval for an operation that is no longer running, with a reason and records that reason in work records. It keeps inquiries that still need a human decision.
+The manager also reviews unanswered inquiries without a goal. It withdraws obsolete inquiries with a reason and records the reason in the work log.
+
+### Recording why a goal question can be withdrawn
+
+When reviewing a pending goal question, including after a goal resumes, list its open decisions and check a primary record for each. If the records account for every decision, pass one line per decision in the `reason` for `takt_withdraw_goal_question`.
+
+```text
+Basis: <kind> <primary-record> at <observedAt>; covers: <decision>; <explanation>
+```
+
+| Kind | Record to cite |
+|---|---|
+| `human_instruction` | A statement or answer that identifies the person and what they decided about this question. Check for later conditions or changes. Use the answer's `source` to find the original message and identify its author. TAKT may supply `answeredBy: human` when reading a legacy answer. |
+| `subject_gone` | The exact subject's ID and recorded state showing that the requested decision no longer applies. |
+| `premise_fact` | A work-log entry, run, or other retrievable record that establishes the fact. When using command output, include the observation time and a reference to the saved record. |
+
+Human decisions about permission, agreement, priority, or whether to resume need `human_instruction` or `subject_gone`. This also applies to questions marked `routine`. If any decision lacks a supporting record, keep the question pending and record the facts you checked in the work log.
+
+The MCP `reason` remains optional, and previously saved inquiries remain readable. The director still uses the accepted human instruction and the existing fixed withdrawal reason. A dashboard withdrawal with an empty reason records the person's operation.
 
 ### Replacing pending goal questions
 

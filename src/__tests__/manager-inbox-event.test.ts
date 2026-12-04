@@ -60,6 +60,14 @@ describe('managerInboxTurnEvent', () => {
 });
 
 describe('buildManagerEventPrompt', () => {
+  it.each(['human', 'manager', undefined] as const)('asks the manager to check pending questions on resumption (origin %s)', (origin) => {
+    const event = managerInboxTurnEvent(directory, { ...common, kind: 'resumed', origin });
+    const prompt = JSON.parse(buildManagerEventPrompt(event));
+    expect(prompt.event).toEqual({ ...event, origin: origin ?? 'unknown' });
+    expect(prompt.instruction).toMatch(/check .*pending goal questions/i);
+    expect(prompt.instruction).toMatch(/follow .*withdrawal policy/i);
+  });
+
   it('delivers readable and unreadable patrol goals with the turn instruction', () => {
     const event = { kind: 'patrol' as const, repositoryDirectory: directory,
       goalIds: [common.goalId], unreadableGoalIds: ['650e8400-e29b-41d4-a716-446655440099'] };
