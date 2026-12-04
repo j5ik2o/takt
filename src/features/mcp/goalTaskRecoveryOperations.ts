@@ -46,6 +46,7 @@ function publishRecoveryNotice(
     if (delivery.kind === 'retry_needed') {
       return { delivery: 'retry_needed', mark: 'not_attempted' };
     }
+    if (delivery.clearError !== undefined) warnings.push(delivery.clearError);
     return {
       delivery: delivery.kind,
       mark: delivery.clearError === undefined ? mark : 'clear_failed',

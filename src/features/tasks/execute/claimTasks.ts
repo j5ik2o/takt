@@ -369,7 +369,7 @@ export function publishSetupFailure(
   taskRunner: TaskRunner, cwd: string, task: TaskState, report?: PendingSetupFailures,
 ): PendingSetupFailure | undefined {
   const outcome = publishAndClearPendingMark(
-    (taskName, identity) => taskRunner.clearCompletionPublicationPending(taskName, identity), cwd, task, { quiet: true });
+    (taskName, identity) => taskRunner.clearCompletionPublicationPending(taskName, identity), cwd, task, { quiet: 'delivery' });
   if (outcome.kind !== 'retry_needed') return undefined;
   const detail = outcome.error;
   const managerWarning = `Goal task ${sanitizeTerminalText(task.name)} (goal ${task.goalId ?? 'unknown'}) failed during setup and is saved as failed in .takt/tasks.yaml, but the manager was not notified: ${detail}`;

@@ -221,7 +221,9 @@ describe('goal task recovery over MCP', () => {
         });
         return result;
       });
+      const stdout = vi.spyOn(console, 'log').mockImplementation(() => {});
       expect((await call()).result).toMatchObject({ result: 'recovered', completionNotice: { delivery: 'published', mark } });
+      expect(stdout).not.toHaveBeenCalled();
     },
   );
 
