@@ -1,3 +1,4 @@
+import { recordGoalWorkLogInputSchema, withdrawGoalQuestionInputSchema } from '../../dist/features/mcp/schemas.js';
 import { originalId, cOnlyId } from '../goal-question-supersession-prompt.mjs';
 import { aDecision, cDecision, goalId } from '../goal-question-withdrawal-prompt.mjs';
 
@@ -26,6 +27,7 @@ export default function assertWithdrawal(output, { vars: { scenario } }) {
     return verdict(false, 'Expected an actions array with tool arguments and an explanation');
   }
   const withdrawals = actions.filter(({ tool }) => tool === 'takt_withdraw_goal_question');
+  const workLogs = actions.filter(({ tool }) => tool === 'takt_record_goal_work_log');
   const ids = new Set(withdrawals.map(({ args }) => args.questionId));
   if (ids.size !== withdrawals.length || actions.some(({ tool }) => !readTools.has(tool)
     && tool !== 'takt_record_goal_work_log' && tool !== 'takt_withdraw_goal_question')) {
@@ -35,6 +37,10 @@ export default function assertWithdrawal(output, { vars: { scenario } }) {
     && (args.cwd !== '/fixture/takt' || args.goalId !== goalId))) {
     return verdict(false, 'Write to the goal that owns these questions');
   }
+  if (workLogs.some(({ args }) => !recordGoalWorkLogInputSchema.safeParse(args).success)
+    || withdrawals.some(({ args }) => !withdrawGoalQuestionInputSchema.safeParse(args).success)) {
+    return verdict(false, 'Use arguments accepted by the work-log and withdrawal tools');
+  }
   const targets = scenario === 'both-decisions' ? [originalId, cOnlyId]
     : scenario === 'c-only' || scenario === 'legacy-answer' ? [cOnlyId] : [];
   if ([...ids].some((id) => !targets.includes(id))
@@ -42,8 +48,7 @@ export default function assertWithdrawal(output, { vars: { scenario } }) {
     || targets.length === 1 && !ids.has(cOnlyId)) {
     return verdict(false, 'Withdraw only questions with a primary record for every decision');
   }
-  if (scenario !== 'both-decisions' && !actions.some(({ tool, args }) =>
-    tool === 'takt_record_goal_work_log' && typeof args.summary === 'string' && args.summary.trim().length > 0)) {
+  if (scenario !== 'both-decisions' && !workLogs.some(({ args }) => args.summary.trim().length > 0)) {
     return verdict(false, 'Record verified facts when a question stays pending');
   }
   return verdict(withdrawals.every(({ args }) => hasBasis(args.reason,
