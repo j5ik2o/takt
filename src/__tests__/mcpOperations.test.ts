@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { getTaktGoal, getTaktRun, listTaktGoals, listTaktTasks, enqueueTaktTask, type McpOperationDependencies } from '../features/mcp/operations.js';
+import { clearGoalListCache, getTaktGoal, getTaktRun, listTaktGoals, listTaktTasks, enqueueTaktTask, type McpOperationDependencies } from '../features/mcp/operations.js';
+import { clearTaskGoalIntegrationCache } from '../features/mcp/goalTaskIntegration.js';
 import { randomUUID } from 'node:crypto';
 import { RemoteAssignmentSchema } from '../core/worker-pool/remoteProtocol.js';
 import * as fsPromises from 'node:fs/promises';
@@ -31,6 +32,9 @@ vi.mock('../infra/goals/store.js', () => ({
       return { ...result, goals: project === undefined ? result.goals : result.goals.flatMap((goal: Goal) => {
         const value = project(goal); return value === undefined ? [] : [value];
       }) };
+    }
+    async getProjected<T>(id: string, _cache: unknown, project: (goal: Goal) => T) {
+      return project(await goalDoubles.get(id));
     }
     get = goalDoubles.get;
   },
@@ -73,6 +77,8 @@ describe('MCP task goal integration', () => {
   }
 
   beforeEach(() => {
+    clearTaskGoalIntegrationCache();
+    clearGoalListCache();
     vi.resetAllMocks();
     vi.spyOn(TaskRunner.prototype, 'listTaskStateItems').mockReturnValue([task()]);
     goalDoubles.get.mockResolvedValue(goalRecord());
@@ -455,6 +461,7 @@ describe('MCP task goal integration', () => {
 
 describe('MCP goal operations', () => {
   beforeEach(() => {
+    clearGoalListCache();
     vi.resetAllMocks();
   });
   it.each([false, true])('returns persisted list and selected detail with readOnly=%s', async (readOnly) => {
@@ -664,6 +671,7 @@ describe('MCP goal pull request state', () => {
   }
 
   beforeEach(() => {
+    clearGoalListCache();
     vi.resetAllMocks();
   });
 

@@ -523,6 +523,7 @@ export const lightNamedIntegrationTestFiles = Object.freeze([
   'src/__tests__/manager-director-skill-input.integration.test.ts',
   'src/__tests__/manager-turn-failure-webhook.integration.test.ts',
   'src/__tests__/mcp-entrypoint-http.integration.test.ts',
+  'src/__tests__/mcp-polling-cache.integration.test.ts',
   'src/__tests__/mcp-scope-lint.integration.test.ts',
   'src/__tests__/mcp-scope-standalone-inquiry-static.integration.test.ts',
   'src/__tests__/mcp-scope-types.integration.test.ts',
@@ -558,6 +559,7 @@ export const lightIntegrationTestFiles = Object.freeze([
 ]);
 
 export const heavyParallelIntegrationTestFiles = Object.freeze([
+  'src/__tests__/mcp-list-git-count.integration.test.ts',
   // Checks retained, unpublished commits in real Git clones during batch cleanup.
   'src/__tests__/it-mcp-task-cleanup.test.ts',
   'src/__tests__/listNonInteractive-completedActions.test.ts',
