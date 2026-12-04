@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
-          fetch-depth: 3
+          fetch-depth: 4
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
@@ -23,7 +23,7 @@ jobs:
         shell: pwsh
         run: |
           $candidate = '6d89ab385dd208dabf66834cf2bd2dbe3c51fe8c'
-          if ((git rev-parse 'HEAD~2') -ne $candidate) {
+          if ((git rev-parse 'HEAD~3') -ne $candidate) {
             throw 'Unexpected candidate ancestry'
           }
           git diff --exit-code $candidate HEAD -- . ':(exclude).github/workflows/windows-review-2161.yml'
@@ -64,6 +64,35 @@ jobs:
       - name: Check clone cleanup with a real substituted drive
         shell: pwsh
         run: |
+          $checkClone = @'
+          import assert from 'node:assert/strict';
+          import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+          import { join } from 'node:path';
+          import { cleanupOrphanedClone, saveCloneMeta } from './dist/infra/task/clone.js';
+          import { getCloneMetaPath } from './dist/infra/task/clone-meta.js';
+
+          const root = process.env.TAKT_REVIEW_ROOT;
+          const mount = process.env.TAKT_REVIEW_SUBST;
+          const project = join(root, 'project');
+          const metadataDirectory = join(root, 'metadata');
+          const worktreeBaseDirectory = join(root, 'worktrees');
+          const clonePath = join(mount, 'worktrees');
+          const branch = 'takt/drive-alias';
+          const marker = 'keep.txt';
+
+          mkdirSync(worktreeBaseDirectory);
+          writeFileSync(join(worktreeBaseDirectory, marker), 'keep');
+          assert.notEqual(worktreeBaseDirectory.slice(0, 2).toUpperCase(), clonePath.slice(0, 2).toUpperCase());
+          assert.equal(readFileSync(join(clonePath, marker), 'utf8'), 'keep');
+          saveCloneMeta(project, branch, clonePath, metadataDirectory);
+          assert.throws(
+            () => cleanupOrphanedClone(project, branch, { worktreeBaseDirectory, metadataDirectory, throwOnError: true }),
+            /Refusing to remove clone outside of clone base directory/,
+          );
+          assert.equal(readFileSync(join(worktreeBaseDirectory, marker), 'utf8'), 'keep');
+          assert.equal(JSON.parse(readFileSync(getCloneMetaPath(project, branch, metadataDirectory), 'utf8')).clonePath, clonePath);
+          console.log('PASS: clone cleanup rejected the substituted-drive alias and preserved the base and its metadata (1 passed, 0 skipped)');
+          '@
           $root = Join-Path $env:RUNNER_TEMP ('takt-subst-' + [guid]::NewGuid())
           $drive = 'Z:'
           if (Get-PSDrive -Name 'Z' -ErrorAction SilentlyContinue) {
@@ -75,35 +104,7 @@ jobs:
           try {
             $env:TAKT_REVIEW_ROOT = $root
             $env:TAKT_REVIEW_SUBST = "$drive\"
-            @'
-            import assert from 'node:assert/strict';
-            import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-            import { join } from 'node:path';
-            import { cleanupOrphanedClone, saveCloneMeta } from './dist/infra/task/clone.js';
-            import { getCloneMetaPath } from './dist/infra/task/clone-meta.js';
-
-            const root = process.env.TAKT_REVIEW_ROOT;
-            const mount = process.env.TAKT_REVIEW_SUBST;
-            const project = join(root, 'project');
-            const metadataDirectory = join(root, 'metadata');
-            const worktreeBaseDirectory = join(root, 'worktrees');
-            const clonePath = join(mount, 'worktrees');
-            const branch = 'takt/drive-alias';
-            const marker = 'keep.txt';
-
-            mkdirSync(worktreeBaseDirectory);
-            writeFileSync(join(worktreeBaseDirectory, marker), 'keep');
-            assert.notEqual(worktreeBaseDirectory.slice(0, 2).toUpperCase(), clonePath.slice(0, 2).toUpperCase());
-            assert.equal(readFileSync(join(clonePath, marker), 'utf8'), 'keep');
-            saveCloneMeta(project, branch, clonePath, metadataDirectory);
-            assert.throws(
-              () => cleanupOrphanedClone(project, branch, { worktreeBaseDirectory, metadataDirectory, throwOnError: true }),
-              /Refusing to remove clone outside of clone base directory/,
-            );
-            assert.equal(readFileSync(join(worktreeBaseDirectory, marker), 'utf8'), 'keep');
-            assert.equal(JSON.parse(readFileSync(getCloneMetaPath(project, branch, metadataDirectory), 'utf8')).clonePath, clonePath);
-            console.log('PASS: clone cleanup rejected the substituted-drive alias and preserved the base and its metadata (1 passed, 0 skipped)');
-            '@ | node --input-type=module -
+            $checkClone | node --input-type=module -
             if ($LASTEXITCODE -ne 0) { throw 'Substituted-drive test failed' }
           } finally {
             subst.exe $drive /D
