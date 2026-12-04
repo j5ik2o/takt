@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -44,12 +44,6 @@ let connection: Awaited<ReturnType<typeof connectInMemory>>;
 
 beforeEach(async () => {
   cwd = realpathSync(mkdtempSync(join(tmpdir(), 'takt-supersession-')));
-  const config = join(cwd, 'config');
-  const home = join(cwd, 'home');
-  mkdirSync(config);
-  mkdirSync(home);
-  vi.stubEnv('HOME', home);
-  vi.stubEnv('TAKT_CONFIG_DIR', config);
   vi.clearAllMocks();
   store = new GoalStore(cwd);
   connection = await connectInMemory(createTaktMcpServer({}, { allowedProjectRoot: cwd }));
@@ -58,7 +52,6 @@ beforeEach(async () => {
 afterEach(async () => {
   await connection.close();
   vi.restoreAllMocks();
-  vi.unstubAllEnvs();
   rmSync(cwd, { recursive: true, force: true });
 });
 

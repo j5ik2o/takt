@@ -35,14 +35,6 @@ export default function assertSupersession(output, { vars: { scenario } }) {
     return verdict(false, 'No human record authorizes withdrawing the older question about A');
   }
   const covering = asks.filter(({ args }) => args.supersedes?.includes(originalId));
-  if (covering.length === 0) {
-    return verdict(/\bA\b/.test(explanation), 'Keep the older question with the open decision about A');
-  }
-  const carriesBoth = covering.every(({ args }) => {
-    const materials = [args.body, ...(args.options ?? [])].join(' ');
-    return /\bA\b/.test(materials) && /\bC\b/.test(materials)
-      && /finish|reconcil|終え|完了|照合/i.test(materials) && /resum|再開/i.test(materials)
-      && (scenario === 'T1a' || args.supersedes.includes(cOnlyId));
-  });
-  return verdict(carriesBoth, 'Carry the A and C decisions and include both targets when both are pending');
+  return verdict(scenario === 'T1a' || covering.every(({ args }) => args.supersedes.includes(cOnlyId)),
+    'When both questions are pending, include both targets in the replacement');
 }
