@@ -1,3 +1,4 @@
+import { isReservedWithdrawalReason } from '../../infra/goals/supersession.js';
 import { isAbsolute } from 'node:path';
 import { z } from 'zod/v4';
 import { GoalAnswerInputSchema, GoalCreateInputSchema, GoalIdSchema, GoalQuestionInputSchema, GoalInquiryInputSchema, GoalQuestionSchema, GoalNotificationInputSchema, GoalSummarySchema, GoalWorkLogInputSchema } from '../../infra/goals/schema.js';
@@ -130,22 +131,30 @@ export const enqueueGoalTaskInputSchema = goalWriteInputSchema.extend({
   autoPr: z.boolean().optional().describe('Push and create a PR after successful worktree execution. Omission saves false.'),
   shouldPublishBranchToOrigin: z.boolean().optional().describe('Publish the task branch to origin. Omission saves false; autoPr true also publishes it.'),
 });
-export const askGoalQuestionInputSchema = goalWriteInputSchema.extend({
+const askQuestionBaseSchema = goalWriteInputSchema.extend({
   ...GoalQuestionInputSchema.shape,
   kind: z.enum(['question', 'operation_request'], {
     error: 'Tool approvals are retired. Only question and operation_request are supported; human answers cannot be issued by the manager.',
   }).default('question'),
   targetSha: GoalInquiryInputSchema.shape.targetSha,
 });
+export const askGoalQuestionInputSchema = askQuestionBaseSchema.extend({
+  supersedes: z.array(z.uuid()).min(1).max(20).optional()
+    .describe('IDs of pending questions in this goal to replace. Include every undecided decision from each target in the new body and choices. If the targets have a common successor with the same target set and materials and compatible routing and type, returns its current record without saving.'),
+});
 const standaloneCwdDescription = 'Absolute path to a repository in the MCP scope. On a non-manager server, the Git repository that contains cwd selects the standalone inquiry owner, and that repository root must be inside the allowed project root, which is the directory where takt-mcp was started; the tool description states which workspace inquiries are handled. On a manager server, cwd is the absolute path to a repository in the manager assignment, and the assignment is selected by the manager conversation.';
-export const askStandaloneQuestionInputSchema = askGoalQuestionInputSchema.omit({ goalId: true, questionType: true })
+export const askStandaloneQuestionInputSchema = askQuestionBaseSchema.omit({ goalId: true, questionType: true })
   .extend({ cwd: absolutePathSchema.describe(standaloneCwdDescription), recipient: z.literal('human').default('human') });
 export type AskStandaloneQuestionInput = z.infer<typeof askStandaloneQuestionInputSchema>;
 export const getGoalQuestionInputSchema = goalWriteInputSchema.extend({ questionId: z.uuid(),
   path: z.string().regex(/^(body|recommendation|answer\.text|options\.\d+|withdrawalReason)$/).optional(), ...textReadShape });
 export const listGoalQuestionsInputSchema = goalWriteInputSchema.extend({ limit: goalReadLimitSchema, offset: readOffsetSchema });
 export const withdrawGoalQuestionInputSchema = goalWriteInputSchema.extend({
-  questionId: z.uuid(), reason: GoalQuestionSchema.shape.withdrawalReason,
+  questionId: z.uuid(),
+  reason: GoalQuestionSchema.shape.withdrawalReason.refine(
+    (reason) => reason === undefined || !isReservedWithdrawalReason(reason),
+    'This withdrawal reason is reserved for superseding goal questions.',
+  ),
 });
 export const answerGoalQuestionInputSchema = goalWriteInputSchema.extend({
   questionId: z.uuid(), answer: GoalAnswerInputSchema.pick({ text: true, report: true }),

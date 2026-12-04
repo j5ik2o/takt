@@ -64,6 +64,8 @@ A persistent child process for each conversation handles turn preparation, AI, M
 
 Saved information includes objective, outOfScope, acceptanceCriteria, constraints, specifications, workLog, questions, and answers. takt_record_goal_work_log can also be used from the conversation; kind: patrol denotes an inspection record.
 
+Use `takt_ask_goal_question` with `supersedes` to save a new question and close its specified pending targets in the same write. It returns `created`, `existing_supersession` with the current successor and target IDs, or a `refused` error that identifies the discrepancy.
+
 People answer through Ctrl+R in the TUI or the inquiry thread in Slack, and the answer's source and type are saved. Historical approval records are available for reference and withdrawal. Completion and abortion close inquiries; pausing retains them.
 
 The TUI handles consultation, proposal approval, answers, state operations, and display. Proposals are navigated with the arrow keys and Enter; returning to the conversation or entering revisions withdraws the proposal. Ctrl+R opens inquiries and Ctrl+G opens active goals. Both remain available during processing. Tab confirms / completions. /make-goal and /verify are conversation commands; other / input is treated as a message. Ordinary consultation does not automatically generate proposals; once agreement is reached, manager suggests /make-goal. Only the summary returned for an explicit /make-goal execution becomes a proposal awaiting approval.

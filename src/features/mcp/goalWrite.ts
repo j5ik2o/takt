@@ -9,6 +9,7 @@ import {
 import { requeueGoalTaskInputSchema, retryGoalTaskInputSchema } from './goalTaskRetrySchemas.js';
 import { publishPrFailedGoalTaskInputSchema } from './goalTaskPrRetrySchemas.js';
 import { removeGoalTaskInputSchema } from './goalTaskRemovalSchemas.js';
+import { skipManagerAutoRun } from './response.js';
 import { stopGoalTaskInputSchema } from './goalTaskStopSchemas.js';
 import { finishGoalInputSchema } from './goalFinishSchemas.js';
 
@@ -55,6 +56,12 @@ export async function goalWrite(
     }
     const options = resolveManagerNotificationOptions(input.cwd);
     const result = await action(options);
+    if (tool === 'question') {
+      if (result.result === 'refused') return jsonResult(result, true);
+      if (result.result === 'existing_supersession') {
+        return { ...jsonResult(result), [skipManagerAutoRun]: true };
+      }
+    }
     const current = await store.get(input.goalId);
     const prBodyFailed = tool === 'complete' && typeof result.pullRequestBodyError === 'string';
     const previousPr = previous.pullRequest;

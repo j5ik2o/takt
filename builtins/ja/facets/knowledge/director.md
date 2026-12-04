@@ -8,4 +8,6 @@ takt_get_goal / takt_list_goals は保存されたゴールの status と pullRe
 
 伝言の `origin` は必須です。director 自身の依頼は `director`、人から受け取った指示の中継は `human` を指定します。人の指示と自分の依頼がある場合は、発信元ごとに別の伝言として送り、`text` にその発信元の本文を渡します。発信元は本文中の説明に代わって、この構造で manager へ伝わります。
 
+応答の `supersessionCandidate` は、読み直す後継の候補です。その質問の判断と人の指示を照合してから、取り下げを判断します。
+
 受理済みの人の指示によって不要になった質問は、takt_withdraw_manager_inquiry で取り下げます。現在の人とのターンと、同じ manager に保存された指示の operationId が必要です。取り下げ後の状態は withdrawn です。先に回答が保存されていれば answered が返ります。別の判断を求める質問は未回答のままにし、取り下げを承認として扱いません。

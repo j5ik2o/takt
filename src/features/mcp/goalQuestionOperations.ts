@@ -2,6 +2,7 @@ import { getGlobalConfigDir } from '../../infra/config/paths.js';
 import { withInquiryLock } from '../../infra/goals/inquiry-lock.js';
 import { resolveConfigValue } from '../../infra/config/resolveConfigValue.js';
 import { GoalStore } from '../../infra/goals/store.js';
+import { planSupersede, prepareSupersede, type SupersedeOutcome } from '../../infra/goals/supersession.js';
 import { addGoalQuestion, withdrawGoalQuestion } from '../../infra/goals/questions.js';
 import { appendGoalNotification, formatGoalQuestionNotification } from '../../infra/goals/notifications.js';
 import { answerGoalQuestionForPublication } from '../../infra/goals/answer-publication.js';
@@ -13,7 +14,28 @@ import type { AskGoalQuestionInput, GetGoalQuestionInput, listGoalQuestionsInput
 import type { z } from 'zod/v4';
 import { goalValuePage, selectGoalValue } from './goalResponse.js';
 import { pagedResult } from './response.js';
-import type { GoalQuestion } from '../../infra/goals/schema.js';
+import type { Goal, GoalQuestion } from '../../infra/goals/schema.js';
+
+type SupersessionResponse = Exclude<SupersedeOutcome, { kind: 'created' }>;
+
+class SupersedeNotApplied extends Error {
+  constructor(readonly outcome: SupersessionResponse) {
+    super(outcome.kind);
+  }
+}
+
+function supersessionResponse(outcome: SupersedeOutcome) {
+  if (outcome.kind === 'refused') return {
+    result: outcome.kind,
+    ...outcome.refusal,
+    guidance: 'Re-read the goal questions and compare the decisions each question still needs.',
+  };
+  const { id, status, recipient, questionType = 'routine' } = outcome.successor;
+  return {
+    result: outcome.kind, questionId: id, questionStatus: status, recipient, questionType,
+    supersededQuestionIds: outcome.supersededQuestionIds,
+  };
+}
 
 export function askTaktGoalQuestion(input: AskGoalQuestionInput, deps: McpOperationDependencies, signal: AbortSignal) {
   return goalWrite(input, deps, signal, async ({ policy }) => {
@@ -22,23 +44,36 @@ export function askTaktGoalQuestion(input: AskGoalQuestionInput, deps: McpOperat
     const matches = (question: GoalQuestion) => question.body === input.body
       && question.status === 'pending' && (question.kind ?? 'question') === kind && (question.questionType ?? 'routine') === questionType;
     const store = new GoalStore(input.cwd);
-    const saved = await withInquiryLock(getGlobalConfigDir(), () => store.update(input.goalId, (current) => {
-      if (current.status === 'completed' || current.executionStatus === 'aborted') throw new Error('Goal is finished. New questions cannot be added.');
-      const existing = current.questions?.find(matches);
-      if (existing !== undefined) return current;
-      const added = addGoalQuestion(current, {
-        questionType,
-        body: input.body, options: input.options, recommendation: input.recommendation, recipient: input.recipient,
-        kind, targetSha: input.targetSha,
-      });
-      const question = added.goal.questions!.at(-1)!;
-      if (question.recipient === 'director') return added.goal;
-      return appendGoalNotification(added.goal, {
+    const questionInput = {
+      questionType,
+      body: input.body, options: input.options, recommendation: input.recommendation, recipient: input.recipient,
+      kind, targetSha: input.targetSha,
+    };
+    const notify = (goal: Goal, question: GoalQuestion): Goal => question.recipient === 'director' ? goal
+      : appendGoalNotification(goal, {
         kind: 'question', body: formatGoalQuestionNotification(question, resolveConfigValue(input.cwd, 'language')),
       }, policy);
-    }));
-    const question = saved.questions!.find(matches)!;
-    return { questionId: question.id };
+    const targets = input.supersedes;
+    let response: ReturnType<typeof supersessionResponse> | undefined;
+    try {
+      const saved = await withInquiryLock(getGlobalConfigDir(), () => store.update(input.goalId, (current) => {
+        if (current.status === 'completed' || current.executionStatus === 'aborted') throw new Error('Goal is finished. New questions cannot be added.');
+        if (targets !== undefined) {
+          const now = new Date().toISOString();
+          const outcome = planSupersede(current, prepareSupersede(current, questionInput, targets, now), now);
+          if (outcome.kind !== 'created') throw new SupersedeNotApplied(outcome);
+          response = supersessionResponse(outcome);
+          return notify(outcome.goal, outcome.successor);
+        }
+        if (current.questions?.some(matches)) return current;
+        const added = addGoalQuestion(current, questionInput);
+        return notify(added.goal, added.goal.questions!.at(-1)!);
+      }));
+      return response ?? { questionId: saved.questions!.find(matches)!.id };
+    } catch (error) {
+      if (error instanceof SupersedeNotApplied) return supersessionResponse(error.outcome);
+      throw error;
+    }
   }, 'Goal question failed', 'question');
 }
 

@@ -8,6 +8,9 @@ export const MCP_RESPONSE_MAX_BYTES = GOAL_READ_MAX_BYTES;
 // 制御文字がJSON化で膨らんでも、範囲情報と参照マーカーを返せる本文量にする。
 export const MCP_TEXT_PAGE_BYTES = 4096;
 
+// Internal marker consumed before the MCP result is serialized.
+export const skipManagerAutoRun = Symbol('skipManagerAutoRun');
+
 interface Omission {
   path: string;
   totalBytes?: number;

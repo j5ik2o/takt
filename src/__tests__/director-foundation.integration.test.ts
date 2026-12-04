@@ -29,6 +29,7 @@ import { createWorkspace } from '../infra/config/global/workspaceRegistry.js';
 import { FileEventStore } from '../infra/daemon/eventStore.js';
 import { DaemonNotifications, managerResultNotificationId } from '../infra/daemon/notifications.js';
 import { conversationId } from '../infra/conversations/identity.js';
+import { planSupersede, prepareSupersede, supersededReason } from '../infra/goals/supersession.js';
 import { createInquiry } from '../infra/goals/inquiry.js';
 import { StandaloneInquiryStore } from '../infra/goals/standalone-inquiries.js';
 import { goalRecord } from './helpers/goal-fixtures.js';
@@ -260,6 +261,81 @@ it('withdraws only the exact goal question after its human instruction is relaye
   expect(sameIds!.questions).toEqual(goal.questions);
   expect(otherManager!.questions).toEqual(goal.questions);
   expect(await f.events.readTurns(f.managerId)).toEqual([expect.objectContaining({ operationId })]);
+});
+
+it('keeps the question about finishing A pending when a recorded instruction resolves only C', async () => {
+  const cwd = await seedManager('withdraw-goal-c');
+  const f = await withdrawalFixture({ kind: 'repository', repositoryDirectory: cwd });
+  const store = new GoalStore(cwd);
+  const original = {
+    ...createInquiry({ body: 'How should goal A finish and goal C resume?' }, '2026-11-17T05:20:43.000Z'),
+    id: '0909a778-6678-4295-a465-9f9d39e9ff32',
+  };
+  const cOnly = {
+    ...createInquiry({ body: 'How should goal C e9eabce5 resume?' }, '2026-11-17T08:20:56.000Z'),
+    id: 'fa5d35bb-ea59-4517-a23b-5548368fbdff',
+  };
+  const goal = await store.create({ ...goalRecord(), questions: [original, cOnly], workLog: [
+    { id: randomUUID(), recordedAt: '2026-11-17T08:00:00Z', summary: 'Recovered workflow resolution and resubmitted goal B.' },
+    { id: randomUUID(), recordedAt: '2026-11-17T08:10:00Z', summary: 'Old goal C 2b3862ee is completed and aborted.' },
+    { id: randomUUID(), recordedAt: '2026-11-17T08:15:00Z', summary: 'Copy the output of goal B to item 60.' },
+  ] });
+  await f.run('record-human-decision-about-c', async () => {
+    const operationId = await f.relay('Use item 60 for reopening work and keep goal C e9eabce5 paused.', cwd);
+    expect(await f.events.readDirectorDelegationEvent(operationId, new AbortController().signal)).toMatchObject({
+      event: { origin: 'human', humanInstructionAt: expect.any(String) },
+    });
+    const result = await f.withdraw(operationId, { cwd, goalId: goal.id, questionId: cOnly.id });
+    expect(result.isError).not.toBe(true);
+    expect(decoded(result)).toMatchObject({ status: 'withdrawn' });
+    expect((await store.get(goal.id)).questions).toEqual([
+      original, expect.objectContaining({ id: cOnly.id, status: 'withdrawn', withdrawalReason: expect.stringContaining(operationId) }),
+    ]);
+  });
+});
+
+it.each(['director first', 'supersession first', 'legacy cycle'])('handles goal question withdrawal with %s', async (order) => {
+  const cwd = await seedManager('withdraw-supersession');
+  const f = await withdrawalFixture({ kind: 'repository', repositoryDirectory: cwd });
+  const store = new GoalStore(cwd);
+  const now = '2026-11-18T11:59:00.000Z';
+  const prior = createInquiry({ body: 'How should A finish?' }, now);
+  const prepare = (goal: Goal, id: string, body: string) =>
+    planSupersede(goal, prepareSupersede(goal, { body }, [id], now), now);
+  const first = prepare({ ...goalRecord(), questions: [prior] }, prior.id, 'How should A finish and C resume?');
+  if (first.kind !== 'created') throw new Error('Expected first replacement');
+  const second = prepare(first.goal, first.successor.id, 'How should A finish and C proceed?');
+  if (second.kind !== 'created') throw new Error('Expected second replacement');
+  const cycle = [
+    { ...prior, status: 'withdrawn' as const, withdrawnAt: now, withdrawalReason: supersededReason(first.successor.id) },
+    { ...first.successor, status: 'withdrawn' as const, withdrawnAt: now, withdrawalReason: supersededReason(prior.id) },
+  ];
+  await store.create(order === 'supersession first' ? second.goal : {
+    ...goalRecord(), questions: order === 'legacy cycle' ? cycle : [prior],
+  });
+
+  await f.run('withdraw-old-question', async () => {
+    const operationId = await f.relay('Keep A paused', cwd);
+    const result = await f.withdraw(operationId, { cwd, goalId: first.goal.id, questionId: prior.id });
+    expect(result.isError).not.toBe(true);
+    const response = decoded(result);
+    expect(response).toMatchObject({ status: 'withdrawn' });
+    const saved = await store.get(first.goal.id);
+    if (order === 'supersession first') {
+      expect(response.supersessionCandidate).toBe(second.successor.id);
+      expect(saved.questions).toEqual(second.goal.questions);
+      expect(saved.questions?.at(-1)?.status).toBe('pending');
+    } else {
+      expect(response).not.toHaveProperty('supersessionCandidate');
+      if (order === 'director first') {
+        expect(prepare(saved, prior.id, first.successor.body)).toMatchObject({
+          kind: 'refused', refusal: { cause: 'withdrawn_otherwise' },
+        });
+      } else {
+        expect(saved.questions).toEqual(cycle);
+      }
+    }
+  });
 });
 
 // この版は単独質問の取り下げを扱わない（台帳の I/O は approved reader の関所を通す）。
