@@ -1,25 +1,3 @@
-/**
- * #171 (review 1): the finish hook runs in the same process as the `takt-mcp` stdio server, where
- * stdout carries the JSON-RPC stream. A hook notice must never put a byte on stdout.
- *
- * The real source entrypoint is loaded in a forked child, so `process.stdout` stays the child's
- * stdout pipe. A test-only preload replaces `process.stdout.write` in the child and records every
- * write (offset, size, and whether the text is protocol JSON), and every write that carries a
- * finish-hook notice together with the tool call the client sent just before it. `console.log`
- * throws in the child, so a notice cannot slip into the stream unnoticed.
- *
- * The parent speaks JSON-RPC to the child (initialize, tools/list, then two tools/call requests for
- * a project that has a saved terminal task and a hook command that cannot start) and then asserts
- * both sides of the stream: the child wrote nothing but the four protocol responses, and the client
- * saw no stray line between them.
- *
- * The fixture saves a terminal task and configures the finish hook, so as soon as an MCP tool calls
- * the hook the stray bytes are recorded and this case goes red. No MCP tool calls the hook today, so
- * the same saved state's in-process contract is asserted by
- * src/__tests__/task-finish-hook-notice.test.ts. Git is not involved: the hook only reads the saved
- * state and fails to spawn a command that is not there.
- */
-
 import { afterEach, describe, expect, it } from 'vitest';
 import { fork } from 'node:child_process';
 import * as fs from 'node:fs';
@@ -27,10 +5,11 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { stringify as stringifyYaml } from 'yaml';
 import { invalidateAllResolvedConfigCache } from '../infra/config/index.js';
+import { GoalStore } from '../infra/goals/store.js';
 import { TaskRunner } from '../infra/task/runner.js';
+import { goalId, goalRecord } from './helpers/goal-fixtures.js';
+import { firstTextContent } from './helpers/mcp-content.js';
 import { TSX_ESM_LOADER } from './helpers/typescript-source.js';
-
-const MISSING_HOOK_COMMAND = path.join(os.tmpdir(), 'takt-171-finish-hook-command-that-does-not-exist');
 
 /**
  * Loaded in the child before the server. Every stdout write is recorded; `console.log` throws.
@@ -40,21 +19,16 @@ const PRELOAD_SOURCE = `
 const fs = require('node:fs');
 const recordFile = process.env.TAKT_171_STDOUT_RECORD;
 const original = process.stdout.write.bind(process.stdout);
-const pending = new Map();
 let offset = 0;
-const isToolsCall = (value) => value !== null && typeof value === 'object' && value.method === 'tools/call';
 const isProtocolMessage = (value) => value !== null && typeof value === 'object'
-  && (value.result !== undefined || value.error !== undefined);
+  && value.jsonrpc === '2.0' && typeof value.id === 'string'
+  && (value.result !== undefined) !== (value.error !== undefined);
 fs.appendFileSync(recordFile, JSON.stringify({ kind: 'loaded' }) + '\\n');
 process.stdout.write = function (chunk, encoding, callback) {
   const text = typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf-8');
   let protocol = false;
   try {
-    const message = JSON.parse(text);
-    protocol = isProtocolMessage(message);
-    if (isToolsCall(message)) pending.set(String(message.id), message);
-    else if (message !== null && typeof message === 'object'
-      && typeof message.id === 'string' && message.id.startsWith('171-')) pending.delete(message.id);
+    protocol = isProtocolMessage(JSON.parse(text));
   } catch {
     // A partial or non-protocol write.
   }
@@ -66,8 +40,7 @@ process.stdout.write = function (chunk, encoding, callback) {
   if (noticeAt !== -1) {
     fs.appendFileSync(recordFile, JSON.stringify({
       kind: 'notice',
-      request: pending.size === 0 ? null : [...pending.values()].pop(),
-      offset: offset + noticeAt,
+      offset: offset - Buffer.byteLength(text) + Buffer.byteLength(text.slice(0, noticeAt)),
       text: text.slice(0, 4096),
     }) + '\\n');
   }
@@ -84,11 +57,11 @@ console.info = refuse('info');
 type RecordedEntry =
   | { kind: 'loaded' }
   | { kind: 'write'; at: number; bytes: number; protocol: boolean }
-  | { kind: 'notice'; request: { method?: string; params?: { name?: string } } | null; offset: number; text: string };
+  | { kind: 'notice'; offset: number; text: string };
 
 interface JsonRpcResponse {
   id: string;
-  result?: { tools?: { name: string }[]; isError?: boolean };
+  result?: { tools?: { name: string }[]; isError?: boolean; content?: unknown };
   error?: { message?: string };
 }
 
@@ -103,7 +76,10 @@ class ChildMcpClient {
     child.stdout!.setEncoding('utf-8');
     child.stdout!.on('data', (chunk: string) => this.receive(chunk));
     this.closed = new Promise((resolve) => {
-      child.on('close', () => resolve());
+      child.on('close', () => {
+        if (this.buffer !== '') this.strayLines.push(this.buffer);
+        resolve();
+      });
     });
   }
 
@@ -114,7 +90,6 @@ class ChildMcpClient {
       if (newline === -1) return;
       const line = this.buffer.slice(0, newline);
       this.buffer = this.buffer.slice(newline + 1);
-      if (line.trim() === '') continue;
       try {
         const message = JSON.parse(line) as JsonRpcResponse;
         const resolve = this.pending.get(message.id);
@@ -169,29 +144,10 @@ function makeProject(): string {
   fs.writeFileSync(path.join(dir, '.takt', 'config.yaml'), stringifyYaml({
     language: 'en',
     provider: 'mock',
-    task_finish_hook: { command: [MISSING_HOOK_COMMAND], timeout_ms: 100 },
+    task_finish_hook: { command: [path.join(dir, 'missing-finish-hook')], timeout_ms: 100 },
   }), 'utf-8');
   invalidateAllResolvedConfigCache();
   return dir;
-}
-
-/**
- * Saves a task as `completed` without an execution, as publishing a `pr_failed` task does. A read of
- * the saved states with the hook configured calls the hook for it, because no execution in this
- * process stamped the state.
- */
-function saveCompletedTask(project: string): void {
-  const runner = new TaskRunner(project);
-  const task = runner.addTask('Do the work', { workflow: 'default' });
-  runner.prFailTask({
-    task,
-    success: true,
-    response: 'PR creation failed',
-    executionLog: [],
-    startedAt: '2026-01-01T00:00:00.000Z',
-    completedAt: '2026-01-01T00:00:00.000Z',
-  }, 'gh: not authenticated');
-  runner.completePublishedTask(task.name, 'https://example.invalid/pull/1', 'b'.repeat(40));
 }
 
 function readRecords(file: string): RecordedEntry[] {
@@ -207,10 +163,16 @@ afterEach(() => {
 });
 
 describe('task finish hook notice over MCP stdio (#171)', () => {
-  it('Given a saved terminal task whose finish hook cannot start, When the stdio server reports it, Then no notice byte reaches stdout', async () => {
-    expect(fs.existsSync(MISSING_HOOK_COMMAND)).toBe(false);
+  it('reports the hook start failure once on stderr after aborting a goal over stdio', async () => {
     const project = makeProject();
-    saveCompletedTask(project);
+    await new GoalStore(project).create(goalRecord());
+    const runner = new TaskRunner(project);
+    const task = runner.addTask('Do the work', { workflow: 'default', goal_id: goalId });
+    expect(runner.listTaskStateItems()).toEqual([expect.objectContaining({
+      name: task.name, status: 'pending',
+    })]);
+    const home = makeTempDir('takt-171-mcp-home-');
+    const config = makeTempDir('takt-171-mcp-config-');
     const preloadDirectory = makeTempDir('takt-171-mcp-preload-');
     const preload = path.join(preloadDirectory, 'preload.cjs');
     const recordFile = path.join(preloadDirectory, 'stdout-record.jsonl');
@@ -224,7 +186,11 @@ describe('task finish hook notice over MCP stdio (#171)', () => {
       execArgv: ['--import', TSX_ESM_LOADER, '--require', path.resolve(preload)],
       silent: true,
       env: {
-        ...process.env,
+        HOME: home,
+        USERPROFILE: home,
+        TAKT_CONFIG_DIR: config,
+        PATH: path.dirname(process.execPath),
+        ...(process.platform === 'win32' ? { SystemRoot: process.env.SystemRoot } : {}),
         TAKT_171_STDOUT_RECORD: recordFile,
       },
     });
@@ -245,22 +211,28 @@ describe('task finish hook notice over MCP stdio (#171)', () => {
       const tools = await client.request('tools/list', {}, '171-1');
       expect(tools.error).toBeUndefined();
       expect(tools.result?.tools?.map((tool) => tool.name)).toEqual(
-        expect.arrayContaining(['takt_list_tasks', 'takt_publish_pr_failed_goal_task']),
+        expect.arrayContaining(['takt_list_tasks', 'takt_abort_goal']),
       );
+
+      const aborted = await client.request('tools/call', {
+        name: 'takt_abort_goal',
+        arguments: { cwd: project, goalId, reason: 'Stop the pending work' },
+      }, '171-2');
+      expect(aborted.error).toBeUndefined();
+      expect(aborted.result?.isError).toBeUndefined();
+      expect(JSON.parse(firstTextContent(aborted.result?.content))).toEqual({
+        goalId, executionStatus: 'aborted',
+      });
 
       const listed = await client.request('tools/call', {
         name: 'takt_list_tasks',
         arguments: { cwd: project },
-      }, '171-2');
+      }, '171-3');
       expect(listed.error).toBeUndefined();
       expect(listed.result?.isError).toBeUndefined();
-      // A second request on the same stream: a notice written between two responses breaks both.
-      const again = await client.request('tools/call', {
-        name: 'takt_list_tasks',
-        arguments: { cwd: project },
-      }, '171-3');
-      expect(again.error).toBeUndefined();
-      expect(again.result?.isError).toBeUndefined();
+      expect(JSON.parse(firstTextContent(listed.result?.content))).toMatchObject({
+        tasks: [expect.objectContaining({ name: task.name, goalId, status: 'failed' })],
+      });
     } finally {
       await client.close();
     }
@@ -269,8 +241,7 @@ describe('task finish hook notice over MCP stdio (#171)', () => {
     expect(records[0]).toEqual({ kind: 'loaded' });
     const onStdout = records.filter((entry): entry is Extract<RecordedEntry, { kind: 'notice' }> =>
       entry.kind === 'notice');
-    const where = onStdout.map((entry) =>
-      `request ${JSON.stringify(entry.request)} wrote a notice at byte ${String(entry.offset)}`);
+    const where = onStdout.map((entry) => `Notice at byte ${String(entry.offset)}: ${entry.text}`);
     expect(onStdout, where.join('\n')).toEqual([]);
 
     // The child wrote only protocol responses, and the client answered every request from them.
@@ -282,8 +253,8 @@ describe('task finish hook notice over MCP stdio (#171)', () => {
     // Four requests were answered, so silence on the stream is not what made the check above pass.
     expect(writes).toHaveLength(4);
     expect(client.strayLines).toEqual([]);
-    // No tool reached the hook, so nothing was due on stderr either. That the notice itself goes to
-    // stderr is asserted for the same saved state by src/__tests__/task-finish-hook-notice.test.ts.
-    expect(stderrChunks.join('')).not.toContain('Task finish hook');
+    const notices = stderrChunks.join('').split(/\r?\n/u).filter((line) => line.includes('Task finish hook'));
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toContain(`Task finish hook was not run for "${task.name}": the hook command could not be started`);
   }, 120_000);
 });
