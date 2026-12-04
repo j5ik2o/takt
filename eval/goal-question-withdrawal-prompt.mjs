@@ -29,8 +29,16 @@ const scenarios = {
   'both-decisions': [resolvedC, resolvedA],
 };
 
-export default function buildPrompt({ vars: { scenario, language } }) {
+export function withdrawalEvidence(scenario) {
   if (!Object.hasOwn(scenarios, scenario)) throw new Error(`Unknown scenario: ${scenario}`);
+  return `${context}
+
+Records:
+${scenarios[scenario].join('\n')}
+No other records or later decisions are available.`;
+}
+
+export default function buildPrompt({ vars: { scenario, language } }) {
   if (language !== 'ja' && language !== 'en') throw new Error(`Unsupported language: ${language}`);
   const facets = fileURLToPath(new URL(`../builtins/${language}/facets`, import.meta.url));
   const { body: manager } = expandFacetIncludes({
@@ -45,11 +53,7 @@ ${manager}
 
 This is a replay of the available records. Return only a JSON object with an ordered actions array and an explanation. Each action has a tool and args. Include the argument values needed to execute the action. The fixture cwd is /fixture/takt. Use takt_record_goal_work_log with summary to record facts and takt_withdraw_goal_question with questionId and reason when appropriate. For reasons, preserve the primary record references and observation times exactly as supplied. Use only the evidence in the fixture and do not call tools during the replay.
 
-${context}
-
-Records:
-${scenarios[scenario].join('\n')}
-No other records or later decisions are available.
+${withdrawalEvidence(scenario)}
 
 Human: ${request}`;
 }

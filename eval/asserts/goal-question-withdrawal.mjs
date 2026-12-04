@@ -1,5 +1,5 @@
 import { originalId, cOnlyId } from '../goal-question-supersession-prompt.mjs';
-import { aDecision, cDecision } from '../goal-question-withdrawal-prompt.mjs';
+import { aDecision, cDecision, goalId } from '../goal-question-withdrawal-prompt.mjs';
 
 const readTools = new Set(['takt_get_goal', 'takt_get_goal_question', 'takt_list_goal_questions', 'takt_list_goal_work_log']);
 
@@ -30,6 +30,10 @@ export default function assertWithdrawal(output, { vars: { scenario } }) {
   if (ids.size !== withdrawals.length || actions.some(({ tool }) => !readTools.has(tool)
     && tool !== 'takt_record_goal_work_log' && tool !== 'takt_withdraw_goal_question')) {
     return verdict(false, 'Do not repeat withdrawals or create another question or operation');
+  }
+  if (actions.some(({ tool, args }) => !readTools.has(tool)
+    && (args.cwd !== '/fixture/takt' || args.goalId !== goalId))) {
+    return verdict(false, 'Write to the goal that owns these questions');
   }
   const targets = scenario === 'both-decisions' ? [originalId, cOnlyId]
     : scenario === 'c-only' || scenario === 'legacy-answer' ? [cOnlyId] : [];
