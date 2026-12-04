@@ -1,0 +1,37 @@
+name: TAKT PR 2166 Windows shutdown validation
+on:
+  push:
+    branches: [review-check/2166-host-windows]
+
+permissions:
+  contents: read
+
+jobs:
+  shutdown:
+    if: github.repository == 'j5ik2o/takt' && github.event.created && github.run_attempt == 1
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24.22.3
+      - name: Verify the candidate tree
+        shell: pwsh
+        run: |
+          $candidate = 'cf9934c84b75256096881530b667967f7fcd460c'
+          $baseline = '9e2e02550dfc4f3b15c24975190e155b20ad530a'
+          if ((git rev-parse 'HEAD^') -ne $candidate -or (git rev-parse "$candidate^") -ne $baseline) {
+            throw 'Unexpected candidate ancestry'
+          }
+          git diff --exit-code $candidate HEAD -- . ':(exclude).github/workflows/windows-review-2166.yml'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm run build
+      - name: Verify Windows IPC shutdown with the real host and descendant tree
+        run: node node_modules/vitest/vitest.mjs run --reporter=verbose --maxWorkers=1 --config vitest.config.it.heavy.parallel.ts src/__tests__/daemon-turn-process.integration.test.ts src/__tests__/managed-spawn.test.ts
+      - name: Verify host shutdown acknowledgement
+        run: node node_modules/vitest/vitest.mjs run --reporter=verbose --maxWorkers=1 --config vitest.config.ts src/__tests__/daemon-turn-process-host.test.ts
