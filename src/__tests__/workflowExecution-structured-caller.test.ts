@@ -503,17 +503,26 @@ steps:
       runPathsDirectory: join(projectCwd, '.takt', 'runs'),
     });
     const received = MockWorkflowEngine.lastInstance.receivedOptions;
+    const baseHead = 'b'.repeat(40);
+    let cloneHead = prExecutionContext.headSha;
     const git = vi.spyOn(childProcess, 'execFileSync').mockImplementation((_file, args) => {
       if (!Array.isArray(args)) throw new Error('expected Git arguments');
       const [command, option, ref] = args;
       if (command === 'config') throw Object.assign(new Error('no matching config'), { status: 1 });
       if (command === 'rev-parse' && option === '--absolute-git-dir') return gitDir;
       if (command === 'rev-parse' && option === '--git-path' && ref) return join(gitDir, ref);
-      if (command === 'rev-parse' && option === '--verify' && ref === 'HEAD^{commit}') return prExecutionContext.headSha;
-      if (command === 'rev-parse' && option === '--verify' && ref === 'refs/takt/pr-base/main^{commit}') return 'b'.repeat(40);
+      if (command === 'rev-parse' && option === '--verify' && (ref === 'HEAD^{commit}' || ref === 'HEAD')) return cloneHead;
+      if (command === 'rev-parse' && option === '--verify' && ref === 'refs/takt/pr-base/main^{commit}') return baseHead;
+      if (command === 'rev-parse' && option === '-q' && args[3] === 'ORIG_HEAD') return prExecutionContext.headSha;
       if (command === 'symbolic-ref' && option === '-q') return 'refs/heads/feature/pr';
       if (command === 'symbolic-ref' && option === '--short') return 'feature/pr';
-      if ((command === 'ls-files' && option === '-u') || command === 'merge') return '';
+      if (command === 'ls-files' && option === '-u') return '';
+      if (command === 'merge' && option === '--ff' && args.at(-1) === 'refs/takt/pr-base/main') {
+        cloneHead = baseHead;
+        return '';
+      }
+      if (command === 'merge-base' && option === '--is-ancestor' && args[3] === baseHead
+        && (ref === prExecutionContext.headSha || ref === baseHead)) return '';
       throw new Error(`unexpected Git command: ${args.join(' ')}`);
     });
     const environment = vi.spyOn(gitEnvironment, 'buildSafeGitEnvironment').mockResolvedValue({});
