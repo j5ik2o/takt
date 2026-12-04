@@ -13,7 +13,8 @@ import { fetchPaginatedApi } from '../git/paginated-api.js';
 import { isTaktManagedPrBody } from '../git/format.js';
 import { checkGhCli } from './issue.js';
 import { resolveRepositoryNameWithOwner } from './repository.js';
-import { assertGitHubPullRequestTarget, resolvePublishedPrRepositoryUrl, type GitHubPullRequestTarget } from './pull-request-target.js';
+import { assertGitHubPullRequestTarget, matchesGitHubOriginHost, parseGitHubOrigin, resolvePublishedPrRepositoryUrl, type GitHubPullRequestTarget } from './pull-request-target.js';
+import { resolveSshRemoteHostNameAbortable } from '../git/ssh-config.js';
 import type {
   CreatePrOptions,
   CreatePrResult,
@@ -1620,15 +1621,17 @@ export async function fetchCodeRabbitReviewStatus(
   };
 }
 
-function resolveCacciaHeadRepositoryUrl(
+async function resolveCacciaHeadRepositoryUrl(
   originUrl: string,
   headRepositorySshUrl: string,
   locator: PullRequestLocator,
   prNumber: number,
   target?: GitHubPullRequestTarget,
-): string {
+  signal?: AbortSignal,
+): Promise<string> {
+  const resolveHost = (url: string) => resolveSshRemoteHostNameAbortable(url, signal);
   if (target !== undefined) {
-    return resolvePublishedPrRepositoryUrl(originUrl, headRepositorySshUrl, target);
+    return resolvePublishedPrRepositoryUrl(originUrl, headRepositorySshUrl, target, resolveHost);
   }
   const headMatch = /^git@github\.com:([A-Za-z0-9-]+\/[A-Za-z0-9_.-]+)\.git$/u.exec(headRepositorySshUrl);
   if (!headMatch?.[1]) {
@@ -1638,26 +1641,23 @@ function resolveCacciaHeadRepositoryUrl(
     throw new Error(`Invalid GitHub SSH URL for pull request #${prNumber}`);
   }
 
-  const originMatch = /^(git@github\.com:|(?:https|ssh):\/\/[^\s/?#]+\/)([^\s/?#]+\/[^\s/?#]+)\/?$/u.exec(originUrl);
-  if (!originMatch?.[1] || !originMatch[2]) {
+  const origin = parseGitHubOrigin(originUrl);
+  if (origin === undefined) {
     throw new Error(`Invalid GitHub origin URL for pull request #${prNumber}`);
   }
-  if (originMatch[1] !== 'git@github.com:') {
-    const parsed = new URL(originUrl);
-    if (parsed.hostname !== 'github.com') {
-      throw new Error(`Invalid GitHub origin host for pull request #${prNumber}`);
-    }
+  if (!await matchesGitHubOriginHost(origin, 'github.com', originUrl, resolveHost)) {
+    throw new Error(`Invalid GitHub origin host for pull request #${prNumber}`);
   }
 
   const headRepository = headMatch[1];
-  const originRepository = originMatch[2].replace(/\.git$/iu, '');
+  const originRepository = origin.repository;
   if (originRepository.toLowerCase() === headRepository.toLowerCase()) {
     return originUrl;
   }
   if (originRepository.toLowerCase() !== `${locator.owner}/${locator.repo}`.toLowerCase()) {
     throw new Error(`Origin does not match the base or head repository for pull request #${prNumber}`);
   }
-  return `${originMatch[1]}${headRepository}.git`;
+  return `${origin.prefix}${headRepository}.git`;
 }
 
 function readCacciaOriginUrlOutput(
@@ -1727,13 +1727,16 @@ export async function fetchCacciaPullRequestDetails(
   }
   const headRepositorySshUrl = pullRequest.headRepository.sshUrl;
   const originUrl = await readCacciaOriginUrlOutput(cwd, 'fetch', signal);
-  const headRepositoryUrl = resolveCacciaHeadRepositoryUrl(
-    originUrl, headRepositorySshUrl, locator, prNumber, target,
+  const headRepositoryUrl = await resolveCacciaHeadRepositoryUrl(
+    originUrl, headRepositorySshUrl, locator, prNumber, target, signal,
   );
   const pushUrlOutput = await readCacciaOriginUrlOutput(cwd, 'push', signal);
-  const headRepositoryPushUrls = pushUrlOutput.split(/\r?\n/u).map((pushUrl) => (
-    resolveCacciaHeadRepositoryUrl(pushUrl, headRepositorySshUrl, locator, prNumber, target)
-  ));
+  const headRepositoryPushUrls: string[] = [];
+  for (const pushUrl of pushUrlOutput.split(/\r?\n/u)) {
+    headRepositoryPushUrls.push(await resolveCacciaHeadRepositoryUrl(
+      pushUrl, headRepositorySshUrl, locator, prNumber, target, signal,
+    ));
+  }
   return {
     number: pullRequest.number,
     title: pullRequest.title,

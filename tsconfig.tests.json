@@ -347,6 +347,7 @@
     "src/__tests__/git-nul-paths.test.ts",
     "src/__tests__/git-repository-directory.test.ts",
     "src/__tests__/git-repository-env.test.ts",
+    "src/__tests__/git-ssh-config.test.ts",
     "src/__tests__/gitMergeGateLint.test.ts",
     "src/__tests__/github-image-download.test.ts",
     "src/__tests__/github-image-references.test.ts",

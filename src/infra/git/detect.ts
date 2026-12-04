@@ -9,6 +9,8 @@
 
 import { execFileSync } from 'node:child_process';
 import type { VcsProviderType } from '../../core/models/vcs-types.js';
+import { resolveSshRemoteHostName } from './ssh-config.js';
+import { canonicalizeGitHubHost, parseScpRemoteUrl, parseSshRemoteUrl } from './ssh-host.js';
 
 export { VCS_PROVIDER_TYPES } from '../../core/models/vcs-types.js';
 export type { VcsProviderType } from '../../core/models/vcs-types.js';
@@ -24,9 +26,6 @@ const HOST_MAP: ReadonlyMap<string, VcsProviderType> = new Map([
 const REMOTE_URL_PROTOCOLS = new Set(['https:', 'http:', 'ssh:', 'git:', 'git+ssh:', 'ssh+git:']);
 const WEB_REMOTE_URL_PROTOCOLS = new Set(['https:', 'http:']);
 const SCHEME_PREFIX_REGEX = /^[a-z][a-z0-9+.-]*:\/\//i;
-// scp-like syntax: [user@]host:path, with no slash before the colon. The host
-// needs two characters so that a Windows drive letter is not read as a host.
-const SCP_LIKE_URL_REGEX = /^(?:[^@/\s]+@)?([^@/:\s]{2,}):(.+)$/;
 const REPOSITORY_PATH_SEGMENT_REGEX = /^[\w.-]+$/;
 // A hostname as it can appear in a git remote: DNS characters, or a bracketed IPv6 literal. Anything else
 // (`#`, `\`, `^`, ...) is not a host takt may put into an environment variable for gh / glab.
@@ -81,11 +80,11 @@ export function parseRemoteRepositoryUrl(url: string): RemoteRepository | undefi
     return { hostname, webHost, webScheme, path };
   }
 
-  const match = SCP_LIKE_URL_REGEX.exec(trimmed);
-  if (match?.[1] === undefined || match[2] === undefined) return undefined;
-  const path = normalizeRepositoryPathForIdentity(match[2]);
+  const remote = parseScpRemoteUrl(trimmed);
+  if (remote === undefined) return undefined;
+  const path = normalizeRepositoryPathForIdentity(remote.path);
   if (path === undefined) return undefined;
-  const hostname = match[1].toLowerCase();
+  const hostname = remote.hostname.toLowerCase();
   if (!HOSTNAME_REGEX.test(hostname)) return undefined;
   return { hostname, webHost: hostname, webScheme: 'https', path };
 }
@@ -180,12 +179,24 @@ export function getRemoteRepositoryIdentifiers(cwd: string): string[] {
  * @returns `'github'` | `'gitlab'` | `undefined`
  */
 export function detectVcsProvider(cwd?: string): VcsProviderType | undefined {
-  const hostname = getRemoteHostname(cwd ?? process.cwd());
+  const url = getOriginRemoteUrl(cwd ?? process.cwd());
+  if (url === undefined) {
+    return undefined;
+  }
+  const hostname = parseSshRemoteUrl(url)?.hostname ?? extractHostname(url);
   if (!hostname) {
     return undefined;
   }
 
-  return detectVcsProviderForHostname(hostname);
+  const direct = detectVcsProviderForHostname(hostname);
+  if (direct !== undefined) {
+    return direct;
+  }
+  const resolved = resolveSshRemoteHostName(url);
+  if (resolved === undefined) {
+    return undefined;
+  }
+  return detectVcsProviderForHostname(canonicalizeGitHubHost(resolved));
 }
 
 /**

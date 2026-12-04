@@ -205,6 +205,61 @@ describe('detectVcsProvider', () => {
       // Then
       expect(result).toBeUndefined();
     });
+
+    it('SSH ホストエイリアスが ssh -G で github.com に解決される場合は "github" を返す', () => {
+      mockExecFileSync.mockImplementation((cmd: string) => {
+        if (cmd === 'git') return 'ssh://git@j5ik2o.github.com/org/repo.git\n';
+        if (cmd === 'ssh') return 'user git\nhostname github.com\nport 22\n';
+        throw new Error(`unexpected command: ${cmd}`);
+      });
+
+      expect(detectVcsProvider('/project')).toBe('github');
+      expect(mockExecFileSync).toHaveBeenCalledWith(
+        'ssh',
+        ['-G', '-l', 'git', '--', 'j5ik2o.github.com'],
+        expect.any(Object),
+      );
+    });
+
+    it.each(['git@j5ik2o.github.com', 'git@g', 'work'])('%s が ssh.github.com に解決される場合は "github" を返す', (host) => {
+      mockExecFileSync.mockImplementation((cmd: string) => {
+        if (cmd === 'git') return `${host}:org/repo.git\n`;
+        if (cmd === 'ssh') return 'hostname ssh.github.com\nport 443\n';
+        throw new Error(`unexpected command: ${cmd}`);
+      });
+
+      expect(detectVcsProvider('/project')).toBe('github');
+    });
+
+    it('SSH ホストエイリアスが外部ホストに解決される場合は undefined を返す', () => {
+      mockExecFileSync.mockImplementation((cmd: string) => {
+        if (cmd === 'git') return 'git@evil.github.com:org/repo.git\n';
+        if (cmd === 'ssh') return 'hostname evil.example.com\n';
+        throw new Error(`unexpected command: ${cmd}`);
+      });
+
+      expect(detectVcsProvider('/project')).toBeUndefined();
+    });
+
+    it('HTTPS URL の非 github.com ホストでは ssh -G を呼ばず undefined を返す', () => {
+      mockExecFileSync.mockImplementation((cmd: string) => {
+        if (cmd === 'git') return 'https://evil.github.com/org/repo.git\n';
+        if (cmd === 'ssh') return 'hostname github.com\n';
+        throw new Error(`unexpected command: ${cmd}`);
+      });
+
+      expect(detectVcsProvider('/project')).toBeUndefined();
+      expect(mockExecFileSync).not.toHaveBeenCalledWith('ssh', expect.anything(), expect.anything());
+    });
+
+    it('ssh コマンド不在時は fail-closed で undefined を返す', () => {
+      mockExecFileSync.mockImplementation((cmd: string) => {
+        if (cmd === 'git') return 'git@j5ik2o.github.com:org/repo.git\n';
+        throw Object.assign(new Error('spawnSync ssh ENOENT'), { code: 'ENOENT' });
+      });
+
+      expect(detectVcsProvider('/project')).toBeUndefined();
+    });
   });
 
   describe('セルフホスト URL', () => {

@@ -16,6 +16,8 @@ import {
   type RemoteRepository,
   type VcsProviderType,
 } from './detect.js';
+import { resolveSshRemoteHostName } from './ssh-config.js';
+import { canonicalizeGitHubHost } from './ssh-host.js';
 
 const GITHUB_DEFAULT_HOST = 'github.com';
 // gh sends these to a GitHub Enterprise Server host (`gh help environment`).
@@ -124,6 +126,21 @@ export function buildRepositoryIdentityEnv(
   }
 }
 
+function normalizeSshAliasRemote(url: string, remote: RemoteRepository): RemoteRepository {
+  if (detectVcsProviderForHostname(remote.hostname) !== undefined) {
+    return remote;
+  }
+  const resolved = resolveSshRemoteHostName(url);
+  if (resolved === undefined) {
+    return remote;
+  }
+  const canonicalHost = canonicalizeGitHubHost(resolved);
+  if (detectVcsProviderForHostname(canonicalHost) === undefined) {
+    return remote;
+  }
+  return { ...remote, hostname: canonicalHost, webHost: canonicalHost };
+}
+
 /**
  * Resolve repository identity variables from the project root's `origin`.
  *
@@ -136,8 +153,9 @@ export function resolveRepositoryIdentityEnv(
   ambientEnv: NodeJS.ProcessEnv,
 ): Record<string, string> {
   const url = getOriginRemoteUrl(projectCwd);
-  const remote = url === undefined ? undefined : parseRemoteRepositoryUrl(url);
-  if (remote === undefined) return {};
+  const parsed = url === undefined ? undefined : parseRemoteRepositoryUrl(url);
+  if (url === undefined || parsed === undefined) return {};
+  const remote = normalizeSshAliasRemote(url, parsed);
   const provider = resolveConfigValue(projectCwd, 'vcsProvider') ?? detectVcsProviderForHostname(remote.hostname);
   return buildRepositoryIdentityEnv(remote, provider, ambientEnv);
 }
