@@ -21,6 +21,7 @@ import {
 
 const execFileSync = vi.hoisted(() => vi.fn());
 const execFile = vi.hoisted(() => vi.fn());
+const sshConfig = vi.hoisted(() => vi.fn<(args: string[]) => string | Error>());
 const asyncCommandResponses = vi.hoisted(() => [] as Array<string | Error>);
 const checkGhCli = vi.hoisted(() => vi.fn(() => ({ available: true })));
 
@@ -201,15 +202,16 @@ describe('GitHub PR command boundary', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     asyncCommandResponses.splice(0);
+    sshConfig.mockReset();
     execFile.mockReset();
     execFileSync.mockReset();
     execFile.mockImplementation((
-      _command: string,
-      _args: string[],
+      command: string,
+      args: string[],
       rawOptions: unknown,
       callback: (error: Error | null, stdout: string, stderr: string) => void,
     ) => {
-      const response = asyncCommandResponses.shift();
+      const response = command === 'ssh' ? sshConfig(args) : asyncCommandResponses.shift();
       const options = rawOptions as { maxBuffer?: number };
       queueMicrotask(() => {
         if (response instanceof Error) {
@@ -2195,7 +2197,7 @@ describe('GitHub PR command boundary', () => {
     queueCacciaPullRequestDetails('git@github.com:contributor/fork.git', 'https://github.com/org/repo.git', pushUrlOutput);
 
     await expect(fetchCacciaPullRequestDetails(7, '/project')).rejects.toThrow();
-    expect(execFile).toHaveBeenCalledTimes(4);
+    expect(execFile.mock.calls.filter(([command]) => command !== 'ssh')).toHaveLength(4);
   });
 
   it('propagates failure to read push URLs without using the fetch URL for push', async () => {
@@ -2213,6 +2215,7 @@ describe('GitHub PR command boundary', () => {
     'git@example.test:org/repo.git',
     'file:///tmp/org/repo.git',
     '/tmp/org/repo.git',
+    'C:org/repo.git',
     'http://github.com/org/repo.git',
     'https://github.com/org/repo.git?target=other',
     'https://github.com/org/repo.git#other',
@@ -2224,7 +2227,7 @@ describe('GitHub PR command boundary', () => {
 
     await expect(fetchCacciaPullRequestDetails(7, '/project')).rejects.toThrow();
 
-    expect(execFile).toHaveBeenCalledTimes(3);
+    expect(execFile.mock.calls.filter(([command]) => command !== 'ssh')).toHaveLength(3);
   });
 
   describe('SSH host alias origin resolution (j5ik2o/takt#15)', () => {
@@ -2237,17 +2240,18 @@ describe('GitHub PR command boundary', () => {
     ] as const)(
       'accepts SSH host alias %s for PR head %s when ssh -G resolves to GitHub',
       async (originUrl, headRepository, expectedUrl, sshConfigOutput) => {
-        execFileSync.mockReturnValue(sshConfigOutput);
+        sshConfig.mockReturnValue(sshConfigOutput);
         queueCacciaPullRequestDetails(`git@github.com:${headRepository}.git`, originUrl, originUrl);
 
         await expect(fetchCacciaPullRequestDetails(7, '/project')).resolves.toMatchObject({
           headRepositoryUrl: expectedUrl,
           headRepositoryPushUrls: [expectedUrl],
         });
-        expect(execFileSync).toHaveBeenCalledWith(
+        expect(execFile).toHaveBeenCalledWith(
           'ssh',
           ['-G', '-l', 'git', '--', 'j5ik2o.github.com'],
           expect.objectContaining({ encoding: 'utf-8' }),
+          expect.any(Function),
         );
       },
     );
@@ -2259,11 +2263,41 @@ describe('GitHub PR command boundary', () => {
         headRepositoryUrl: 'git@GitHub.COM:org/repo.git',
         headRepositoryPushUrls: ['git@GitHub.COM:org/repo.git'],
       });
-      expect(execFileSync).not.toHaveBeenCalled();
+      expect(sshConfig).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      'git@g:', 'work:', 'git+ssh://git@work/', 'ssh+git://git@work/',
+    ])('preserves the %s origin prefix with or without a published target', async (prefix) => {
+      sshConfig.mockReturnValue('hostname github.com\n');
+      const originUrl = `${prefix}org/repo.git`;
+      for (const target of [undefined, parseGitHubPullRequestTarget('https://github.com/org/repo/pull/7')]) {
+        queueCacciaPullRequestDetails('git@github.com:contributor/fork.git', originUrl, originUrl);
+        await expect(fetchCacciaPullRequestDetails(7, '/project', undefined, target)).resolves.toMatchObject({
+          headRepositoryUrl: `${prefix}contributor/fork.git`,
+          headRepositoryPushUrls: [`${prefix}contributor/fork.git`],
+        });
+      }
+    });
+
+    it('passes the abort signal to SSH config evaluation and preserves the cancellation reason', async () => {
+      const origin = 'ssh://git@work/org/repo.git';
+      const controller = new AbortController();
+      const reason = new Error('cancelled while resolving SSH config');
+      queueCacciaPullRequestDetails('git@github.com:org/repo.git', origin, origin);
+      sshConfig.mockImplementation(() => {
+        controller.abort(reason);
+        return new Error('ssh aborted');
+      });
+
+      await expect(fetchCacciaPullRequestDetails(7, '/project', controller.signal)).rejects.toBe(reason);
+      expect(execFile).toHaveBeenCalledWith(
+        'ssh', expect.any(Array), expect.objectContaining({ signal: controller.signal }), expect.any(Function),
+      );
     });
 
     it('preserves SSH host alias URLs when target is specified and resolves to target.hostname', async () => {
-      execFileSync.mockReturnValue('hostname github.com\nuser git\n');
+      sshConfig.mockReturnValue('hostname github.com\nuser git\n');
       const target = parseGitHubPullRequestTarget('https://github.com/acme/target/pull/123');
       queueAsyncGhResponses(
         { url: target.url, headRefOid: 'target-head' },
@@ -2300,7 +2334,7 @@ describe('GitHub PR command boundary', () => {
       ['ssh://git@github.com./org/repo.git', 'hostname github.com.\n'],
       ['git@github.com.:org/repo.git', 'hostname github.com.\n'],
     ] as const)('rejects fake or trailing-dot SSH alias %s resolving to %j', async (originUrl, sshOutput) => {
-      execFileSync.mockReturnValue(sshOutput);
+      sshConfig.mockReturnValue(sshOutput);
       queueCacciaPullRequestDetails('git@github.com:org/repo.git', originUrl, originUrl);
 
       await expect(fetchCacciaPullRequestDetails(7, '/project')).rejects.toThrow(
@@ -2310,8 +2344,8 @@ describe('GitHub PR command boundary', () => {
 
     it('rejects an SSH alias whose HostName differs for the remote user and port', async () => {
       const origin = 'ssh://git@j5ik2o.github.com:443/org/repo.git';
-      execFileSync.mockImplementation((_file, args) =>
-        Array.isArray(args) && args.includes('-l') && args.includes('git') &&
+      sshConfig.mockImplementation((args) =>
+        args.includes('-l') && args.includes('git') &&
         args.includes('-p') && args.includes('443')
           ? 'hostname other.example.com\n'
           : 'hostname github.com\n',
@@ -2324,7 +2358,7 @@ describe('GitHub PR command boundary', () => {
     });
 
     it('rejects https:// non-github.com origin without consulting ssh -G', async () => {
-      execFileSync.mockReturnValue('hostname github.com\n');
+      sshConfig.mockReturnValue('hostname github.com\n');
       queueCacciaPullRequestDetails(
         'git@github.com:org/repo.git',
         'https://evil.github.com/org/repo.git',
@@ -2334,11 +2368,11 @@ describe('GitHub PR command boundary', () => {
       await expect(fetchCacciaPullRequestDetails(7, '/project')).rejects.toThrow(
         'Invalid GitHub origin host for pull request #7',
       );
-      expect(execFileSync).not.toHaveBeenCalled();
+      expect(sshConfig).not.toHaveBeenCalled();
     });
 
     it('rejects leading-dash SSH host option injection without invoking ssh', async () => {
-      execFileSync.mockReturnValue('hostname github.com\n');
+      sshConfig.mockReturnValue('hostname github.com\n');
       queueCacciaPullRequestDetails(
         'git@github.com:org/repo.git',
         'git@-oProxyCommand=id:org/repo.git',
@@ -2348,13 +2382,11 @@ describe('GitHub PR command boundary', () => {
       await expect(fetchCacciaPullRequestDetails(7, '/project')).rejects.toThrow(
         'Invalid GitHub origin host for pull request #7',
       );
-      expect(execFileSync).not.toHaveBeenCalled();
+      expect(sshConfig).not.toHaveBeenCalled();
     });
 
     it('fails closed when ssh binary is unavailable (ENOENT)', async () => {
-      execFileSync.mockImplementation(() => {
-        throw Object.assign(new Error('spawnSync ssh ENOENT'), { code: 'ENOENT' });
-      });
+      sshConfig.mockReturnValue(Object.assign(new Error('ssh ENOENT'), { code: 'ENOENT' }));
       queueCacciaPullRequestDetails(
         'git@github.com:org/repo.git',
         'git@j5ik2o.github.com:org/repo.git',

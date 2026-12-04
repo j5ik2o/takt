@@ -5,7 +5,7 @@ vi.mock('node:child_process', () => ({
   execFileSync: (...args: unknown[]) => mockExecFileSync(...args),
 }));
 
-import { isGitHubSshHost, resolveSshHostName } from '../infra/git/ssh-config.js';
+import { resolveSshHostName } from '../infra/git/ssh-config.js';
 import { canonicalizeGitHubHost, matchesTargetSshHost } from '../infra/git/ssh-host.js';
 import {
   parseGitHubPullRequestTarget,
@@ -65,39 +65,19 @@ describe('resolveSshHostName', () => {
   });
 });
 
-describe('isGitHubSshHost', () => {
-  it('short-circuits canonical GitHub SSH hosts without invoking resolver', () => {
-    const resolver = vi.fn();
-    expect(isGitHubSshHost('github.com', resolver)).toBe(true);
-    expect(isGitHubSshHost('GitHub.COM', resolver)).toBe(true);
-    expect(isGitHubSshHost('ssh.github.com', resolver)).toBe(true);
-    expect(resolver).not.toHaveBeenCalled();
-  });
-
-  it('accepts alias resolving to github.com or ssh.github.com', () => {
-    expect(isGitHubSshHost('j5ik2o.github.com', () => 'github.com')).toBe(true);
-    expect(isGitHubSshHost('j5ik2o.github.com', () => 'ssh.github.com')).toBe(true);
-  });
-
-  it('rejects fake alias resolving to another host or unresolved suffix match', () => {
-    expect(isGitHubSshHost('evil.github.com', () => 'evil.example.com')).toBe(false);
-    expect(isGitHubSshHost('evil.github.com', () => 'evil.github.com')).toBe(false);
-    expect(isGitHubSshHost('github.com.', () => 'github.com.')).toBe(false);
-    expect(isGitHubSshHost('j5ik2o.github.com', () => undefined)).toBe(false);
-  });
-});
-
 describe('matchesTargetSshHost & resolvePublishedPrRepositoryUrl', () => {
-  it('matches GHE target host via SSH alias and rejects mismatched hosts', () => {
-    expect(matchesTargetSshHost('ghe-alias', 'ghe.example.test', () => 'ghe.example.test')).toBe(true);
-    expect(matchesTargetSshHost('ghe-alias', 'ghe.example.test', () => 'github.com')).toBe(false);
-    expect(matchesTargetSshHost('gh-alias', 'github.com', () => 'ssh.github.com')).toBe(true);
+  it('matches canonical hosts and rejects near matches', () => {
+    expect(matchesTargetSshHost('ghe.example.test', 'ghe.example.test')).toBe(true);
+    expect(matchesTargetSshHost('GitHub.COM', 'github.com')).toBe(true);
+    expect(matchesTargetSshHost('ssh.github.com', 'github.com')).toBe(true);
+    expect(matchesTargetSshHost('evil.github.com', 'github.com')).toBe(false);
+    expect(matchesTargetSshHost('github.com.', 'github.com')).toBe(false);
   });
 
-  it('preserves SSH alias in resolvePublishedPrRepositoryUrl when resolver matches target', () => {
+  it('preserves SSH alias in resolvePublishedPrRepositoryUrl when resolver matches target', async () => {
     const target = parseGitHubPullRequestTarget('https://ghe.example.test/acme/target/pull/12');
     expect(
-      resolvePublishedPrRepositoryUrl(
+      await resolvePublishedPrRepositoryUrl(
         'ssh://git@ghe-alias/acme/source.git',
         'git@ghe.example.test:acme/target.git',
         target,
@@ -106,7 +86,7 @@ describe('matchesTargetSshHost & resolvePublishedPrRepositoryUrl', () => {
     ).toBe('ssh://git@ghe-alias/acme/target.git');
 
     expect(
-      resolvePublishedPrRepositoryUrl(
+      await resolvePublishedPrRepositoryUrl(
         'https://ghe-alias/acme/source.git',
         'git@ghe.example.test:acme/target.git',
         target,

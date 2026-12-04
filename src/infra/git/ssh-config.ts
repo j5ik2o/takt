@@ -16,8 +16,8 @@
  *   `ssh`, and all callers are one-shot operations (not hot polling loops).
  */
 
-import { execFileSync } from 'node:child_process';
-import { matchesTargetSshHost, type SshHostResolver } from './ssh-host.js';
+import { execFile, execFileSync } from 'node:child_process';
+import { parseSshRemoteUrl } from './ssh-host.js';
 
 const SSH_HOST_ALIAS_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$/;
 const RESOLVED_HOSTNAME_REGEX = /^[a-z0-9.-]+$/i;
@@ -29,13 +29,7 @@ export interface ResolveSshHostOptions {
   readonly port?: string;
 }
 
-/**
- * Resolve an SSH host alias to its effective `HostName` via `ssh -G -- <host>`.
- *
- * Fails closed (`undefined`) when the host contains unsafe characters, `ssh`
- * is unavailable, exits non-zero, times out, or emits no valid `hostname` line.
- */
-export function resolveSshHostName(host: string, options?: ResolveSshHostOptions): string | undefined {
+function sshConfigArgs(host: string, options?: ResolveSshHostOptions): string[] | undefined {
   if (!SSH_HOST_ALIAS_REGEX.test(host)) {
     return undefined;
   }
@@ -51,23 +45,31 @@ export function resolveSshHostName(host: string, options?: ResolveSshHostOptions
     args.push('-p', options.port);
   }
   args.push('--', host);
+  return args;
+}
 
-  let output: string;
+/**
+ * Resolve an SSH host alias to its effective `HostName` via `ssh -G`.
+ * Returns undefined if SSH config cannot be evaluated or yields an invalid hostname.
+ */
+export function resolveSshHostName(host: string, options?: ResolveSshHostOptions): string | undefined {
+  const args = sshConfigArgs(host, options);
+  if (args === undefined) return undefined;
+
   try {
-    const raw = execFileSync('ssh', args, {
+    const output = execFileSync('ssh', args, {
       encoding: 'utf-8',
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: options?.timeoutMs ?? DEFAULT_SSH_CONFIG_TIMEOUT_MS,
       windowsHide: true,
     });
-    if (typeof raw !== 'string') {
-      return undefined;
-    }
-    output = raw;
+    return typeof output === 'string' ? parseResolvedHostname(output) : undefined;
   } catch {
     return undefined;
   }
+}
 
+function parseResolvedHostname(output: string): string | undefined {
   for (const line of output.split(/\r?\n/u)) {
     const match = /^hostname\s+(\S+)$/iu.exec(line.trim());
     if (match?.[1] !== undefined) {
@@ -84,34 +86,29 @@ export function resolveSshHostName(host: string, options?: ResolveSshHostOptions
  * OpenSSH can select a different HostName depending on those values.
  */
 export function resolveSshRemoteHostName(url: string): string | undefined {
-  const trimmed = url.trim();
-  if (/^[a-z][a-z0-9+.-]*:\/\//iu.test(trimmed)) {
-    const parsed = URL.parse(trimmed);
-    if (parsed === null || !['ssh:', 'git+ssh:', 'ssh+git:'].includes(parsed.protocol)) {
-      return undefined;
-    }
-    return resolveSshHostName(parsed.hostname, {
-      user: parsed.username || undefined,
-      port: parsed.port || undefined,
-    });
-  }
-
-  const match = /^(?:([^@/\s]+)@)?([^@/:\s]{2,}):.+$/u.exec(trimmed);
-  return match?.[2] === undefined
-    ? undefined
-    : resolveSshHostName(match[2], { user: match[1] });
+  const remote = parseSshRemoteUrl(url);
+  return remote === undefined ? undefined : resolveSshHostName(remote.hostname, remote);
 }
 
-/**
- * Return `true` only when `host` is a canonical GitHub SSH host or resolves via
- * local SSH config to a canonical GitHub SSH host (`github.com` or `ssh.github.com`).
- *
- * Never uses suffix matching (`*.github.com`) and fails closed on trailing dots
- * (`github.com.`) or unresolvable hosts.
- */
-export function isGitHubSshHost(
-  host: string,
-  resolveHost: SshHostResolver = resolveSshHostName,
-): boolean {
-  return matchesTargetSshHost(host, 'github.com', resolveHost);
+export async function resolveSshRemoteHostNameAbortable(url: string, signal?: AbortSignal): Promise<string | undefined> {
+  signal?.throwIfAborted();
+  const remote = parseSshRemoteUrl(url);
+  const args = remote === undefined ? undefined : sshConfigArgs(remote.hostname, remote);
+  if (args === undefined) return undefined;
+
+  let output: string | undefined;
+  try {
+    output = await new Promise<string | undefined>((resolve) => {
+      execFile('ssh', args, {
+        encoding: 'utf-8',
+        timeout: DEFAULT_SSH_CONFIG_TIMEOUT_MS,
+        windowsHide: true,
+        killSignal: 'SIGKILL',
+        signal,
+      }, (error, stdout) => resolve(error ? undefined : stdout));
+    });
+  } finally {
+    signal?.throwIfAborted();
+  }
+  return output === undefined ? undefined : parseResolvedHostname(output);
 }

@@ -221,9 +221,9 @@ describe('detectVcsProvider', () => {
       );
     });
 
-    it('scp 形式の SSH ホストエイリアスが ssh.github.com に解決される場合は "github" を返す', () => {
+    it.each(['git@j5ik2o.github.com', 'git@g', 'work'])('%s が ssh.github.com に解決される場合は "github" を返す', (host) => {
       mockExecFileSync.mockImplementation((cmd: string) => {
-        if (cmd === 'git') return 'git@j5ik2o.github.com:org/repo.git\n';
+        if (cmd === 'git') return `${host}:org/repo.git\n`;
         if (cmd === 'ssh') return 'hostname ssh.github.com\nport 443\n';
         throw new Error(`unexpected command: ${cmd}`);
       });

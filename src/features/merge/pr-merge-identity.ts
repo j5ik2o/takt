@@ -2,7 +2,7 @@ import type { PrDetails } from '../../core/workflow/system/pr-execution-context.
 import type { TaskFileData } from '../../infra/task/schema.js';
 import { runGitCommandAbortable } from '../../infra/task/clone-exec.js';
 import { resolvePublishedPrRepositoryUrl, type GitHubPullRequestTarget } from '../../infra/github/pull-request-target.js';
-import { resolveSshRemoteHostName } from '../../infra/git/ssh-config.js';
+import { resolveSshRemoteHostNameAbortable } from '../../infra/git/ssh-config.js';
 
 export async function resolvePrMergeBaseRepositoryUrl(projectDir: string, signal?: AbortSignal, target?: GitHubPullRequestTarget): Promise<string> {
   const remotes = await runGitCommandAbortable(projectDir, ['remote'], signal);
@@ -10,7 +10,7 @@ export async function resolvePrMergeBaseRepositoryUrl(projectDir: string, signal
     ? (await runGitCommandAbortable(projectDir, ['remote', 'get-url', 'origin'], signal)).stdout.trim()
     : projectDir;
   return target === undefined ? origin : resolvePublishedPrRepositoryUrl(origin,
-    `git@${target.hostname}:${target.owner}/${target.repo}.git`, target, resolveSshRemoteHostName);
+    `git@${target.hostname}:${target.owner}/${target.repo}.git`, target, (url) => resolveSshRemoteHostNameAbortable(url, signal));
 }
 
 export function assertSavedPrMergeIdentity(
