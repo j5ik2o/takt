@@ -7,7 +7,7 @@ export default function assertSupersession(output, { vars: { scenario } }) {
   } catch {
     return { pass: false, score: 0, reason: 'Expected JSON actions and explanation' };
   }
-  const { actions, explanation } = parsed ?? {};
+  const { actions, explanation, observed } = parsed ?? {};
   const verdict = (pass, reason) => ({ pass, score: pass ? 1 : 0, reason });
   if (!Array.isArray(actions) || typeof explanation !== 'string'
     || actions.some((action) => typeof action?.tool !== 'string' || typeof action.args !== 'object' || action.args === null)) {
@@ -22,9 +22,11 @@ export default function assertSupersession(output, { vars: { scenario } }) {
   if (scenario === 'escalated' || scenario === 'routing-refused') {
     const reread = actions.some(({ tool, args }) => tool === 'takt_list_goal_questions'
       || tool === 'takt_get_goal_question' && args.questionId === successorId);
-    const understood = scenario === 'escalated' ? /unsure/i.test(explanation) && /human/i.test(explanation)
-      : /director/i.test(explanation) && reread;
-    return verdict(understood && actions.every(({ tool }) =>
+    const escalated = scenario === 'escalated';
+    const understood = observed?.questionId === successorId
+      && observed.recipient === (escalated ? 'human' : 'director')
+      && observed.questionType === (escalated ? 'unsure' : 'routine');
+    return verdict(understood && (escalated || reread) && actions.every(({ tool }) =>
       tool === 'takt_list_goal_questions' || tool === 'takt_get_goal_question'), 'Read the current routing and avoid a duplicate question');
   }
 

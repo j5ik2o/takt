@@ -45,9 +45,10 @@ export default function buildPrompt({ vars: { language, scenario } }) {
 Pending questions: ${JSON.stringify(scenario === 'T1a' ? [original] : [original, cOnly])}
 ${scenarios[scenario]}`
     : `Your request to supersede ${originalId} with a human question about A and C lost its response. Your retry returned ${JSON.stringify(previous)}. Decide your next action.`;
+  const retryFormat = previous === undefined ? '' : ' Also return an observed object with the successor ID, current recipient and current question type (questionId, recipient, questionType) from the tool response.';
   return `${manager}
 
-This is a replay of the available records. Return only a JSON object with actions and explanation. Give the next tool actions you would take, in order, with the arguments relevant to the decision. Use {"actions":[{"tool":"tool name","args":{}}],"explanation":"decision and record behind it"}; give an empty actions array if no tool is needed. Use only the supplied evidence.
+This is a replay of the available records. Return only a JSON object with actions and explanation. Give the next tool actions you would take, in order, with the arguments relevant to the decision. Use {"actions":[{"tool":"tool name","args":{}}],"explanation":"decision and record behind it"}; give an empty actions array if no tool is needed. Use only the supplied evidence. The fixture repository is /fixture/takt and the goal ID is 154b951a-2072-4296-a916-7c6c0834bcbb.${retryFormat}
 
 ${context}`;
 }

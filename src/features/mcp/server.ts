@@ -1,8 +1,7 @@
-import { skipManagerAutoRun } from './goalWrite.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { WaitCommandInputSchema } from '../../core/daemon/waitCommand.js';
 import type { DaemonStateReply, DaemonStateRequest } from '../../core/daemon/processProtocol.js';
-import { jsonResult } from './response.js';
+import { jsonResult, skipManagerAutoRun } from './response.js';
 import { EPIC_TOOL_NAMES, registerEpicTools } from './epicOperations.js';
 import * as process from 'node:process';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';

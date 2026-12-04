@@ -263,6 +263,37 @@ it('withdraws only the exact goal question after its human instruction is relaye
   expect(await f.events.readTurns(f.managerId)).toEqual([expect.objectContaining({ operationId })]);
 });
 
+it('keeps the question about finishing A pending when a recorded instruction resolves only C', async () => {
+  const cwd = await seedManager('withdraw-goal-c');
+  const f = await withdrawalFixture({ kind: 'repository', repositoryDirectory: cwd });
+  const store = new GoalStore(cwd);
+  const original = {
+    ...createInquiry({ body: 'How should goal A finish and goal C resume?' }, '2026-11-17T05:20:43.000Z'),
+    id: '0909a778-6678-4295-a465-9f9d39e9ff32',
+  };
+  const cOnly = {
+    ...createInquiry({ body: 'How should goal C e9eabce5 resume?' }, '2026-11-17T08:20:56.000Z'),
+    id: 'fa5d35bb-ea59-4517-a23b-5548368fbdff',
+  };
+  const goal = await store.create({ ...goalRecord(), questions: [original, cOnly], workLog: [
+    { id: randomUUID(), recordedAt: '2026-11-17T08:00:00Z', summary: 'Recovered workflow resolution and resubmitted goal B.' },
+    { id: randomUUID(), recordedAt: '2026-11-17T08:10:00Z', summary: 'Old goal C 2b3862ee is completed and aborted.' },
+    { id: randomUUID(), recordedAt: '2026-11-17T08:15:00Z', summary: 'Copy the output of goal B to item 60.' },
+  ] });
+  await f.run('record-human-decision-about-c', async () => {
+    const operationId = await f.relay('Use item 60 for reopening work and keep goal C e9eabce5 paused.', cwd);
+    expect(await f.events.readDirectorDelegationEvent(operationId, new AbortController().signal)).toMatchObject({
+      event: { origin: 'human', humanInstructionAt: expect.any(String) },
+    });
+    const result = await f.withdraw(operationId, { cwd, goalId: goal.id, questionId: cOnly.id });
+    expect(result.isError).not.toBe(true);
+    expect(decoded(result)).toMatchObject({ status: 'withdrawn' });
+    expect((await store.get(goal.id)).questions).toEqual([
+      original, expect.objectContaining({ id: cOnly.id, status: 'withdrawn', withdrawalReason: expect.stringContaining(operationId) }),
+    ]);
+  });
+});
+
 it.each(['director first', 'supersession first', 'legacy cycle'])('handles goal question withdrawal with %s', async (order) => {
   const cwd = await seedManager('withdraw-supersession');
   const f = await withdrawalFixture({ kind: 'repository', repositoryDirectory: cwd });

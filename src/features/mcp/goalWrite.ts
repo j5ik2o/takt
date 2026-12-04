@@ -9,11 +9,9 @@ import {
 import { requeueGoalTaskInputSchema, retryGoalTaskInputSchema } from './goalTaskRetrySchemas.js';
 import { publishPrFailedGoalTaskInputSchema } from './goalTaskPrRetrySchemas.js';
 import { removeGoalTaskInputSchema } from './goalTaskRemovalSchemas.js';
+import { skipManagerAutoRun } from './response.js';
 import { stopGoalTaskInputSchema } from './goalTaskStopSchemas.js';
 import { finishGoalInputSchema } from './goalFinishSchemas.js';
-
-// Internal response marker used by the MCP operation wrapper before serialization.
-export const skipManagerAutoRun = Symbol('skipManagerAutoRun');
 
 // 中止したゴールでも後片付けは必要なので、状態を書き換えずに終了・整理できる操作だけを通す。
 const ABORTED_GOAL_ALLOWED_TOOLS = ['withdraw_question', 'remove', 'finish_aborted'] as const;
