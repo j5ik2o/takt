@@ -208,7 +208,12 @@ function previewAgentStep(
   }
 
   if (needsStatusJudgmentPhase(step, false)) {
-    const judgmentBuilder = new StatusJudgmentBuilder(step, { language });
+    const judgmentBuilder = new StatusJudgmentBuilder(step, {
+      language,
+      reportContent: language === 'ja'
+        ? '（Phase 2 のレポートがここに入る）'
+        : '(The Phase 2 report goes here)',
+    });
     console.log('\n--- Phase 3 (Status Judgment) ---\n');
     console.log(judgmentBuilder.build());
   }
