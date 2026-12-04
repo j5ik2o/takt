@@ -135,6 +135,7 @@ export const auditedIntegrationBoundaryTestFiles = Object.freeze([
   'src/__tests__/it-daemon-slack-lifetime.test.ts',
   'src/__tests__/it-project-execution-lock.test.ts',
   'src/__tests__/it-report-inheritance-task-resume.test.ts',
+  'src/__tests__/it-task-interrupted-execution.test.ts',
   // Exercises task persistence through synchronous private-artifact subprocesses.
   'src/__tests__/it-task-list-terminal-output.test.ts',
   'src/__tests__/it-task-owner-identity.test.ts',

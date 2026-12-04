@@ -1,4 +1,5 @@
 import type { TaskRunner, TaskInfo, TaskState } from '../../../infra/task/index.js';
+import type { TaskRecord } from '../../../infra/task/schema.js';
 import { PrivateFileLockAcquisitionError } from '../../../shared/utils/private-file-lock.js';
 import { isPublishedPrivateArtifactError } from '../../../shared/utils/private-file.js';
 import {
@@ -216,17 +217,17 @@ function takeSavedCloneGates(
  * is decided again on a later run instead of being saved under a gate this process never held.
  */
 export async function withStaleSwapCloneGates<Result>(
-  taskRunner: TaskRunner, cwd: string, decide: (names: readonly string[]) => Promise<Result>,
+  taskRunner: TaskRunner, cwd: string, decide: (candidates: readonly TaskRecord[]) => Promise<Result>,
 ): Promise<Result> {
   // A runner without the snapshot port has no saved PR merge recovery to protect.
   if (typeof taskRunner.staleInterruptedTaskCandidates !== 'function') return decide([]);
   const candidates = taskRunner.staleInterruptedTaskCandidates();
   const gates: HeldClaimGate[] = [];
-  const saveable: string[] = [];
+  const saveable: TaskRecord[] = [];
   try {
     for (const candidate of candidates) {
       if (candidate.merge_task !== true) {
-        saveable.push(candidate.name);
+        saveable.push(candidate);
         continue;
       }
       const gate = await acquireSavedPrMergeCloneGate(cwd, {
@@ -239,7 +240,7 @@ export async function withStaleSwapCloneGates<Result>(
       gates.push({ taskName: candidate.name, clonePath: candidate.worktree_path ?? '',
         lease: gate.key, release: gate.release });
       // #294: the same saved record is read again under the gate before its failure is saved.
-      if (taskRunner.isStaleInterruptedCandidateCurrent(candidate)) saveable.push(candidate.name);
+      if (taskRunner.isStaleInterruptedCandidateCurrent(candidate)) saveable.push(candidate);
     }
     return await decide(saveable);
   } finally {

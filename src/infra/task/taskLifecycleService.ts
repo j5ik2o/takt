@@ -14,6 +14,7 @@ import {
   buildTerminalTaskRecord,
   generateTaskName,
   appendPendingCompletionPublication,
+  matchesRunningTaskExecution,
 } from './taskRecordMutations.js';
 import { resolveCompletionAttemptRef, sameCompletionAttemptRef } from './goalCompletionContract.js';
 import { findActiveTaskTargetConflict } from './activeTaskTarget.js';
@@ -104,6 +105,16 @@ function assertPlannedPrMergeCloneUnused(
 /** The same path comparison everywhere: both sides are resolved against the working directory. */
 export function normalizeClonePath(clonePath: string): string {
   return resolvePath(clonePath);
+}
+
+function matchesInterruptedCandidate(current: TaskRecord, candidate: TaskRecord): boolean {
+  return matchesRunningTaskExecution(current, candidate)
+    && (current.merge_task === true) === (candidate.merge_task === true)
+    && (candidate.merge_task !== true || (
+      current.worktree_path === candidate.worktree_path
+      && current.merge_clone_prepared === candidate.merge_clone_prepared
+      && current.merge_clone_prepared_operation_id === candidate.merge_clone_prepared_operation_id
+    ));
 }
 
 /**
@@ -879,35 +890,23 @@ export class TaskLifecycleService {
    * swap value means the snapshot no longer describes the task, and nothing is saved for it.
    */
   isStaleInterruptedCandidateCurrent(candidate: TaskRecord): boolean {
-    // This re-check is only about the saved record: it does not judge staleness again. The store
-    // update that saves the failure re-checks status, owner and staleness before writing.
     const current = this.store.read().tasks.find((task) => task.name === candidate.name);
-    return current !== undefined
-      && current.status === candidate.status;
+    return current !== undefined && matchesInterruptedCandidate(current, candidate);
   }
 
-  /**
-   * Record the stale candidates given by `names` as failed and report each one. The caller has
-   * already re-checked its own candidates under their clone gates, so only those names are saved.
-   */
+  /** Fail only the executions that still match the snapshots originally judged stale. */
   saveInterruptedRunningTasks(
-    names: readonly string[], onRecovered?: (task: TaskState) => void,
+    candidates: readonly TaskRecord[], onRecovered?: (task: TaskState) => void,
   ): number {
-    const selected = new Set(names);
-    if (selected.size === 0) return 0;
-    // The owner identity of each selected attempt, as it was when the caller judged it stale.
-    const candidateByName = new Map(this.store.read().tasks
-      .filter((task) => selected.has(task.name))
-      .map((task) => [task.name, task]));
+    if (candidates.length === 0) return 0;
+    const candidateByName = new Map(candidates.map((task) => [task.name, task]));
     const recovered: TaskRecord[] = [];
     let written = false;
     try {
       this.store.update((current) => {
         const tasks = current.tasks.map((task) => {
-          // The same attempt is identified by its owner record; the caller judges staleness.
           const candidate = candidateByName.get(task.name);
-          if (candidate === undefined || !selected.has(task.name) || task.status !== 'running'
-            || task.owner_pid !== candidate.owner_pid || task.owner_start_time !== candidate.owner_start_time) return task;
+          if (candidate === undefined || !matchesInterruptedCandidate(task, candidate)) return task;
           const reason = 'Task was interrupted before this TAKT run started. Requeue it explicitly to run again.';
           let retryMetadata: ResolvedTaskRetryMetadata;
           try {
@@ -951,9 +950,7 @@ export class TaskLifecycleService {
   }
 
   failInterruptedRunningTasks(goalId?: string, onRecovered?: (task: TaskState) => void): number {
-    return this.saveInterruptedRunningTasks(
-      this.staleInterruptedTaskCandidates(goalId).map((task) => task.name), onRecovered,
-    );
+    return this.saveInterruptedRunningTasks(this.staleInterruptedTaskCandidates(goalId), onRecovered);
   }
 
   /**

@@ -191,8 +191,8 @@ export class TaskRunner {
     return this.lifecycle.isStaleInterruptedCandidateCurrent(candidate);
   }
 
-  saveInterruptedRunningTasks(names: readonly string[], onRecovered?: (task: TaskState) => void): number {
-    return this.lifecycle.saveInterruptedRunningTasks(names, onRecovered);
+  saveInterruptedRunningTasks(candidates: readonly TaskRecord[], onRecovered?: (task: TaskState) => void): number {
+    return this.lifecycle.saveInterruptedRunningTasks(candidates, onRecovered);
   }
 
   clearCompletionPublicationPending(
