@@ -5,12 +5,8 @@ vi.mock('node:child_process', () => ({
   execFileSync: (...args: unknown[]) => mockExecFileSync(...args),
 }));
 
-import {
-  canonicalizeGitHubHost,
-  isGitHubSshHost,
-  matchesTargetSshHost,
-  resolveSshHostName,
-} from '../infra/git/ssh-config.js';
+import { isGitHubSshHost, resolveSshHostName } from '../infra/git/ssh-config.js';
+import { canonicalizeGitHubHost, matchesTargetSshHost } from '../infra/git/ssh-host.js';
 import {
   parseGitHubPullRequestTarget,
   resolvePublishedPrRepositoryUrl,

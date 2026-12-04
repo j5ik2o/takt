@@ -12,12 +12,12 @@ import { REPOSITORY_IDENTITY_ENV_KEYS } from '../../shared/utils/repository-iden
 import {
   detectVcsProviderForHostname,
   getOriginRemoteUrl,
-  isSshRemoteUrl,
   parseRemoteRepositoryUrl,
   type RemoteRepository,
   type VcsProviderType,
 } from './detect.js';
-import { canonicalizeGitHubHost, resolveSshHostName } from './ssh-config.js';
+import { resolveSshRemoteHostName } from './ssh-config.js';
+import { canonicalizeGitHubHost } from './ssh-host.js';
 
 const GITHUB_DEFAULT_HOST = 'github.com';
 // gh sends these to a GitHub Enterprise Server host (`gh help environment`).
@@ -127,10 +127,10 @@ export function buildRepositoryIdentityEnv(
 }
 
 function normalizeSshAliasRemote(url: string, remote: RemoteRepository): RemoteRepository {
-  if (detectVcsProviderForHostname(remote.hostname) !== undefined || !isSshRemoteUrl(url)) {
+  if (detectVcsProviderForHostname(remote.hostname) !== undefined) {
     return remote;
   }
-  const resolved = resolveSshHostName(remote.hostname);
+  const resolved = resolveSshRemoteHostName(url);
   if (resolved === undefined) {
     return remote;
   }

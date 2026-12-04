@@ -1,4 +1,4 @@
-const GITHUB_SSH_CANONICAL_HOSTS: ReadonlySet<string> = new Set(['github.com', 'ssh.github.com']);
+import { matchesTargetSshHost } from '../git/ssh-host.js';
 
 export interface GitHubPullRequestTarget {
   readonly hostname: string;
@@ -30,36 +30,11 @@ export function assertGitHubPullRequestTarget(value: string, target: GitHubPullR
   }
 }
 
-function matchesPublishedTargetSshHost(
-  originHost: string,
-  targetHostname: string,
-  resolveHost?: (host: string) => string | undefined,
-): boolean {
-  const normalizedOrigin = originHost.toLowerCase();
-  const normalizedTarget = targetHostname.toLowerCase();
-  if (normalizedOrigin === normalizedTarget) {
-    return true;
-  }
-  if (normalizedTarget === 'github.com' && GITHUB_SSH_CANONICAL_HOSTS.has(normalizedOrigin)) {
-    return true;
-  }
-  if (resolveHost === undefined) {
-    return false;
-  }
-  const resolved = resolveHost(originHost);
-  if (resolved === undefined) {
-    return false;
-  }
-  const normalizedResolved = resolved.toLowerCase();
-  return normalizedResolved === normalizedTarget
-    || (normalizedTarget === 'github.com' && GITHUB_SSH_CANONICAL_HOSTS.has(normalizedResolved));
-}
-
 export function resolvePublishedPrRepositoryUrl(
   originUrl: string,
   repositorySshUrl: string,
   target: GitHubPullRequestTarget,
-  resolveHost?: (host: string) => string | undefined,
+  resolveRemoteHost?: (url: string) => string | undefined,
 ): string {
   const repositoryMatch = /^git@([^:\s/]+):([A-Za-z0-9-]+\/[A-Za-z0-9_.-]+)\.git$/u.exec(repositorySshUrl);
   if (!repositoryMatch?.[2] || repositoryMatch[1]?.toLowerCase() !== target.hostname
@@ -69,13 +44,14 @@ export function resolvePublishedPrRepositoryUrl(
   const repository = repositoryMatch[2];
   const originMatch = /^(git@([^:\s/]+):|(?:https|ssh):\/\/[^\s/?#]+\/)([^\s/?#]+\/[^\s/?#]+)\/?$/u.exec(originUrl);
   if (originMatch?.[1] && originMatch[3]) {
+    const resolveHost = () => resolveRemoteHost?.(originUrl);
     let hostMatches: boolean;
     if (originMatch[2] !== undefined) {
-      hostMatches = matchesPublishedTargetSshHost(originMatch[2], target.hostname, resolveHost);
+      hostMatches = matchesTargetSshHost(originMatch[2], target.hostname, resolveHost);
     } else {
       const parsed = new URL(originUrl);
       hostMatches = parsed.protocol === 'ssh:'
-        ? matchesPublishedTargetSshHost(parsed.hostname, target.hostname, resolveHost)
+        ? matchesTargetSshHost(parsed.hostname, target.hostname, resolveHost)
         : parsed.hostname.toLowerCase() === target.hostname.toLowerCase();
     }
     if (hostMatches) {

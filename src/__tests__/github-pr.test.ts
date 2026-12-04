@@ -2246,7 +2246,7 @@ describe('GitHub PR command boundary', () => {
         });
         expect(execFileSync).toHaveBeenCalledWith(
           'ssh',
-          ['-G', '--', 'j5ik2o.github.com'],
+          ['-G', '-l', 'git', '--', 'j5ik2o.github.com'],
           expect.objectContaining({ encoding: 'utf-8' }),
         );
       },
@@ -2302,6 +2302,21 @@ describe('GitHub PR command boundary', () => {
     ] as const)('rejects fake or trailing-dot SSH alias %s resolving to %j', async (originUrl, sshOutput) => {
       execFileSync.mockReturnValue(sshOutput);
       queueCacciaPullRequestDetails('git@github.com:org/repo.git', originUrl, originUrl);
+
+      await expect(fetchCacciaPullRequestDetails(7, '/project')).rejects.toThrow(
+        'Invalid GitHub origin host for pull request #7',
+      );
+    });
+
+    it('rejects an SSH alias whose HostName differs for the remote user and port', async () => {
+      const origin = 'ssh://git@j5ik2o.github.com:443/org/repo.git';
+      execFileSync.mockImplementation((_file, args) =>
+        Array.isArray(args) && args.includes('-l') && args.includes('git') &&
+        args.includes('-p') && args.includes('443')
+          ? 'hostname other.example.com\n'
+          : 'hostname github.com\n',
+      );
+      queueCacciaPullRequestDetails('git@github.com:org/repo.git', origin, origin);
 
       await expect(fetchCacciaPullRequestDetails(7, '/project')).rejects.toThrow(
         'Invalid GitHub origin host for pull request #7',

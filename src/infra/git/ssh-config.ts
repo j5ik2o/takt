@@ -17,16 +17,16 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import { matchesTargetSshHost, type SshHostResolver } from './ssh-host.js';
 
 const SSH_HOST_ALIAS_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$/;
 const RESOLVED_HOSTNAME_REGEX = /^[a-z0-9.-]+$/i;
-const GITHUB_SSH_CANONICAL_HOSTS: ReadonlySet<string> = new Set(['github.com', 'ssh.github.com']);
 const DEFAULT_SSH_CONFIG_TIMEOUT_MS = 3_000;
-
-export type SshHostResolver = (host: string) => string | undefined;
 
 export interface ResolveSshHostOptions {
   readonly timeoutMs?: number;
+  readonly user?: string;
+  readonly port?: string;
 }
 
 /**
@@ -40,9 +40,21 @@ export function resolveSshHostName(host: string, options?: ResolveSshHostOptions
     return undefined;
   }
 
+  const args = ['-G'];
+  if (options?.user !== undefined) {
+    if (!/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/u.test(options.user)) {
+      return undefined;
+    }
+    args.push('-l', options.user);
+  }
+  if (options?.port !== undefined) {
+    args.push('-p', options.port);
+  }
+  args.push('--', host);
+
   let output: string;
   try {
-    const raw = execFileSync('ssh', ['-G', '--', host], {
+    const raw = execFileSync('ssh', args, {
       encoding: 'utf-8',
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: options?.timeoutMs ?? DEFAULT_SSH_CONFIG_TIMEOUT_MS,
@@ -68,12 +80,26 @@ export function resolveSshHostName(host: string, options?: ResolveSshHostOptions
 }
 
 /**
- * Canonicalize GitHub's official SSH-over-HTTPS endpoint (`ssh.github.com`)
- * to the web/API host `github.com`.
+ * Evaluate SSH config with the same explicit user and port as the Git remote.
+ * OpenSSH can select a different HostName depending on those values.
  */
-export function canonicalizeGitHubHost(hostname: string): string {
-  const normalized = hostname.toLowerCase();
-  return GITHUB_SSH_CANONICAL_HOSTS.has(normalized) ? 'github.com' : normalized;
+export function resolveSshRemoteHostName(url: string): string | undefined {
+  const trimmed = url.trim();
+  if (/^[a-z][a-z0-9+.-]*:\/\//iu.test(trimmed)) {
+    const parsed = URL.parse(trimmed);
+    if (parsed === null || !['ssh:', 'git+ssh:', 'ssh+git:'].includes(parsed.protocol)) {
+      return undefined;
+    }
+    return resolveSshHostName(parsed.hostname, {
+      user: parsed.username || undefined,
+      port: parsed.port || undefined,
+    });
+  }
+
+  const match = /^(?:([^@/\s]+)@)?([^@/:\s]{2,}):.+$/u.exec(trimmed);
+  return match?.[2] === undefined
+    ? undefined
+    : resolveSshHostName(match[2], { user: match[1] });
 }
 
 /**
@@ -87,36 +113,5 @@ export function isGitHubSshHost(
   host: string,
   resolveHost: SshHostResolver = resolveSshHostName,
 ): boolean {
-  const normalized = host.toLowerCase();
-  if (GITHUB_SSH_CANONICAL_HOSTS.has(normalized)) {
-    return true;
-  }
-  const resolved = resolveHost(host);
-  return resolved !== undefined && GITHUB_SSH_CANONICAL_HOSTS.has(resolved.toLowerCase());
-}
-
-/**
- * Return `true` when an SSH origin host matches `targetHostname` directly or
- * after resolving through local SSH config.
- */
-export function matchesTargetSshHost(
-  originHost: string,
-  targetHostname: string,
-  resolveHost: SshHostResolver = resolveSshHostName,
-): boolean {
-  const normalizedOrigin = originHost.toLowerCase();
-  const normalizedTarget = targetHostname.toLowerCase();
-  if (normalizedOrigin === normalizedTarget) {
-    return true;
-  }
-  if (normalizedTarget === 'github.com' && GITHUB_SSH_CANONICAL_HOSTS.has(normalizedOrigin)) {
-    return true;
-  }
-  const resolved = resolveHost(originHost);
-  if (resolved === undefined) {
-    return false;
-  }
-  const normalizedResolved = resolved.toLowerCase();
-  return normalizedResolved === normalizedTarget
-    || (normalizedTarget === 'github.com' && GITHUB_SSH_CANONICAL_HOSTS.has(normalizedResolved));
+  return matchesTargetSshHost(host, 'github.com', resolveHost);
 }

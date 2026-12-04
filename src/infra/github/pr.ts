@@ -14,7 +14,7 @@ import { isTaktManagedPrBody } from '../git/format.js';
 import { checkGhCli } from './issue.js';
 import { resolveRepositoryNameWithOwner } from './repository.js';
 import { assertGitHubPullRequestTarget, resolvePublishedPrRepositoryUrl, type GitHubPullRequestTarget } from './pull-request-target.js';
-import { isGitHubSshHost, resolveSshHostName } from '../git/ssh-config.js';
+import { isGitHubSshHost, resolveSshRemoteHostName } from '../git/ssh-config.js';
 import type {
   CreatePrOptions,
   CreatePrResult,
@@ -1629,7 +1629,7 @@ function resolveCacciaHeadRepositoryUrl(
   target?: GitHubPullRequestTarget,
 ): string {
   if (target !== undefined) {
-    return resolvePublishedPrRepositoryUrl(originUrl, headRepositorySshUrl, target, resolveSshHostName);
+    return resolvePublishedPrRepositoryUrl(originUrl, headRepositorySshUrl, target, resolveSshRemoteHostName);
   }
   const headMatch = /^git@github\.com:([A-Za-z0-9-]+\/[A-Za-z0-9_.-]+)\.git$/u.exec(headRepositorySshUrl);
   if (!headMatch?.[1]) {
@@ -1644,13 +1644,13 @@ function resolveCacciaHeadRepositoryUrl(
     throw new Error(`Invalid GitHub origin URL for pull request #${prNumber}`);
   }
   if (originMatch[2] !== undefined) {
-    if (!isGitHubSshHost(originMatch[2])) {
+    if (!isGitHubSshHost(originMatch[2], () => resolveSshRemoteHostName(originUrl))) {
       throw new Error(`Invalid GitHub origin host for pull request #${prNumber}`);
     }
   } else {
     const parsed = new URL(originUrl);
     const validHost = parsed.protocol === 'ssh:'
-      ? isGitHubSshHost(parsed.hostname)
+      ? isGitHubSshHost(parsed.hostname, () => resolveSshRemoteHostName(originUrl))
       : parsed.hostname.toLowerCase() === 'github.com';
     if (!validHost) {
       throw new Error(`Invalid GitHub origin host for pull request #${prNumber}`);

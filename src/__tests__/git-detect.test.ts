@@ -216,7 +216,7 @@ describe('detectVcsProvider', () => {
       expect(detectVcsProvider('/project')).toBe('github');
       expect(mockExecFileSync).toHaveBeenCalledWith(
         'ssh',
-        ['-G', '--', 'j5ik2o.github.com'],
+        ['-G', '-l', 'git', '--', 'j5ik2o.github.com'],
         expect.any(Object),
       );
     });
