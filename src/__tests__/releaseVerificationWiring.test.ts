@@ -246,7 +246,7 @@ function executeHeavyItFixture(
   entrypoint: string,
   args: string[],
   heavyItEnv: NodeJS.ProcessEnv,
-  configuredSearch?: 'root' | 'dir',
+  options: { configuredSearch?: 'root' | 'dir'; vitestExitCode?: number } = {},
 ) {
   const root = mkdtempSync(join(tmpdir(), 'takt-heavy-it-guard-'));
   try {
@@ -262,6 +262,7 @@ function executeHeavyItFixture(
     writeFileSync(join(testDir, 'it-collision-it-heavy-guard-target.test.ts'), 'test("outside selection", () => expect(1).toBe(1));');
     writeFileSync(join(callerTestDir, 'it-heavy-guard-target.test.ts'), 'test("caller directory", () => expect(1).toBe(1));');
 
+    const { configuredSearch, vitestExitCode } = options;
     let locationArgs = ['--root', root];
     if (configuredSearch !== undefined) {
       const configPath = join(root, 'vitest.config.ts');
@@ -282,6 +283,16 @@ export default {
     const npmStub = join(root, 'npm-cli.js');
     const preparationLog = join(root, 'npm-args.json');
     const reportPath = join(root, 'vitest-report.json');
+    const reporterArgs = ['--reporter=json', '--outputFile.json', reportPath];
+    if (vitestExitCode !== undefined) {
+      const reporterPath = join(root, 'exit-reporter.mjs');
+      writeFileSync(reporterPath, `
+export default class {
+  onTestRunStart() { process.exit(${vitestExitCode}); }
+}
+      `);
+      reporterArgs.push('--reporter', reporterPath);
+    }
     writeFileSync(npmStub, `
 import { writeFileSync } from 'node:fs';
 writeFileSync(process.env.TAKT_PREPARATION_LOG, JSON.stringify(process.argv.slice(2)));
@@ -292,7 +303,7 @@ writeFileSync(process.env.TAKT_PREPARATION_LOG, JSON.stringify(process.argv.slic
     ));
     const result = spawnSync(process.execPath, [
       join(process.cwd(), entrypoint), ...args, ...locationArgs, '--globals',
-      '--reporter=json', '--outputFile.json', reportPath,
+      ...reporterArgs,
     ], {
       encoding: 'utf8',
       cwd,
@@ -446,7 +457,7 @@ describe('release verification wiring', () => {
   it.each(['root', 'dir'] as const)('should use the scan directory from Vitest config (%s)', (setting) => {
     const result = executeHeavyItFixture('node_modules/vitest/vitest.mjs', [
       'run', 'src/__tests__/it-collision-it-heavy-guard-target.test.ts',
-    ], {}, setting);
+    ], {}, { configuredSearch: setting });
 
     expect(result.status, result.stderr).toBe(0);
     expect(result.passedTestTitles).toEqual(['outside selection']);
@@ -490,6 +501,15 @@ describe('release verification wiring', () => {
 
     expect(result.status, result.stderr).toBe(0);
     expect(result.passedTestTitles).toEqual(['outside selection', 'requested']);
+  });
+
+  it('should report the Vitest exit status when the runner exits before writing results', () => {
+    const result = executeHeavyItFixture('scripts/run-heavy-it-parallel.mjs', [
+      'src/__tests__/it-heavy-guard-target.test.ts',
+    ], {}, { vitestExitCode: 17 });
+
+    expect(result.status).toBe(17);
+    expect(result.stderr).toContain('[takt] Heavy IT Vitest exited with status=17 signal=null');
   });
 
   it('should fail when the release log rejects the final result write', async () => {

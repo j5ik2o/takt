@@ -348,6 +348,5 @@ export async function runNpmTest(args, runCommand = runNpmCommand, unitShardCoun
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
-  const code = await runNpmTest(process.argv.slice(2));
-  process.exit(code);
+  process.exitCode = await runNpmTest(process.argv.slice(2));
 }
