@@ -1,4 +1,4 @@
-import { existsSync, writeFileSync } from 'node:fs';
+import { existsSync, renameSync, writeFileSync } from 'node:fs';
 import { setTimeout } from 'node:timers/promises';
 import { BuiltinProjectRuntime } from '../../features/workerPool/builtinProjectRuntime.js';
 
@@ -13,4 +13,6 @@ while (!existsSync(mockCalls)) {
   if (Date.now() >= deadline) throw new Error('Mock provider was not reached');
   await setTimeout(25);
 }
-writeFileSync(ready, JSON.stringify({ kind: started.kind, pid: process.pid }));
+const temporary = `${ready}.tmp`;
+writeFileSync(temporary, JSON.stringify({ kind: started.kind, pid: process.pid }));
+renameSync(temporary, ready);

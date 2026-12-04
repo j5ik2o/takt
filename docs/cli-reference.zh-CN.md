@@ -415,7 +415,7 @@ server 暴露以下工具：
 
 `takt_stop_goal_task` 可在 `manager` 和 `all` 工具集中使用。传入绝对路径的 `cwd`。从 `takt_list_tasks` 返回的同一个任务条目中，将 `name` 的值作为 `taskName`，并使用该条目的 `goalId` 和 `executionId`。所属PID必须仍存活。已保存启动时间时，必须获取当前启动时间并确认一致。未保存启动时间时，只要 goalId、taskName、executionId 一致、任务仍在运行且所属PID存活，就接受请求。标识不匹配、任务未运行或所属进程已结束时，返回原因且不保存停止请求。已保存启动时间但无法获取当前值时，也会拒绝请求。工具只保存请求；worker 每500毫秒检查一次并自行中断，执行和清理结束前任务保持 `running`。结束后保存 `failed` 和任务停止原因，可与整个 goal 的中止区分。其他任务和 goal 继续运行。只有在评估重复请求时，同一执行仍为 `running` 且能够验证所属进程，才返回已保存的请求；重试使用新的执行ID。
 
-若运行中目标任务的所有者进程已退出，可用 `takt_recover_goal_task` 单独恢复该任务。请从与所有者处于同一主机和 PID 命名空间的 MCP 服务器调用，并传入 `cwd` 以及 `takt_list_tasks` 返回的 `goalId`、`name`（作为 `taskName`）和 `executionId`。恢复会记录中断失败，并保留工作克隆和恢复位置。`persistence: unconfirmed` 表示记录已可见，但无法确认其持久性。重新入队或重试前，请检查 `reconcile` 中观测时的本地引用以及克隆状态。`worktreeDirty` 始终缺失，远程状态由调用方确认。
+若目标任务在本地运行且所有者进程已退出，可用 `takt_recover_goal_task` 单独恢复该任务。远程分配的任务会返回 `remote_owned`。请从与所有者处于同一主机和 PID 命名空间的 MCP 服务器调用，并传入 `cwd` 以及 `takt_list_tasks` 返回的 `goalId`、`name`（作为 `taskName`）和 `executionId`。恢复会记录中断失败，并保留工作克隆和恢复位置。`persistence: unconfirmed` 表示记录已可见，但无法确认其持久性。重新入队或重试前，请检查 `reconcile` 中观测时的本地引用以及克隆状态。`worktreeDirty` 始终缺失，远程状态由调用方确认。
 
 daemon 在处理每个项目的事件前，将中断的任务恢复为 `failed` 并创建 goal 任务完成事件，即使没有 pending 任务也会执行恢复。仅当所属PID缺失、已死亡，或已知保存的启动时间与当前启动时间不一致时，才进行恢复。如果PID仍存活，仅凭保存的或当前的启动时间不可用，不会恢复任务，而是保留 `running` 状态。
 

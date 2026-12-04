@@ -261,6 +261,7 @@ describe('goal task recovery over MCP', () => {
     });
     expect((await call()).result).toMatchObject({
       result: 'recovered', completionNotice: { delivery: 'retry_needed', mark: 'not_attempted' },
+      warnings: [expect.stringContaining('delivery failed')],
     });
     expect((await call()).result).toMatchObject({
       result: 'already_settled', completionNotice: { delivery: 'skipped_replay', mark: 'absent' },

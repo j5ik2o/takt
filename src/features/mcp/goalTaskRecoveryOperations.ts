@@ -44,6 +44,7 @@ function publishRecoveryNotice(
       }
     }, cwd, toTaskState(tasksFile, saved), { quiet: true });
     if (delivery.kind === 'retry_needed') {
+      warnings.push(delivery.error);
       return { delivery: 'retry_needed', mark: 'not_attempted' };
     }
     if (delivery.clearError !== undefined) warnings.push(delivery.clearError);
