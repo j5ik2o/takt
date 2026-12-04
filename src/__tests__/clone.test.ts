@@ -423,8 +423,8 @@ describe('worktree reference resolution', () => {
 
       if (isCloneCommand(argsArr)) {
         if (argsArr.includes('--reference')) {
-          child.stderr.emit('data', 'fatal: reference repository is a linked checkout and is not supported yet');
           setImmediate(() => {
+            child.stderr.emit('data', Buffer.from('fatal: reference repository is a linked checkout and is not supported yet'));
             child.emit('close', 1);
           });
           return child as never;
@@ -1285,7 +1285,7 @@ describe('branchExists remote tracking branch fallback', () => {
 
       setImmediate(() => {
         if (argsArr[0] === 'fetch' && !detached) {
-          child.stderr.emit('data', 'fatal: refusing to fetch into checked-out branch');
+          child.stderr.emit('data', Buffer.from('fatal: refusing to fetch into checked-out branch'));
           child.emit('close', 128);
           return;
         }
@@ -1496,7 +1496,7 @@ describe('branchExists remote tracking branch fallback', () => {
           return;
         }
         if (argsArr[0] === 'fetch' && argsArr.includes('--no-write-fetch-head') && !detached) {
-          child.stderr.emit('data', 'fatal: refusing to fetch into checked-out branch');
+          child.stderr.emit('data', Buffer.from('fatal: refusing to fetch into checked-out branch'));
           child.emit('close', 128);
           return;
         }
@@ -1629,7 +1629,7 @@ describe('branchExists remote tracking branch fallback', () => {
 
       setImmediate(() => {
         if (argsArr[0] === 'fetch' && argsArr.includes('--no-write-fetch-head') && argsArr.includes(hiddenProjectDir)) {
-          child.stderr.emit('data', `fatal: fetch from ${hiddenProjectDir} failed`);
+          child.stderr.emit('data', Buffer.from(`fatal: fetch from ${hiddenProjectDir} failed`));
           child.emit('close', 1);
           return;
         }
@@ -1884,7 +1884,7 @@ describe('prefetch existing branch on origin before clone (#557)', () => {
         if (argsArr[0] === 'fetch') {
           fetchCount += 1;
           if (fetchCount === 2) {
-            child.stderr.emit('data', 'fatal: secret repository path');
+            child.stderr.emit('data', Buffer.from('fatal: secret repository path'));
             child.emit('close', 1);
             return;
           }
@@ -1972,7 +1972,7 @@ describe('prefetch existing branch on origin before clone (#557)', () => {
 
       setImmediate(() => {
         if (argsArr[0] === 'fetch' && argsArr[2] === 'origin') {
-          child.stderr.emit('data', `fatal: ${hiddenProjectDir} was not found`);
+          child.stderr.emit('data', Buffer.from(`fatal: ${hiddenProjectDir} was not found`));
           child.emit('close', 1);
           return;
         }
@@ -2323,7 +2323,7 @@ describe('shallow clone fallback', () => {
           return;
         }
         if (isCloneCommand(argsArr) && argsArr.includes('--reference')) {
-          child.stderr.emit('data', shallowMessage ?? `fatal: reference repository '${hiddenMainRepoPath}' is shallow`);
+          child.stderr.emit('data', Buffer.from(shallowMessage ?? `fatal: reference repository '${hiddenMainRepoPath}' is shallow`));
           child.emit('close', 1);
           return;
         }
@@ -2379,7 +2379,7 @@ describe('shallow clone fallback', () => {
           return;
         }
         if (isCloneCommand(argsArr)) {
-          child.stderr.emit('data', stderr);
+          child.stderr.emit('data', Buffer.from(stderr));
           child.emit('close', 1);
           return;
         }

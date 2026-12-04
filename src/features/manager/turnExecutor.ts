@@ -18,6 +18,7 @@ import type { ImageAttachmentReference } from '../../shared/types/image-attachme
 import { expandImageAttachmentPlaceholders } from '../../infra/providers/imageAttachmentPrompt.js';
 import { withProgressNotesGuidance } from '../../shared/prompts/progress-notes.js';
 import { getLabel } from '../../shared/i18n/index.js';
+import { evaluateManagerBashCommand } from './bashGitWriteGuard.js';
 
 const managerToolNames = [
   ...TAKT_MCP_MANAGER_TOOL_NAMES, 'takt_pause_goal', 'takt_resume_goal', 'takt_abort_goal', 'takt_finish_goal',
@@ -93,6 +94,7 @@ export function createManagerTurnExecutor(cwd: string, plan: ManagerConversation
             ...(plan.ctx.providerType === 'opencode' && input.openCodeWorkspaceAccess !== undefined
               ? { openCodeWorkspaceAccess: input.openCodeWorkspaceAccess } : {}),
             aiReviewPermissions: plan.ctx.aiReviewPermissions,
+            bashCommandGuard: evaluateManagerBashCommand,
             ...(native && input.imageAttachments?.length ? { imageAttachments: input.imageAttachments } : {}),
             ...(servers?.[TAKT_MANAGER_MCP_SERVER_NAME] !== undefined
               && (plan.ctx.providerType === 'claude' || plan.ctx.providerType === 'claude-sdk')

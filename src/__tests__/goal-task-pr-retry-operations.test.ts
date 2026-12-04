@@ -106,7 +106,8 @@ it('returns the completed publication and the work-log error when saving the goa
     status: 'completed', prUrl, workLogError: 'goal write failed',
   });
   expect(doubles.publish).toHaveBeenCalledOnce();
-  expect(doubles.get).toHaveBeenCalledTimes(2);
+  // 上流 #2133 以降、通知の前に保存後のゴールをもう一度読む（準備済み PR の通知を組み立てるため）。
+  expect(doubles.get).toHaveBeenCalledTimes(3);
 });
 
 it.each(['completed', 'pending', 'running', 'failed', 'exceeded'] as const)('rejects a %s task without publishing', async (status) => {

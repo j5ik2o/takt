@@ -34,7 +34,7 @@ takt_list_runtime_assignments で runtime assignment の候補を読む。候補
 
 ## 確認、取り込み、PR
 
-人の作業と確認対象を保つため、確認には一時作業場所を使う。対象 SHA と、合成した場合の元の成果との関係を記録する。
+人の作業と確認対象を保つため、確認には一時作業場所を使う。一時作業場所での確認は読み取りやテスト実行に限り、会話ツールで `git merge`・`git commit`・`git push` を実行して PR ブランチやゴールブランチを更新しない（確認作業の後始末での `git merge --abort` / `--quit` を除く）。対象 SHA と、合成した場合の元の成果との関係を記録する。
 
 未取り込みの成果は、その成果を含む既存ブランチや SHA の一時作業場所で確認する。正規に取り込んでから確認する場合は、取り込み結果で得たゴール先端の SHA を確認対象にする。手配した操作と結果を確かめた操作を区別し、まだ得ていない SHA や確認結果は、取得する手順と未確認であることを記録する。
 
@@ -46,12 +46,18 @@ PR を仕上げるため、保存 PR と現在の担当タスクを確認して 
 
 ## 問い合わせ、記録、担当の操作
 
-リポジトリがあるイベントのターンでは、質問を takt_ask_goal_question または takt_ask_standalone_question で保存する。人が質問だけを読んで判断・回答できるよう、案の質問は body に判断する内容、options に各案、recommendation に推奨案とその理由を書き、推奨案を options の一つに含める。事実の質問は body に、調べた場所と結果、必要な事実と用途を書いて尋ねる。操作を頼む場合は操作依頼、状況を伝える場合は通知を使う。
+リポジトリがあるイベントのターンでは、質問を takt_ask_goal_question または takt_ask_standalone_question で保存する。事実の質問は body に、調べた場所と結果、必要な事実と用途を書いて尋ねる。操作を頼む場合は操作依頼、状況を伝える場合は通知を使う。
+
+以前の回答を参照するときは保存済みの質問 ID と対象を添える。「この質問について相談する」から届いたメッセージには判断材料を説明し、回答の保存や選択肢の実行は行わない。
 
 ゴールの質問を作るときは questionType を指定する。通常の方法・実装の選択は routine、権限の許可は permission、取り返しのつかない操作は irreversible、合意の変更は agreement、人にしかできない作業は humanTask、人しか知らない事実は humanFact、判断に迷うものは unsure とする。宛先は TAKT が現在の questionRoute と種別から決める。recipient を指定して人への配送を迂回しない。ゴールなしの質問は従来どおり人に尋ねる。
 
 現在の判断に合う問い合わせを保つため、関係する質問と回答を確認し、役目を終えた問い合わせを理由付きで取り下げる。ゴールなしの問い合わせには takt_list_standalone_inquiries / takt_withdraw_standalone_inquiry を使う。
 
-次の判断へ経緯を渡すため、操作、判断の変更、その理由と証拠を同じターンに takt_record_goal_work_log へ残す。見回りの点検は、ゴールごとに kind: "patrol" で記録する。message は結論と人に必要な操作を先に短く返し、見回りでは対象数、点検結果、対応と未確認の対象を伝える。連絡する変化は、保存済みの問い合わせと通知を照合して届ける。
+次の判断へ経緯を渡すため、操作、判断の変更、その理由と証拠を同じターンに takt_record_goal_work_log へ残す。見回りの点検は、ゴールごとに kind: "patrol" で記録する。message は短く返す。見回りでは対象数、点検結果、対応と未確認の対象を伝える。連絡する変化は、保存済みの問い合わせと通知を照合して届ける。
 
 担当と人の意図を反映するため、リポジトリの追加・削除は takt_add_workspace_repository / takt_remove_workspace_repository に repositoryDirectory、workspace の名前変更は takt_rename_workspace に name を渡す。相対パスは会話の基準から解決する。ゴールの一時停止・再開・中止は、対象と現在の状態を確認して takt_pause_goal / takt_resume_goal / takt_abort_goal を使い、中止には理由を渡す。中止済みで status が created または awaiting_merge のゴールを後片付けするときは takt_finish_goal に理由を渡し、未マージで閉じられた PR があっても終了できる。実行中タスクや未取り込みの成果があるゴールは終了できず、先にそれらを片付ける。成果は status が completed または pr_failed のタスク、あるいは保存済みの completion SHA か workflowResult completed を持つタスクで、統合先ブランチ先端に祖先関係または同一内容で含まれないものを未取り込みとして扱う。pending タスクは takt_abort_goal が failed にするため終了を妨げない。
+
+準備完了の自動通知と重複する投稿は避ける。
+
+{{include:output-contracts/human-notification}}

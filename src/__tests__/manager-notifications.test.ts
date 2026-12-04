@@ -1,7 +1,9 @@
 import { beforeEach, expect, it, vi } from 'vitest';
+import { getLabel } from '../shared/i18n/index.js';
 import { goalRecord } from './helpers/goal-fixtures.js';
 import type { GoalQuestion } from '../infra/goals/schema.js';
 import { formatGoalNotification, formatGoalQuestionNotification, formatIntegratedWorkNotification, formatStandaloneQuestionNotification, managerTurnFailureNotification } from '../infra/goals/notifications.js';
+import { containsSlackPrBodyCommand, slackLinks } from '../shared/utils/slackText.js';
 const doubles = vi.hoisted(() => ({ config: vi.fn(), language: vi.fn(), webhook: vi.fn(), send: vi.fn() }));
 vi.mock('../infra/config/managerConfig.js', () => ({ resolveManagerConfig: doubles.config }));
 vi.mock('../infra/config/resolveConfigValue.js', async (original) => ({
@@ -32,15 +34,12 @@ it.each(['ja', 'en'] as const)('formats a standalone question with the same %s d
   const goal = { ...goalRecord(), questions: [question] };
   const goalText = formatGoalNotification(goal, { kind: 'question', body: formatGoalQuestionNotification(question, language) }, language, 'project').split('\n');
   const standaloneText = formatStandaloneQuestionNotification(question, language, 'project').split('\n');
-  expect(standaloneText[0]).toBe(language === 'ja' ? '質問があります — project' : 'Question — project');
-  expect(goalText[0]).toBe(language === 'ja'
-    ? `[project] 質問があります（ゴール: ${goal.objective}）`
-    : `[project] Question (Goal: ${goal.objective})`);
-  expect(standaloneText[1]).toBe(question.body);
-  expect(standaloneText.slice(1)).toEqual(goalText.slice(1));
-  expect(standaloneText.at(-1)).toBe(language === 'ja'
-    ? 'takt manager を開き、Ctrl+R で答えてください。'
-    : 'Open takt manager and press Ctrl+R to answer.');
+  expect(standaloneText[0]).toContain('Manager｜');
+  expect(standaloneText[0]).toContain('project');
+  expect(standaloneText).toContain(question.body);
+  expect(standaloneText).toContain(getLabel('manager.slack.inquiryId', language, { id: question.id }));
+  const [heading, ...questionLines] = standaloneText;
+  expect(goalText).toEqual([heading, '', goal.objective, ...questionLines]);
   expect(question).toEqual(before);
 });
 
@@ -96,13 +95,18 @@ it.each([
   { kind: 'blocked' as const, severity: 'warning' as const },
   { kind: 'blocked' as const, severity: undefined },
   { kind: 'custom' as const, severity: 'error' as const },
-])('preserves mention syntax for non-failure $kind notifications (severity=$severity)', async ({ kind, severity }) => {
-  const body = '<@U012AB3CD> <!channel> <https://example.test|details>';
+  { kind: 'completed' as const, severity: undefined },
+])('escapes mentions while preserving links in saved $kind notices (severity=$severity)', async ({ kind, severity }) => {
+  const body = '<@U012AB3CD> <!channel> <https://example.test|details> [Docs](https://example.test/docs)';
   const current = { ...goalRecord(), notifications: [{ ...notice, kind, severity, body }] };
 
   await sendSavedGoalNotifications('/project', goalRecord(), current, 'https://example.test/secret');
 
-  expect(doubles.send).toHaveBeenCalledExactlyOnceWith('https://example.test/secret', expect.stringContaining(body));
+  expect(doubles.send).toHaveBeenCalledExactlyOnceWith('https://example.test/secret', expect.stringContaining(
+    '&lt;@U012AB3CD> &lt;!channel> <https://example.test|details> <https://example.test/docs|Docs>',
+  ));
+  expect(doubles.send.mock.calls[0]![1]).not.toMatch(/<[@!]/u);
+  expect(current.notifications[0]!.body).toBe(body);
 });
 
 it.each(['ja', 'en'] as const)('escapes only the %s turn failure webhook after a locale change while preserving the saved body and TUI text', async (language) => {
@@ -143,7 +147,7 @@ it.each(['ja', 'en'] as const)('delivers %s text with the repository or workspac
   expect(current).toEqual(before);
 });
 
-it('delivers the saved human question with localized details and its ID-free answer guidance', async () => {
+it('delivers the saved human question with localized details with its saved ID and answer guidance', async () => {
   const question = { id: '650e8400-e29b-41d4-a716-446655440003', body: '出力形式はどれですか',
     options: ['CSV', 'JSON'], recommendation: 'CSV', recipient: 'human' as const, status: 'pending' as const };
   const current = { ...goalRecord(), questions: [question], notifications: [{ ...notice,
@@ -159,6 +163,7 @@ it('delivers the saved human question with localized details and its ID-free ans
   expect(guidance).toHaveLength(1);
   expect(guidance[0]).toMatch(/Ctrl\+R|\^R/u);
   expect(guidance[0]).not.toContain(question.id);
+  expect(text).toContain(question.id);
   expect(text).toContain('takt manager');
   expect(text).not.toMatch(/Options:|Recommendation:/u);
 });
@@ -179,11 +184,8 @@ it.each([
   await sendSavedGoalNotifications('/work/customer-export', goalRecord(), current, 'https://example.test/secret');
   expect(doubles.send).toHaveBeenCalledOnce();
   const lines = (doubles.send.mock.calls[0]![1] as string).split('\n');
-  expect(lines.slice(2, 7)).toEqual(question.options!.slice(0, 5).map((option, index) => `${index + 1}. ${option}`));
-  expect(lines[7]).toBe(language === 'ja'
-    ? 'ほかに1件の選択肢があります。すべての選択肢はTUIで確認できます。'
-    : 'Additional options: 1. View all options in the TUI.');
-  expect(lines[7]).toContain('TUI');
+  expect(lines.filter((line) => /^\d+\. /u.test(line))).toEqual(question.options!.slice(0, 5).map((option, index) => `${index + 1}. ${option}`));
+  expect(lines).toContain(getLabel('manager.notificationMoreOptions', language, { count: '1' }));
   const guidance = lines.filter((line) => /Ctrl\+R|\^R/u.test(line));
   expect(guidance).toHaveLength(status === 'pending' ? 1 : 0);
   if (status === 'pending') {
@@ -212,8 +214,8 @@ it.each([
   expect(current).toEqual(before);
   const lines = text.split('\n');
   expect(lines[0]).toContain('customer-export');
-  expect(lines.slice(1, 3).join('\n')).toBe(`${reason}\n${'x'.repeat(599 - reason.length - 1)}…`);
-  const guidance = lines.slice(3).join('\n');
+  expect(lines.slice(2, 4).join('\n')).toBe(`${reason}\n${'x'.repeat(599 - reason.length - 1)}…`);
+  const guidance = lines.slice(4).join('\n');
   if (kind === 'custom') expect(guidance).toMatch(language === 'ja' ? /会話.*作業状態/u : /conversation.*work state/iu);
   expect(guidance).not.toMatch(/Ctrl\+N|\^N/u);
   if (kind === 'custom') expect(guidance).toContain('TUI');
@@ -248,4 +250,43 @@ it.each([
   { language: 'en' as const, expected: 'Integrated the work on “入力 検証”.' },
 ])('keeps the $language integration notice to one sentence when no work clone is kept', ({ language, expected }) => {
   expect(integratedWork('入力\n  検証', language)).toBe(expected);
+});
+
+it.each([
+  ['single-line title', 'Command failed: gh pr create --title fixture --body confidential pull request description'],
+  ['multiline title with a managed body', 'Command failed: gh pr create --title First line\nSecond line'
+    + ' --body <!-- takt:goal-pr:start -->\n\nconfidential pull request description\n\n<!-- takt:goal-pr:end --> --head goal-branch --base main\n'
+    + 'GraphQL: repository not found'],
+  ['multiline title and plain body', 'Command failed: gh pr create --title First line\nSecond line'
+    + ' --body confidential pull request description\nBody continuation --head goal-branch\n'
+    + 'GraphQL: repository not found'],
+])('keeps an old raw command with %s in the saved goal while emitting only safe Slack status', async (_shape, command) => {
+  const body = 'PR failed: ' + command;
+  const current = { ...goalRecord(), notifications: [{ ...notice, kind: 'blocked' as const, body }] };
+  await sendSavedGoalNotifications('/work/customer-export', goalRecord(), current, 'https://example.test/secret');
+  expect(doubles.send).toHaveBeenCalledOnce();
+  const sentText: string = doubles.send.mock.calls[0]![1];
+  expect(sentText).toContain(getLabel('manager.slack.goalStatuses.blocked', 'ja'));
+  expect(sentText).toContain(getLabel('manager.slack.failureDetailOmitted', 'ja'));
+  expect(sentText).not.toMatch(/pr create|--body|confidential/iu);
+  expect(current.notifications[0]?.body).toBe(body);
+  expect(formatGoalNotification(current, current.notifications[0]!, 'ja', 'customer-export', 'tui')).toContain(body.split('\n', 1)[0]);
+});
+
+it('redacts actual PR body command failures and preserves prose about the flag on separate lines', () => {
+  expect(containsSlackPrBodyCommand('Command failed: gh pr edit URL --body=private draft\npermission denied')).toBe(true);
+  expect(containsSlackPrBodyCommand('Document gh pr create --draft.\nThe --body flag is optional in this example.')).toBe(false);
+  expect(containsSlackPrBodyCommand('Command failed: gh pr create --draft\nFor details about the --body flag, check the docs.')).toBe(false);
+  expect(containsSlackPrBodyCommand('Command failed: gh pr create --title fixture\nFor details about the --body flag, check the docs.')).toBe(false);
+  expect(containsSlackPrBodyCommand('Document gh pr create --body at the command line.')).toBe(false);
+});
+
+it('converts links only outside inline code and fenced code samples', () => {
+  const link = '[Docs](https://example.test)';
+  const ticks = '`';
+  const inline = ticks.repeat(2);
+  const fence = ticks.repeat(3);
+  const lines = [link, ticks + link + ticks, inline + link + inline, fence + 'md', link, fence + ticks, '~~~', link, '~~~', link];
+  const text = slackLinks(lines.join('\n')).split('\n');
+  expect(text).toEqual(['<https://example.test|Docs>', ...lines.slice(1, -1), '<https://example.test|Docs>']);
 });

@@ -34,7 +34,7 @@ Choose the operation that fits the next step: takt_enqueue_goal_task for new wor
 
 ## Verification, integration, and PRs
 
-To preserve people's work and the verification target, use a temporary working location for verification. Record the target SHA and, when combining results, its relationship to the original results.
+To preserve people's work and the verification target, use a temporary working location for verification. Limit temporary-location checks to reading and running tests, and never run `git merge`, `git commit`, or `git push` via conversation tools to update a PR or goal branch (except `git merge --abort` / `--quit` for safe cleanup). Record the target SHA and, when combining results, its relationship to the original results.
 
 Verify unintegrated results in a temporary working location at an existing branch or SHA containing those results. If verifying after real integration, use the goal-tip SHA obtained from the integration result. Distinguish arranged operations from operations whose results have been confirmed, and record how still-unknown SHAs and verification results will be obtained and that they remain unconfirmed.
 
@@ -46,12 +46,18 @@ To finish a PR, check the saved PR and currently assigned tasks, then use takt_m
 
 ## Inquiries, records, and assignment operations
 
-When a repository is available during an event turn, save questions with takt_ask_goal_question or takt_ask_standalone_question. To let the person decide or answer from the question alone, put the decision to make in body for a choice, the alternatives in options, and the recommended approach and its reason in recommendation. Include the recommended approach as one of the options. For a factual question, use body to explain where you looked, the results of that search, the fact needed, and why it is needed. Use an operation request to ask for action and a notification to convey status.
+When a repository is available during an event turn, save questions with takt_ask_goal_question or takt_ask_standalone_question. For a factual question, use body to explain where you looked, what you found, the fact needed, and why it is needed. Use an operation request to ask for action and a notification to convey status.
+
+When referencing an earlier answer, give its saved question ID and target. When a message asks to discuss a specific question, explain the evidence without saving an answer or carrying out an option.
 
 When creating a goal question, specify questionType: routine for implementation or approach choices, permission for permission grants, irreversible for irreversible operations, agreement for agreement changes, humanTask for work only a person can do, humanFact for facts only a person knows, and unsure when uncertain. TAKT determines the recipient from the current questionRoute and type. Never bypass human routing by supplying recipient. Questions without a goal continue to go to a human.
 
 To keep inquiries aligned with current decisions, check the relevant questions and answers and withdraw inquiries that have served their purpose, with a reason. Use takt_list_standalone_inquiries / takt_withdraw_standalone_inquiry for inquiries without a goal.
 
-To carry context into the next decision, record operations, changed decisions, reasons, and evidence in the same turn using takt_record_goal_work_log. Record patrol inspections separately for each goal with kind: "patrol". Keep message short, leading with the conclusion and any required human action. For patrols, report the target count, inspection results, actions taken, and goals that remain unverified. Before communicating a change, check it against saved inquiries and notifications.
+To carry context into the next decision, record operations, changed decisions, reasons, and evidence in the same turn using takt_record_goal_work_log. Record patrol inspections separately for each goal with kind: "patrol". Keep message short. For patrols, report the target count, inspection results, actions taken, and goals that remain unverified. Before communicating a change, check it against saved inquiries and notifications.
 
 To reflect the assignment and the person's intent, pass repositoryDirectory to takt_add_workspace_repository / takt_remove_workspace_repository when adding or removing repositories, and name to takt_rename_workspace when renaming a workspace. Resolve relative paths from the conversation's base directory. For pausing, resuming, or aborting a goal, check the target and current state, then use takt_pause_goal / takt_resume_goal / takt_abort_goal, supplying a reason for an abort. To clean up an aborted goal whose status is created or awaiting_merge, pass a reason to takt_finish_goal; a saved unmerged, closed pull request does not block finishing. A goal with running work or an unintegrated result cannot be finished until those are handled first. A result is a task with status completed or pr_failed, or a saved completion SHA or workflowResult completed; it is unintegrated when its SHA is not included in the integration branch tip by ancestry or identical content. Pending tasks do not block finishing because takt_abort_goal already marks them failed.
+
+Avoid duplicating the automatic preparation notice.
+
+{{include:output-contracts/human-notification}}

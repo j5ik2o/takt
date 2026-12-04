@@ -1,8 +1,17 @@
-import { existsSync } from 'node:fs';
-import { resolve } from 'node:path';
 import type { PrGitOperations } from '../../core/workflow/system/pr-execution-context.js';
-import { runGitCommandAbortable } from '../../infra/task/clone-exec.js';
+import { GitProcessExitUnconfirmedError, runGitCommandAbortable } from '../../infra/task/clone-exec.js';
 import { suppressMergeDrivers } from '../../infra/task/git-merge-environment.js';
+import {
+  acquireMergeLease,
+  buildGitMergeArgs,
+  canAbortStartedMerge,
+  captureMergeStart,
+  finalizeCleanMerge,
+  finalizeMergeCommit,
+  finishPublishedMerge,
+  mayAbortAfterFinalizeFailure,
+  type MergeLease,
+} from '../../infra/task/git-merge-gate.js';
 import { captureSyncConflictFiles } from '../../infra/service/syncConflictFiles.js';
 import { runSyncConflictResolver } from '../../infra/service/runSyncConflictResolver.js';
 import { getErrorMessage } from '../../shared/utils/index.js';
@@ -20,14 +29,29 @@ interface RetrySyncOptions {
 }
 
 export async function synchronizeRetryPrHead(options: RetrySyncOptions): Promise<string> {
-  const { cwd, headSha, abortSignal } = options;
-  const env = suppressMergeDrivers(cwd, options.environment);
-  const git = async (args: string[]) =>
-    (await runGitCommandAbortable(cwd, args, abortSignal, env)).stdout.trim();
-  const mergeHeadPath = resolve(cwd, await git(['rev-parse', '--git-path', 'MERGE_HEAD']));
-  if (existsSync(mergeHeadPath) || await git(['ls-files', '-u']) !== '') {
-    throw new Error('PR retry clone has an unfinished merge');
+  const env = suppressMergeDrivers(options.cwd, options.environment);
+  const lease = acquireMergeLease(options.cwd, env);
+  try {
+    return await synchronizeOwnedRetry(options, env, lease);
+  } catch (error) {
+    if (error instanceof GitProcessExitUnconfirmedError) lease.retain();
+    throw error;
+  } finally {
+    lease.release();
   }
+}
+
+async function synchronizeOwnedRetry(
+  options: RetrySyncOptions, env: NodeJS.ProcessEnv, lease: MergeLease,
+): Promise<string> {
+  const { cwd, headSha, abortSignal } = options;
+  if (await finishPublishedMerge(cwd, env, lease) === 'unpublished') {
+    throw new Error(`PR retry clone has an unfinished merge in ${cwd}`);
+  }
+  const git = async (args: string[]) => (await runGitCommandAbortable(
+    cwd, args, abortSignal, env, undefined,
+    args[0] === 'merge' ? { confirmGroupExit: true } : { waitForCloseOnAbort: true },
+  )).stdout.trim();
   const originalHead = await git(['rev-parse', 'HEAD']);
   await options.operations.fetch('origin', options.headRef);
   if (await git(['rev-parse', 'FETCH_HEAD']) !== headSha) {
@@ -44,16 +68,23 @@ export async function synchronizeRetryPrHead(options: RetrySyncOptions): Promise
   if (originalHead !== headSha) {
     const mergeBase = await git(['merge-base', originalHead, headSha]);
     if (mergeBase === originalHead) {
-      await git(['merge', '--ff-only', headSha]);
+      await git(buildGitMergeArgs({ kind: 'merge', ffMode: 'ff-only', ref: headSha }));
     } else if (mergeBase !== headSha) {
+      const mergeStart = captureMergeStart(cwd, headSha, env);
       try {
-        await git(['merge', '--no-ff', '--no-edit', headSha]);
-      } catch (mergeError) {
-        // MERGE_HEAD was absent before this operation, so only this merge is ours to abort.
-        if (!existsSync(mergeHeadPath)) throw mergeError;
+        let mergeFailure: { error: unknown } | undefined;
         try {
+          await git(buildGitMergeArgs({ kind: 'merge', ffMode: 'no-ff', ref: headSha, noAutostash: true, noCommit: true }));
+        } catch (error) {
+          mergeFailure = { error };
+        }
+        if (mergeFailure === undefined) {
+          await finalizeCleanMerge(cwd, { env, start: mergeStart, lease, signal: abortSignal, automatic: 'safe' });
+        } else {
+          if (mergeFailure.error instanceof GitProcessExitUnconfirmedError
+            || !canAbortStartedMerge(cwd, mergeStart, lease, env)) throw mergeFailure.error;
           abortSignal?.throwIfAborted();
-          if (await git(['ls-files', '-u']) === '') throw mergeError;
+          if (await git(['ls-files', '-u']) === '') throw mergeFailure.error;
           if (options.isFork) throw new Error('Cannot resolve retry merge conflicts for a fork PR before threat checking');
           const conflictFiles = captureSyncConflictFiles(cwd, env);
           const response = await runSyncConflictResolver({
@@ -65,23 +96,26 @@ export async function synchronizeRetryPrHead(options: RetrySyncOptions): Promise
             throw new Error(response.error ?? 'AI conflict resolution failed');
           }
           conflictFiles.validateAndStage();
-          await git(['commit', '--no-edit']);
-          if (existsSync(mergeHeadPath) || await git(['ls-files', '-u']) !== '') {
-            throw new Error('PR retry merge did not complete');
-          }
-        } catch (error) {
-          try {
-            // Cleanup must still run when the task signal has been aborted.
-            await runGitCommandAbortable(cwd, ['merge', '--abort'], undefined, env);
-          } catch (cleanupError) {
-            throw new Error(`${getErrorMessage(error)}; merge abort failed: ${getErrorMessage(cleanupError)}`, { cause: error });
-          }
-          throw error;
+          await finalizeMergeCommit(cwd, { env, start: mergeStart, lease, signal: abortSignal });
         }
+      } catch (error) {
+        // A published merge commit or a merge state that is no longer this attempt's must not be aborted.
+        if (error instanceof GitProcessExitUnconfirmedError
+          || !mayAbortAfterFinalizeFailure(error) || !canAbortStartedMerge(cwd, mergeStart, lease, env)) throw error;
+        try {
+          // Cleanup must still run when the task signal has been aborted.
+          await runGitCommandAbortable(cwd, buildGitMergeArgs({ kind: 'abort' }),
+            undefined, env, undefined, { confirmGroupExit: true });
+        } catch (cleanupError) {
+          if (cleanupError instanceof GitProcessExitUnconfirmedError) lease.retain();
+          throw new Error(`${getErrorMessage(error)}; merge abort failed: ${getErrorMessage(cleanupError)}`, { cause: error });
+        }
+        throw error;
       }
     }
   }
-  if (existsSync(mergeHeadPath) || await git(['ls-files', '-u']) !== '') {
+  abortSignal?.throwIfAborted();
+  if (await finishPublishedMerge(cwd, env, lease) === 'unpublished') {
     throw new Error('PR retry merge did not complete');
   }
   const synchronizedHead = await git(['rev-parse', 'HEAD']);

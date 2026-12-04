@@ -5,6 +5,18 @@ import { runSyncConflictResolver } from '../../../infra/service/runSyncConflictR
 import { captureSyncConflictFiles } from '../../../infra/service/syncConflictFiles.js';
 import { buildSafeGitEnvironment } from '../../../infra/task/git-environment.js';
 import {
+  acquireMergeLease,
+  assertMergeEnvironment,
+  buildGitMergeArgs,
+  canAbortStartedMerge,
+  captureMergeStart,
+  finalizeCleanMerge,
+  finalizeMergeCommit,
+  finishPublishedMerge,
+  mayAbortAfterFinalizeFailure,
+  type MergeLease,
+} from '../../../infra/task/git-merge-gate.js';
+import {
   type BranchActionTarget,
   resolveTargetBranch,
   resolveTargetInstruction,
@@ -41,7 +53,29 @@ export async function syncBranchWithRoot(
     return false;
   }
   const worktreePath = target.worktreePath;
+  try {
+    const env = await buildSafeGitEnvironment(worktreePath, { allowGitHooks: false, allowGitFilters: false });
+    const lease = acquireMergeLease(worktreePath, env);
+    try {
+      assertMergeEnvironment(worktreePath, lease, env);
+      if (await finishPublishedMerge(worktreePath, env, lease) === 'unpublished') {
+        logError(`An unfinished merge remains in ${worktreePath}.`);
+        return false;
+      }
+      return await syncOwnedBranch(projectDir, target, env, lease);
+    } finally {
+      lease.release();
+    }
+  } catch (err) {
+    logError(`Sync stopped: ${getGitCommandErrorDetail(err)}`);
+    return false;
+  }
+}
 
+async function syncOwnedBranch(
+  projectDir: string, target: BranchActionTarget & { worktreePath: string }, env: NodeJS.ProcessEnv, lease: MergeLease,
+): Promise<boolean> {
+  const worktreePath = target.worktreePath;
   // origin is removed in worktrees; pass the project path directly as the remote
   try {
     execFileSync('git', ['fetch', projectDir, `HEAD:${SYNC_REF}`], {
@@ -58,13 +92,19 @@ export async function syncBranchWithRoot(
   }
 
   let mergeConflict = false;
+  const mergeStart = captureMergeStart(worktreePath, SYNC_REF, env);
+  const abort = () => {
+    if (!canAbortStartedMerge(worktreePath, mergeStart, lease, env)) return false;
+    return abortMerge(worktreePath);
+  };
   try {
-    execFileSync('git', ['merge', SYNC_REF], {
+    execFileSync('git', buildGitMergeArgs({ kind: 'merge', ffMode: 'ff', ref: SYNC_REF, noAutostash: true, noCommit: true }), {
       cwd: worktreePath,
       encoding: 'utf-8',
       stdio: 'pipe',
     });
   } catch (err) {
+    if (!canAbortStartedMerge(worktreePath, mergeStart, lease, env)) throw err;
     mergeConflict = true;
     log.info('Merge conflict detected, attempting AI resolution', {
       worktreePath,
@@ -73,6 +113,12 @@ export async function syncBranchWithRoot(
   }
 
   if (!mergeConflict) {
+    try {
+      await finalizeCleanMerge(worktreePath, { env, start: mergeStart, lease, automatic: 'inherit' });
+    } catch (error) {
+      if (mayAbortAfterFinalizeFailure(error)) abort();
+      throw error;
+    }
     if (!pushSynced(worktreePath, projectDir, target)) {
       return false;
     }
@@ -82,28 +128,32 @@ export async function syncBranchWithRoot(
   }
 
   let conflictFiles: ReturnType<typeof captureSyncConflictFiles>;
-  let env: NodeJS.ProcessEnv;
   try {
-    env = await buildSafeGitEnvironment(worktreePath, { allowGitHooks: false, allowGitFilters: false });
     conflictFiles = captureSyncConflictFiles(worktreePath, env);
   } catch (err) {
-    abortMerge(worktreePath);
+    abort();
     logError(`Cannot use AI conflict resolution: ${getGitCommandErrorDetail(err)}`);
     return false;
   }
-  const response = await runSyncConflictResolver({
-    projectCwd: projectDir,
-    cwd: worktreePath,
-    originalInstruction: resolveTargetInstruction(target),
-    onStream: new StreamDisplay('conflict-resolver', false).createHandler(),
-  });
+  const display = new StreamDisplay('conflict-resolver', false);
+  let response: Awaited<ReturnType<typeof runSyncConflictResolver>>;
+  try {
+    response = await runSyncConflictResolver({
+      projectCwd: projectDir,
+      cwd: worktreePath,
+      originalInstruction: resolveTargetInstruction(target),
+      onStream: display.createHandler(),
+    });
+  } finally {
+    display.flush();
+  }
 
   if (response.status === 'done') {
     try {
       conflictFiles.validateAndStage();
-      execFileSync('git', ['commit', '--no-verify', '--no-edit'], { cwd: worktreePath, env, stdio: 'pipe' });
+      await finalizeMergeCommit(worktreePath, { env, noVerify: true, start: mergeStart, lease });
     } catch (err) {
-      abortMerge(worktreePath);
+      if (mayAbortAfterFinalizeFailure(err)) abort();
       logError(`Failed to finalize conflict resolution: ${getGitCommandErrorDetail(err)}`);
       return false;
     }
@@ -115,8 +165,7 @@ export async function syncBranchWithRoot(
     return true;
   }
 
-  abortMerge(worktreePath);
-  logError('Failed to resolve conflicts. Merge aborted.');
+  logError(abort() ? 'Failed to resolve conflicts. Merge aborted.' : `Merge preserved in ${worktreePath}.`);
   return false;
 }
 
@@ -133,17 +182,19 @@ function pushSynced(worktreePath: string, projectDir: string, target: BranchActi
   return true;
 }
 
-function abortMerge(worktreePath: string): void {
+function abortMerge(worktreePath: string): boolean {
   try {
-    execFileSync('git', ['merge', '--abort'], {
+    execFileSync('git', buildGitMergeArgs({ kind: 'abort' }), {
       cwd: worktreePath,
       encoding: 'utf-8',
       stdio: 'pipe',
     });
     log.info('git merge --abort completed', { worktreePath });
+    return true;
   } catch (err) {
     const error = getGitCommandErrorDetail(err);
     logError(`Failed to abort merge: ${error}`);
     log.error('git merge --abort failed', { worktreePath, error });
+    return false;
   }
 }

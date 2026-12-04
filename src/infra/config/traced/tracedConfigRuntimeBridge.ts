@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { stringify as stringifyYaml } from 'yaml';
 import type { SchemaShape, TracedValue } from 'traced-config';
-import { ensureCurrentTmpDirExists } from '../../../shared/utils/index.js';
+import { ensureCurrentTmpDirExists } from '../../../shared/utils/tmpdir.js';
 import { buildChildProcessEnv } from '../../../shared/utils/child-process-env.js';
 
 type SerializedSchemaFormat = 'string' | 'number' | 'boolean' | 'json' | undefined;

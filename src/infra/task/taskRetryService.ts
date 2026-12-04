@@ -15,6 +15,8 @@ export type AutoRequeueRestartCheck = (task: TaskRecord) => boolean;
 interface AutoRequeueOptions {
   maxAttempts: number;
   restartOnlyAborts?: AutoRequeueRestartCheck;
+  /** #294: the clone gate held while the retry is written; a failed merge task requires it. */
+  cloneGate?: unknown;
 }
 
 export interface TaskRetryOptions {
@@ -28,6 +30,8 @@ export interface TaskRetryOptions {
   sourceRunSlug?: string | null;
   restartPoint?: WorkflowRestartPoint;
   sourceResumePoint?: WorkflowResumePoint;
+  /** #294: the clone gate held for this retry; a running rewrite of a merge task requires it. */
+  cloneGate?: unknown;
 }
 
 function assertFreshCloneRetryCandidate(task: TaskRecord): void {
@@ -238,6 +242,7 @@ export class TaskRetryService {
             resumeSource: resolveResumeSource(undefined, target, 'requeue'),
             restartPoint,
             sourceResumePoint: target.source_resume_point,
+            ...(target.merge_task === true ? { cloneGate: options.cloneGate } : {}),
           },
         ),
         auto_requeue_count: nextAttempt,
@@ -297,6 +302,7 @@ export class TaskRetryService {
           resumeSource: resolveResumeSource(options.sourceRunSlug, target, resumeMode),
           restartPoint: options.restartPoint,
           sourceResumePoint: options.sourceResumePoint,
+          ...(target.merge_task === true ? { cloneGate: options.cloneGate } : {}),
         },
       );
 
@@ -347,6 +353,7 @@ export class TaskRetryService {
           resumeSource: options.freshStart ? undefined : resolveResumeSource(options.sourceRunSlug, target, 'requeue'),
           restartPoint: options.restartPoint,
           sourceResumePoint: options.sourceResumePoint,
+          ...(target.merge_task === true ? { cloneGate: options.cloneGate } : {}),
         },
       );
 

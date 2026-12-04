@@ -1253,7 +1253,9 @@ describe('local goal integration and inspection through manager MCP', () => {
     const unverifiedSummarySuffix = ' Kept its work clone, but could not verify its location, so the location is not recorded.';
     const unknownSuffix = ' Kept a work clone, but could not confirm that it belongs to this task, so the location is not recorded.';
     const unknownNote = '作業用クローンがこのタスクの物だと確かめられなかったので、場所は書かずに、消さずに残したまま記録しました。';
-    const slackHeading = () => `[${basename(cwd)}] 進捗をお知らせします（ゴール: ローカルのゴールを管理する）`;
+    // 上流 #2141 で Slack の見出しは「*Manager｜<状態> · <プロジェクト> · <目的>*」に揃った。
+    // 見出しのあとには空行が 1 行入る（上流 #2141）。
+    const slackHeading = () => `*Manager｜進捗 · ${basename(cwd)} · ローカルのゴールを管理する*\n`;
     const worktreeBase = () => join(cwd, '.takt', 'takt-worktrees');
 
     beforeEach(() => {
@@ -2375,7 +2377,7 @@ describe('goal PR publication and merge through manager MCP', () => {
         expect(args.slice(0, 4)).toEqual(['pr', 'edit', pullRequest.url, '--body']);
         const pr = prs.find((item) => item.url === args[2]);
         if (pr === undefined || args[4] === undefined) throw new Error('Unknown fake PR or missing body');
-        if (failBodyEdit) throw new Error('fixture body edit failed');
+        if (failBodyEdit) throw Object.assign(new Error('Command failed: gh ' + args.join(' ')), { stderr: 'fixture body edit failed' });
         pr.body = args[4];
         return '';
       }
@@ -2816,6 +2818,32 @@ describe('goal PR publication and merge through manager MCP', () => {
     });
   });
 
+  it('sends the same Slack PR failure again after a successful body update without republishing the PR', async () => {
+    const webhookUrl = 'https://example.test/goal-notice';
+    const post = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('ok'));
+    vi.stubEnv('TAKT_NOTIFY_WEBHOOK', webhookUrl);
+    try {
+      await withServer(cwd, 'manager', async (client) => {
+        expect((await complete(client)).isError).toBeUndefined();
+        expect(post).toHaveBeenCalledOnce();
+
+        failBodyEdit = true;
+        expect((await complete(client)).isError).toBe(true);
+        expect((await complete(client)).isError).toBe(true);
+        expect(post).toHaveBeenCalledTimes(2);
+
+        failBodyEdit = false;
+        expect((await complete(client)).isError).toBeUndefined();
+        expect(post).toHaveBeenCalledTimes(2);
+
+        failBodyEdit = true;
+        expect((await complete(client)).isError).toBe(true);
+        expect(post.mock.calls.map(([url]) => url)).toEqual([webhookUrl, webhookUrl, webhookUrl]);
+        expect(prs).toHaveLength(1);
+      });
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it('restores saved PR identity in get and list responses after completion', async () => {
     await withServer(cwd, 'manager', async (client) => {
       const result = await complete(client);
@@ -2859,7 +2887,7 @@ describe('goal PR publication and merge through manager MCP', () => {
     });
   });
 
-  it('recovers PR identity and saves missing human checks without replacing other evidence or notifications', async () => {
+  it('recovers PR identity and saves missing human checks with one publication notice and prior evidence intact', async () => {
     seedPr();
     await saveWaitingGoal();
     await withServer(cwd, 'manager', async (client) => {
@@ -2870,7 +2898,9 @@ describe('goal PR publication and merge through manager MCP', () => {
 
       expect(result.isError, firstTextContent(result.content)).toBeUndefined();
       expect(await store.get(goalId)).toMatchObject({ pullRequest, completion: { ...before.completion, humanChecks } });
-      expect((await store.get(goalId)).notifications).toEqual(before.notifications);
+      expect((await store.get(goalId)).notifications).toEqual([
+        ...(before.notifications ?? []), expect.objectContaining({ kind: 'awaiting_merge', source: 'goal_pr_published' }),
+      ]);
       expect(prs).toHaveLength(1);
       expect(githubPr.createPullRequest).not.toHaveBeenCalled();
     });

@@ -8,6 +8,15 @@ import { assertGitHubPullRequestTarget, type GitHubPullRequestTarget } from './p
 const FAILED_LOG_MAX_BUFFER = 64 * 1024 * 1024;
 const MAX_FAILED_LOG_CHARS = 200_000;
 
+const RunJobStepSchema = z.object({
+  name: z.string().optional(),
+  status: z.string().optional(),
+  conclusion: z.string().nullable().optional(),
+  number: z.number().int().optional(),
+  startedAt: z.string().nullable().optional(),
+  completedAt: z.string().nullable().optional(),
+});
+
 const RunSchema = z.object({
   databaseId: z.number().int().positive(),
   url: z.string().url(),
@@ -18,10 +27,84 @@ const RunSchema = z.object({
   jobs: z.array(z.object({
     databaseId: z.number().int().positive(), name: z.string(), url: z.string().url(),
     status: z.string(), conclusion: z.string().nullable(),
+    startedAt: z.string().nullable().optional(),
+    completedAt: z.string().nullable().optional(),
+    steps: z.array(RunJobStepSchema).optional(),
   })),
 });
 type CiRun = z.infer<typeof RunSchema>;
 type CiRunJob = CiRun['jobs'][number];
+
+// #292: a completed failure attempt is only usable evidence when every listed job finished with a known
+// conclusion. A job whose conclusion this adapter does not recognise, or that has not finished, is a hole in
+// the attempt list even when another job of the same run carries a log.
+const KNOWN_JOB_CONCLUSIONS = new Set(['success', 'failure', 'cancelled', 'timed_out', 'action_required',
+  'neutral', 'skipped', 'stale']);
+
+function incompleteJobs(run: CiRun): CiRunJob[] {
+  return run.jobs.filter((job) => job.status !== 'completed' || !KNOWN_JOB_CONCLUSIONS.has(job.conclusion ?? ''));
+}
+
+function isFailedJob(job: CiRunJob): boolean {
+  return !['success', 'neutral', 'skipped'].includes(job.conclusion ?? '');
+}
+
+const CheckRunAnnotationSchema = z.object({
+  path: z.string().optional(),
+  annotation_level: z.string().optional(),
+  message: z.string(),
+});
+type CheckRunAnnotation = z.infer<typeof CheckRunAnnotationSchema>;
+// `gh api --paginate --slurp` returns one array per page.
+const CheckRunAnnotationPagesSchema = z.array(z.array(CheckRunAnnotationSchema)).transform((pages) => pages.flat());
+
+/**
+ * #256/#292: a failed job without a log body stays insufficient even when its cancellation looks like
+ * fail-fast. The checks API cannot prove who cancelled it, so the exclusion would rest on inference.
+ */
+const FAIL_FAST_CANCELLED_JOBS_ARE_INSUFFICIENT = true;
+
+const NON_FAILING_CANCELLED_STEP_CONCLUSIONS = new Set(['success', 'cancelled', 'skipped', 'neutral']);
+const FAIL_FAST_ANNOTATION_PATTERN = /^The strategy configuration was canceled because "[^"]+" failed\.?$/;
+
+function hasFailFastCancellationAnnotation(annotations: readonly CheckRunAnnotation[]): boolean {
+  return annotations.some((annotation) =>
+    annotation.path === '.github'
+    && annotation.annotation_level === 'failure'
+    && FAIL_FAST_ANNOTATION_PATTERN.test(annotation.message.trim()),
+  );
+}
+
+function parseTimestamp(value: string | null | undefined): number | undefined {
+  if (typeof value !== 'string' || value.length === 0) return undefined;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+/**
+ * Returns sibling job IDs in the same failed run whose `failure` completion fell within
+ * this cancelled job's execution window (fail-fast cancellation candidate).
+ * Returns empty when chronology or step state cannot be established from the run JSON.
+ */
+function siblingFailuresDuringCancelledJob(run: CiRun, job: CiRunJob): number[] {
+  if (run.conclusion !== 'failure') return [];
+  if (job.status !== 'completed' || job.conclusion !== 'cancelled') return [];
+  if (!job.steps || job.steps.length === 0) return [];
+  if (!job.steps.every((step) => step.conclusion != null && NON_FAILING_CANCELLED_STEP_CONCLUSIONS.has(step.conclusion))) {
+    return [];
+  }
+  const jobStartedAt = parseTimestamp(job.startedAt);
+  const jobCompletedAt = parseTimestamp(job.completedAt);
+  if (jobStartedAt === undefined || jobCompletedAt === undefined || jobCompletedAt < jobStartedAt) return [];
+  return run.jobs
+    .filter((sibling) => {
+      if (sibling.databaseId === job.databaseId) return false;
+      if (sibling.status !== 'completed' || sibling.conclusion !== 'failure') return false;
+      const siblingCompletedAt = parseTimestamp(sibling.completedAt);
+      return siblingCompletedAt !== undefined && jobStartedAt <= siblingCompletedAt && siblingCompletedAt <= jobCompletedAt;
+    })
+    .map((sibling) => sibling.databaseId);
+}
 
 const PrHeadSchema = z.object({
   number: z.number().int().positive(),
@@ -36,6 +119,21 @@ export function actionsReference(value: string) {
     hostname: url.hostname, owner: match[1]!, repo: match[2]!,
     // Only `/job/<id>` carries the job's database ID; the number in `/jobs/<number>` is a different identifier.
     jobId: match[4] === 'job' ? Number(match[5]) : undefined };
+}
+
+async function readJobAnnotations(
+  hostname: string,
+  owner: string,
+  repo: string,
+  jobId: number,
+  cwd: string,
+  options?: PrStatusFetchOptions,
+): Promise<CheckRunAnnotation[]> {
+  return CheckRunAnnotationPagesSchema.parse(JSON.parse(await runPrCommand([
+    'api', '--paginate', '--slurp',
+    `repos/${owner}/${repo}/check-runs/${jobId}/annotations?per_page=100`,
+    '--hostname', hostname,
+  ], cwd, options)));
 }
 
 async function readRun(id: number, cwd: string, options?: PrStatusFetchOptions, url?: string, target?: GitHubPullRequestTarget): Promise<CiRun> {
@@ -75,6 +173,14 @@ export async function collectPrCiFailure(
   }
   const runs = new Map<string, Promise<CiRun>>();
   const logs = new Map<string, Promise<string | null>>();
+  const annotations = new Map<string, Promise<CheckRunAnnotation[]>>();
+  const loggedJobsByRun = new Map<string, Set<number>>();
+  const pendingSiblingCancellations: Array<{
+    check: PrCiFailure['checks'][number];
+    jobIndex: number;
+    runKey: string;
+    siblingIds: number[];
+  }> = [];
   const external: NonNullable<PrCiFailure['external']> = [];
   const seenJobsByRun = new Map<string, Set<number>>();
   const runsByKey = new Map<string, { run: CiRun; reference: ReturnType<typeof actionsReference> & { url: string } }>();
@@ -83,7 +189,8 @@ export async function collectPrCiFailure(
     checkName: string,
     run: CiRun,
     key: string,
-    reference: { repository: string },
+    reference: ReturnType<typeof actionsReference> & { url: string },
+    checkEntry: PrCiFailure['checks'][number],
     jobs: CiRunJob[],
   ): Promise<PrCiFailure['checks'][number]['jobs']> {
     const processed: PrCiFailure['checks'][number]['jobs'] = [];
@@ -110,8 +217,41 @@ export async function collectPrCiFailure(
           logs.set(logKey, pendingLog);
         }
         const log = await pendingLog;
-        if (log === null) throw new Error(`Failed job ${job.databaseId} has no log content`);
-        processed.push({ ...details, log });
+        if (log === null) {
+          // フォークの #256/#292 は、ログ本文の無い失敗 job をどの経路でも不足にする。上流 #2163 の
+          // fail-fast 取消の除外は、注釈から発行元と原因 job を確定できず推しになるため使わない。
+          if (FAIL_FAST_CANCELLED_JOBS_ARE_INSUFFICIENT) throw new Error(`Failed job ${job.databaseId} has no log content`);
+          const siblingIds = siblingFailuresDuringCancelledJob(run, job);
+          if (siblingIds.length === 0) throw new Error(`Failed job ${job.databaseId} has no log content`);
+          let pendingAnnotations = annotations.get(logKey);
+          if (!pendingAnnotations) {
+            pendingAnnotations = readJobAnnotations(
+              target?.hostname ?? reference.hostname,
+              target?.owner ?? reference.owner,
+              target?.repo ?? reference.repo,
+              job.databaseId,
+              cwd,
+              options,
+            );
+            annotations.set(logKey, pendingAnnotations);
+          }
+          const jobAnnotations = await pendingAnnotations;
+          if (!hasFailFastCancellationAnnotation(jobAnnotations)) {
+            throw new Error(`Failed job ${job.databaseId} has no log content`);
+          }
+          processed.push({ ...details, cancelledBySibling: true });
+          pendingSiblingCancellations.push({
+            check: checkEntry,
+            jobIndex: processed.length - 1,
+            runKey: key,
+            siblingIds,
+          });
+        } else {
+          processed.push({ ...details, log });
+          let logged = loggedJobsByRun.get(key);
+          if (!logged) { logged = new Set<number>(); loggedJobsByRun.set(key, logged); }
+          logged.add(job.databaseId);
+        }
       } catch (error) {
         options?.signal?.throwIfAborted();
         processed.push(details);
@@ -143,20 +283,28 @@ export async function collectPrCiFailure(
       if (run.headSha !== headSha) throw new Error('Actions run HEAD does not match the failed PR HEAD');
       if (run.status !== 'completed') throw new Error('Actions run has not completed');
       if (!runsByKey.has(key)) runsByKey.set(key, { run, reference });
-      const runFailedJobs = run.jobs.filter((job) => job.status === 'completed'
-        && !['success', 'neutral', 'skipped'].includes(job.conclusion ?? ''));
-      const ownFailedJobs = runFailedJobs.filter((job) => job.databaseId === reference.jobId);
-      const failedJobs = ownFailedJobs.length > 0 ? ownFailedJobs : runFailedJobs;
+      // Without the attempt's job list there is nothing to match the failed check against.
+      if (run.jobs.length === 0) throw new Error('Actions run attempt has no job list to verify the failed check');
+      const unfinished = incompleteJobs(run);
+      if (unfinished.length > 0) {
+        throw new Error(`Actions run attempt list has unfinished or unknown jobs: ${
+          unfinished.map((job) => `${job.databaseId} ${job.name} (${job.conclusion ?? job.status})`).join(', ')}`);
+      }
+      // A check that names a job must be matched to that job, never to another job of the same run.
+      const failedJobs = reference.jobId === undefined
+        ? run.jobs.filter(isFailedJob)
+        : run.jobs.filter((job) => job.databaseId === reference.jobId && isFailedJob(job));
       if (failedJobs.length === 0) throw new Error('No failed job evidence is available');
       let seen = seenJobsByRun.get(key);
       if (!seen) { seen = new Set<number>(); seenJobsByRun.set(key, seen); }
       for (const job of failedJobs) seen.add(job.databaseId);
-      const jobs = await processJobs(check.name, run, key, reference, failedJobs);
-      result.checks.push({
+      const checkEntry = {
         name: check.name,
         run: { id: run.databaseId, attempt: run.attempt, headSha: run.headSha, url: run.url },
-        jobs,
-      });
+        jobs: [] as PrCiFailure['checks'][number]['jobs'],
+      };
+      checkEntry.jobs = await processJobs(check.name, run, key, reference, checkEntry, failedJobs);
+      result.checks.push(checkEntry);
     } catch (error) {
       options?.signal?.throwIfAborted();
       result.unavailable.push({ name: check.name, url: check.url, reason: errorText(error) });
@@ -164,18 +312,30 @@ export async function collectPrCiFailure(
   }
   for (const [key, { run, reference }] of runsByKey) {
     const seen = seenJobsByRun.get(key) ?? new Set<number>();
-    const runFailedJobs = run.jobs.filter((job) => job.status === 'completed'
-      && !['success', 'neutral', 'skipped'].includes(job.conclusion ?? ''));
+    const runFailedJobs = run.jobs.filter(isFailedJob);
+    if (incompleteJobs(run).length > 0) continue;
     const unseen = runFailedJobs.filter((job) => !seen.has(job.databaseId));
     for (const job of unseen) {
       seen.add(job.databaseId);
-      const jobs = await processJobs(job.name, run, key, reference, [job]);
-      result.checks.push({
+      const entry = {
         name: job.name,
         run: { id: run.databaseId, attempt: run.attempt, headSha: run.headSha, url: run.url },
-        jobs,
-      });
+        jobs: [] as PrCiFailure['checks'][number]['jobs'],
+      };
+      entry.jobs = await processJobs(job.name, run, key, reference, entry, [job]);
+      result.checks.push(entry);
     }
+  }
+  for (const entry of pendingSiblingCancellations) {
+    const logged = loggedJobsByRun.get(entry.runKey);
+    if (entry.siblingIds.some((id) => logged?.has(id))) continue;
+    const job = entry.check.jobs[entry.jobIndex]!;
+    entry.check.jobs[entry.jobIndex] = { id: job.id, name: job.name, url: job.url };
+    result.unavailable.push({
+      name: entry.check.name,
+      url: job.url,
+      reason: `Failed job ${job.id} has no log content`,
+    });
   }
   if (external.length > 0) result.external = external;
   if (result.checks.length === 0 && result.unavailable.length === 0) {
@@ -194,6 +354,9 @@ export async function rerunPrCi(failure: PrCiFailure, cwd: string, options?: PrS
   }])).values()];
   const result: PrCiRerunResult = { number: evidence.number, headSha: evidence.headSha, runs,
     success: false, failed: true };
+  // Track each target's outcome so a partial send can be recorded and the untouched remainder distinguished.
+  const runOutcomes: NonNullable<PrCiRerunResult['runOutcomes']> =
+    runs.map(({ id, attempt }) => ({ id, attempt, status: 'notSent' as const }));
   try {
     if (!evidence.complete || evidence.unavailable.length > 0 || runs.length === 0) {
       throw new Error('Complete failure evidence is required to rerun CI');
@@ -215,16 +378,27 @@ export async function rerunPrCi(failure: PrCiFailure, cwd: string, options?: PrS
       const current = PrHeadSchema.parse(JSON.parse(output));
       if (current.number !== evidence.number) throw new Error('PR status response does not match the requested PR');
       if (current.headRefOid !== evidence.headSha) {
-        return { ...result, headChanged: true,
+        // No send was attempted for this target or any later one.
+        return { ...result, runOutcomes, headChanged: true,
           error: `PR HEAD changed from ${evidence.headSha} to ${current.headRefOid} before CI rerun` };
       }
-      await runPrCommand(['run', 'rerun', String(target.id), '--failed',
-        ...(pullRequest === undefined ? [] : ['--repo', `${pullRequest.hostname}/${pullRequest.owner}/${pullRequest.repo}`])], cwd, options);
+      const outcome = runOutcomes.find((entry) => entry.id === target.id && entry.attempt === target.attempt)!;
+      // The send may have reached GitHub even when the command fails; mark it unknown until it returns.
+      outcome.status = 'unknown';
+      try {
+        await runPrCommand(['run', 'rerun', String(target.id), '--failed',
+          ...(pullRequest === undefined ? [] : ['--repo', `${pullRequest.hostname}/${pullRequest.owner}/${pullRequest.repo}`])], cwd, options);
+      } catch (error) {
+        options?.signal?.throwIfAborted();
+        // The rest stay `notSent`; this target stays `unknown` because the request may have been accepted.
+        return { ...result, runOutcomes, error: errorText(error) };
+      }
+      outcome.status = 'delivered';
     }
-    return { ...result, success: true, failed: false };
+    return { ...result, runOutcomes, success: true, failed: false };
   } catch (error) {
     options?.signal?.throwIfAborted();
-    return { ...result, error: errorText(error) };
+    return { ...result, runOutcomes, error: errorText(error) };
   }
 }
 

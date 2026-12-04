@@ -7,6 +7,7 @@ import { resolveConfigValue, resolveConfigValues } from '../../../infra/config/i
 import { createPrCloneGitOperations } from '../../../infra/workflow/system/pr-clone-git.js';
 import { runGitCommandAbortable } from '../../../infra/task/clone-exec.js';
 import { buildSafeGitEnvironment } from '../../../infra/task/git-environment.js';
+import { buildGitMergeArgs } from '../../../infra/task/git-merge-gate.js';
 import { toLocalBranchRef, toPullRequestBaseRef } from '../../../shared/utils/gitBranchValidation.js';
 import { checkForkThreats, toPublicThreatCheckComment } from '../../merge/threat-check.js';
 import { resolvePrMergeBaseRepositoryUrl } from '../../merge/pr-merge-identity.js';
@@ -61,7 +62,7 @@ export async function resolveTaskPrExecutionContext(
     if ((await git(['rev-parse', 'FETCH_HEAD'])).stdout.trim() !== saved.headSha) {
       throw new Error('Pull request head changed during Caccia retry synchronization');
     }
-    await git(['merge', '--ff-only', 'FETCH_HEAD']);
+    await git(buildGitMergeArgs({ kind: 'merge', ffMode: 'ff-only', ref: 'FETCH_HEAD' }));
     if ((await git(['rev-parse', 'HEAD'])).stdout.trim() !== saved.headSha) {
       throw new Error('Pull request head changed during Caccia retry synchronization');
     }

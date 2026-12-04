@@ -68,7 +68,8 @@ function fixture() {
   const pending = ['T'];
   const pool = {
     setRemoteWorkers: vi.fn(), dispatch: vi.fn(async () => {}), restore: vi.fn(async () => {}),
-    remoteRecords: () => lifecycle.records(), hasProjectSnapshot: () => true, hasCompleteSnapshot: () => true,
+    remoteRecords: () => lifecycle.records(), remoteSnapshots: () => [{ projectId: '/project', kind: 'observed' as const, records: lifecycle.records() }],
+    isProjectQuarantined: () => false, hasProjectSnapshot: () => true, hasCompleteSnapshot: () => true,
     project: vi.fn((projectId: string) => projectId === '/project' ? ({ inspect: async () => ({ concurrency: 1, available: true, tasks: [] }),
       remote: async (request: RemoteProjectRequest) => {
         const result = await lifecycle.request(request, 1);

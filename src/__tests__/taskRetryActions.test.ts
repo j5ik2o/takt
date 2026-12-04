@@ -1,4 +1,12 @@
 vi.mock('../features/tasks/execute/providerPreflight.js', () => ({ checkTaskNameProvider: vi.fn(async () => undefined), checkQueuedTaskProviders: vi.fn(async () => undefined), terminalProviderConfirmation: vi.fn(() => undefined) }));
+vi.mock('../features/tasks/execute/prMergeCloneClaimGate.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../features/tasks/execute/prMergeCloneClaimGate.js')>()),
+  acquireSavedPrMergeCloneGate: vi.fn(async () => ({
+    outcome: 'acquired' as const,
+    lease: { key: { parent: '/takt-worktrees', name: 'my-task' }, token: '0'.repeat(32) },
+    release: async () => undefined,
+  })),
+}));
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { attachWorkflowSourcePath, attachWorkflowTrustInfo } from '../infra/config/loaders/workflowSourceMetadata.js';
 import type { PersistedTaskOrderRevision } from '../features/tasks/orderRevision.js';

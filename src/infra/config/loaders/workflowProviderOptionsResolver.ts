@@ -8,6 +8,7 @@ import type { StepProviderOptions } from '../../../core/models/workflow-types.js
 import { isPathInside } from '../../../shared/utils/index.js';
 import { mergeProviderOptions, normalizeProviderOptions } from '../providerOptions.js';
 import type { FacetResolutionContext } from './workflowPackageScope.js';
+import { getWorkflowReadPort } from './workflowReadPort.js';
 import {
   buildProviderOptionsLookupDirs,
   resolveProviderOptionsByName,
@@ -164,12 +165,28 @@ function resolveProviderOptionsScopeRefPath(
     : undefined;
 }
 
+function resolveEffectiveFileAccess(provided: ProviderOptionsFileAccess | undefined): ProviderOptionsFileAccess {
+  if (provided !== undefined) {
+    return provided;
+  }
+  const readPort = getWorkflowReadPort();
+  if (readPort !== undefined) {
+    return {
+      exists: (path) => readPort.fileExists(path),
+      readText: (path) => readPort.readFile(path).content,
+      realpath: (path) => readPort.realpath(path),
+      isSymlink: () => false,
+    };
+  }
+  return nodeFileAccess;
+}
+
 export function resolveProviderOptionsExtendsResource(
   ref: string,
   currentDir: string,
   host: WorkflowProviderOptionsResolutionHost,
 ): ResolvedProviderOptionsExtendsResource {
-  const fileAccess = host.fileAccess ?? nodeFileAccess;
+  const fileAccess = resolveEffectiveFileAccess(host.fileAccess);
   if (isScopeRef(ref)) {
     const resolved = resolveProviderOptionsScopeRefPath(
       ref,
@@ -230,7 +247,7 @@ export function resolveWorkflowProviderOptionsWithHost(
       candidateDirs: host.candidateDirs,
       scopedCandidateDirs: host.scopedCandidateDirs,
     },
-    host.fileAccess ?? nodeFileAccess,
+    resolveEffectiveFileAccess(host.fileAccess),
     new Set<string>(),
   );
 }

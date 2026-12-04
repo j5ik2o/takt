@@ -63,7 +63,6 @@ const standaloneItemSchema = z.object({
 });
 
 const OUTSIDE_ROOT_ERROR = 'Git repository of cwd is outside the allowed project root';
-const OUTSIDE_MEMBER_ERROR = 'Workspace of cwd has repositories outside the allowed project root';
 const OUTSIDE_CONFIG_ERROR = 'Project configuration of the repository is outside the allowed project root';
 /** A made-up secret placed on configuration lines. The key it sits under is not one the MCP error sanitizer redacts. */
 const CONFIG_LINE_MARKER = ['Zq24Zq', 'fake', 'fake', 'fake'].join('');
@@ -321,9 +320,9 @@ describe('standalone inquiries through manager MCP tools', () => {
 
   it.each(['manager', 'all'] as const)('reads and withdraws only the assigned repository with %s tools', async (toolSet) => {
     const store = new StandaloneInquiryStore(configDirectory, owner);
-    const local = await store.create({ body: '現在の担当先の相談' });
+    const local = await store.create({ body: '現在の担当先の相談' }, cwd);
     const otherStore = new StandaloneInquiryStore(configDirectory, { kind: 'repository', repositoryDirectory: outside });
-    const other = await otherStore.create({ body: '別の担当先の相談' });
+    const other = await otherStore.create({ body: '別の担当先の相談' }, outside);
     await connect(toolSet);
 
     expect((await list()).inquiries.map(({ id }) => id)).toEqual([local.id]);
@@ -342,9 +341,9 @@ describe('standalone inquiries through manager MCP tools', () => {
     const workspace = await createWorkspace({ globalConfigDirectory: configDirectory, name: '担当 workspace', repositoryDirectories: [cwd, outside] });
     owner = { kind: 'workspace', workspaceId: workspace.id };
     const store = new StandaloneInquiryStore(configDirectory, owner);
-    const shared = await store.create({ body: 'workspace の相談' });
+    const shared = await store.create({ body: 'workspace の相談' }, cwd);
     const localStore = new StandaloneInquiryStore(configDirectory, { kind: 'repository', repositoryDirectory: outside });
-    const local = await localStore.create({ body: 'project の相談' });
+    const local = await localStore.create({ body: 'project の相談' }, outside);
     const otherWorkspace = await createWorkspace({ globalConfigDirectory: configDirectory, name: '別の workspace', repositoryDirectories: [] });
     const otherStore = new StandaloneInquiryStore(configDirectory, { kind: 'workspace', workspaceId: otherWorkspace.id });
     const other = await otherStore.create({ body: '別の workspace の相談' });
@@ -1089,11 +1088,20 @@ describe('manager questions, answers and notifications through production bounda
       expect(requests[0]).toMatchObject({ method: 'POST', contentType: 'application/json' });
       const text = requests[0]!.text;
       expect(text.split('\n')).toEqual([
-        language === 'ja' ? '質問があります — second-repository' : 'Question — second-repository',
+        `*Manager｜${getLabel('manager.slack.inquiryStatus.human', language)} · second-repository · ${askedQuestion.body}*`,
+        '',
+        `*${getLabel('manager.slack.decision', language)}*`,
         askedQuestion.body,
+        '',
+        `*${getLabel('manager.answerRecommendation', language)}*`,
+        askedQuestion.recommendation,
+        '',
+        `*${getLabel('manager.answerOptions', language)}*`,
         language === 'ja' ? '1. CSV（推奨）' : '1. CSV (recommended)',
         '2. JSON',
-        language === 'ja' ? 'takt manager を開き、Ctrl+R で答えてください。' : 'Open takt manager and press Ctrl+R to answer.',
+        '',
+        getLabel('manager.notificationAnswer', language),
+        getLabel('manager.slack.inquiryId', language, { id: questionId }),
       ]);
       expect(text).not.toContain(goalId);
     } finally { invalidateResolvedConfigCache(selected); }
@@ -1355,6 +1363,12 @@ describe('manager questions, answers and notifications through production bounda
       id: JSON.stringify([cwd, goalId, 'notification', saved.notifications![0]!.id]),
       message: formatGoalNotification(saved, saved.notifications![0]!, 'en', basename(cwd), 'tui'),
     });
+    if (kind === 'awaiting_merge') {
+      expect(requests[0]!.text).toContain(getLabel('manager.slack.prPublished', 'en'));
+      expect(requests[0]!.text).toContain(getLabel('manager.slack.prFinishingPending', 'en'));
+      expect(saved.pullRequest).toBeDefined();
+      expect(requests[0]!.text).toContain(saved.pullRequest!.url);
+    }
     if (kind === 'progress') {
       expect(saved.workLog).toHaveLength(1);
       expect(saved.workLog[0]!.summary).toContain('Integrated');
@@ -1749,7 +1763,7 @@ describe('standalone inquiries through a shared non-manager MCP server', () => {
 
   it('lists, creates and withdraws the inquiries of the project given by cwd, not of the server root', async () => {
     const ownerB: InquiryOwner = { kind: 'repository', repositoryDirectory: projectB };
-    const seeded = await new StandaloneInquiryStore(configDirectory, ownerB).create({ body: 'プロジェクトBの相談' });
+    const seeded = await new StandaloneInquiryStore(configDirectory, ownerB).create({ body: 'プロジェクトBの相談' }, projectB);
     await connect();
 
     expect((await listInquiries(projectB)).map(({ id }) => id)).toEqual([seeded.id]);
@@ -1918,25 +1932,41 @@ describe('standalone inquiries through a shared non-manager MCP server', () => {
     expect(await store.list()).toEqual(before);
   });
 
-  it('rejects a workspace with repositories outside the allowed root from a server started above its repositories', async () => {
+  it('scopes a workspace with repositories outside the allowed root to in-root origins from a server started above its repositories', async () => {
     const outside = createRepository(createOutsideDirectory());
     const { store } = await createWorkspaceStore([projectA, outside]);
-    const seeded = await store.create({ body: 'workspace の相談', ...registeredFrom(projectA) });
-    const before = await store.list();
+    const fromProject = await store.create({ body: 'workspace の相談', ...registeredFrom(projectA) }, projectA);
+    const fromOutside = await store.create({ body: '範囲の外のメンバーからの相談', ...registeredFrom(outside) }, outside);
     await connect();
 
-    await expectEveryStandaloneToolRefused(projectA, seeded.id, OUTSIDE_MEMBER_ERROR);
+    expect((await listInquiries(projectA)).map(({ id }) => id)).toEqual([fromProject.id]);
 
-    expect(await store.list()).toEqual(before);
+    const unknown = await callStandaloneTool('takt_withdraw_standalone_inquiry', {
+      cwd: projectA, id: crypto.webcrypto.randomUUID(), reason: '不要です',
+    });
+    expect(unknown.isError, unknown.text).toBe(true);
+    expect(await callStandaloneTool('takt_withdraw_standalone_inquiry', {
+      cwd: projectA, id: fromOutside.id, reason: '不要です',
+    })).toEqual(unknown);
+
+    const askedId = await askForId(projectA, 'projectA からの追加相談');
+    expect((await listInquiries(projectA)).map(({ id }) => id).sort()).toEqual([fromProject.id, askedId].sort());
+
+    const withdrawn = await callStandaloneTool('takt_withdraw_standalone_inquiry', {
+      cwd: projectA, id: fromProject.id, reason: '解決済み',
+    });
+    expect(withdrawn.isError, withdrawn.text).toBe(false);
+    expect(await store.get(fromProject.id)).toMatchObject({ status: 'withdrawn' });
+    expect(await store.get(fromOutside.id)).toEqual(fromOutside);
   });
 
   it('ignores inquiries registered outside the allowed root by a former workspace member', async () => {
     const outside = createRepository(createOutsideDirectory());
     const { workspace, store } = await createWorkspaceStore([projectA, outside]);
-    const fromOutside = await store.create({ body: '範囲の外からの相談', ...registeredFrom(outside) });
-    const fromProject = await store.create({ body: 'projectA からの相談', ...registeredFrom(projectA) });
+    const fromOutside = await store.create({ body: '範囲の外からの相談', ...registeredFrom(outside) }, outside);
+    const fromProject = await store.create({ body: 'projectA からの相談', ...registeredFrom(projectA) }, projectA);
     const withoutOrigin = await store.create({ body: '登録元の無い相談' });
-    const toAnswer = await store.create({ body: '回答済みの相談', ...registeredFrom(projectA) });
+    const toAnswer = await store.create({ body: '回答済みの相談', ...registeredFrom(projectA) }, projectA);
     const answered = await store.answer(toAnswer.id, 'JSON');
     writeFileSync(join(configDirectory, 'workspaces', workspace.id, 'inquiries', `${crypto.webcrypto.randomUUID()}.json`), '{');
     await removeWorkspaceRepository(configDirectory, workspace.id, outside);
@@ -1976,33 +2006,52 @@ describe('standalone inquiries through a shared non-manager MCP server', () => {
     const inside = createRepository(join(allowed, 'project-a'));
     const sibling = createRepository(join(root, 'ws-other', 'repo'));
     const { store } = await createWorkspaceStore([inside, sibling]);
-    await store.create({ body: 'workspace の相談', ...registeredFrom(inside) });
+    const fromInside = await store.create({ body: 'workspace の相談', ...registeredFrom(inside) }, inside);
+    const fromSibling = await store.create({ body: '同じ接頭辞の兄弟ディレクトリからの相談', ...registeredFrom(sibling) }, sibling);
     await connectAllowing(allowed);
 
-    const response = await callStandaloneTool('takt_list_standalone_inquiries', { cwd: inside });
-
-    expect(response).toEqual({ isError: true, text: expect.stringContaining(OUTSIDE_MEMBER_ERROR) });
+    expect((await listInquiries(inside)).map(({ id }) => id)).toEqual([fromInside.id]);
+    const unknown = await callStandaloneTool('takt_withdraw_standalone_inquiry', {
+      cwd: inside, id: crypto.webcrypto.randomUUID(), reason: '不要です',
+    });
+    expect(unknown.isError, unknown.text).toBe(true);
+    expect(await callStandaloneTool('takt_withdraw_standalone_inquiry', {
+      cwd: inside, id: fromSibling.id, reason: '不要です',
+    })).toEqual(unknown);
+    expect(await store.get(fromSibling.id)).toEqual(fromSibling);
   });
 
   it('judges workspace members by their current real path', async () => {
     const member = createRepository(join(root, 'project-c'));
     const { store } = await createWorkspaceStore([projectA, member]);
     const outside = createRepository(createOutsideDirectory());
+    const fromProject = await store.create({ body: 'workspace の相談', ...registeredFrom(projectA) }, projectA);
+    const fromMember = await store.create({ body: '付け替え前の相談', ...registeredFrom(member) }, member);
+    const fromOutside = await store.create({ body: '範囲の外からの相談', ...registeredFrom(outside) }, outside);
     rmSync(member, { recursive: true, force: true });
     symlinkSync(outside, member);
-    await store.create({ body: 'workspace の相談', ...registeredFrom(projectA) });
     await connect();
 
-    const response = await callStandaloneTool('takt_list_standalone_inquiries', { cwd: projectA });
-
-    expect(response).toEqual({ isError: true, text: expect.stringContaining(OUTSIDE_MEMBER_ERROR) });
+    expect((await listInquiries(projectA)).map(({ id }) => id)).toEqual([fromProject.id]);
+    const unknown = await callStandaloneTool('takt_withdraw_standalone_inquiry', {
+      cwd: projectA, id: crypto.webcrypto.randomUUID(), reason: '不要です',
+    });
+    expect(unknown.isError, unknown.text).toBe(true);
+    expect(await callStandaloneTool('takt_withdraw_standalone_inquiry', {
+      cwd: projectA, id: fromMember.id, reason: '不要です',
+    })).toEqual(unknown);
+    expect(await callStandaloneTool('takt_withdraw_standalone_inquiry', {
+      cwd: projectA, id: fromOutside.id, reason: '不要です',
+    })).toEqual(unknown);
+    expect(await store.get(fromMember.id)).toEqual(fromMember);
+    expect(await store.get(fromOutside.id)).toEqual(fromOutside);
   });
 
   it('hands the repository root to asking from a subdirectory cwd', async () => {
     const subdirectory = join(projectA, 'sub');
     mkdirSync(subdirectory);
     const store = repositoryStore(projectA);
-    const seeded = await store.create({ body: 'プロジェクトAの相談' });
+    const seeded = await store.create({ body: 'プロジェクトAの相談' }, projectA);
     await connectAllowing(projectA);
     expect((await listInquiries(subdirectory)).map(({ id }) => id)).toEqual([seeded.id]);
     const resolveRoot = vi.spyOn(gitRepositoryDirectory, 'resolveGitRepositoryDirectory');
@@ -2019,8 +2068,8 @@ describe('standalone inquiries through a shared non-manager MCP server', () => {
 
   it('keeps serving a workspace whose repositories are all inside the allowed root', async () => {
     const { store } = await createWorkspaceStore([projectA, projectB]);
-    const fromA = await store.create({ body: 'A からの相談', ...registeredFrom(projectA) });
-    const fromB = await store.create({ body: 'B からの相談', ...registeredFrom(projectB) });
+    const fromA = await store.create({ body: 'A からの相談', ...registeredFrom(projectA) }, projectA);
+    const fromB = await store.create({ body: 'B からの相談', ...registeredFrom(projectB) }, projectB);
     await connect();
 
     for (const directory of [projectA, projectB]) {
@@ -2030,19 +2079,28 @@ describe('standalone inquiries through a shared non-manager MCP server', () => {
     expect(await store.get(questionId)).toMatchObject({ status: 'pending', operation: { cwd: projectB } });
   });
 
-  it('keeps listing the workspace from a server started at one of its repositories', async () => {
+  it('lists only in-root inquiries from a server started at one of a workspace\'s repositories', async () => {
     const outside = createRepository(createOutsideDirectory());
     const { store } = await createWorkspaceStore([projectA, outside]);
-    const fromOutside = await store.create({ body: '範囲の外のメンバーからの相談', ...registeredFrom(outside) });
+    const fromA = await store.create({ body: 'projectA からの相談', ...registeredFrom(projectA) }, projectA);
+    const fromOutside = await store.create({ body: '範囲の外のメンバーからの相談', ...registeredFrom(outside) }, outside);
     await connectAllowing(projectA);
 
-    expect((await listInquiries(projectA)).map(({ id }) => id)).toEqual([fromOutside.id]);
+    expect((await listInquiries(projectA)).map(({ id }) => id)).toEqual([fromA.id]);
+    const unknown = await callStandaloneTool('takt_withdraw_standalone_inquiry', {
+      cwd: projectA, id: crypto.webcrypto.randomUUID(), reason: '不要です',
+    });
+    expect(unknown.isError, unknown.text).toBe(true);
+    expect(await callStandaloneTool('takt_withdraw_standalone_inquiry', {
+      cwd: projectA, id: fromOutside.id, reason: '不要です',
+    })).toEqual(unknown);
+    expect(await store.get(fromOutside.id)).toEqual(fromOutside);
   });
 
   it.runIf(caseInsensitiveFileSystem)('accepts a case-variant allowed root on a case-insensitive file system', async () => {
     const variant = join(root, 'PROJECT-A');
     const store = repositoryStore(projectA);
-    const seeded = await store.create({ body: 'プロジェクトAの相談' });
+    const seeded = await store.create({ body: 'プロジェクトAの相談' }, projectA);
     await connectAllowing(variant);
 
     expect((await listInquiries(variant)).map(({ id }) => id)).toEqual([seeded.id]);
@@ -2054,7 +2112,7 @@ describe('standalone inquiries through a shared non-manager MCP server', () => {
     const gone = createRepository(join(root, 'project-gone'));
     const { store } = await createWorkspaceStore([projectA, gone]);
     rmSync(gone, { recursive: true, force: true });
-    const fromProject = await store.create({ body: 'workspace の相談', ...registeredFrom(projectA) });
+    const fromProject = await store.create({ body: 'workspace の相談', ...registeredFrom(projectA) }, projectA);
     await connect();
 
     expect((await listInquiries(projectA)).map(({ id }) => id)).toEqual([fromProject.id]);
@@ -2142,7 +2200,7 @@ describe('standalone inquiries through a shared non-manager MCP server', () => {
     const repoC = createRepository(join(parent, 'repo-c'));
     const { workspace, store } = await createWorkspaceStore([repoA, repoC]);
     const inquiries = join(configDirectory, 'workspaces', workspace.id, 'inquiries');
-    const readable = await store.create({ body: 'repoA からの相談', ...registeredFrom(repoA) });
+    const readable = await store.create({ body: 'repoA からの相談', ...registeredFrom(repoA) }, repoA);
     return { parent, repoA, store, readable, inquiryPath: (id: string) => join(inquiries, `${id}.json`) };
   }
 
@@ -2152,7 +2210,7 @@ describe('standalone inquiries through a shared non-manager MCP server', () => {
     { repoA, store, inquiryPath }: Awaited<ReturnType<typeof createParentFolderWorkspace>>,
   ) {
     let id: string = crypto.webcrypto.randomUUID();
-    const saveRecord = () => store.create({ body: '読めない相談', ...registeredFrom(repoA) });
+    const saveRecord = () => store.create({ body: '読めない相談', ...registeredFrom(repoA) }, repoA);
     if (shape === 'JSON with a wrong separator') {
       writeFileSync(inquiryPath(id), `{"body":"${UNREADABLE_INQUIRY_MARKER}" "status":"pending"}`);
     } else if (shape === 'JSON with the marker at a value position') {
@@ -2186,21 +2244,6 @@ describe('standalone inquiries through a shared non-manager MCP server', () => {
     };
   }
 
-  /** Turns on verbose console logging, makes writing a skipped inquiry report throw, and collects the refused writes. */
-  function failSkippedInquiryReports(): string[] {
-    setVerboseConsole(true);
-    onTestFinished(() => setVerboseConsole(false));
-    const refused: string[] = [];
-    const write = process.stderr.write.bind(process.stderr);
-    vi.spyOn(process.stderr, 'write').mockImplementation((...args: Parameters<typeof write>) => {
-      const text = String(args[0]);
-      if (!text.includes('Skipped invalid inquiry file')) return write(...args);
-      refused.push(text);
-      throw new Error('stderr is not writable');
-    });
-    return refused;
-  }
-
   it.for(UNREADABLE_INQUIRY_SHAPES)('withdraws unreadable inquiries with the same response as an unknown ID when filtering by origin: %s', async (shape, { skip }) => {
     skip(shape === 'a record without read permission' && process.getuid?.() === 0, 'root reads files without read permission');
     const layout = await createParentFolderWorkspace();
@@ -2218,26 +2261,25 @@ describe('standalone inquiries through a shared non-manager MCP server', () => {
     expect(readFileSync(unreadable.path)).toEqual(unreadable.bytes);
   });
 
-  it('reports why an unreadable inquiry was refused without echoing it', async () => {
+  it('hides unreadable inquiries from scoped withdrawal and listing without echoing them', async () => {
     const layout = await createParentFolderWorkspace();
-    const unreadable = await placeUnreadableInquiry('JSON with the marker at a value position', layout);
+    const unindexed = await placeUnreadableInquiry('JSON with the marker at a value position', layout);
+    const indexed = await placeUnreadableInquiry('JSON with the marker as a key name', layout);
     await connectAllowing(layout.parent);
     const stderr = watchVerboseStderr();
-    const reportedOnce = [expect.stringContaining(`${unreadable.id}.json: invalid JSON`)];
+    const unknown = await withdrawResult(layout.repoA, crypto.webcrypto.randomUUID());
+    expect(unknown.isError).toBe(true);
 
-    await withdrawResult(layout.repoA, unreadable.id);
-    expect(stderr.skippedInquiryLines()).toEqual(reportedOnce);
-    await withdrawResult(layout.repoA, unreadable.id);
-    expect(stderr.skippedInquiryLines()).toEqual(reportedOnce);
-    expect((await listResult(layout.repoA)).isError).not.toBe(true);
-    expect(stderr.skippedInquiryLines()).toEqual(reportedOnce);
-    await withdrawResult(layout.repoA, crypto.webcrypto.randomUUID());
-    expect(stderr.skippedInquiryLines()).toEqual(reportedOnce);
-
+    expect(await withdrawResult(layout.repoA, unindexed.id)).toEqual(unknown);
+    expect(await withdrawResult(layout.repoA, indexed.id)).toEqual(unknown);
+    const listed = await listResult(layout.repoA);
+    expect(listed.isError).not.toBe(true);
+    expect(firstTextContent(listed.content)).not.toContain(UNREADABLE_INQUIRY_MARKER);
+    expect(stderr.skippedInquiryLines()).toEqual([]);
     expect(stderr.text()).not.toContain(UNREADABLE_INQUIRY_MARKER);
   });
 
-  it('reports unreadable inquiries skipped by an origin-filtered list', async () => {
+  it('skips unreadable inquiries silently in an origin-scoped list', async () => {
     const layout = await createParentFolderWorkspace();
     await connectAllowing(layout.parent);
     const stderr = watchVerboseStderr();
@@ -2248,14 +2290,16 @@ describe('standalone inquiries through a shared non-manager MCP server', () => {
     expect(z.array(standaloneItemSchema).parse(page.inquiries).map(({ id }) => id)).toEqual([layout.readable.id]);
     expect(page).not.toHaveProperty('skippedInquiryFiles');
     expect(stderr.skippedInquiryLines()).toEqual([]);
-    const unreadable = await placeUnreadableInquiry('JSON with the marker at a value position', layout);
+    await placeUnreadableInquiry('JSON with the marker at a value position', layout);
+    await placeUnreadableInquiry('JSON with the marker as a key name', layout);
 
     expect(await listResult(layout.repoA)).toEqual(before);
 
-    expect(stderr.skippedInquiryLines()).toEqual([expect.stringContaining(`${unreadable.id}.json: invalid JSON`)]);
+    expect(stderr.skippedInquiryLines()).toEqual([]);
+    expect(stderr.text()).not.toContain(UNREADABLE_INQUIRY_MARKER);
   });
 
-  it('keeps the refusal and the list when reporting an unreadable inquiry fails', async () => {
+  it('keeps the refusal and the list intact when unreadable inquiry files are present', async () => {
     const layout = await createParentFolderWorkspace();
     await connectAllowing(layout.parent);
     const before = await listResult(layout.repoA);
@@ -2264,16 +2308,14 @@ describe('standalone inquiries through a shared non-manager MCP server', () => {
     const unknown = await withdrawResult(layout.repoA, crypto.webcrypto.randomUUID());
     expect(unknown.isError).toBe(true);
     const first = await placeUnreadableInquiry('JSON with the marker at a value position', layout);
-    const second = await placeUnreadableInquiry('JSON with the marker at a value position', layout);
-    const refused = failSkippedInquiryReports();
+    const second = await placeUnreadableInquiry('JSON with the marker as a key name', layout);
 
     expect(await withdrawResult(layout.repoA, first.id)).toEqual(unknown);
+    expect(await withdrawResult(layout.repoA, second.id)).toEqual(unknown);
     expect(await listResult(layout.repoA)).toEqual(before);
 
     expect(readFileSync(first.path)).toEqual(first.bytes);
     expect(readFileSync(second.path)).toEqual(second.bytes);
-    // Both reports must really have been attempted, otherwise nothing failed in this test.
-    expect(refused).toEqual([expect.stringContaining(`${first.id}.json`), expect.stringContaining(`${second.id}.json`)]);
   });
 
   const runGit = (cwd: string, ...args: string[]) => execFileSync('git', args, {
@@ -2310,7 +2352,7 @@ describe('standalone inquiries through a shared non-manager MCP server', () => {
     const outside = createRepository(createOutsideDirectory());
     const { workspace, store } = await createWorkspaceStore([...members, outside]);
     expect(workspace.repositoryDirectories).toEqual([...members, outside]);
-    const fromOutside = await store.create({ body: '範囲の外のメンバーからの相談', ...registeredFrom(outside) });
+    const fromOutside = await store.create({ body: '範囲の外のメンバーからの相談', ...registeredFrom(outside) }, outside);
     return { outside, workspace, store, fromOutside };
   }
 
@@ -2326,7 +2368,7 @@ describe('standalone inquiries through a shared non-manager MCP server', () => {
     const otherParent = createOutsideDirectory();
     const other = createRepository(join(otherParent, 'repo'));
     const { store } = await createWorkspaceStore([memberRoot, repoA, other]);
-    const fromOther = await store.create({ body: '別の親のメンバーからの相談', ...registeredFrom(other) });
+    const fromOther = await store.create({ body: '別の親のメンバーからの相談', ...registeredFrom(other) }, other);
     return { memberRoot, repoA, otherParent, store, fromOther };
   }
 
@@ -2349,33 +2391,38 @@ describe('standalone inquiries through a shared non-manager MCP server', () => {
     expect(await callStandaloneTool('takt_withdraw_standalone_inquiry', { cwd, id, reason: '不要です' })).toEqual(denied);
   }
 
-  it('does not grant the root exception to a member path that is no longer a Git repository', async () => {
+  it('hides outside-member inquiries when a member path at the allowed root is no longer a Git repository', async () => {
     const { memberRoot, repoA } = createNestedMembers();
     const { store, fromOutside } = await createWorkspaceWithOutsideMember([memberRoot, repoA]);
+    const fromRepoA = await store.create({ body: 'repoA からの相談', ...registeredFrom(repoA) }, repoA);
     rmSync(join(memberRoot, '.git'), { recursive: true });
-    const before = await store.list();
     await connectAllowing(memberRoot);
 
-    await expectEveryStandaloneToolRefused(repoA, fromOutside.id, OUTSIDE_MEMBER_ERROR);
-
-    expect(await store.list()).toEqual(before);
+    expect(await listPage(repoA)).toEqual({ ids: [fromRepoA.id], totalCount: 1 });
+    const unknown = await withdrawResult(repoA, crypto.webcrypto.randomUUID());
+    expect(unknown.isError).toBe(true);
+    expect(await withdrawResult(repoA, fromOutside.id)).toEqual(unknown);
+    expect(await store.get(fromOutside.id)).toEqual(fromOutside);
   });
 
-  it('does not grant the root exception to another member nested under the allowed root', async () => {
+  it('hides outside-member inquiries for another member nested under the allowed root', async () => {
     const { memberRoot, repoA } = createNestedMembers();
     const { store, fromOutside } = await createWorkspaceWithOutsideMember([memberRoot, repoA]);
-    const before = await store.list();
+    const fromMemberRoot = await store.create({ body: 'memberRoot からの相談', ...registeredFrom(memberRoot) }, memberRoot);
+    const fromRepoA = await store.create({ body: 'repoA からの相談', ...registeredFrom(repoA) }, repoA);
     await connectAllowing(memberRoot);
 
-    await expectEveryStandaloneToolRefused(repoA, fromOutside.id, OUTSIDE_MEMBER_ERROR);
-
-    expect(await store.list()).toEqual(before);
+    expect(await listPage(repoA)).toEqual({ ids: [fromMemberRoot.id, fromRepoA.id].sort(), totalCount: 2 });
+    const unknown = await withdrawResult(repoA, crypto.webcrypto.randomUUID());
+    expect(unknown.isError).toBe(true);
+    expect(await withdrawResult(repoA, fromOutside.id)).toEqual(unknown);
+    expect(await store.get(fromOutside.id)).toEqual(fromOutside);
   });
 
   it('filters by origin when the allowed root is a former Git member path', async () => {
     const { memberRoot, repoA } = createNestedMembers();
     const { outside, workspace, store, fromOutside } = await createWorkspaceWithOutsideMember([memberRoot, repoA]);
-    const fromRepoA = await store.create({ body: 'repoA からの相談', ...registeredFrom(repoA) });
+    const fromRepoA = await store.create({ body: 'repoA からの相談', ...registeredFrom(repoA) }, repoA);
     await removeWorkspaceRepository(configDirectory, workspace.id, outside);
     rmSync(join(memberRoot, '.git'), { recursive: true });
     await connectAllowing(memberRoot);
@@ -2388,13 +2435,14 @@ describe('standalone inquiries through a shared non-manager MCP server', () => {
     expect(await store.get(fromOutside.id)).toEqual(fromOutside);
   });
 
-  it.skipIf(process.getuid?.() === 0)('keeps the root exception when a member outside the allowed root cannot be resolved', async () => {
-    const { memberRoot, otherParent, fromOther } = await createWorkspaceWithMemberUnderAnotherParent();
+  it.skipIf(process.getuid?.() === 0)('refuses the member root cwd too when a member outside the allowed root cannot be resolved', async () => {
+    const { memberRoot, otherParent, store, fromOther } = await createWorkspaceWithMemberUnderAnotherParent();
+    const before = await store.list();
     await connectAllowing(memberRoot);
 
-    await withoutPermission(otherParent, async () => {
-      expect(await listPage(memberRoot)).toEqual({ ids: [fromOther.id], totalCount: 1 });
-    });
+    await withoutPermission(otherParent, () => expectNestedListAndWithdrawalDenied(memberRoot, fromOther.id));
+
+    expect(await store.list()).toEqual(before);
   });
 
   it.skipIf(process.getuid?.() === 0)('refuses a nested cwd when a member outside the allowed root cannot be resolved', async () => {
@@ -2407,24 +2455,24 @@ describe('standalone inquiries through a shared non-manager MCP server', () => {
     expect(await store.list()).toEqual(before);
   });
 
-  it.skipIf(process.getuid?.() === 0)('refuses a nested cwd when a member registered inside the allowed root cannot be resolved', async () => {
+  it.skipIf(process.getuid?.() === 0)('refuses both nested and member root cwds when a member registered inside the allowed root cannot be resolved', async () => {
     const { memberRoot, repoA } = createNestedMembers();
     const lockedParent = join(memberRoot, 'locked');
     const locked = createRepository(join(lockedParent, 'repo-l'));
     const { store } = await createWorkspaceStore([memberRoot, repoA, locked]);
-    const fromLocked = await store.create({ body: 'repoL からの相談', ...registeredFrom(locked) });
+    const fromLocked = await store.create({ body: 'repoL からの相談', ...registeredFrom(locked) }, locked);
     const before = await store.list();
     await connectAllowing(memberRoot);
 
     await withoutPermission(lockedParent, async () => {
       await expect(realpath(locked)).rejects.toMatchObject({ code: 'EACCES' });
       await expectNestedListAndWithdrawalDenied(repoA, fromLocked.id);
+      await expectNestedListAndWithdrawalDenied(memberRoot, fromLocked.id);
       expect(await store.list()).toEqual(before);
-      expect(await listPage(memberRoot)).toEqual({ ids: [fromLocked.id], totalCount: 1 });
     });
   });
 
-  it('does not grant the root exception when the allowed root is only the work tree of another Git directory', async () => {
+  it('hides outside-member inquiries when the allowed root is only the work tree of another Git directory', async () => {
     const memberRoot = createRepository(join(root, 'member-root'));
     const { store, fromOutside } = await createWorkspaceWithOutsideMember([memberRoot]);
     rmSync(join(memberRoot, '.git'), { recursive: true });
@@ -2434,12 +2482,15 @@ describe('standalone inquiries through a shared non-manager MCP server', () => {
     const before = await store.list();
     await connectAllowing(memberRoot);
 
-    await expectEveryStandaloneToolRefused(nested, fromOutside.id, OUTSIDE_MEMBER_ERROR);
+    expect(await listPage(nested)).toEqual({ ids: [], totalCount: 0 });
+    const unknown = await withdrawResult(nested, crypto.webcrypto.randomUUID());
+    expect(unknown.isError).toBe(true);
+    expect(await withdrawResult(nested, fromOutside.id)).toEqual(unknown);
 
     expect(await store.list()).toEqual(before);
   });
 
-  it('does not grant the root exception when the allowed root holds a different Git directory', async () => {
+  it('hides outside-member inquiries when the allowed root holds a different Git directory', async () => {
     const memberRoot = createRepository(join(root, 'member-root'));
     const { store, fromOutside } = await createWorkspaceWithOutsideMember([memberRoot]);
     const nested = createForeignWorkTree(memberRoot);
@@ -2449,7 +2500,10 @@ describe('standalone inquiries through a shared non-manager MCP server', () => {
     const before = await store.list();
     await connectAllowing(memberRoot);
 
-    await expectEveryStandaloneToolRefused(nested, fromOutside.id, OUTSIDE_MEMBER_ERROR);
+    expect(await listPage(nested)).toEqual({ ids: [], totalCount: 0 });
+    const unknown = await withdrawResult(nested, crypto.webcrypto.randomUUID());
+    expect(unknown.isError).toBe(true);
+    expect(await withdrawResult(nested, fromOutside.id)).toEqual(unknown);
 
     expect(await store.list()).toEqual(before);
   });
@@ -2457,7 +2511,7 @@ describe('standalone inquiries through a shared non-manager MCP server', () => {
   it('filters by origin when Git cannot run in the allowed root', async () => {
     const { memberRoot, repoA } = createNestedMembers();
     const { store } = await createWorkspaceStore([memberRoot, repoA]);
-    const fromRepoA = await store.create({ body: 'repoA からの相談', ...registeredFrom(repoA) });
+    const fromRepoA = await store.create({ body: 'repoA からの相談', ...registeredFrom(repoA) }, repoA);
     const withoutOrigin = await store.create({ body: '登録元の無い相談' });
     const nested = createForeignWorkTree(memberRoot);
     rmSync(join(memberRoot, '.git'), { recursive: true });
@@ -2473,61 +2527,71 @@ describe('standalone inquiries through a shared non-manager MCP server', () => {
     expect(await store.get(withoutOrigin.id)).toEqual(withoutOrigin);
   });
 
-  it('tells how to handle a workspace refused for an outside member', async () => {
+  it('describes the launch-root standalone inquiry scope and hides outside members without leaking paths', async () => {
     const { memberRoot, repoA } = createNestedMembers();
-    const { outside } = await createWorkspaceWithOutsideMember([memberRoot, repoA]);
+    const { outside, store, fromOutside } = await createWorkspaceWithOutsideMember([memberRoot, repoA]);
+    const fromRepoA = await store.create({ body: 'repoA からの相談', ...registeredFrom(repoA) }, repoA);
     const foreignRoot = createRepository(join(root, 'foreign-root'));
-    const { outside: otherOutside } = await createWorkspaceWithOutsideMember([foreignRoot]);
+    const { outside: otherOutside, fromOutside: fromOtherOutside } = await createWorkspaceWithOutsideMember([foreignRoot]);
     rmSync(join(foreignRoot, '.git'), { recursive: true });
     const nested = createForeignWorkTree(foreignRoot);
 
     await connectAllowing(memberRoot);
-    const rootDiffers = await callStandaloneTool('takt_list_standalone_inquiries', { cwd: repoA });
+    const tools = (await client.listTools()).tools;
+    for (const name of ['takt_ask_standalone_question', 'takt_list_standalone_inquiries', 'takt_withdraw_standalone_inquiry']) {
+      const description = tools.find((tool) => tool.name === name)?.description ?? '';
+      expect(description).toContain('A server that is not a manager handles only inquiries registered from repositories inside the allowed project root');
+      expect(description).toContain('a workspace assigned to a manager explicitly handles all of its inquiries');
+    }
+    expect(await listPage(repoA)).toEqual({ ids: [fromRepoA.id], totalCount: 1 });
+    const rootDiffers = await callStandaloneTool('takt_withdraw_standalone_inquiry', {
+      cwd: repoA, id: fromOutside.id, reason: '不要です',
+    });
     await client.close();
     await server.close();
     await connectAllowing(foreignRoot);
-    const rootMatches = await callStandaloneTool('takt_list_standalone_inquiries', { cwd: nested });
+    expect(await listPage(nested)).toEqual({ ids: [], totalCount: 0 });
+    const rootMatches = await callStandaloneTool('takt_withdraw_standalone_inquiry', {
+      cwd: nested, id: fromOtherOutside.id, reason: '不要です',
+    });
 
     for (const response of [rootDiffers, rootMatches]) {
-      expect(response).toEqual({ isError: true, text: expect.stringContaining(OUTSIDE_MEMBER_ERROR) });
-      expect(response.text).toContain('The workspace registry lists a member outside the directory where takt-mcp was started');
-      // MCP error texts mask absolute paths, so a message that carries a path shows [path].
+      expect(response).toEqual({ isError: true, text: expect.stringContaining('not found') });
       expect(response.text).not.toContain('[path]');
       for (const directory of [memberRoot, repoA, foreignRoot, outside, otherOutside]) {
         expect(response.text).not.toContain(directory);
       }
     }
-    expect(rootDiffers.text).toContain('To handle this workspace, start takt-mcp at the root of the Git repository that contains cwd.');
-    expect(rootMatches.text).toContain('could not confirm the same work tree and Git directory as Git run in cwd');
-    expect(rootMatches.text).toContain('Starting takt-mcp again at that root does not change this.');
-    expect(rootMatches.text).not.toContain('To handle this workspace');
   });
 
-  it.skipIf(process.platform === 'win32')('does not grant the root exception to a repository path that contains a line break', async () => {
+  it.skipIf(process.platform === 'win32')('hides outside-member inquiries for a repository path that contains a line break', async () => {
     const memberRoot = createRepository(join(createTemporaryDirectory(), 'line\nbreak'));
     const { store, fromOutside } = await createWorkspaceWithOutsideMember([memberRoot]);
-    const before = await store.list();
+    const fromMemberRoot = await store.create({ body: '改行パスからの相談', ...registeredFrom(memberRoot) }, memberRoot);
     await connectAllowing(memberRoot);
 
-    await expectEveryStandaloneToolRefused(memberRoot, fromOutside.id, OUTSIDE_MEMBER_ERROR);
-
-    expect(await store.list()).toEqual(before);
+    expect(await listPage(memberRoot)).toEqual({ ids: [fromMemberRoot.id], totalCount: 1 });
+    const unknown = await withdrawResult(memberRoot, crypto.webcrypto.randomUUID());
+    expect(unknown.isError).toBe(true);
+    expect(await withdrawResult(memberRoot, fromOutside.id)).toEqual(unknown);
+    expect(await store.get(fromOutside.id)).toEqual(fromOutside);
   });
 
-  it('checks the root exception with separate Git queries from cwd and the allowed root', async () => {
+  it('resolves only the cwd repository without querying work-tree equality for the retired root exception', async () => {
     const memberRoot = createRepository(join(root, 'member-root'));
     const subdirectory = join(memberRoot, 'sub');
     mkdirSync(subdirectory);
-    const { fromOutside } = await createWorkspaceWithOutsideMember([memberRoot]);
+    const { store } = await createWorkspaceWithOutsideMember([memberRoot]);
+    const fromMemberRoot = await store.create({ body: 'memberRoot からの相談', ...registeredFrom(memberRoot) }, memberRoot);
     await connectAllowing(memberRoot);
-    expect(await listPage(subdirectory)).toEqual({ ids: [fromOutside.id], totalCount: 1 });
+    expect(await listPage(subdirectory)).toEqual({ ids: [fromMemberRoot.id], totalCount: 1 });
     const resolveRoot = vi.spyOn(gitRepositoryDirectory, 'resolveGitRepositoryDirectory');
     const resolveWorkTree = vi.spyOn(gitWorkTreeModule, 'resolveGitWorkTree');
 
-    expect(await listPage(subdirectory)).toEqual({ ids: [fromOutside.id], totalCount: 1 });
+    expect(await listPage(subdirectory)).toEqual({ ids: [fromMemberRoot.id], totalCount: 1 });
 
     expect(resolveRoot).toHaveBeenCalledTimes(1);
-    expect(resolveWorkTree.mock.calls).toEqual([[subdirectory], [memberRoot]]);
+    expect(resolveWorkTree).not.toHaveBeenCalled();
   });
 
   it('reads the work tree and Git directory from separate Git queries', async () => {
@@ -2551,35 +2615,47 @@ describe('standalone inquiries through a shared non-manager MCP server', () => {
     expect(await gitWorkTreeModule.resolveGitWorkTree(lineBreak)).toBeUndefined();
   });
 
-  it('keeps the root exception for a cwd below the root that is not a repository', async () => {
+  it('scopes inquiries to the allowed root for a cwd below the root that is not a repository', async () => {
     const memberRoot = createRepository(join(root, 'member-root'));
     const subdirectory = join(memberRoot, 'sub');
     mkdirSync(subdirectory);
-    const { fromOutside } = await createWorkspaceWithOutsideMember([memberRoot]);
+    const { store, fromOutside } = await createWorkspaceWithOutsideMember([memberRoot]);
+    const fromMemberRoot = await store.create({ body: 'memberRoot からの相談', ...registeredFrom(memberRoot) }, memberRoot);
     await connectAllowing(memberRoot);
 
-    expect(await listPage(subdirectory)).toEqual({ ids: [fromOutside.id], totalCount: 1 });
+    expect(await listPage(subdirectory)).toEqual({ ids: [fromMemberRoot.id], totalCount: 1 });
+    const unknown = await withdrawResult(subdirectory, crypto.webcrypto.randomUUID());
+    expect(unknown.isError).toBe(true);
+    expect(await withdrawResult(subdirectory, fromOutside.id)).toEqual(unknown);
   });
 
-  it('keeps the root exception for a linked worktree', async () => {
+  it('scopes inquiries to the allowed root for a linked worktree', async () => {
     const main = createRepository(createOutsideDirectory());
     const linked = join(root, 'linked');
     runGit(main, 'worktree', 'add', '--quiet', linked);
     mkdirSync(join(linked, 'sub'));
-    const { fromOutside } = await createWorkspaceWithOutsideMember([linked]);
+    const { store, fromOutside } = await createWorkspaceWithOutsideMember([linked]);
+    const fromLinked = await store.create({ body: 'linked からの相談', ...registeredFrom(linked) }, linked);
     await connectAllowing(linked);
 
-    expect(await listPage(join(linked, 'sub'))).toEqual({ ids: [fromOutside.id], totalCount: 1 });
+    expect(await listPage(join(linked, 'sub'))).toEqual({ ids: [fromLinked.id], totalCount: 1 });
+    const unknown = await withdrawResult(join(linked, 'sub'), crypto.webcrypto.randomUUID());
+    expect(unknown.isError).toBe(true);
+    expect(await withdrawResult(join(linked, 'sub'), fromOutside.id)).toEqual(unknown);
   });
 
-  it('keeps the root exception for a repository whose Git directory is stored elsewhere', async () => {
+  it('scopes inquiries to the allowed root for a repository whose Git directory is stored elsewhere', async () => {
     const separated = join(root, 'separated');
     createRepositoryWithSeparateGitDirectory(separated);
     mkdirSync(join(separated, 'sub'));
-    const { fromOutside } = await createWorkspaceWithOutsideMember([separated]);
+    const { store, fromOutside } = await createWorkspaceWithOutsideMember([separated]);
+    const fromSeparated = await store.create({ body: 'separated からの相談', ...registeredFrom(separated) }, separated);
     await connectAllowing(separated);
 
-    expect(await listPage(join(separated, 'sub'))).toEqual({ ids: [fromOutside.id], totalCount: 1 });
+    expect(await listPage(join(separated, 'sub'))).toEqual({ ids: [fromSeparated.id], totalCount: 1 });
+    const unknown = await withdrawResult(join(separated, 'sub'), crypto.webcrypto.randomUUID());
+    expect(unknown.isError).toBe(true);
+    expect(await withdrawResult(join(separated, 'sub'), fromOutside.id)).toEqual(unknown);
   });
 
   it.skipIf(process.platform === 'win32')('keeps the repository root of a cwd whose path contains a line break', async () => {

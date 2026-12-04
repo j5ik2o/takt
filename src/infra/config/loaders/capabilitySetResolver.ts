@@ -10,16 +10,25 @@ const CAPABILITY_LEAF_KEYS: ReadonlySet<string> = new Set([
   'skills',
 ]);
 
+const PROVIDER_SPECIFIC_CAPABILITY_LEAF_KEYS: Readonly<Record<string, ReadonlySet<string>>> = {
+  agy: new Set(['allowUnsandboxedCommands']),
+};
+
+function isAllowedCapabilityLeaf(providerKey: string, leaf: string): boolean {
+  return CAPABILITY_LEAF_KEYS.has(leaf)
+    || PROVIDER_SPECIFIC_CAPABILITY_LEAF_KEYS[providerKey]?.has(leaf) === true;
+}
+
 export function assertCapabilitySetOptions(name: string, options: StepProviderOptions): void {
   for (const [providerKey, providerOptions] of Object.entries(options)) {
     if (providerOptions === undefined) {
       continue;
     }
     for (const leaf of Object.keys(providerOptions as Record<string, unknown>)) {
-      if (!CAPABILITY_LEAF_KEYS.has(leaf)) {
+      if (!isAllowedCapabilityLeaf(providerKey, leaf)) {
         throw new Error(
           `Configuration error: capabilities "${name}" may only declare capability leaves `
-          + '(allowed_tools, network_access, sandbox, skills), '
+          + '(allowedTools, networkAccess, sandbox, skills, agy.allowUnsandboxedCommands), '
           + `but "${providerKey}.${leaf}" is not a capability leaf`,
         );
       }

@@ -20,6 +20,49 @@ export class PrivateArtifactContentWriteFailedError extends Error {
   constructor(message: string, readonly errno: number | undefined, options: ErrorOptions) { super(message, options); }
 }
 
+export class PrivateArtifactPostPublicationError extends Error {
+  readonly publication = 'published' as const;
+  readonly code: string | undefined;
+  readonly errno: number | undefined;
+  readonly cleanupError: unknown;
+
+  constructor(message: string, cause: unknown, cleanupError?: unknown) {
+    super(message, { cause });
+    this.name = 'PrivateArtifactPostPublicationError';
+    const errnoError = cause as NodeJS.ErrnoException | undefined;
+    this.code = typeof errnoError?.code === 'string' ? errnoError.code : undefined;
+    this.errno = typeof errnoError?.errno === 'number' ? errnoError.errno : undefined;
+    this.cleanupError = cleanupError;
+  }
+}
+
+export function isPublishedPrivateArtifactError(error: unknown): error is PrivateArtifactPostPublicationError {
+  return error instanceof PrivateArtifactPostPublicationError
+    || (error instanceof Error && 'publication' in error && error.publication === 'published');
+}
+
+function wrapPostPublicationError(error: unknown, cleanupError?: unknown): PrivateArtifactPostPublicationError {
+  if (error instanceof PrivateArtifactPostPublicationError) {
+    if (cleanupError === undefined) return error;
+    const combinedCleanup = error.cleanupError === undefined
+      ? cleanupError
+      : new AggregateError([error.cleanupError, cleanupError], 'Private file post-publication cleanup failed');
+    return new PrivateArtifactPostPublicationError(error.message, error.cause, combinedCleanup);
+  }
+  return new PrivateArtifactPostPublicationError(
+    error instanceof Error ? error.message : String(error),
+    error,
+    cleanupError,
+  );
+}
+
+function restoreOldModeIfUnchanged(target: string, expected: Stats): void {
+  const actual = lstatOrUndefined(target);
+  if (actual !== undefined && actual.isFile() && hasMatchingIdentity(expected, actual)) {
+    chmodSync(target, expected.mode);
+  }
+}
+
 export interface PrivateDirectoryReadSnapshot {
   readonly path: string;
   readonly stat: Stats;
@@ -111,7 +154,9 @@ function writeAtomic(path: string, initialContent: string | Buffer, mode: number
   let created = false;
   let published = false;
   let stat: Stats | undefined;
-  withCleanup(() => {
+  let failed = false;
+  let failure: unknown;
+  try {
     let content = initialContent;
     const descriptor = openSync(temporary, 'wx', mode);
     created = true;
@@ -135,35 +180,69 @@ function writeAtomic(path: string, initialContent: string | Buffer, mode: number
         throw error;
       }
     }, () => closeSync(descriptor));
-    if (stat === undefined) return;
-    if (expected !== undefined) assertExpected(absolute, expected);
-    const current = fileStat(absolute);
-    if (original === undefined ? current !== undefined : current === undefined || !hasMatchingIdentity(original, current)) {
-      throw new PrivateArtifactPublicationConflictError(`Private file changed before publication: ${absolute}`);
+    if (stat !== undefined) {
+      if (expected !== undefined) assertExpected(absolute, expected);
+      const current = fileStat(absolute);
+      if (original === undefined ? current !== undefined : current === undefined || !hasMatchingIdentity(original, current)) {
+        throw new PrivateArtifactPublicationConflictError(`Private file changed before publication: ${absolute}`);
+      }
+      const temporaryStat = fileStat(temporary);
+      if (temporaryStat === undefined || !hasMatchingIdentity(stat, temporaryStat)) throw new PrivateArtifactPublicationConflictError(`Temporary private file changed: ${temporary}`);
+      if (rejectExisting) {
+        try { linkSync(temporary, absolute); } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new PrivateArtifactPublicationConflictError(`Private artifact file already exists: ${absolute}`, { cause: error });
+          throw error;
+        }
+        published = true;
+        // A new linked entry is durable only after its parent directory is synced.
+        try {
+          syncParentDirectory(absolute);
+        } catch (error) {
+          throw wrapPostPublicationError(error);
+        }
+      } else {
+        // Windows refuses to replace a destination with the read-only attribute.
+        const readOnly = process.platform === 'win32' && current !== undefined && (current.mode & 0o200) === 0;
+        if (readOnly) chmodSync(absolute, 0o600);
+        try {
+          renameSync(temporary, absolute);
+        } catch (error) {
+          if (readOnly) {
+            try {
+              restoreOldModeIfUnchanged(absolute, current);
+            } catch (restoreError) {
+              throw new AggregateError([error, restoreError], 'Private file rename and mode restoration failed');
+            }
+          }
+          throw error;
+        }
+        published = true;
+        // The replaced entry is durable only after its parent directory is synced.
+        try {
+          syncParentDirectory(absolute);
+        } catch (error) {
+          throw wrapPostPublicationError(error);
+        }
+      }
     }
-    const temporaryStat = fileStat(temporary);
-    if (temporaryStat === undefined || !hasMatchingIdentity(stat, temporaryStat)) throw new PrivateArtifactPublicationConflictError(`Temporary private file changed: ${temporary}`);
-    if (rejectExisting) {
-      try { linkSync(temporary, absolute); } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new PrivateArtifactPublicationConflictError(`Private artifact file already exists: ${absolute}`, { cause: error });
+  } catch (error) {
+    failed = true;
+    failure = error;
+  }
+  if (created && (!published || rejectExisting)) {
+    try {
+      unlinkSync(temporary);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        if (published) {
+          throw failed ? wrapPostPublicationError(failure, error) : wrapPostPublicationError(error);
+        }
+        if (failed) throw new AggregateError([failure, error], 'Private file operation and cleanup failed');
         throw error;
       }
-    } else {
-      // Windows refuses to replace a destination with the read-only attribute.
-      const readOnly = process.platform === 'win32' && current !== undefined && (current.mode & 0o200) === 0;
-      if (readOnly) chmodSync(absolute, 0o600);
-      try { renameSync(temporary, absolute); }
-      catch (error) {
-        if (readOnly) chmodSync(absolute, current.mode);
-        throw error;
-      }
     }
-    published = true;
-  }, () => {
-    if (created && (!published || rejectExisting)) {
-      try { unlinkSync(temporary); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-    }
-  });
+  }
+  if (failed) throw published ? wrapPostPublicationError(failure) : failure;
   return { published, stat };
 }
 
@@ -191,6 +270,28 @@ export function writePrivateFileWithModeExpectedGuarded(path: string, content: s
   expected: PrivateFileState, guard: () => PublicationGuardResult): boolean {
   return writeAtomic(path, content, mode, false, guard, expected).published;
 }
+/** Sync the directory of a published file, so the rename or link survives a crash. */
+function syncParentDirectory(target: string): void {
+  const descriptor = openSync(dirname(target), 'r');
+  let syncFailed = false;
+  let syncFailure: unknown;
+  try {
+    fsyncSync(descriptor);
+  } catch (error) {
+    if (!(process.platform === 'win32' && (error as NodeJS.ErrnoException).code === 'EPERM')) {
+      syncFailed = true;
+      syncFailure = error;
+    }
+  }
+  try {
+    closeSync(descriptor);
+  } catch (closeError) {
+    if (syncFailed) throw wrapPostPublicationError(syncFailure, closeError);
+    throw closeError;
+  }
+  if (syncFailed) throw syncFailure;
+}
+
 export function writeNewPrivateFileWithMode(path: string, content: string | Buffer, mode: number): void { writeAtomic(path, content, mode, true); }
 
 export function capturePrivateDirectoryReadSnapshot(path: string): PrivateDirectoryReadSnapshot {

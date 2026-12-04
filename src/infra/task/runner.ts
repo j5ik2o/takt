@@ -1,10 +1,12 @@
+import { closeSync, fsyncSync, openSync } from 'node:fs';
+import { dirname } from 'node:path';
 import type { TaskFileData, TaskFailure, TaskRecord } from './schema.js';
 import type { TaskInfo, TaskResult, TaskListItem, TaskState } from './types.js';
 import type { TaskStatus } from './schema.js';
 import { TaskStore } from './store.js';
 import type { GoalTaskSetupGuard } from './goalTaskSetupGuard.js';
 import { TaskLifecycleService, type PrMergeTaskInput, type TaskClaimResult } from './taskLifecycleService.js';
-import { TaskQueryService } from './taskQueryService.js';
+import { TaskQueryService, type PreparedPrHead } from './taskQueryService.js';
 import { TaskDeletionService, type TaskDeletionCleanup } from './taskDeletionService.js';
 import { TaskExceedService, type ExceedTaskOptions, type RequeueExceededTaskOptions } from './taskExceedService.js';
 import type { RunResumeSource } from '../../core/workflow/run/run-meta.js';
@@ -55,6 +57,18 @@ export class TaskRunner {
     return this.lifecycle.claimTask(taskName, workerName);
   }
 
+  /** #294: claim only the named pending tasks the caller already holds clone gates for. */
+  claimTasksForClaimedClones(
+    owned: readonly { readonly taskName: string; readonly clonePath: string }[],
+    goalSetupGuard?: GoalTaskSetupGuard,
+    onSetupFailed?: (task: TaskState) => void,
+    workerName?: string,
+    maxCount?: number,
+  ): { claimed: TaskInfo[]; failed: TaskState[] } {
+    return this.lifecycle.claimTasksForClaimedClones(owned,
+      workerName === undefined ? undefined : { workerName }, goalSetupGuard, onSetupFailed, maxCount);
+  }
+
   failUnreadableGoalTask(taskName: string): TaskState | undefined {
     return this.lifecycle.failUnreadableGoalTask(taskName);
   }
@@ -86,8 +100,8 @@ export class TaskRunner {
     return this.lifecycle.addTask(content, options);
   }
 
-  startPrMergeTask(input: PrMergeTaskInput & { parentTaskName?: string }): TaskInfo {
-    return this.lifecycle.startPrMergeTask(input);
+  startPrMergeTask(input: PrMergeTaskInput & { parentTaskName?: string }, gateLease?: unknown): TaskInfo {
+    return this.lifecycle.startPrMergeTask(input, gateLease);
   }
 
   enqueuePrMergeTask(input: PrMergeTaskInput & { goalId: string }): TaskInfo {
@@ -100,6 +114,36 @@ export class TaskRunner {
 
   recordPrMergeClonePrepared(taskName: string): void {
     this.lifecycle.recordPrMergeClonePrepared(taskName);
+  }
+
+  /**
+   * #294: record `merge_clone_prepared` and its clone swap operation ID in one store update.
+   * The update compares the saved task, PR, clone path and running execution, waits for the
+   * write to complete, and reads the same record back.
+   */
+  recordPrMergeClonePreparedForOperation(
+    taskName: string,
+    operation: {
+      readonly operationId: string; readonly prNumber: number; readonly cwd: string;
+      readonly executionId?: string; readonly swapIntentOperationId?: string;
+    },
+  ): { readonly prepared: boolean; readonly operationId: string | undefined } {
+    return this.lifecycle.recordPrMergeClonePrepared(taskName, operation);
+  }
+
+  /** #294: the saved clone swap record of one task, read without changing it. */
+  readPrMergeCloneSwapRecord(taskName: string): {
+    readonly prepared: boolean | undefined;
+    readonly operationId: string | undefined;
+    readonly status: string;
+    readonly prNumber: number | undefined;
+    readonly cwd: string | undefined;
+  } | undefined {
+    const task = this.store.read().tasks.find((candidate) => candidate.name === taskName);
+    if (task === undefined) return undefined;
+    return { prepared: task.merge_clone_prepared,
+      operationId: task.merge_clone_prepared_operation_id,
+      status: task.status, prNumber: task.pr_number, cwd: task.worktree_path };
   }
 
   recordPrMergeKnownRemoteHead(taskName: string, headSha: string): void {
@@ -129,12 +173,26 @@ export class TaskRunner {
     count: number,
     goalSetupGuard?: GoalTaskSetupGuard,
     onSetupFailed?: (task: TaskState) => void,
+    excludeTaskNames?: ReadonlySet<string>,
   ): TaskInfo[] {
-    return this.lifecycle.claimNextTasks(count, goalSetupGuard, onSetupFailed);
+    return this.lifecycle.claimNextTasks(count, goalSetupGuard, onSetupFailed, excludeTaskNames);
   }
 
   failInterruptedRunningTasks(goalId?: string, onRecovered?: (task: TaskState) => void): number {
     return this.lifecycle.failInterruptedRunningTasks(goalId, onRecovered);
+  }
+
+  /** #294: the stale running tasks a caller may re-check under their clone gates before saving. */
+  staleInterruptedTaskCandidates(goalId?: string): TaskRecord[] {
+    return this.lifecycle.staleInterruptedTaskCandidates(goalId);
+  }
+
+  isStaleInterruptedCandidateCurrent(candidate: TaskRecord): boolean {
+    return this.lifecycle.isStaleInterruptedCandidateCurrent(candidate);
+  }
+
+  saveInterruptedRunningTasks(names: readonly string[], onRecovered?: (task: TaskState) => void): number {
+    return this.lifecycle.saveInterruptedRunningTasks(names, onRecovered);
   }
 
   clearCompletionPublicationPending(
@@ -156,6 +214,24 @@ export class TaskRunner {
     return this.lifecycle.requestTaskStop(goalId, taskName, executionId);
   }
 
+  /**
+   * #294: make every saved write durable: the store file is synced by its publication and the
+   * parent directory is synced here. A place that cannot sync throws to the caller.
+   */
+  syncTaskStoreFile(): void {
+    const descriptor = openSync(dirname(this.tasksFile), 'r');
+    try {
+      fsyncSync(descriptor);
+    } finally {
+      closeSync(descriptor);
+    }
+  }
+
+  /** #294: save the failure of one running attempt, compared with its status and execution ID. */
+  failRunningTaskExecution(taskName: string, executionId: string | undefined, reason: string): TaskState | undefined {
+    return this.lifecycle.failRunningTaskExecution(taskName, executionId, reason);
+  }
+
   failTask(result: TaskResult): string {
     return this.lifecycle.failTask(result);
   }
@@ -170,6 +246,7 @@ export class TaskRunner {
       runSlug: string;
       worktreePath?: string;
       branch?: string;
+      executionId?: string;
     },
   ): TaskInfo {
     return this.lifecycle.updateRunningTaskExecution(taskName, execution);
@@ -195,6 +272,10 @@ export class TaskRunner {
     return this.query.listTaskStateItems();
   }
 
+  hasPreparedPrHead(target: PreparedPrHead): boolean {
+    return this.query.hasPreparedPrHead(target);
+  }
+
   listFailedTasks(): TaskListItem[] {
     return this.query.listFailedTasks();
   }
@@ -209,7 +290,7 @@ export class TaskRunner {
 
   autoRequeueFailedTask(
     taskRef: string,
-    options: { maxAttempts: number; restartOnlyAborts?: AutoRequeueRestartCheck },
+    options: { maxAttempts: number; restartOnlyAborts?: AutoRequeueRestartCheck; cloneGate?: unknown },
   ): AutoRequeueResult {
     return this.retry.autoRequeueFailedTask(taskRef, options);
   }

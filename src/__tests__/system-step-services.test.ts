@@ -70,6 +70,17 @@ vi.mock('../infra/task/git-environment.js', () => ({
 vi.mock('../infra/service/syncConflictFiles.js', () => ({
   captureSyncConflictFiles: (...args: unknown[]) => mockCaptureConflictFiles(...args),
 }));
+vi.mock('../infra/task/git-merge-gate.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../infra/task/git-merge-gate.js')>()),
+  captureMergeStart: vi.fn(() => ({ head: 'p'.repeat(40), ref: 'refs/heads/task/test-branch', mergeHead: 'm'.repeat(40) })),
+  finalizeCleanMerge: vi.fn(),
+  finalizeMergeCommit: vi.fn(),
+  acquireMergeLease: vi.fn(() => ({ release: vi.fn() })),
+  assertMergeEnvironment: vi.fn(),
+  assertMergeCloneDisposable: vi.fn(),
+  canAbortStartedMerge: vi.fn(() => true),
+  finishPublishedMerge: vi.fn(async () => 'clean'),
+}));
 
 vi.mock('node:child_process', () => ({
   execFileSync: (...args: unknown[]) => mockExecFileSync(...args),
@@ -154,6 +165,7 @@ vi.mock('../features/interactive/assistantConfig.js', () => ({
 }));
 
 import { DefaultSystemStepServices } from '../infra/workflow/system/DefaultSystemStepServices.js';
+import { finalizeMergeCommit, finishPublishedMerge, MergeFinalizeError } from '../infra/task/git-merge-gate.js';
 import { getGitProvider } from '../infra/git/index.js';
 
 function createCommandError(message: string, stderr?: string): Error {
@@ -2580,7 +2592,7 @@ describe('DefaultSystemStepServices', () => {
     );
     expect(mockExecFileSync).toHaveBeenCalledWith(
       'git',
-      ['merge', '--ff', '--no-edit', 'refs/remotes/origin/improve'],
+      ['merge', '--ff', '--no-edit', '--no-autostash', '--no-commit', 'refs/remotes/origin/improve'],
       expect.any(Object),
     );
   });
@@ -3426,7 +3438,7 @@ describe('DefaultSystemStepServices', () => {
     expect(mockExecFileSync).toHaveBeenCalledWith('git', ['merge', '--abort'], expect.any(Object));
   });
 
-  it('aborts stale merge state before retrying resolve_conflicts_with_ai', async () => {
+  it('preserves stale merge state during resolve_conflicts_with_ai', async () => {
     mockFetchPrReviewComments.mockReturnValue({
       number: 42,
       title: 'Follow-up PR',
@@ -3464,13 +3476,96 @@ describe('DefaultSystemStepServices', () => {
     );
 
     expect(result).toEqual({
-      success: true,
-      failed: false,
+      success: false,
+      failed: true,
       conflicted: false,
+      error: expect.stringContaining('MERGE_HEAD exists'),
     });
-    expect(mockExecFileSync).toHaveBeenCalledWith('git', ['merge', '--abort'], expect.any(Object));
-    expect(mockAgentCall).toHaveBeenCalled();
+    expect(mergeBaseCalls).toBe(1);
+    expect(mockExecFileSync).not.toHaveBeenCalledWith('git', ['merge', '--abort'], expect.any(Object));
+    expect(mockAgentCall).not.toHaveBeenCalled();
   });
+
+  it.each([
+    ['committed', false, false],
+    ['preserve', false, false],
+    ['abortable', true, true],
+  ] as const)('resolve_conflicts_with_ai treats finalize kind=%s as conflicted=%s with abort=%s and never pushes', async (
+    kind, conflicted, aborted,
+  ) => {
+    mockFetchPrReviewComments.mockReturnValue({
+      number: 42,
+      title: 'Follow-up PR',
+      body: 'Body',
+      url: 'https://example.test/pr/42',
+      headRefName: 'task/test-branch',
+      baseRefName: 'improve',
+      comments: [],
+      reviews: [],
+      files: [],
+    });
+    mockExecFileSync.mockImplementation((_cmd, args) => {
+      const argsArr = args as string[];
+      if (argsArr[0] === 'merge' && argsArr[1] === '--ff') {
+        throw createCommandError('merge conflict', 'CONFLICT (content): Merge conflict in src/file.ts');
+      }
+      return '';
+    });
+    vi.mocked(finalizeMergeCommit).mockImplementationOnce(() => {
+      throw new MergeFinalizeError(kind, `stopped: ${kind}`);
+    });
+    const services = new DefaultSystemStepServices({
+      cwd: '/repo/worktree',
+      projectCwd: '/repo',
+      task: 'Resolve conflicts',
+    });
+
+    const result = await services.executeEffect(
+      { type: 'resolve_conflicts_with_ai', pr: 42 },
+      { pr: 42 },
+      {} as never,
+    );
+
+    expect(result).toMatchObject({ success: false, failed: true, conflicted, error: expect.stringContaining(`stopped: ${kind}`) });
+    expect(mockExecFileSync.mock.calls.some(([, args]) => (args as string[])[1] === '--abort')).toBe(aborted);
+    expect(mockMaterializeCloneHeadToRootBranch).not.toHaveBeenCalled();
+    expect(vi.mocked(finalizeMergeCommit)).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
+      noVerify: true,
+      start: { head: 'p'.repeat(40), ref: 'refs/heads/task/test-branch', mergeHead: 'm'.repeat(40) },
+    }));
+  });
+
+  it.each(['sync_with_root', 'resolve_conflicts_with_ai'] as const)(
+    '%s stops before merging or aborting when an earlier published merge cannot be cleaned up',
+    async (type) => {
+      mockFetchPrReviewComments.mockReturnValue({
+        number: 42,
+        title: 'Follow-up PR',
+        body: 'Body',
+        url: 'https://example.test/pr/42',
+        headRefName: 'task/test-branch',
+        baseRefName: 'improve',
+        comments: [],
+        reviews: [],
+        files: [],
+      });
+      mockExecFileSync.mockReturnValue('' as never);
+      vi.mocked(finishPublishedMerge).mockImplementationOnce(() => {
+        throw new MergeFinalizeError('committed', 'cleanup unfinished');
+      });
+      const services = new DefaultSystemStepServices({
+        cwd: '/repo/worktree',
+        projectCwd: '/repo',
+        task: 'Resolve conflicts',
+      });
+
+      const result = await services.executeEffect({ type, pr: 42 }, { pr: 42 }, {} as never);
+
+      expect(result).toMatchObject({ success: false, failed: true, conflicted: false, error: expect.stringContaining('cleanup unfinished') });
+      expect(mockExecFileSync.mock.calls.some(([, args]) => (args as string[])[0] === 'merge')).toBe(false);
+      expect(mockMaterializeCloneHeadToRootBranch).not.toHaveBeenCalled();
+    },
+  );
 
   it('throws when branch_context cannot resolve the current branch', () => {
     mockGetCurrentBranch.mockImplementationOnce(() => {
@@ -3522,6 +3617,27 @@ describe('DefaultSystemStepServices', () => {
     expect(result).toEqual({ success: true, failed: false });
     expect(mockMergePr).toHaveBeenCalledWith(42, '/repo', undefined, headSha,
       ...(preserveHeadBranch ? [{ deleteBranch: false }] : []));
+  });
+
+  it('does not merge if the clone HEAD differs from the configured verified SHA', async () => {
+    const verifiedHead = 'a'.repeat(40);
+    mockExecFileSync.mockReturnValue('b'.repeat(40));
+    const services = new DefaultSystemStepServices({
+      cwd: '/repo/clone', projectCwd: '/repo', task: 'Merge verified head',
+      prExecutionContext: {
+        prNumber: 42, headBranch: 'feature/pr', baseBranch: 'main', headSha: verifiedHead,
+        headRepositoryUrl: '/repo', headRepositoryPushUrls: ['/repo'],
+      },
+    });
+
+    const result = await services.executeEffect(
+      { type: 'merge_pr', pr: 42, head_sha: '{context:wait_ci.status.headSha}' },
+      { pr: 42, head_sha: verifiedHead },
+      {} as never,
+    );
+
+    expect(result).toMatchObject({ success: false });
+    expect(mockMergePr).not.toHaveBeenCalled();
   });
 
   it('returns failed merge_pr effect results with provider errors', async () => {

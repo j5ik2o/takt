@@ -94,7 +94,9 @@ interface RawRunMeta extends Omit<
 > {
   resumePoint?: unknown;
   resume_point?: unknown;
+  sourceRunSlug?: string;
   source_run_slug?: string;
+  resumeMode?: RunResumeMode;
   resume_mode?: RunResumeMode;
   resume_artifacts?: string;
   operation_journal_run_slug?: string;
@@ -109,7 +111,9 @@ function normalizeRunMeta(value: unknown): RunMeta {
   const {
     resumePoint: camelResumePoint,
     resume_point: persistedResumePoint,
+    sourceRunSlug: camelSourceRunSlug,
     source_run_slug: persistedSourceRunSlug,
+    resumeMode: camelResumeMode,
     resume_mode: persistedResumeMode,
     resume_artifacts: persistedResumeArtifacts,
     operation_journal_run_slug: persistedOperationJournalRunSlug,
@@ -118,16 +122,17 @@ function normalizeRunMeta(value: unknown): RunMeta {
     ...baseMeta
   } = raw;
   const rawResumePoint = camelResumePoint ?? persistedResumePoint;
+  // A record written before the persisted form (or by a tool that kept camelCase) is read by the same field.
+  const sourceRunSlug = camelSourceRunSlug ?? persistedSourceRunSlug;
+  const resumeMode = camelResumeMode ?? persistedResumeMode;
   const resumePoint = rawResumePoint === undefined
     ? undefined
     : parseWorkflowResumePoint(rawResumePoint);
   return {
     ...baseMeta,
     ...(resumePoint === undefined ? {} : { resumePoint }),
-    ...(persistedSourceRunSlug === undefined
-      ? {}
-      : { sourceRunSlug: persistedSourceRunSlug }),
-    ...(persistedResumeMode === undefined ? {} : { resumeMode: persistedResumeMode }),
+    ...(sourceRunSlug === undefined ? {} : { sourceRunSlug }),
+    ...(resumeMode === undefined ? {} : { resumeMode }),
     ...(persistedResumeArtifacts === undefined
       ? {}
       : { resumeArtifacts: persistedResumeArtifacts }),
@@ -156,7 +161,8 @@ function emitRunMetaWarning(
   return null;
 }
 
-export function readRunMeta(metaPath: string, onWarning?: RunMetaWarningHandler): RunMeta | null {
+export function readRunMeta(metaPath: string | undefined, onWarning?: RunMetaWarningHandler): RunMeta | null {
+  if (metaPath === undefined) return null;
   const raw = readVerifiedRunMetaContent(metaPath);
   if (raw === null) {
     return null;
@@ -239,9 +245,13 @@ function parseRawRunMeta(value: unknown): RawRunMeta {
       ? {}
       : { resume_point: parseWorkflowResumePoint(raw.resume_point) }),
     ...(optionalString(raw.source_run_slug, 'source_run_slug')),
+    ...(optionalString(raw.sourceRunSlug, 'sourceRunSlug')),
     ...(raw.resume_mode === undefined
       ? {}
       : { resume_mode: requiredResumeMode(raw.resume_mode) }),
+    ...(raw.resumeMode === undefined
+      ? {}
+      : { resumeMode: requiredResumeMode(raw.resumeMode) }),
     ...(optionalString(raw.resume_artifacts, 'resume_artifacts')),
     ...(optionalString(
       raw.operation_journal_run_slug,

@@ -445,6 +445,9 @@ describe('task finish hook notices (#171)', () => {
   });
 
   it('warns once for a rejected hook in the direct `takt merge` path (12)', async () => {
+    // #294: the direct entry now takes the clone gate before its first store write, and its task
+    // is created prepared. Where that root cannot hold a gate file the entry stops before any task
+    // exists; otherwise the clone double rejects, the failure is saved, and the hook still reports.
     const project = makeProject(hookProjectConfig(REJECTING_HOOK_COMMAND));
     doubles.gitProvider.mockReturnValue({
       checkCliStatus: () => ({ available: true }),
@@ -464,20 +467,22 @@ describe('task finish hook notices (#171)', () => {
       return okCommandResult;
     });
 
-    // The clone double rejects before any Git process starts, so the merge workflow fails and saves
-    // a failed task; the hook still runs and its rejection must be visible.
-    await executePrWorkflow({
+    const outcome = await executePrWorkflow({
       projectCwd: project,
       prNumber: 7,
       workflow: 'merge-review',
       settings: resolveMergeSettings(undefined),
       display: { outputMode: 'silent' },
-    }).catch(() => undefined);
+    }).then(() => 'completed', () => 'failed');
 
-    expect(bounded.run.mock.calls.some(
+    const hookCalled = bounded.run.mock.calls.some(
       (call) => (call[0] as { command: string }).command === REJECTING_HOOK_COMMAND,
-    )).toBe(true);
-    expect(gitBoundary.cloneAndIsolateAbortable).toHaveBeenCalledTimes(1);
+    );
+    // The direct task is created prepared and the execution stops before a clone: the gate is
+    // held before the first store write, and the hook reports the saved failure once.
+    expect(outcome).toBe('failed');
+    expect(hookCalled).toBe(true);
+    expect(gitBoundary.cloneAndIsolateAbortable).not.toHaveBeenCalled();
     expect(onlyWarnMessage()).toContain('Task');
   });
 
