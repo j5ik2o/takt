@@ -64,6 +64,15 @@ it.each([
   expect(await reports(code)).toEqual([]);
 });
 
+it('treats redirection operands and comments as shell syntax in static lint input', async () => {
+  const write = ['git', 'merge', 'main'].join(' ');
+  const shell = (command: string) => 'execSync(' + JSON.stringify(command) + ')';
+  expect(await reports(shell('2> discarded.log ' + write))).toHaveLength(1);
+  expect(await reports(shell('echo text # ; ' + write))).toEqual([]);
+  expect(await reports(shell('echo "#" ; ' + write))).toHaveLength(1);
+  expect(await reports(shell('echo x > $( ' + write + ' )'))).toHaveLength(1);
+});
+
 it('uses the latest straight-line assignment to Git arguments', async () => {
   const read = `let args = ['merge', 'main']; args = ['status']; execFileSync('git', args);`;
   const merge = `let args = ['status']; args = ['merge', 'main']; execFileSync('git', args);`;

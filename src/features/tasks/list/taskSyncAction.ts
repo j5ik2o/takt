@@ -95,8 +95,7 @@ async function syncOwnedBranch(
   const mergeStart = captureMergeStart(worktreePath, SYNC_REF, env);
   const abort = () => {
     if (!canAbortStartedMerge(worktreePath, mergeStart, lease, env)) return false;
-    abortMerge(worktreePath);
-    return true;
+    return abortMerge(worktreePath);
   };
   try {
     execFileSync('git', buildGitMergeArgs({ kind: 'merge', ffMode: 'ff', ref: SYNC_REF, noAutostash: true, noCommit: true }), {
@@ -183,7 +182,7 @@ function pushSynced(worktreePath: string, projectDir: string, target: BranchActi
   return true;
 }
 
-function abortMerge(worktreePath: string): void {
+function abortMerge(worktreePath: string): boolean {
   try {
     execFileSync('git', buildGitMergeArgs({ kind: 'abort' }), {
       cwd: worktreePath,
@@ -191,9 +190,11 @@ function abortMerge(worktreePath: string): void {
       stdio: 'pipe',
     });
     log.info('git merge --abort completed', { worktreePath });
+    return true;
   } catch (err) {
     const error = getGitCommandErrorDetail(err);
     logError(`Failed to abort merge: ${error}`);
     log.error('git merge --abort failed', { worktreePath, error });
+    return false;
   }
 }

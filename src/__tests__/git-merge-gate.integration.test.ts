@@ -614,6 +614,7 @@ describe('finalizeMergeCommit publishes only the checked tree (#341)', () => {
         for (const name of ['pre-merge-commit', 'prepare-commit-msg', 'commit-msg', 'post-merge', 'post-commit']) {
           installHook(repo.dir, name, [
             `printf '%s|%s|%s|%s|%s\n' '${name}' "${'$'}{GIT_EDITOR-unset}" "${'$'}{GIT_INDEX_FILE-unset}" "$1" "$2" >> .git/hook.log`,
+            ...(name === 'post-merge' ? ['git rev-parse --verify MERGE_HEAD >> .git/hook.log'] : []),
             ...(name === 'prepare-commit-msg' ? [`printf '\n# hook comment\nbody\n' >> "$1"`] : []),
           ].join('\n'));
         }
@@ -627,6 +628,48 @@ describe('finalizeMergeCommit publishes only the checked tree (#341)', () => {
       expect(gated.run(['rev-parse', 'HEAD'])).toBe(native.run(['rev-parse', 'HEAD']));
     },
   );
+
+  it.each([true, false])('matches native automatic merge for a sign-off-only message=%s', async (signOff) => {
+    const native = cleanRepo('takt-native-message-');
+    const gated = cleanRepo('takt-gated-message-');
+    for (const repo of [native, gated]) {
+      const message = signOff ? 'Signed-off-by: Test <test@example.com>' : '';
+      installHook(repo.dir, 'prepare-commit-msg', "printf '%s\\n' '" + message + "' > \"$1\"");
+    }
+    gated.run(['merge', '--no-edit', '--no-commit', 'clean-side']);
+    const finalize = () => finalizeMergeCommit(gated.dir, { env: gated.env, start: gated.start, automatic: 'safe' });
+    if (signOff) {
+      native.run(['merge', '--no-edit', 'clean-side']);
+      await finalize();
+      expect(gated.run(['rev-parse', 'HEAD'])).toBe(native.run(['rev-parse', 'HEAD']));
+    } else {
+      expect(() => native.run(['merge', '--no-edit', 'clean-side'])).toThrow();
+      await expect(finalize()).rejects.toThrow(/empty commit message/u);
+    }
+  });
+
+  it.each(['inherit', 'safe'] as const)('uses %s visibility for the reference-transaction hook', async (automatic) => {
+    const repo = cleanRepo('takt-reference-transaction-');
+    repo.run(['merge', '--no-edit', '--no-commit', 'clean-side']);
+    installHook(repo.dir, 'reference-transaction', 'test "$1" != prepared');
+    const env = { ...repo.env, GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null' };
+    for (const key of Object.keys(process.env).filter((key) => /^GIT_CONFIG_(COUNT|KEY_|VALUE_)/u.test(key))) {
+      vi.stubEnv(key, undefined);
+    }
+    try {
+      const finalize = () => finalizeMergeCommit(repo.dir, { env, start: repo.start, automatic });
+      if (automatic === 'inherit') {
+        await expect(finalize()).rejects.toMatchObject({ kind: 'preserve' });
+        expect(repo.run(['rev-parse', 'HEAD'])).toBe(repo.start.head);
+        expect(repo.run(['rev-parse', 'MERGE_HEAD'])).toBe(repo.start.mergeHead);
+      } else {
+        await finalize();
+        expect(repo.run(['rev-parse', 'HEAD^2'])).toBe(repo.start.mergeHead);
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 
   it.skipIf(process.platform === 'win32').each(['hook', 'signature'] as const)('cancels a waiting %s before publication and holds the lease through termination', async (phase) => {
     const repo = cleanRepo('takt-finalize-wait-');
@@ -645,9 +688,11 @@ describe('finalizeMergeCommit publishes only the checked tree (#341)', () => {
       env: repo.env, start: repo.start, signal: controller.signal, automatic: 'safe',
     }));
     try {
-      await vi.waitFor(() => expect(existsSync(marker)).toBe(true));
-      const pid = Number(readFileSync(marker, 'utf8'));
-      expect(pid).toBeGreaterThan(1);
+      const pid = await vi.waitFor(() => {
+        const value = Number(readFileSync(marker, 'utf8'));
+        expect(Number.isSafeInteger(value) && value > 1).toBe(true);
+        return value;
+      });
       controller.abort(new Error('cancel sync'));
       expect(() => acquireMergeLease(repo.dir, repo.env)).toThrow(/retained lock|in use/u);
       expect(await pending).toMatchObject({ kind: 'abortable', cause: controller.signal.reason });
@@ -1013,6 +1058,30 @@ describe('finalizeMergeCommit publishes only the checked tree (#341)', () => {
       expect(mergeCommitsOf(repo)).toEqual([commit]);
     });
 
+    it('does not repeat post-merge if the first attempt stopped before quit', async () => {
+      const repo = cleanRepo('takt-post-merge-reentry-');
+      repo.run(['merge', '--no-edit', '--no-commit', 'clean-side']);
+      installHook(repo.dir, 'post-merge', 'git rev-parse --verify MERGE_HEAD >> .git/hook.log');
+      const bin = makeDir('takt-post-merge-wrapper-');
+      const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+      writeFileSync(join(bin, 'git'), [
+        '#!/bin/sh',
+        'if [ "$1" = merge ] && [ "$2" = --quit ] && [ ! -e .git/quit-attempted ]; then',
+        '  touch .git/quit-attempted',
+        '  exit 1',
+        'fi',
+        'exec "$REAL_GIT" "$@"',
+      ].join('\n'), { mode: 0o755 });
+      const env = { ...repo.env, REAL_GIT: realGit, PATH: bin + ':' + repo.env.PATH };
+      await expect(finalizeMergeCommit(repo.dir, { env, start: repo.start, automatic: 'safe' }))
+        .rejects.toMatchObject({ kind: 'committed' });
+      expect(hookLog(repo)).toBe(repo.start.mergeHead + '\n');
+      expect(repo.run(['rev-parse', 'MERGE_HEAD'])).toBe(repo.start.mergeHead);
+      expect(await finishPublishedMerge(repo.dir, env)).toBe('cleaned');
+      expect(hookLog(repo)).toBe(repo.start.mergeHead + '\n');
+      expect(() => repo.run(['rev-parse', '--verify', 'MERGE_HEAD'])).toThrow();
+    });
+
     it('cleans the winner and retires its unattempted peer without changing the branch', async () => {
       const repo = conflictedRepo('takt-finalize-retire-peer-');
       const commit = publishedWithoutCleanup(repo);
@@ -1061,6 +1130,11 @@ describe('finalizeMergeCommit publishes only the checked tree (#341)', () => {
       repo.run(['add', 'shared.txt']);
       const before = snapshot(repo);
       const projectCwd = makeDir('takt-finalize-project-');
+      repo.run(['clone', '--bare', repo.dir, projectCwd]);
+      const probe = makeDir('takt-finalize-fetch-probe-');
+      repo.run(['clone', repo.dir, probe]);
+      git(probe, ['fetch', projectCwd, 'HEAD:refs/remotes/root/sync-target'], repo.env);
+      expect(git(probe, ['rev-parse', 'refs/remotes/root/sync-target'], repo.env)).toBe(commit);
       const fetch = vi.fn(async () => { throw new Error('unexpected fetch'); });
       const push = vi.fn(async () => { throw new Error('unexpected push'); });
       const options = {

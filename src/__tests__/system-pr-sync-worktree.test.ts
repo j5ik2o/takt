@@ -130,12 +130,14 @@ describe('PR sync worktree paths', () => {
     expect(mockRemoveClone).toHaveBeenCalledWith(session.worktreePath);
   });
 
-  it('logs a failed removal and releases the session without throwing', () => {
+  it('keeps a session after failed removal so a later release can retry', () => {
     const store = new Map<number, PrSyncSession>();
     const session = acquirePrSyncSession(store, '/project', 42, 'feature');
     const log = vi.spyOn(DebugLogger.getInstance(), 'writeLog');
     mockRemoveClone.mockImplementationOnce(() => { throw new Error('cleanup denied'); });
     try {
+      expect(() => releasePrSyncSession(store, 42)).not.toThrow();
+      expect(store.get(42)).toBe(session);
       expect(() => releasePrSyncSession(store, 42)).not.toThrow();
       expect(store.has(42)).toBe(false);
       expect(mockRemoveClone).toHaveBeenCalledWith(session.worktreePath);

@@ -248,7 +248,8 @@ describe('syncBranchWithRoot', () => {
       .mockImplementationOnce(() => { throw new Error('CONFLICT'); });
     mockAgentCall.mockRejectedValueOnce(new Error('provider rejected'));
 
-    await expect(syncBranchWithRoot(PROJECT_DIR, makeTask())).rejects.toThrow('provider rejected');
+    await expect(syncBranchWithRoot(PROJECT_DIR, makeTask())).resolves.toBe(false);
+    expect(mockLogError).toHaveBeenCalledWith(expect.stringContaining('provider rejected'));
 
     expect(mockDisplayFlush).toHaveBeenCalledOnce();
   });
@@ -437,6 +438,8 @@ describe('syncBranchWithRoot', () => {
     const result = await syncBranchWithRoot(PROJECT_DIR, task);
 
     expect(result).toBe(false);
+    expect(mockLogError).toHaveBeenCalledWith(expect.stringContaining('Merge preserved'));
+    expect(mockLogError).not.toHaveBeenCalledWith(expect.stringContaining('Merge aborted.'));
   });
 
   it('returns false when push fails after successful merge', async () => {

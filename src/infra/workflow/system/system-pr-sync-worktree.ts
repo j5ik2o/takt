@@ -20,11 +20,13 @@ export interface PrSyncSession {
 
 const log = createLogger('system-pr-sync-worktree');
 
-function removePrSyncClone(worktreePath: string): void {
+function removePrSyncClone(worktreePath: string): boolean {
   try {
     fs.rmSync(worktreePath, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+    return true;
   } catch (error) {
     log.warn('Failed to remove the PR sync clone; leaving it in place', { worktreePath, error: getErrorMessage(error) });
+    return false;
   }
 }
 
@@ -101,8 +103,7 @@ export function releasePrSyncSession(store: Map<number, PrSyncSession>, prNumber
     const env = createGitEnvironment(false);
     lease = acquireMergeLease(worktreePath, env);
     assertMergeCloneDisposable(worktreePath, lease, env);
-    removePrSyncClone(worktreePath);
-    store.delete(prNumber);
+    if (removePrSyncClone(worktreePath)) store.delete(prNumber);
   } catch (error) {
     log.warn('Preserving PR sync clone', { worktreePath, error: getErrorMessage(error) });
   } finally {

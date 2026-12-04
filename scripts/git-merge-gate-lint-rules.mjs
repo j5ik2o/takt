@@ -107,19 +107,25 @@ function shellWords(node) {
     let word = '';
     let started = false;
     let quote = '';
+    let quotedWord = false;
+    let redirectTarget = false;
     const append = (value) => {
       started = true;
       word += value;
     };
     const flushWord = () => {
-      if (started) words.push(word.includes('\0') ? OPAQUE_WORD : word);
+      if (!started) return;
+      if (!redirectTarget) words.push(word.includes('\0') ? OPAQUE_WORD : word);
       word = '';
       started = false;
+      quotedWord = false;
+      redirectTarget = false;
     };
     const flushCommand = () => {
       flushWord();
       if (words.length > 0) segments.push(words);
       words = [];
+      redirectTarget = false;
     };
 
     for (let index = start; index < source.length; index += 1) {
@@ -148,6 +154,19 @@ function shellWords(node) {
       } else if (char === '"' || char === "'") {
         quote = char;
         started = true;
+        quotedWord = true;
+      } else if (char === '#' && !started) {
+        const newline = source.indexOf('\n', index);
+        index = newline < 0 ? source.length : newline - 1;
+      } else if (char === '<' || char === '>' || (char === '&' && next === '>')) {
+        const operator = /^(?:&>>?|<<<|<<-|<<|<>|<&|<|>>|>\||>&|>)/u.exec(source.slice(index))?.[0];
+        if (!quotedWord && !redirectTarget && /^[0-9]+$/u.test(word)) {
+          word = '';
+          started = false;
+        }
+        flushWord();
+        redirectTarget = true;
+        index += (operator?.length ?? 1) - 1;
       } else if (char === '(') {
         flushCommand();
         index = scan(index + 1, ')');

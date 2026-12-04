@@ -385,7 +385,7 @@ interface FinalizeRecord {
   readonly automatic?: FinalizeMergeCommitOptions['automatic'];
 }
 
-type CandidatePhase = 'prepared' | 'attempted' | 'quitting' | 'hook';
+type CandidatePhase = 'prepared' | 'attempted' | 'post-merge' | 'quitting' | 'hook';
 interface Candidate {
   readonly record: FinalizeRecord;
   readonly phase: CandidatePhase;
@@ -408,7 +408,7 @@ function readCandidate(path: string, legacy: boolean): Candidate | undefined {
     || typeof commit !== 'string' || !OID.test(commit)
     || (automatic !== undefined && automatic !== 'inherit' && automatic !== 'safe')
     || (!legacy && typeof index !== 'string')
-    || (phase !== 'prepared' && phase !== 'attempted' && phase !== 'quitting' && phase !== 'hook')) {
+    || (phase !== 'prepared' && phase !== 'attempted' && phase !== 'post-merge' && phase !== 'quitting' && phase !== 'hook')) {
     throw new Error('Invalid merge finalize record');
   }
   return { record: { gitDir, ref, mergeHead, origHead, tree, commit,
@@ -571,6 +571,24 @@ function retireCandidate(candidate: Candidate): void {
   if (present(path)) unlinkSync(path);
 }
 
+async function runCompletionHook(
+  cwd: string, record: FinalizeRecord, lease: MergeLease, env?: NodeJS.ProcessEnv,
+): Promise<void> {
+  try {
+    if (record.automatic) {
+      await runHook(cwd, record.automatic === 'inherit' ? process.env : env ?? process.env, 'post-merge', ['0']);
+    } else {
+      await runHook(cwd, readHookEnv(cwd, env), 'post-commit');
+    }
+  } catch (error) {
+    if (error instanceof GitProcessExitUnconfirmedError) {
+      lease.retain();
+      throw error;
+    }
+    log.info('Merge completion hook failed', { cwd, error: error instanceof Error ? error.name : 'unknown' });
+  }
+}
+
 async function concludePublishedMerge(
   cwd: string, candidate: Candidate, candidates: readonly Candidate[], lease: MergeLease, env?: NodeJS.ProcessEnv,
 ): Promise<void> {
@@ -584,6 +602,16 @@ async function concludePublishedMerge(
       } catch (error) {
         log.info('git rerere failed after the merge commit', { cwd, error: error instanceof Error ? error.name : 'unknown' });
       }
+      if (record.automatic && candidate.phase === 'attempted') {
+        const hooking: Candidate = {
+          record: { ...record, index: readIndexPath(cwd, env) }, phase: 'post-merge',
+        };
+        saveCandidate(hooking);
+        if (!isRecordedCommitOnBranch(cwd, record, env) || matchesPublishedWorktree(cwd, hooking, env) !== 'pending') {
+          throw new Error('the worktree changed before the completion hook');
+        }
+        await runCompletionHook(cwd, record, lease, env);
+      }
       const quitting: Candidate = {
         record: { ...record, index: readIndexPath(cwd, env) }, phase: 'quitting',
       };
@@ -595,19 +623,9 @@ async function concludePublishedMerge(
       if (!isRecordedCommitOnBranch(cwd, record, env) || matchesPublishedWorktree(cwd, quitting, env) !== 'quit') {
         throw new Error('cleanup could not be confirmed');
       }
-      saveCandidate({ ...quitting, phase: 'hook' });
-      try {
-        if (record.automatic) {
-          await runHook(cwd, record.automatic === 'inherit' ? process.env : env ?? process.env, 'post-merge', ['0']);
-        } else {
-          await runHook(cwd, readHookEnv(cwd, env), 'post-commit');
-        }
-      } catch (error) {
-        if (error instanceof GitProcessExitUnconfirmedError) {
-          lease.retain();
-          throw error;
-        }
-        log.info('Merge completion hook failed', { cwd, error: error instanceof Error ? error.name : 'unknown' });
+      if (!record.automatic) {
+        saveCandidate({ ...quitting, phase: 'hook' });
+        await runCompletionHook(cwd, record, lease, env);
       }
     } else {
       log.info('Recovered merge cleanup with an unknown completion hook outcome', { cwd });
@@ -810,7 +828,7 @@ async function finalizeOwnedMerge(cwd: string, options: FinalizeMergeCommitOptio
 
     const cleanupMode = readCleanupMode(cwd, commitEnv);
     const message = await cleanMessage(cwd, readFileSync(editMessagePath), cleanupMode, commitEnv, signal);
-    if (isEmptyCommitMessage(message, cleanupMode)) throw prePublishFailure('Cannot finalize merge commit: empty commit message');
+    if (automatic ? message.length === 0 : isEmptyCommitMessage(message, cleanupMode)) throw prePublishFailure('Cannot finalize merge commit: empty commit message');
     const subject = message.toString('utf8').split('\n', 1)[0] ?? '';
     reflogMessage = automatic ? `merge: ${subject}` : `commit (merge): ${subject}`;
     const { stdout } = await runGitCommandBytes(cwd, [
@@ -864,7 +882,7 @@ async function finalizeOwnedMerge(cwd: string, options: FinalizeMergeCommitOptio
   }
   try {
     await runGitCommandBytes(cwd, ['update-ref', '-m', reflogMessage, state.ref, published.commit, origHead],
-      undefined, env, undefined, { confirmGroupExit: true });
+      undefined, commitEnv, undefined, { confirmGroupExit: true });
   } catch (error) {
     // A failed response can follow a successful ref update.
     if (error instanceof GitProcessExitUnconfirmedError) {
