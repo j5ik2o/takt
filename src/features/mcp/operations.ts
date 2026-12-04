@@ -1,3 +1,4 @@
+import * as path from 'node:path';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import {
   assertCwdAllowedByMcpRoot,
@@ -13,7 +14,7 @@ export {
   type AllowedMcpRoot,
   type FrozenMcpRoot,
 };
-import { GoalStore } from '../../infra/goals/store.js';
+import { GoalStore, type GoalProjectionCacheEntry } from '../../infra/goals/store.js';
 import { isGoalFinished } from '../../infra/goals/activity.js';
 import { readRunMetaBySlug } from '../../core/workflow/run/run-meta.js';
 import { getGitProvider, initGitProvider } from '../../infra/git/index.js';
@@ -89,6 +90,63 @@ const PULL_REQUEST_STATES: Record<PrMergeStatus['state'], GoalPullRequestState> 
 
 type GoalPullRequestTarget = Pick<Goal, 'pullRequest' | 'branch' | 'integrationBranch'>;
 
+interface CachedGoalListEntry {
+  readonly finished: boolean;
+  readonly summary: ReturnType<typeof goalSummary>;
+  readonly target: GoalPullRequestTarget;
+}
+
+interface RepoGoalListCache {
+  readonly entries: Map<string, GoalProjectionCacheEntry<CachedGoalListEntry>>;
+  updatedAt: number;
+}
+
+const MAX_GOAL_LIST_CACHE_REPOS = 32;
+const MAX_GOAL_LIST_CACHE_ENTRIES_PER_REPO = 512;
+const GOAL_LIST_CACHE_TTL_MS = 5 * 60_000;
+const goalListCacheByRepo = new Map<string, RepoGoalListCache>();
+
+function projectGoalListEntry(goal: Goal): CachedGoalListEntry {
+  return {
+    finished: isGoalFinished(goal),
+    summary: goalSummary(goal),
+    target: { pullRequest: goal.pullRequest, branch: goal.branch, integrationBranch: goal.integrationBranch },
+  };
+}
+
+function getRepoGoalListCache(cwd: string, now: number): Map<string, GoalProjectionCacheEntry<CachedGoalListEntry>> {
+  const key = path.resolve(cwd);
+  let repoCache = goalListCacheByRepo.get(key);
+  if (repoCache !== undefined) {
+    goalListCacheByRepo.delete(key);
+    if (now - repoCache.updatedAt > GOAL_LIST_CACHE_TTL_MS) {
+      repoCache.entries.clear();
+      repoCache.updatedAt = now;
+    }
+    goalListCacheByRepo.set(key, repoCache);
+    return repoCache.entries;
+  }
+  if (goalListCacheByRepo.size >= MAX_GOAL_LIST_CACHE_REPOS) {
+    const oldest = goalListCacheByRepo.keys().next().value;
+    if (oldest !== undefined) goalListCacheByRepo.delete(oldest);
+  }
+  repoCache = { entries: new Map(), updatedAt: now };
+  goalListCacheByRepo.set(key, repoCache);
+  return repoCache.entries;
+}
+
+function trimRepoGoalListCache(entries: Map<string, GoalProjectionCacheEntry<CachedGoalListEntry>>): void {
+  while (entries.size > MAX_GOAL_LIST_CACHE_ENTRIES_PER_REPO) {
+    const oldest = entries.keys().next().value;
+    if (oldest === undefined) break;
+    entries.delete(oldest);
+  }
+}
+
+export function clearGoalListCache(): void {
+  goalListCacheByRepo.clear();
+}
+
 async function goalPullRequestState(cwd: string, target: GoalPullRequestTarget, deps: McpOperationDependencies, signal: AbortSignal | undefined): Promise<GoalPullRequestState | undefined> {
   if (target.pullRequest === undefined) return undefined;
   const status = await (deps.readGoalPullRequestStatus ?? defaultReadGoalPullRequestStatus)(cwd, target, signal);
@@ -102,18 +160,16 @@ async function goalResponse(cwd: string, goal: Goal, deps: McpOperationDependenc
 export async function listTaktGoals(input: ListGoalsInput, deps: McpOperationDependencies, signal?: AbortSignal): Promise<CallToolResult> {
   try {
     assertCwdAllowedByMcpRoot(input.cwd, deps.allowedProjectRoot);
-    let totalCount = 0;
     const offset = input.offset ?? 0;
     const limit = input.limit ?? 50;
-    const { goals: pageEntries, errors } = await new GoalStore(input.cwd).list((goal) => {
-      if (input.state !== undefined && input.state !== 'all' && isGoalFinished(goal) !== (input.state === 'finished')) return undefined;
-      const index = totalCount++;
-      if (index < offset || index >= offset + limit) return undefined;
-      return {
-        summary: goalSummary(goal),
-        target: { pullRequest: goal.pullRequest, branch: goal.branch, integrationBranch: goal.integrationBranch },
-      };
-    });
+    const repoCache = getRepoGoalListCache(input.cwd, Date.now());
+    const { goals: allEntries, errors } = await new GoalStore(input.cwd).list(projectGoalListEntry, { cache: repoCache });
+    trimRepoGoalListCache(repoCache);
+    const filteredEntries = input.state === undefined || input.state === 'all'
+      ? allEntries
+      : allEntries.filter((entry) => entry.finished === (input.state === 'finished'));
+    const totalCount = filteredEntries.length;
+    const pageEntries = filteredEntries.slice(offset, offset + limit);
     const errorOffset = input.errorOffset ?? 0;
     const selectedErrors = errors.slice(errorOffset, errorOffset + limit)
       .map(({ goalId, error }) => ({ goalId, error: safeExternalErrorMessage(error) }));

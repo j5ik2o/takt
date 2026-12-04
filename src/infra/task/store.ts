@@ -1,3 +1,4 @@
+import { lstatSync, type BigIntStats } from 'node:fs';
 import * as path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { stringify as stringifyYaml } from 'yaml';
@@ -11,8 +12,78 @@ import {
   readPrivateFileState,
   writePrivateFileWithMode,
 } from '../../shared/utils/private-file.js';
+import { UnsafePrivateArtifactPathError } from '../../shared/utils/private-path-identity.js';
 
 const log = createLogger('task-store');
+
+const MAX_TASK_STORE_CACHE_ENTRIES = 64;
+const TASK_STORE_CACHE_TTL_MS = 5 * 60_000;
+
+interface TaskStoreCacheEntry {
+  readonly dev: bigint;
+  readonly ino: bigint;
+  readonly size: bigint;
+  readonly mtimeNs: bigint;
+  readonly ctimeNs: bigint;
+  readonly cachedAt: number;
+  readonly data: Readonly<TasksFileData>;
+}
+
+const taskStoreCache = new Map<string, TaskStoreCacheEntry>();
+const EMPTY_TASKS_FROZEN: Readonly<TasksFileData> = deepFreeze({ tasks: [] });
+
+function deepFreeze<T>(value: T): T {
+  if (value === null || typeof value !== 'object' || Object.isFrozen(value)) {
+    return value;
+  }
+  Object.freeze(value);
+  for (const child of Object.values(value as Record<string, unknown>)) {
+    deepFreeze(child);
+  }
+  return value;
+}
+
+function lstatBigIntOrUndefined(filePath: string): BigIntStats | undefined {
+  try {
+    return lstatSync(filePath, { bigint: true });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      return undefined;
+    }
+    throw error;
+  }
+}
+
+function sameBigIntFileVersion(entry: TaskStoreCacheEntry, stat: BigIntStats): boolean {
+  return entry.dev === stat.dev
+    && entry.ino === stat.ino
+    && entry.size === stat.size
+    && entry.mtimeNs === stat.mtimeNs
+    && entry.ctimeNs === stat.ctimeNs;
+}
+
+function sameBigIntStats(left: BigIntStats, right: BigIntStats): boolean {
+  return left.dev === right.dev
+    && left.ino === right.ino
+    && left.size === right.size
+    && left.mtimeNs === right.mtimeNs
+    && left.ctimeNs === right.ctimeNs;
+}
+
+function setTaskStoreCacheEntry(filePath: string, entry: TaskStoreCacheEntry): void {
+  if (taskStoreCache.has(filePath)) {
+    taskStoreCache.delete(filePath);
+  } else if (taskStoreCache.size >= MAX_TASK_STORE_CACHE_ENTRIES) {
+    const oldest = taskStoreCache.keys().next().value;
+    if (oldest !== undefined) taskStoreCache.delete(oldest);
+  }
+  taskStoreCache.set(filePath, entry);
+}
+
+export function clearTaskStoreCache(): void {
+  taskStoreCache.clear();
+}
 
 export class TaskStore {
   private readonly tasksFile: string;
@@ -35,7 +106,11 @@ export class TaskStore {
   }
 
   read(): TasksFileData {
-    return this.withLock(() => this.readUnsafe());
+    return this.withLock(() => structuredClone(this.readCachedFrozen()) as TasksFileData);
+  }
+
+  readReadOnly(): Readonly<TasksFileData> {
+    return this.withLock(() => this.readCachedFrozen());
   }
 
   update(
@@ -91,6 +166,48 @@ export class TaskStore {
     }
   }
 
+  private readCachedFrozen(): Readonly<TasksFileData> {
+    this.ensureDirs();
+
+    const absolute = path.resolve(this.tasksFile);
+    const statBefore = lstatBigIntOrUndefined(absolute);
+    if (statBefore === undefined) {
+      taskStoreCache.delete(absolute);
+      return EMPTY_TASKS_FROZEN;
+    }
+    if (!statBefore.isFile()) {
+      taskStoreCache.delete(absolute);
+      throw new UnsafePrivateArtifactPathError(`Private artifact path is not a regular file: ${absolute}`);
+    }
+
+    const now = Date.now();
+    const cached = taskStoreCache.get(absolute);
+    if (cached !== undefined) {
+      if (now - cached.cachedAt <= TASK_STORE_CACHE_TTL_MS && sameBigIntFileVersion(cached, statBefore)) {
+        taskStoreCache.delete(absolute);
+        taskStoreCache.set(absolute, cached);
+        return cached.data;
+      }
+      taskStoreCache.delete(absolute);
+    }
+
+    const data = this.readUnsafe();
+    const frozen = deepFreeze(data);
+    const statAfter = lstatBigIntOrUndefined(absolute);
+    if (statAfter !== undefined && statAfter.isFile() && sameBigIntStats(statBefore, statAfter)) {
+      setTaskStoreCacheEntry(absolute, {
+        dev: statAfter.dev,
+        ino: statAfter.ino,
+        size: statAfter.size,
+        mtimeNs: statAfter.mtimeNs,
+        ctimeNs: statAfter.ctimeNs,
+        cachedAt: Date.now(),
+        data: frozen,
+      });
+    }
+    return frozen;
+  }
+
   private readUnsafe(): TasksFileData {
     this.ensureDirs();
 
@@ -114,9 +231,15 @@ export class TaskStore {
   }
 
   private writeUnsafe(state: TasksFileData): void {
-    this.ensureDirs();
-    const yaml = stringifyYaml(serializeTasksFileData(state));
-    writePrivateFileWithMode(this.tasksFile, yaml, 0o600);
+    const absolute = path.resolve(this.tasksFile);
+    taskStoreCache.delete(absolute);
+    try {
+      this.ensureDirs();
+      const yaml = stringifyYaml(serializeTasksFileData(state));
+      writePrivateFileWithMode(this.tasksFile, yaml, 0o600);
+    } finally {
+      taskStoreCache.delete(absolute);
+    }
   }
 
   private withLock<T>(fn: () => T, onAcquisitionError?: FileLockAcquisitionErrorHandler): T {
