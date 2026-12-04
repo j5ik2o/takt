@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { writeFileSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createIsolatedEnv, type IsolatedEnv } from '../helpers/isolated-env';
@@ -55,4 +56,51 @@ describe('E2E: Report + Judge phases (mock)', () => {
 
     expect(result.exitCode).toBe(0);
   }, 240_000);
+
+  it('should preview the report judgment and every subsequent step', () => {
+    const workflowPath = resolve(testRepo.path, 'preview-report-judge.yaml');
+    writeFileSync(workflowPath, `name: preview-report-judge
+steps:
+  - name: execute
+    instruction: Prepare the preview report.
+    output_contracts:
+      report:
+        - name: report.md
+          format: report
+    rules:
+      - condition: Done
+        next: finish
+      - condition: Needs fix
+        next: ABORT
+  - name: finish
+    instruction: Finish the preview workflow.
+    rules:
+      - condition: Done
+        next: COMPLETE
+`);
+
+    const result = runTakt({
+      args: ['--provider', 'mock', 'prompt', workflowPath],
+      cwd: testRepo.path,
+      env: isolatedEnv.env,
+    });
+
+    expect(result.exitCode, `${result.stdout}\n${result.stderr}`).toBe(0);
+    const expectedOutput = [
+      'Step 1: execute',
+      'Phase 1 (Main Execution)',
+      'Phase 2 (Report Output)',
+      'Phase 3 (Status Judgment)',
+      '(The Phase 2 report goes here)',
+      'Step 2: finish',
+      'Phase 1 (Main Execution)',
+      'Finish the preview workflow.',
+    ];
+    let offset = 0;
+    for (const text of expectedOutput) {
+      const index = result.stdout.indexOf(text, offset);
+      expect(index, `Expected "${text}" after offset ${offset}\n${result.stdout}`).toBeGreaterThanOrEqual(offset);
+      offset = index + text.length;
+    }
+  });
 });

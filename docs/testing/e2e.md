@@ -207,6 +207,7 @@ GitHub Actions の CI（`ci.yml`）が実行する E2E は `test:e2e:mock` の�
     - `takt --task 'Create a short report and finish' --workflow e2e/fixtures/workflows/report-judge.yaml --provider mock` を実行する。
     - `TAKT_MOCK_SCENARIO=e2e/fixtures/scenarios/report-judge.json` を設定する。
     - 出力に `Workflow completed` が含まれることを確認する。
+    - レポートを根拠に判定する工程と後続工程があるワークフローを `takt prompt` で表示し、Phase 3 の見本、後続工程の指示文、終了コード0を確認する。
 - Observability file outputs（`e2e/specs/observability.e2e.ts`）
   - 目的: observability の全ローカルファイル出力を config だけで有効化できることを確認。
   - LLM: 呼び出さない（`--provider mock` 固定）
