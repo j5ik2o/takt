@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
-import { readFileSync, readdirSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, realpathSync, rmdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { createLogger, getErrorMessage } from '../../shared/utils/index.js';
 
@@ -150,7 +151,8 @@ function resolveMergeBase(
   env?: NodeJS.ProcessEnv,
 ): string | undefined {
   try {
-    return runGitText(cwd, ['merge-base', firstParentOid, secondParentOid], env);
+    const bases = runGitText(cwd, ['merge-base', '--all', firstParentOid, secondParentOid], env);
+    return OID.test(bases) ? bases : undefined;
   } catch (error) {
     if (isExitStatusOne(error)) return undefined;
     throw error;
@@ -169,27 +171,54 @@ function changedPathsBetween(
   ], {
     cwd,
     env,
-    encoding: 'utf8',
     stdio: 'pipe',
   });
-  return new Set(output.split('\0').filter(Boolean));
+  const names = output.toString('utf8');
+  if (!Buffer.from(names).equals(output)) throw new Error('Cannot compare merge paths with invalid UTF-8');
+  return new Set(names.split('\0').filter(Boolean));
 }
 
-function isSinglePathMutualConflict(
-  cwd: string,
-  discardedParentOid: string,
-  keptParentOid: string,
-  env?: NodeJS.ProcessEnv,
+function readRegularMergeBlob(cwd: string, commit: string, path: string, env: NodeJS.ProcessEnv): { mode: string; bytes: Buffer } | undefined {
+  const entry = runGitText(cwd, ['ls-tree', '--full-tree', '-z', commit, '--', `:(top,literal)${path}`], env);
+  const match = /^(100644|100755) blob ([0-9a-f]+)\t/u.exec(entry);
+  if (!match) return undefined;
+  const bytes = execFileSync('git', ['cat-file', 'blob', match[2]!], { cwd, env, stdio: 'pipe' });
+  return { mode: match[1]!, bytes };
+}
+
+function keepsNonconflictingChanges(
+  check: MergeTreeInvariantCheck,
+  discardedParent: string,
+  keptParent: string,
+  simulatedTree: string,
+  path: string,
+  env: NodeJS.ProcessEnv,
 ): boolean {
-  const mergeBase = resolveMergeBase(cwd, discardedParentOid, keptParentOid, env);
-  if (mergeBase === undefined || mergeBase === '') return false;
-  const discardedChanged = changedPathsBetween(cwd, mergeBase, discardedParentOid, env);
-  if (discardedChanged.size > 1) return false;
-  const keptChanged = changedPathsBetween(cwd, mergeBase, keptParentOid, env);
-  for (const path of discardedChanged) {
-    if (!keptChanged.has(path)) return false;
+  const { cwd } = check;
+  const base = resolveMergeBase(cwd, keptParent, discardedParent, env);
+  if (base === undefined) return false;
+  const discardedPaths = changedPathsBetween(cwd, base, discardedParent, env);
+  if (discardedPaths.size !== 1 || !discardedPaths.has(path) || !changedPathsBetween(cwd, base, keptParent, env).has(path)) return false;
+  const remainingPaths = changedPathsBetween(cwd, simulatedTree, keptParent, env);
+  if (remainingPaths.size > 1 || (remainingPaths.size === 1 && !remainingPaths.has(path))) return false;
+  const kept = readRegularMergeBlob(cwd, keptParent, path, env);
+  const ancestor = readRegularMergeBlob(cwd, base, path, env);
+  const discarded = readRegularMergeBlob(cwd, discardedParent, path, env);
+  if (!kept || !ancestor || !discarded || kept.mode !== ancestor.mode || discarded.mode !== ancestor.mode) return false;
+
+  const dir = mkdtempSync(resolve(tmpdir(), 'takt-merge-blob-'));
+  const files = ['kept', 'base', 'discarded'].map((name) => resolve(dir, name));
+  try {
+    [kept, ancestor, discarded].forEach(({ bytes }, index) => writeFileSync(files[index]!, bytes, { mode: 0o600 }));
+    // Git resolves overlapping hunks to the kept side and carries over every other hunk.
+    const resolved = execFileSync('git', ['merge-file', '--ours', '-p', ...files], { cwd, env, stdio: 'pipe' });
+    return resolved.equals(kept.bytes);
+  } catch {
+    return false;
+  } finally {
+    for (const file of files) rmSync(file, { force: true });
+    rmdirSync(dir);
   }
-  return true;
 }
 
 export function detectSingleParentTreeCollapse(
@@ -211,9 +240,6 @@ export function detectSingleParentTreeCollapse(
   }
 
   if (resultTreeOid === firstParentTreeOid) {
-    if (isSinglePathMutualConflict(cwd, secondParentOid, firstParentOid, env)) {
-      return undefined;
-    }
     return {
       collapsedTo: 'first_parent',
       resultTreeOid,
@@ -222,9 +248,6 @@ export function detectSingleParentTreeCollapse(
     };
   }
   if (resultTreeOid === secondParentTreeOid) {
-    if (isSinglePathMutualConflict(cwd, firstParentOid, secondParentOid, env)) {
-      return undefined;
-    }
     return {
       collapsedTo: 'second_parent',
       resultTreeOid,
@@ -239,13 +262,19 @@ export function assertMergePreservesBothParents(check: MergeTreeInvariantCheck):
   const violation = detectSingleParentTreeCollapse(check);
   if (violation === undefined) return;
   const { cwd, env, firstParent, secondParent } = check;
+  const comparisonEnv = suppressMergeDrivers(cwd, env ?? process.env);
   try {
-    const nativeTree = runGitText(cwd, ['merge-tree', '--write-tree', firstParent, secondParent],
-      suppressMergeDrivers(cwd, env ?? process.env));
-    if (nativeTree === check.resultTreeOid.trim()) return;
+    const output = runGitText(cwd, ['merge-tree', '--write-tree', '--name-only', '--no-messages', '-z', firstParent, secondParent], comparisonEnv);
+    if (output.replace(/\0$/u, '') === violation.resultTreeOid) return;
   } catch (error) {
-    // Status 1 reports conflicts, so this tree cannot justify accepting the staged resolution.
     if (!isExitStatusOne(error)) throw error;
+    if (error instanceof Error && 'stdout' in error && typeof error.stdout === 'string') {
+      const [tree, path, trailing, ...rest] = error.stdout.split('\0');
+      const kept = violation.collapsedTo === 'first_parent' ? firstParent : secondParent;
+      const discarded = violation.collapsedTo === 'first_parent' ? secondParent : firstParent;
+      if (tree && OID.test(tree) && path && trailing === '' && rest.length === 0
+        && keepsNonconflictingChanges(check, discarded, kept, tree, path, comparisonEnv)) return;
+    }
   }
   const collapsedParent = violation.collapsedTo === 'first_parent'
     ? `${check.firstParent} (first_parent)`
@@ -715,7 +744,17 @@ export function canAbortStartedMerge(
 export async function finalizeCleanMerge(
   cwd: string, options: FinalizeMergeCommitOptions & { readonly automatic: 'inherit' | 'safe'; readonly start: MergeStart },
 ): Promise<void> {
-  if (readMergeHead(cwd, options.env) !== undefined) await finalizeMergeCommit(cwd, options);
+  const { env, start } = options;
+  try {
+    if (readMergeHead(cwd, env) === undefined) {
+      const { head, ref } = readMergeState(cwd, env);
+      if (ref === start.ref && isAncestor(cwd, start.head, head, env) && isAncestor(cwd, start.mergeHead, head, env)) return;
+      throw new Error('The current branch does not contain both merge parents');
+    }
+  } catch (error) {
+    throw new MergeFinalizeError('preserve', `Cannot verify the completed merge in ${cwd}. Keep the worktree in place.`, error);
+  }
+  await finalizeMergeCommit(cwd, options);
 }
 
 /**
@@ -795,7 +834,7 @@ async function finalizeOwnedMerge(cwd: string, options: FinalizeMergeCommitOptio
 
   let published: FinalizeRecord;
   let reflogMessage: string;
-  let originalIndex: { path: string; contents: Buffer } | undefined;
+  let originalIndex: { path: string; contents: Buffer; tree: string } | undefined;
   const originalMetadata = new Map<string, Buffer | undefined>();
   try {
     if (runGitText(cwd, ['ls-files', '-u'], env) !== '') {
@@ -803,7 +842,7 @@ async function finalizeOwnedMerge(cwd: string, options: FinalizeMergeCommitOptio
     }
     const tree = runGitText(cwd, ['write-tree'], env);
     const index = readIndexPath(cwd, env);
-    originalIndex = { path: index, contents: readFileSync(index) };
+    originalIndex = { path: index, contents: readFileSync(index), tree };
     for (const name of ['MERGE_MODE', 'MERGE_MSG', 'MERGE_RR', 'AUTO_MERGE']) {
       const path = gitPath(cwd, name, env);
       originalMetadata.set(path, present(path) ? readFileSync(path) : undefined);
@@ -818,7 +857,9 @@ async function finalizeOwnedMerge(cwd: string, options: FinalizeMergeCommitOptio
     const mergeMessagePath = gitPath(cwd, 'MERGE_MSG', env);
     const editMessagePath = automatic ? mergeMessagePath : gitPath(cwd, 'COMMIT_EDITMSG', env);
     const mergeMessage = readFileSync(mergeMessagePath);
-    const hookMessage = automatic && mergeMessage.at(-1) === 10 ? mergeMessage.subarray(0, -1) : mergeMessage;
+    const hookMessage = automatic
+      ? (mergeMessage.at(-1) === 10 ? mergeMessage.subarray(0, -1) : mergeMessage)
+      : await cleanMessage(cwd, mergeMessage, readCleanupMode(cwd, commitEnv) === 'verbatim' ? 'verbatim' : 'whitespace', commitEnv, signal);
     writeFileSync(editMessagePath, hookMessage);
     if (automatic) originalMetadata.set(mergeMessagePath, hookMessage);
     const hookPath = automatic ? runGitText(cwd, ['rev-parse', '--git-path', 'MERGE_MSG'], commitEnv) : editMessagePath;
@@ -854,7 +895,8 @@ async function finalizeOwnedMerge(cwd: string, options: FinalizeMergeCommitOptio
     if (originalIndex && !(error instanceof MergeFinalizeError)) {
       try {
         if (readIndexPath(cwd, env) !== originalIndex.path
-          || !readFileSync(originalIndex.path).equals(originalIndex.contents)) throw indexChanged('while finalizing');
+          || !readFileSync(originalIndex.path).equals(originalIndex.contents)
+          || writeTreeOrUndefined(cwd, env) !== originalIndex.tree) throw indexChanged('while finalizing');
       } catch {
         throw new MergeFinalizeError('preserve', indexChanged('while finalizing').message, error);
       }

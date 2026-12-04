@@ -9,6 +9,10 @@ import { createDefaultSystemStepServices } from '../infra/workflow/system/Defaul
 
 import { syncWithRootEffect, resolveConflictsWithAiEffect } from '../infra/workflow/system/system-sync-effects.js';
 
+const originalHead = 'a'.repeat(40);
+const incomingHead = 'b'.repeat(40);
+const syncRef = 'refs/heads/task/test-branch';
+
 const {
   mockExecFileSync,
   mockGetCurrentBranch,
@@ -77,7 +81,7 @@ vi.mock('../infra/service/syncConflictFiles.js', () => ({
 // cleanup-only probe are covered by git-merge-gate.integration.test.ts.
 vi.mock('../infra/task/git-merge-gate.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../infra/task/git-merge-gate.js')>()),
-  captureMergeStart: vi.fn(() => ({ head: 'p'.repeat(40), ref: 'refs/heads/task/test', mergeHead: 'm'.repeat(40) })),
+  captureMergeStart: vi.fn(() => ({ head: originalHead, ref: syncRef, mergeHead: incomingHead })),
   acquireMergeLease: vi.fn(() => ({ release: vi.fn() })),
   assertMergeEnvironment: vi.fn(),
   assertMergeCloneDisposable: vi.fn(),
@@ -301,6 +305,20 @@ function createConflictThenThrowWorkflowConfig() {
   };
 }
 
+function mockCompletedFastForward(): void {
+  mockExecFileSync.mockImplementation((_command, args: string[], { cwd }: { cwd: string }) => {
+    if (args[0] === 'symbolic-ref' && args.at(-1) === 'HEAD') return syncRef;
+    if (args[0] === 'rev-parse' && args[1] === '--git-path') return join(cwd, '.git', args.at(-1)!);
+    if (args[0] === 'rev-parse' && args.at(-1) === 'HEAD') return incomingHead;
+    if (args[0] === 'rev-parse' && args.at(-1) === 'ORIG_HEAD') return originalHead;
+    if (args[0] === 'merge-base' && args[1] === '--is-ancestor') {
+      expect([originalHead, incomingHead]).toContain(args[2]);
+      expect(args[3]).toBe(incomingHead);
+    }
+    return '';
+  });
+}
+
 describe('system workflow PR sync integration', () => {
   let projectDir: string;
 
@@ -351,7 +369,7 @@ describe('system workflow PR sync integration', () => {
     ['syncWithRootEffect', syncWithRootEffect],
     ['resolveConflictsWithAiEffect', resolveConflictsWithAiEffect],
   ] as const)('%s preserves a successful push when session cleanup fails', async (_name, effect) => {
-    mockExecFileSync.mockReturnValue('');
+    mockCompletedFastForward();
     mockRemoveClone.mockImplementationOnce(() => { throw new Error('cleanup denied'); });
     const result = await effect({ cwd: projectDir, projectCwd: projectDir, task: 'Synchronize' }, { pr: 42 })
       .catch((error: unknown) => error);
@@ -362,7 +380,7 @@ describe('system workflow PR sync integration', () => {
   });
 
   it('prepare_merge succeeds from a non-PR cwd and continues to merge_pr', async () => {
-    mockExecFileSync.mockReturnValue('');
+    mockCompletedFastForward();
     const cloneMetaPath = join(projectDir, '.takt', 'clone-meta', 'task--test-branch.json');
     mkdirSync(join(projectDir, '.takt', 'clone-meta'), { recursive: true });
     writeFileSync(cloneMetaPath, JSON.stringify({ branch: 'task/test-branch', clonePath: '/existing/clone' }));

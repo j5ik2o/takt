@@ -39,18 +39,20 @@ function updatePrHeadBranch(projectCwd: string, worktreePath: string, headRefNam
   fastForwardPrBranch(worktreePath, headRefName);
 }
 
-function checkCancellationBeforePush(session: PrSyncSession, signal?: AbortSignal): void {
-  if (signal?.aborted) {
-    session.preserveOnRelease = true;
-    signal.throwIfAborted();
-  }
+function retainSessionUntilPush(session: PrSyncSession, signal?: AbortSignal): void {
+  session.preserveOnRelease = true;
+  signal?.throwIfAborted();
 }
 
-async function assertSyncReady(cwd: string, env: NodeJS.ProcessEnv, lease: MergeLease): Promise<void> {
-  assertMergeEnvironment(cwd, lease, env);
-  if (await finishPublishedMerge(cwd, env, lease) === 'unpublished') {
-    throw new Error(`An unfinished merge remains in ${cwd}.`);
+async function prepareSyncSession(session: PrSyncSession, env: NodeJS.ProcessEnv, lease: MergeLease, signal: AbortSignal | undefined, preserveOnFailure: boolean): Promise<void> {
+  const { worktreePath } = session;
+  assertMergeEnvironment(worktreePath, lease, env);
+  const state = await finishPublishedMerge(worktreePath, env, lease);
+  if (state === 'unpublished') {
+    throw new Error(`An unfinished merge remains in ${worktreePath}.`);
   }
+  signal?.throwIfAborted();
+  session.preserveOnRelease = preserveOnFailure || state === 'cleaned';
 }
 
 function getPrSyncSession(
@@ -79,13 +81,12 @@ export async function syncWithRootEffect(
   try {
     const session = getPrSyncSession(prSyncSessionStore, options.projectCwd, payload.pr, pr.headRefName);
     const worktreePath = session.worktreePath;
+    const preserveOnFailure = session.preserveOnRelease === true;
     session.preserveOnRelease = true;
 
     const env = await buildSafeGitEnvironment(worktreePath, { allowGitHooks: false, allowGitFilters: false });
     lease = acquireMergeLease(worktreePath, env);
-    await assertSyncReady(worktreePath, env, lease);
-    options.abortSignal?.throwIfAborted();
-    session.preserveOnRelease = false;
+    await prepareSyncSession(session, env, lease, options.abortSignal, preserveOnFailure);
     let mergeStart: ReturnType<typeof captureBaseMergeStart> | undefined;
     try {
       updatePrHeadBranch(options.projectCwd, worktreePath, pr.headRefName);
@@ -115,15 +116,16 @@ export async function syncWithRootEffect(
     } catch (error) {
       const abortError = mayAbortAfterFinalizeFailure(error) && canAbortStartedMerge(worktreePath, mergeStart, lease, env)
         ? abortMerge(worktreePath) : undefined;
-      session.preserveOnRelease = !mayAbortAfterFinalizeFailure(error) || abortError !== undefined;
+      session.preserveOnRelease ||= !mayAbortAfterFinalizeFailure(error) || abortError !== undefined;
       const detail = getCommandErrorDetail(error);
       return { success: false, failed: true, conflicted: false,
         error: abortError ? appendSecondaryError(detail, 'merge abort failed', abortError) : detail };
     }
 
-    checkCancellationBeforePush(session, options.abortSignal);
+    retainSessionUntilPush(session, options.abortSignal);
     try {
       pushSynced(worktreePath, options.projectCwd, pr.headRefName);
+      session.preserveOnRelease = false;
       return { success: true, failed: false, conflicted: false };
     } catch (error) {
       return { success: false, failed: true, conflicted: false, error: String(error) };
@@ -154,14 +156,13 @@ export async function resolveConflictsWithAiEffect(
   try {
     const session = getPrSyncSession(prSyncSessionStore, options.projectCwd, payload.pr, pr.headRefName);
     const worktreePath = session.worktreePath;
+    const preserveOnFailure = session.preserveOnRelease === true;
     session.preserveOnRelease = true;
 
     const env = await buildSafeGitEnvironment(worktreePath, { allowGitHooks: false, allowGitFilters: false });
     const owner = acquireMergeLease(worktreePath, env);
     lease = owner;
-    await assertSyncReady(worktreePath, env, owner);
-    options.abortSignal?.throwIfAborted();
-    session.preserveOnRelease = false;
+    await prepareSyncSession(session, env, owner, options.abortSignal, preserveOnFailure);
     updatePrHeadBranch(options.projectCwd, worktreePath, pr.headRefName);
     fetchRemoteBranch(options.projectCwd, worktreePath, baseRefName);
     const mergeStart = captureBaseMergeStart(worktreePath, baseRefName);
@@ -187,9 +188,10 @@ export async function resolveConflictsWithAiEffect(
         return { success: false, failed: true, conflicted: false,
           error: abortError ? appendSecondaryError(detail, 'merge abort failed', abortError) : detail };
       }
-      checkCancellationBeforePush(session, options.abortSignal);
+      retainSessionUntilPush(session, options.abortSignal);
       try {
         pushSynced(worktreePath, options.projectCwd, pr.headRefName);
+        session.preserveOnRelease = false;
         return { success: true, failed: false, conflicted: false };
       } catch (error) {
         return { success: false, failed: true, conflicted: false, error: String(error) };
@@ -247,9 +249,10 @@ export async function resolveConflictsWithAiEffect(
       };
     }
 
-    checkCancellationBeforePush(session, options.abortSignal);
+    retainSessionUntilPush(session, options.abortSignal);
     try {
       pushSynced(worktreePath, options.projectCwd, pr.headRefName);
+      session.preserveOnRelease = false;
     } catch (error) {
       return { success: false, failed: true, conflicted: false, error: getCommandErrorDetail(error) };
     }

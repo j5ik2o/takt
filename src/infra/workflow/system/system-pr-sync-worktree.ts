@@ -16,6 +16,7 @@ export interface PrSyncSession {
   readonly branch: string;
   readonly worktreePath: string;
   preserveOnRelease?: boolean;
+  removalFailed?: boolean;
 }
 
 const log = createLogger('system-pr-sync-worktree');
@@ -79,6 +80,9 @@ export function acquirePrSyncSession(
     if (existingSession.projectCwd !== projectCwd || existingSession.branch !== branch) {
       throw new Error(`PR sync session mismatch for PR #${prNumber}`);
     }
+    if (existingSession.removalFailed) {
+      throw new Error(`Cannot reuse a PR sync clone after failed removal: ${existingSession.worktreePath}.`);
+    }
     return existingSession;
   }
 
@@ -104,6 +108,7 @@ export function releasePrSyncSession(store: Map<number, PrSyncSession>, prNumber
     lease = acquireMergeLease(worktreePath, env);
     assertMergeCloneDisposable(worktreePath, lease, env);
     if (removePrSyncClone(worktreePath)) store.delete(prNumber);
+    else session.removalFailed = true;
   } catch (error) {
     log.warn('Preserving PR sync clone', { worktreePath, error: getErrorMessage(error) });
   } finally {

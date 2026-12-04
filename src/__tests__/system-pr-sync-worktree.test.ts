@@ -138,6 +138,7 @@ describe('PR sync worktree paths', () => {
     try {
       expect(() => releasePrSyncSession(store, 42)).not.toThrow();
       expect(store.get(42)).toBe(session);
+      expect(() => acquirePrSyncSession(store, '/project', 42, 'feature')).toThrow(/failed removal/u);
       expect(() => releasePrSyncSession(store, 42)).not.toThrow();
       expect(store.has(42)).toBe(false);
       expect(mockRemoveClone).toHaveBeenCalledWith(session.worktreePath);
@@ -145,6 +146,21 @@ describe('PR sync worktree paths', () => {
     } finally {
       log.mockRestore();
     }
+  });
+
+  it('never reuses a clone when failed removal has already deleted its Git directory', () => {
+    const store = new Map<number, PrSyncSession>();
+    const session = acquirePrSyncSession(store, '/project', 42, 'feature');
+    mockRemoveClone.mockImplementationOnce(() => {
+      rmSync(join(session.worktreePath, '.git'), { recursive: true });
+      throw new Error('partial removal');
+    });
+    releasePrSyncSession(store, 42);
+    expect(() => acquirePrSyncSession(store, '/project', 42, 'feature')).toThrow(/failed removal/u);
+    releasePrSyncSession(store, 42);
+    expect(mockRemoveClone).toHaveBeenCalledTimes(1);
+    expect(existsSync(session.worktreePath)).toBe(true);
+    expect(store.get(42)).toBe(session);
   });
 
   it('keeps the session and directory when Git cannot verify the merge state', () => {
