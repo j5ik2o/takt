@@ -205,6 +205,13 @@ describe('goal execution state and question participants', () => {
     expect(GoalQuestionSchema.parse(question)).toEqual({ ...question, kind: 'question' });
   });
 
+  it('still reads a legacy answer without a recorded respondent', () => {
+    const answer = { source: 'slack', text: 'JSON', answeredAt: '2026-10-08T00:00:00Z' };
+    const question = { id: '650e8400-e29b-41d4-a716-446655440001', body: 'Which format?', status: 'answered', answer };
+
+    expect(GoalQuestionSchema.parse(question)).toMatchObject({ answer: { ...answer, answeredBy: 'human' } });
+  });
+
   it.each([
     { creationOrigin: 'unknown' },
     { confirmation: { confirmedAt: '2026-10-08T00:00:00Z', confirmedBy: 'human' } },

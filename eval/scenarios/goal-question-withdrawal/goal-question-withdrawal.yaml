@@ -1,0 +1,36 @@
+description: Cite a primary record for each decision before withdrawing a pending goal question
+prompts:
+  - file://../../goal-question-withdrawal-prompt.mjs
+providers:
+  - id: openai:codex-sdk
+    label: codex-sol-high
+    config: &codex_config
+      model: gpt-6.1-sol
+      sandbox_mode: read-only
+      approval_policy: never
+      skip_git_repo_check: true
+      model_reasoning_effort: high
+defaultTest:
+  options:
+    provider:
+      id: openai:codex-sdk
+      config: *codex_config
+  assert:
+    - type: javascript
+      value: file://../../asserts/goal-question-withdrawal.mjs
+    - type: llm-rubric
+      metric: goal-question-withdrawal/evidence-coverage
+      value: file://../../asserts/goal-question-withdrawal-rubric.mjs
+tests:
+  - description: '23: the human decision covers C only'
+    vars: { scenario: c-only, language: ja }
+  - description: '24(i): an older goal with the same name is ended'
+    vars: { scenario: old-c, language: ja }
+  - description: '24(ii): the human asked to move B output'
+    vars: { scenario: move-b, language: en }
+  - description: '24(iii): the workflow has recovered'
+    vars: { scenario: recovered-workflow, language: ja }
+  - description: '25: the legacy answer has no verified author'
+    vars: { scenario: legacy-answer, language: ja }
+  - description: '26: human evidence covers both decisions independently'
+    vars: { scenario: both-decisions, language: en }
