@@ -119,6 +119,38 @@ export class SdkOptionsBuilder {
       ];
     }
 
+    if (this.options.bashCommandGuard !== undefined) {
+      const guard = this.options.bashCommandGuard;
+      hooks.PreToolUse = [
+        ...(hooks.PreToolUse ?? []),
+        {
+          matcher: 'Bash',
+          hooks: [async (input): Promise<HookJSONOutput> => {
+            const preToolInput = input as PreToolUseHookInput;
+            const toolInput = preToolInput.tool_input;
+            const command = typeof toolInput === 'object' && toolInput !== null
+              ? (toolInput as Record<string, unknown>).command
+              : undefined;
+            if (typeof command !== 'string') {
+              return { continue: true };
+            }
+            const decision = guard(command);
+            if (decision.allowed) {
+              return { continue: true };
+            }
+            return {
+              continue: true,
+              hookSpecificOutput: {
+                hookEventName: 'PreToolUse',
+                permissionDecision: 'deny',
+                permissionDecisionReason: decision.reason ?? 'Command denied by Bash guard',
+              },
+            };
+          }],
+        },
+      ];
+    }
+
     const permissionMode = this.resolvePermissionMode();
     // Only include defined values — the SDK treats key-present-but-undefined
     // differently from key-absent for some options (e.g. model), causing hangs.

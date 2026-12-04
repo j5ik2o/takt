@@ -9,6 +9,10 @@ import { createDefaultSystemStepServices } from '../infra/workflow/system/Defaul
 
 import { syncWithRootEffect, resolveConflictsWithAiEffect } from '../infra/workflow/system/system-sync-effects.js';
 
+const originalHead = 'a'.repeat(40);
+const incomingHead = 'b'.repeat(40);
+const syncRef = 'refs/heads/task/test-branch';
+
 const {
   mockExecFileSync,
   mockGetCurrentBranch,
@@ -30,6 +34,7 @@ const {
   mockBuildSafeGitEnvironment,
   mockCaptureConflictFiles,
   mockValidateConflictFiles,
+  mockFinalizeMergeCommit,
 } = vi.hoisted(() => ({
   mockExecFileSync: vi.fn(),
   mockGetCurrentBranch: vi.fn(),
@@ -51,6 +56,7 @@ const {
   mockBuildSafeGitEnvironment: vi.fn(),
   mockCaptureConflictFiles: vi.fn(),
   mockValidateConflictFiles: vi.fn(),
+  mockFinalizeMergeCommit: vi.fn(),
 }));
 
 vi.mock('node:fs', async (importOriginal) => {
@@ -70,6 +76,18 @@ vi.mock('../infra/task/git-environment.js', () => ({
 }));
 vi.mock('../infra/service/syncConflictFiles.js', () => ({
   captureSyncConflictFiles: (...args: unknown[]) => mockCaptureConflictFiles(...args),
+}));
+// The ordered execFileSync script below covers the effect's own Git calls; the gate's start capture and
+// cleanup-only probe are covered by git-merge-gate.integration.test.ts.
+vi.mock('../infra/task/git-merge-gate.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../infra/task/git-merge-gate.js')>()),
+  captureMergeStart: vi.fn(() => ({ head: originalHead, ref: syncRef, mergeHead: incomingHead })),
+  acquireMergeLease: vi.fn(() => ({ release: vi.fn() })),
+  assertMergeEnvironment: vi.fn(),
+  assertMergeCloneDisposable: vi.fn(),
+  canAbortStartedMerge: vi.fn(() => true),
+  finishPublishedMerge: vi.fn(() => 'clean'),
+  finalizeMergeCommit: mockFinalizeMergeCommit,
 }));
 
 vi.mock('node:child_process', async (importOriginal) => ({
@@ -287,6 +305,20 @@ function createConflictThenThrowWorkflowConfig() {
   };
 }
 
+function mockCompletedFastForward(): void {
+  mockExecFileSync.mockImplementation((_command, args: string[], { cwd }: { cwd: string }) => {
+    if (args[0] === 'symbolic-ref' && args.at(-1) === 'HEAD') return syncRef;
+    if (args[0] === 'rev-parse' && args[1] === '--git-path') return join(cwd, '.git', args.at(-1)!);
+    if (args[0] === 'rev-parse' && args.at(-1) === 'HEAD') return incomingHead;
+    if (args[0] === 'rev-parse' && args.at(-1) === 'ORIG_HEAD') return originalHead;
+    if (args[0] === 'merge-base' && args[1] === '--is-ancestor') {
+      expect([originalHead, incomingHead]).toContain(args[2]);
+      expect(args[3]).toBe(incomingHead);
+    }
+    return '';
+  });
+}
+
 describe('system workflow PR sync integration', () => {
   let projectDir: string;
 
@@ -337,7 +369,7 @@ describe('system workflow PR sync integration', () => {
     ['syncWithRootEffect', syncWithRootEffect],
     ['resolveConflictsWithAiEffect', resolveConflictsWithAiEffect],
   ] as const)('%s preserves a successful push when session cleanup fails', async (_name, effect) => {
-    mockExecFileSync.mockReturnValue('');
+    mockCompletedFastForward();
     mockRemoveClone.mockImplementationOnce(() => { throw new Error('cleanup denied'); });
     const result = await effect({ cwd: projectDir, projectCwd: projectDir, task: 'Synchronize' }, { pr: 42 })
       .catch((error: unknown) => error);
@@ -348,7 +380,7 @@ describe('system workflow PR sync integration', () => {
   });
 
   it('prepare_merge succeeds from a non-PR cwd and continues to merge_pr', async () => {
-    mockExecFileSync.mockReturnValue('');
+    mockCompletedFastForward();
     const cloneMetaPath = join(projectDir, '.takt', 'clone-meta', 'task--test-branch.json');
     mkdirSync(join(projectDir, '.takt', 'clone-meta'), { recursive: true });
     writeFileSync(cloneMetaPath, JSON.stringify({ branch: 'task/test-branch', clonePath: '/existing/clone' }));
@@ -411,26 +443,41 @@ describe('system workflow PR sync integration', () => {
     expect(readFileSync(cloneMetaPath, 'utf-8')).toBe(JSON.stringify({ branch: 'task/test-branch', clonePath: '/existing/clone' }));
   });
 
+  it('preserves the clone when cancellation arrives after conflict resolution is committed', async () => {
+    const controller = new AbortController();
+    mockExecFileSync.mockImplementation((_command, args: string[]) => {
+      if (args[0] === 'merge' && args[1] === '--ff') {
+        throw createCommandError('merge conflict', 'CONFLICT (content): Merge conflict in src/file.ts');
+      }
+      return '';
+    });
+    mockFinalizeMergeCommit.mockImplementationOnce(async () => {
+      controller.abort(new Error('cancelled after finalization'));
+    });
+
+    const result = await resolveConflictsWithAiEffect({
+      cwd: projectDir, projectCwd: projectDir, task: 'Synchronize', abortSignal: controller.signal,
+    }, { pr: 42 });
+
+    expect(result).toMatchObject({ success: false, failed: true, error: expect.stringContaining('cancelled after finalization') });
+    expect(mockValidateConflictFiles).toHaveBeenCalledOnce();
+    expect(mockFinalizeMergeCommit).toHaveBeenCalledOnce();
+    expect(mockRelayPushCloneToOrigin).not.toHaveBeenCalled();
+    expect(mockRemoveClone).not.toHaveBeenCalled();
+  });
+
   it('resolve_conflicts_with_ai failure from a non-PR cwd enqueues a follow-up task', async () => {
     const onStream = vi.fn<StreamCallback>();
     const onProviderStream = vi.fn();
     const textEvent = { type: 'text' as const, data: { text: 'Resolving src/file.ts' } };
     const toolEvent = { type: 'tool_output' as const, data: { tool: 'shell', output: 'git status', id: 'tool-1' } };
-    mockExecFileSync
-      .mockReturnValueOnce('')
-      .mockReturnValueOnce('')
-      .mockReturnValueOnce('')
-      .mockImplementationOnce(() => {
+    mockExecFileSync.mockImplementation((_cmd, args) => {
+      const argsArr = args as string[];
+      if (argsArr[0] === 'merge' && argsArr[1] === '--ff') {
         throw createCommandError('merge conflict', 'CONFLICT (content): Merge conflict in src/file.ts');
-      })
-      .mockReturnValueOnce('')
-      .mockReturnValueOnce('')
-      .mockReturnValueOnce('')
-      .mockReturnValueOnce('')
-      .mockImplementationOnce(() => {
-        throw createCommandError('merge conflict', 'CONFLICT (content): Merge conflict in src/file.ts');
-      })
-      .mockReturnValueOnce('');
+      }
+      return '';
+    });
     mockAgentCall.mockImplementation(async (_prompt: string, options: { onStream?: StreamCallback }) => {
       options.onStream?.(textEvent);
       options.onStream?.(toolEvent);

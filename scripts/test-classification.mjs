@@ -357,6 +357,7 @@ export const fileSystemIntegrationTestFiles = Object.freeze([
   'src/__tests__/pending-goal-completion-resend.test.ts',
   'src/__tests__/pi-client.test.ts',
   'src/__tests__/policy-persona.test.ts',
+  'src/__tests__/pr-clone-effects.test.ts',
   'src/__tests__/preserve-goal-worktree-warning.test.ts',
   'src/__tests__/private-file-lock-orphan.pbt.test.ts',
   'src/__tests__/probe-codex-reasoning-stream.test.ts',

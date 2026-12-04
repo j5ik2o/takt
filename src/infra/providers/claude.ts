@@ -41,6 +41,7 @@ function toClaudeOptions(options: ProviderCallOptions): ClaudeCallOptions {
     maxTurns: options.maxTurns,
     permissionMode: options.permissionMode,
     aiReviewPermissions: options.aiReviewPermissions,
+    bashCommandGuard: options.bashCommandGuard,
     onStream: options.onStream,
     onActivity: options.onActivity,
     onPermissionRequest: options.onPermissionRequest,

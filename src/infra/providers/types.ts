@@ -76,6 +76,8 @@ export interface ProviderCallOptions {
   permissionMode?: PermissionMode;
   /** Delegate permission decisions to the provider's AI reviewer, when supported. */
   aiReviewPermissions?: boolean;
+  /** Optional command guard invoked before Bash tool execution when supported. */
+  bashCommandGuard?: (command: string) => { readonly allowed: boolean; readonly reason?: string };
   edit?: boolean;
   providerOptions?: StepProviderOptions;
   onStream?: StreamCallback;

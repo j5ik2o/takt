@@ -3,6 +3,7 @@ import { closeSync, lstatSync, mkdtempSync, mkdirSync, openSync, readFileSync, r
   renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { assertMergePreservesBothParents } from '../task/git-merge-gate.js';
 
 interface ConflictFile {
   readonly path: string;
@@ -225,6 +226,14 @@ export function captureSyncConflictFiles(cwd: string, env?: NodeJS.ProcessEnv): 
         if (unmergedEntries(cwd, stageEnv).size !== 0) {
           throw new Error('Unmerged files remain after runtime staging');
         }
+        const stagedTreeOid = git(cwd, ['write-tree'], stageEnv).toString('utf8').trim();
+        assertMergePreservesBothParents({
+          cwd,
+          env: stageEnv,
+          firstParent: 'HEAD',
+          secondParent: 'MERGE_HEAD',
+          resultTreeOid: stagedTreeOid,
+        });
         const lockPath = `${indexPath}.lock`;
         const lockFd = openSync(lockPath, 'wx');
         try {

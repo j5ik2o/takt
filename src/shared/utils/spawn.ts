@@ -157,7 +157,7 @@ function isDarwinEperm(error: unknown): boolean {
   return process.platform === 'darwin' && (error as NodeJS.ErrnoException).code === 'EPERM';
 }
 
-async function waitForPosixProcessGroupExit(pid: number): Promise<void> {
+export async function waitForPosixProcessGroupExit(pid: number): Promise<void> {
   const deadline = Date.now() + TERMINATION_SETTLE_TIMEOUT_MS;
   while (true) {
     let running: boolean;
