@@ -7,6 +7,7 @@ import { createLogger } from '../../shared/utils/index.js';
 import { buildSafeGitEnvironment } from './git-environment.js';
 import { runGitCommandAbortable } from './clone-exec.js';
 import { tryCacciaTerminalCommit } from './caccia-git-terminal.js';
+import { QUALITY_GATE_LOGS_TAKT_PATH } from './runtime-paths.js';
 import {
   toLocalBranchRef,
   toPullRequestBaseRef,
@@ -43,10 +44,16 @@ export async function stageAndCommit(
 ): Promise<string | undefined> {
   const env = await buildSafeGitEnvironment(cwd, options, signal);
   const git = signal === undefined
-    ? (args: string[]) => execFileSync('git', args, { cwd, stdio: 'pipe', encoding: 'utf-8', env })
-    : async (args: string[]) => (await runGitCommandAbortable(cwd, args, signal, env)).stdout;
+    ? (args: string[], gitEnv: NodeJS.ProcessEnv = env) => execFileSync('git', args, { cwd, stdio: 'pipe', encoding: 'utf-8', env: gitEnv })
+    : async (args: string[], gitEnv: NodeJS.ProcessEnv = env) => (await runGitCommandAbortable(cwd, args, signal, gitEnv)).stdout;
 
-  await git(['add', '-A']);
+  const logPath = `.takt/${QUALITY_GATE_LOGS_TAKT_PATH}`;
+  const stageEnv = { ...env, GIT_LITERAL_PATHSPECS: '0' };
+  // Ignore rules cannot protect pre-staged logs or override a local negation.
+  await git(['reset', '--quiet', '--', `:(top,literal)${logPath}`], stageEnv);
+  // A wildcard at the start keeps Git from treating an ignored .takt as an explicit add.
+  const excludeLogs = `:(top,exclude,glob)[.]takt/${QUALITY_GATE_LOGS_TAKT_PATH}`;
+  await git(['add', '-A', '--', excludeLogs, `${excludeLogs}/**`], stageEnv);
 
   const stagedChanges = await git(['diff', '--cached', '--name-only']);
 

@@ -94,7 +94,7 @@ Pi's exception handler does not add update advice. If you are using an older SDK
 
 `takt install deepseek-harness` installs the required official SDK. It needs access to the npm registry. If the provider still malfunctions after installation, run `takt install deepseek-harness --force`. See the [configuration guide](./configuration.md#deepseek-harness-deepseek-harness) for credentials and `provider: deepseek-harness`.
 
-## Manager (experimental)
+## Manager
 
 In the manager TUI, `Ctrl+R` opens inquiries and `Ctrl+G` opens ongoing goals. Both keys work while manager is processing. Type `/make-goal` in the input box and press `Enter` to create a goal proposal from the current conversation. Even when a proposal is already displayed, this only regenerates it; it does not register the goal. Use `↑↓` to choose **Register goal** or **Return to conversation without registering**, then press `Enter`. The default returns to the conversation and dismisses the proposal. Select **Register goal** to register it. Insufficient material is reported so you can continue the conversation. Typing `/` in the input box shows `/make-goal` as a completion candidate; press `Tab` to accept it. Send `/clear` to start the conversation over: manager's AI begins a new session and earlier messages are no longer shown, while goals and proposals stay as they are. Input starting with `/` other than `/make-goal`, `/verify`, and `/clear` is sent to manager as a regular message. See [Managing goals](./goal-management.md) for menu operations.
 
@@ -124,7 +124,7 @@ If `takt manager` has a different version or CLI path from a resident daemon, it
 
 A command that needs the daemon reuses a running daemon when it has the same TAKT version and the same daemon program file. A command started through a symbolic link counts as the same installation as the daemon running from the path the link points to, so the daemon keeps its process ID. When the version differs, or when the running daemon was started from a different installation, the command stops that daemon and starts its own. To switch installations deliberately, stop every `takt manager`, `takt director`, and `takt-mcp` process that was started from the old installation first; otherwise the old and the new commands replace each other's daemon in turn.
 
-`takt manager` opens a goal conversation TUI in an interactive terminal. manager is experimental: behavior, settings, and saved data formats may change without notice. It automatically queues and runs tasks, which incurs provider API costs.
+`takt manager` opens a goal conversation TUI in an interactive terminal. It automatically queues and runs tasks, which incurs provider API costs.
 
 ## worker
 
@@ -143,7 +143,7 @@ The startup URL must use HTTPS outside localhost and cannot contain credentials,
 
 Removing a registration invalidates its connection token but does not revoke a Git token already distributed. Revoke it on GitHub as well when necessary. See [daemon configuration](./configuration.md#daemon-worker-pool) for builtin capacity and distributed credentials.
 
-## Director (experimental)
+## Director
 
 `takt director` opens a conversation TUI in an interactive terminal. The daemon owns the conversation: closing and reopening the TUI continues the same conversation, including when launched from another assigned repository. Previous messages and replies are not redisplayed; history is managed by the provider's session.
 
@@ -152,7 +152,9 @@ takt director
 takt director --help
 ```
 
-Director is experimental; behavior and saved data formats may change without notice. Human and event turns incur provider costs. Manager advances goals and executes tasks. Director selects a manager, presents a goal proposal for one human confirmation, answers ordinary questions for delegated goals, and sends human questions to you. It relays explicit human merge instructions to the responsible manager and does not merge PRs itself. See [Using director](./director.md) for registration, question routing, promotion and return, fire, and Slack setup and limitations.
+Human and event turns incur provider costs. Manager advances goals and executes tasks. Director selects a manager, presents a goal proposal for one human confirmation, answers ordinary questions for delegated goals, and sends human questions to you. It relays explicit human merge instructions to the responsible manager and does not merge PRs itself. See [Using director](./director.md) for registration, question routing, promotion and return, fire, and Slack setup and limitations.
+
+In the TUI, use `Ctrl+V` or direct paste in a compatible terminal to attach an image with a `[Image #n]` reference. Images are stored under `~/.takt/director` by default. Director may explicitly forward received images using the optional `imageAttachmentIds` field of `takt_tell_manager`; omitting it sends text only. Any unknown or unavailable image rejects the entire message. Selected images are copied to manager and passed to its AI, with pending messages protecting the copies from cleanup. See [Discuss pasted images](./director.md#discuss-pasted-images) for lifecycle and provider limitations. Slack image input remains unsupported.
 
 Messages sent through `takt_tell_manager` are saved even while manager is busy. The tool returns an operation ID and manager as soon as the message is saved, without waiting for a reply; messages are processed in saved order. Replies, failures, and interruptions are saved and shown later in the director TUI with the same operation ID. Manager listing (`takt_list_managers`) reports unreadable projects with reasons and continues with readable managers.
 

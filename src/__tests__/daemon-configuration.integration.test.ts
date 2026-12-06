@@ -2,7 +2,7 @@ import { constants } from 'node:fs';
 import { chmod, lstat, mkdir, readFile, readlink, realpath, rename, symlink, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join, relative } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { globalDaemonConfiguration, readDaemonConfiguration } from '../features/daemon/configuration.js';
+import { globalDaemonConfiguration, isDaemonDebugLoggingEnabled, readDaemonConfiguration } from '../features/daemon/configuration.js';
 import { getGlobalConfigDir } from '../infra/config/paths.js';
 import { readEntirePrivateFile, readPrivateFile } from '../infra/daemon/privateFile.js';
 
@@ -54,6 +54,7 @@ vi.mock('node:fs/promises', async (original) => {
   };
 });
 afterEach(() => {
+  vi.unstubAllEnvs();
   resolution.path = undefined;
   resolution.statPath = undefined;
   resolution.before = undefined;
@@ -70,6 +71,37 @@ afterEach(() => {
 const capacity = 256 * 1024;
 const yaml = 'language: ja\nmanager:\n  auto_run: false\n  patrol_interval: 37\n';
 const configuration = { language: 'ja', manager: { auto_run: false, patrol_interval: 37 } };
+
+it('applies global debug environment overrides without reading unrelated configuration', () => {
+  vi.stubEnv('TAKT_LOGGING', '{"debug": true}');
+  vi.stubEnv('TAKT_LOGGING_DEBUG', '0');
+  vi.stubEnv('TAKT_LOGGING_TRACE', undefined);
+  vi.stubEnv('TAKT_LOGGING_LEVEL', undefined);
+  vi.stubEnv('TAKT_PROVIDER_OPTIONS', 'invalid JSON outside the logging configuration');
+
+  expect(isDaemonDebugLoggingEnabled({ trace: true })).toBe(false);
+
+  vi.stubEnv('TAKT_LOGGING_LEVEL', 'debug');
+  expect(isDaemonDebugLoggingEnabled(undefined)).toBe(true);
+
+  vi.stubEnv('TAKT_LOGGING_DEBUG', 'invalid boolean');
+  expect(isDaemonDebugLoggingEnabled(undefined)).toBe(false);
+});
+
+it.each([
+  { value: 'true', enabled: true },
+  { value: '1', enabled: true },
+  { value: 'false', enabled: false },
+  { value: 'TRUE', enabled: false },
+  { value: ' true ', enabled: false },
+])('resolves the traced-config Boolean environment form $value', ({ value, enabled }) => {
+  vi.stubEnv('TAKT_LOGGING', undefined);
+  vi.stubEnv('TAKT_LOGGING_DEBUG', undefined);
+  vi.stubEnv('TAKT_LOGGING_LEVEL', undefined);
+  vi.stubEnv('TAKT_LOGGING_TRACE', value);
+
+  expect(isDaemonDebugLoggingEnabled({ trace: !enabled })).toBe(enabled);
+});
 
 function yamlWithBytes(size: number): string {
   const prefix = `${yaml}#`;
@@ -109,6 +141,12 @@ describe.each(['global', 'project'] as const)('%s daemon configuration', (scope)
     expect(await readPrivateFile(resolution.openPath, capacity)).toEqual(Buffer.from(yaml));
     const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
     expect(resolution.openFlags).toEqual([flags | (constants.O_NONBLOCK ?? 0), flags]);
+  });
+
+  it('keeps serving when the logging values are invalid', async () => {
+    await writeFile(configPath, `${yaml}logging:\n  debug: invalid\n`);
+
+    expect(await read()).toEqual(configuration);
   });
 
   it.each([1, 2, 3])('uses defaults when an ordinary file disappears before realpath (attempt %i)', async () => {

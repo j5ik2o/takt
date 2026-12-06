@@ -1,5 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { WaitCommandInputSchema } from '../../core/daemon/waitCommand.js';
+import { DIRECTOR_REGISTRATION_TOOL, registerDirectorGoalTool } from './directorGoalRegistration.js';
+import type { DirectorRegistrationContext } from '../../core/daemon/goalRegistration.js';
 import type { DaemonStateReply, DaemonStateRequest } from '../../core/daemon/processProtocol.js';
 import { jsonResult, skipManagerAutoRun } from './response.js';
 import { EPIC_TOOL_NAMES, registerEpicTools } from './epicOperations.js';
@@ -97,6 +99,7 @@ import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 
 import { z } from 'zod';
 import { getGlobalConfigDir } from '../../infra/config/paths.js';
+import { FileEventStore } from '../../infra/daemon/eventStore.js';
 import { resolveAssignedProjectRoot, resolveCurrentManagerAssignment, type ManagerAssignmentIdentity } from '../manager/assignment.js';
 import { addManagerRepository, removeManagerRepository, renameManagerWorkspace } from '../manager/workspaceOperations.js';
 import type { ManagerMcpConnection } from '../manager/managerMcpConnection.js';
@@ -158,6 +161,7 @@ function describeDeprecatedAlias(current: string, description: string): string {
 }
 
 export const TAKT_MCP_MANAGER_TOOL_NAMES = [
+  DIRECTOR_REGISTRATION_TOOL,
   ...EPIC_TOOL_NAMES,
   ...TAKT_MCP_READ_ONLY_TOOL_NAMES,
   'takt_add_workspace_repository', 'takt_remove_workspace_repository', 'takt_rename_workspace',
@@ -188,7 +192,7 @@ export interface TaktMcpServerOptions {
   toolSet?: TaktMcpToolSet;
   includeReferenceMarkers?: boolean;
   goalExecutionConnection?: ManagerMcpConnection;
-  conversationTurn?: () => { patrol: boolean } | undefined;
+  conversationTurn?: () => { patrol: boolean; directorRegistration?: DirectorRegistrationContext } | undefined;
   observeApproval?: ObserveApproval;
 }
 
@@ -277,6 +281,20 @@ export function createTaktMcpServer(
   const withTurn = (action: () => Promise<CallToolResult>): Promise<CallToolResult> => options.turnScope === undefined
     ? action() : options.turnScope.run(action);
   const turnSignal = (signal: AbortSignal): AbortSignal => options.turnScope === undefined ? signal : options.turnScope.signal(signal);
+  const withBusinessTurn = (action: () => Promise<CallToolResult>, toolName?: string): Promise<CallToolResult> => withTurn(async () => {
+    const context = options.conversationTurn?.()?.directorRegistration;
+    if (context === undefined) return action();
+    if (toolName === 'takt_ask_standalone_question' || toolName === 'takt_create_epic') {
+      throw new Error('Use takt_register_director_goal to register or return the approved director proposal');
+    }
+    const events = new FileEventStore(globalConfigDirectory);
+    const signal = turnSignal(new AbortController().signal);
+    return events.withDirectorRegistrationLock(context.operationId, signal, async () => {
+      const progress = await events.readDirectorRegistration(context.operationId, signal);
+      if (progress?.state === 'returned') throw new Error('The director proposal was returned; this registration turn cannot perform further operations');
+      return action();
+    });
+  });
   // 登録アダプター（registerTool）が要求ごとに受け取る発行関数を、operation へ渡すための文脈。
   const approvalIssuerStorage = new AsyncLocalStorage<{ readonly issuer: ApprovalIssuer; readonly tool: string }>();
   const operation = async (
@@ -287,8 +305,9 @@ export function createTaktMcpServer(
     configScopes: readonly ('workflow' | 'workflowGet' | 'runtimeAssignments')[] = [],
     approvalMode: 'eager' | 'deferred' = 'eager',
     preValidateWorkflow?: string,
+    toolName?: string,
   ): Promise<CallToolResult> => {
-    try { return await withTurn(async () => {
+    try { return await withBusinessTurn(async () => {
       const assignment = options.toolSet === 'manager' ? await currentAssignment() : undefined;
       const scopedDeps = { ...operationDeps, turnOperationId: options.turnScope?.operationId };
       const currentDeps = assignment !== undefined
@@ -395,7 +414,7 @@ export function createTaktMcpServer(
       return useConfigSnapshot
         ? withConfigSnapshot(readApprovedConfigSnapshot(configGetApproval!), execute)
         : execute();
-    }); } catch (error) { return errorResult(errorContext, error); }
+    }, toolName); } catch (error) { return errorResult(errorContext, error); }
   };
   const authorizeStandalone = async (
     action: 'list' | 'ask' | 'withdraw',
@@ -433,7 +452,7 @@ export function createTaktMcpServer(
     action: () => Promise<Workspace | undefined>,
     input: Pick<ListTasksInput, 'limit' | 'offset' | 'path' | 'textOffset' | 'maxBytes'> = {},
   ): Promise<CallToolResult> => {
-    try { return await withTurn(async () => workspaceResult(await action(), input)); }
+    try { return await withBusinessTurn(async () => workspaceResult(await action(), input)); }
     catch (error) { return errorResult('Workspace operation failed', error); }
   };
   const workspaceRetrieval = 'Responses fit 64 KiB, with explicit truncation. Managers can read the current workspace with takt_list_tasks view workspace and offset/limit (1-50), or path name or repositoryDirectories.N (saved index) and textOffset/maxBytes for text. cwd must be absolute and does not select the workspace.';
@@ -489,7 +508,9 @@ export function createTaktMcpServer(
   };
   if (options.toolSet === 'all') registerGoalExecutionTools('external');
   if (options.toolSet === 'manager') {
-    registerEpicTools(server, { globalConfigDirectory, currentAssignment, withTurn, turnSignal, observeApproval: options.observeApproval,
+    registerDirectorGoalTool(server, { configDirectory: globalConfigDirectory, currentAssignment, withTurn, turnSignal,
+      currentProposal: () => options.conversationTurn?.()?.directorRegistration });
+    registerEpicTools(server, { globalConfigDirectory, currentAssignment, withTurn: withBusinessTurn, turnSignal, observeApproval: options.observeApproval,
       changed: options.requestDaemon === undefined ? undefined : async (workspaceId, epicId, reason) => {
         const reply = await options.requestDaemon!({ kind: 'publish_epic_events', workspaceId, epicId, reason });
         if (reply.kind === 'error') throw new Error(reply.message);
@@ -569,7 +590,7 @@ export function createTaktMcpServer(
       if (authorization.kind !== 'question') throw new Error('Standalone question authorization is not for asking');
       return askTaktStandaloneQuestion(
         { ...input, cwd: authorization.repositoryDirectory }, authorization.target, turnSignal(extra.signal));
-    }, false, [], 'deferred'));
+    }, false, [], 'deferred', undefined, 'takt_ask_standalone_question'));
     registerTool('takt_list_standalone_inquiries', {
       title: 'List standalone inquiries',
       description: listDescription,

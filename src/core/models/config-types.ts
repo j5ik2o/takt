@@ -10,6 +10,7 @@
 import type { ProviderType } from '../../shared/types/provider.js';
 import type { PermissionMode } from './types.js';
 import type { QualityGate, RateLimitFallbackConfig, StepProviderOptions, WorkflowRuntimeConfig } from './workflow-types.js';
+import type { MachineCheckReference } from './machine-check-types.js';
 import type { ProviderPermissionProfiles } from './provider-profiles.js';
 import type { VcsProviderType } from './vcs-types.js';
 import type { TaskFinishHookConfig } from './task-finish-hook.js';
@@ -189,17 +190,20 @@ export interface StepQualityGatesOverride {
 
 /** Step-specific workflow overrides */
 export interface StepWorkflowOverride extends StepQualityGatesOverride {
+  machineChecks?: MachineCheckReference[];
   /** Replaces the step's YAML `max_visits` */
   maxVisits?: number;
 }
 
-/** Workflow-level overrides (quality_gates, etc.) */
+/** Workflow-level overrides (quality_gates, machine_checks, etc.) */
 export interface WorkflowOverrides {
   /** Global quality gates applied to all steps */
   qualityGates?: QualityGate[];
   /** Whether to apply quality_gates only to edit: true steps */
   qualityGatesEditOnly?: boolean;
-  /** Step-specific quality gates overrides */
+  machineChecks?: MachineCheckReference[];
+  machineChecksEditOnly?: boolean;
+  /** Step-specific overrides */
   steps?: Record<string, StepWorkflowOverride>;
   /** Persona-specific quality gates overrides */
   personas?: Record<string, StepQualityGatesOverride>;
@@ -313,6 +317,11 @@ export interface WorkflowRuntimePrepareConfig {
 /** Workflow-level command quality gate policy */
 export interface WorkflowCommandGatesConfig {
   /** Allow command gates from workflow YAML (default: false) */
+  customScripts?: boolean;
+}
+
+export interface WorkflowMachineChecksConfig {
+  /** Allow project-defined command machine checks (default: false) */
   customScripts?: boolean;
 }
 
@@ -441,6 +450,7 @@ export interface ProjectConfig {
   workflowRuntimePrepare?: WorkflowRuntimePrepareConfig;
   /** Workflow-level command quality gate policy */
   workflowCommandGates?: WorkflowCommandGatesConfig;
+  workflowMachineChecks?: WorkflowMachineChecksConfig;
   workflowSystemCommands?: WorkflowSystemCommandsConfig;
   /** Workflow-level Arpeggio policy */
   workflowArpeggio?: WorkflowArpeggioConfig;

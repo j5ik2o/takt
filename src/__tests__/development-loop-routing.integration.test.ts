@@ -30,7 +30,7 @@ import { runReportPhase, runStatusJudgmentPhase } from '../core/workflow/phase-r
 import { createWorkflowCallResolver, createWorkflowExecutionContext } from '../features/tasks/execute/workflowExecutionContext.js';
 import { loadWorkflowFromFile } from '../infra/config/loaders/workflowLoader.js';
 import {
-  cleanupWorkflowEngine, createTestTmpDir, makeResponse, makeStep, mockRunAgentSequence,
+  cleanupWorkflowEngine, createTestTmpDir, makeResponse, makeRule, makeStep, mockRunAgentSequence,
 } from './engine-test-helpers.js';
 
 const repoRoot = fileURLToPath(new URL('../../', import.meta.url));
@@ -186,6 +186,68 @@ describe('shipped development completion and remediation routes', () => {
     expect((await execute(config, 'replan', 2)).nextStep).toBe('ABORT');
   });
 
+  it.each(variants(['development-core']))('$language lets the loop judge continue after repeated implementation aborts', async ({ language, name }) => {
+    const shipped = load(language, name);
+    const replan = shipped.steps.find(step => step.name === 'replan');
+    const retryRule = replan?.rules?.[0];
+    const monitor = shipped.loopMonitors?.find(item => item.cycle.join('>') === 'replan>implement');
+    const continueRule = monitor?.judge.rules[0];
+    if (!replan || retryRule?.condition.kind !== 'semantic' || !monitor || continueRule?.condition.kind !== 'semantic') {
+      throw new Error('Missing shipped replan and implementation monitor');
+    }
+
+    const recovered = 'Recovery verified';
+    const child: WorkflowConfig = {
+      name: 'aborting-implementation',
+      subworkflow: { callable: true },
+      initialStep: 'attempt',
+      maxSteps: shipped.maxSteps,
+      steps: [makeStep('attempt', { rules: [makeRule('Implementation needs recovery', 'ABORT')] })],
+    };
+    const config: WorkflowConfig = {
+      ...shipped,
+      initialStep: replan.name,
+      steps: shipped.steps.map(step => {
+        if (step.name === replan.name) {
+          return makeStep(replan.name, {
+            rules: [retryRule, makeRule(recovered, 'COMPLETE')],
+            outputContracts: replan.outputContracts,
+          });
+        }
+        if (step.kind === 'workflow_call' && step.name === 'implement') {
+          return { ...step, call: child.name, args: undefined };
+        }
+        return step;
+      }),
+    };
+    engine = new WorkflowEngine(config, directory, 'Recover an interrupted implementation', {
+      projectCwd: directory,
+      provider: 'mock',
+      model: 'mock-model',
+      reportDirName: 'reports',
+      workflowCallResolver: () => child,
+    });
+    const aborted = vi.fn();
+    const judgeStarted = vi.fn();
+    engine.on('workflow:abort', aborted);
+    engine.on('step:start', (step) => {
+      if (step.internalPromptContext?.kind === 'loop_monitor') judgeStarted();
+    });
+    const statusJudgment = vi.mocked(runStatusJudgmentPhase);
+    for (let round = 0; round < monitor.threshold; round++) {
+      mockRunAgentSequence([makeResponse(), makeResponse({ content: 'Implementation aborted before producing a report.' })]);
+      statusJudgment.mockResolvedValueOnce({ label: retryRule.condition.label, method: 'phase3_tag' });
+    }
+    const content = 'The revised plan contains a concrete recovery step.';
+    mockRunAgentSequence([makeResponse({ content, structuredOutput: { content } }), makeResponse()]);
+    statusJudgment.mockResolvedValueOnce({ label: continueRule.condition.label, method: 'phase3_tag' });
+    statusJudgment.mockResolvedValueOnce({ label: recovered, method: 'phase3_tag' });
+
+    const result = await engine.run();
+    expect(result.status, aborted.mock.lastCall?.[1]).toBe('completed');
+    expect(judgeStarted).toHaveBeenCalledTimes(1);
+  });
+
   it.each(['ja', 'en'] as const)('%s: passes the caller-supplied fix replan instruction into the resolved remediation workflow', (language) => {
     const resourceRoot = resolve(repoRoot, 'builtins', language);
     const workflowDirectory = resolve(directory, '.takt/workflows');
@@ -240,6 +302,7 @@ steps:
       const monitor = config.loopMonitors?.find(item => item.cycle.length === 1 && item.cycle[0] === 'fix');
       if (!monitor) throw new Error('Missing one-step fix monitor');
       const ignored = new Set(monitor.ignoreSteps ?? []);
+      expect(ignored.has('fix-plan')).toBe(true);
       // 各回は、ある step の完了から次の step の完了へ実際の遷移でつなぐ。
       // 往復はすべて fix へ戻り、中間 step は ignore_steps 側にだけ現れる。
       const rounds: string[][] = [
