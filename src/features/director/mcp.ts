@@ -5,6 +5,7 @@ import { ManagerRepositoriesError, resolveManagerRepositories } from './managerR
 import { safeExternalErrorMessage } from '../../shared/utils/safeExternalErrorMessage.js';
 import { acquireRepositoryAssignmentLocks } from '../../infra/conversations/assignmentLock.js';
 import { FileLockBusyError } from '../../infra/daemon/lock.js';
+import { sqliteLocksEnabled } from '../../shared/utils/sqlite-lock-activation.js';
 import { ManagerLifecycleError } from '../../core/daemon/managerLifecycleFailure.js';
 import type { McpResponseResources } from '../mcp/responseResources.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -83,7 +84,8 @@ export function createDirectorMcpServer(configDirectory: string, actions: Direct
       recordPreparation(message.id, value);
     }
     const directories = [...prepared.values()].flatMap((value) => 'directories' in value ? value.directories : []);
-    if (directories.length === 0) return;
+    // With SQLite locks the daemon takes the assignment locks itself and holds them until its writes finish.
+    if (directories.length === 0 || sqliteLocksEnabled()) return;
     try { await retain('director-assignment-locks', () => acquireRepositoryAssignmentLocks(configDirectory, directories, active)); }
     catch (error) {
       for (const [id, value] of prepared) if ('directories' in value) recordPreparation(id, { error });

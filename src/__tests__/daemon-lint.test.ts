@@ -28,6 +28,10 @@ describe('daemon lint prohibition rules', () => {
     'const directory = await opendir(path); directory.readSync();',
     "const directory = await opendir(path); directory['closeSync']();",
     'const { readSync } = await opendir(path);',
+    "const sqlite = await import('node:sqlite'); sqlite['DatabaseSync'];",
+    "const { DatabaseSync } = await import('node:sqlite');",
+    "const sqlite = await import('node:sqlite'); new sqlite.StatementSync();",
+    "const sqlite = await import('node:sqlite'); const db = new sqlite.DatabaseSync(':memory:'); db.closeSync();",
     'Atomics.wait(new Int32Array(), 0, 0);',
     'const { wait } = Atomics;',
     "const blocking = globalThis['Atomics'];",
@@ -66,6 +70,7 @@ describe('daemon lint prohibition rules', () => {
     "import type * as fs from 'node:fs';",
     "export type { SpawnSyncReturns } from 'node:child_process';",
     "await import('./async-helper.js');",
+    "const sqlite = await import('node:sqlite'); new sqlite.DatabaseSync('file:lock.db?mode=rw', { timeout: 0 });",
   ])('allows async operations and type-only references: %s', (code) => {
     expect(lint(code)).toEqual([]);
   });

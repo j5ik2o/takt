@@ -1,17 +1,23 @@
 import { randomUUID } from 'node:crypto';
 import { closeSync, fstatSync, linkSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync, type Stats } from 'node:fs';
 import { resolve } from 'node:path';
+import { assertNotMigratedLockPath } from '../../shared/utils/sqlite-lock-activation.js';
 import {
   getProcessIdentity, getSelfProcessIdentity, hasProcessIdentityMismatch, isProcessAlive,
   type ProcessIdentity,
 } from '../task/process.js';
 
 const RETRY_MS = 25;
-const TIMEOUT_MS = 5_000;
+export const FILE_LOCK_TIMEOUT_MS = 5_000;
+const TIMEOUT_MS = FILE_LOCK_TIMEOUT_MS;
 const STALE_MS = 30_000;
 const LOCK_TIMEOUT_MESSAGE_PREFIX = 'File lock: timed out waiting for lock';
 const waitBuffer = new Int32Array(new SharedArrayBuffer(4));
 const heldLocks = new Set<string>();
+
+export function fileLockTimeoutError(lockPath: string): Error {
+  return new Error(`${LOCK_TIMEOUT_MESSAGE_PREFIX}: ${lockPath}`);
+}
 
 export function isFileLockTimeoutError(error: unknown): error is Error {
   return error instanceof Error && error.message.startsWith(LOCK_TIMEOUT_MESSAGE_PREFIX);
@@ -206,7 +212,7 @@ function acquireLock(lockPath: string, content: string, timeoutMs: number, direc
         if (!hasCode(error, 'EEXIST')) throw error;
         if (recoverStaleLock(lockPath)) continue;
         if (Date.now() >= deadline) {
-          throw new Error(`${LOCK_TIMEOUT_MESSAGE_PREFIX}: ${lockPath}`);
+          throw fileLockTimeoutError(lockPath);
         }
         Atomics.wait(waitBuffer, 0, 0, Math.min(RETRY_MS, deadline - Date.now()));
         continue;
@@ -234,7 +240,7 @@ function acquireLock(lockPath: string, content: string, timeoutMs: number, direc
       if (!hasCode(error, 'EEXIST')) throw error;
       if (recoverStaleLock(lockPath)) continue;
       if (Date.now() >= deadline) {
-        throw new Error(`${LOCK_TIMEOUT_MESSAGE_PREFIX}: ${lockPath}`);
+        throw fileLockTimeoutError(lockPath);
       }
       Atomics.wait(waitBuffer, 0, 0, Math.min(RETRY_MS, deadline - Date.now()));
     } finally {
@@ -255,6 +261,7 @@ export function withFileLock<T>(
   options?: { timeoutMs?: number; onAcquisitionError?: FileLockAcquisitionErrorHandler; directCreate?: boolean },
 ): T {
   const resolvedPath = resolve(lockPath);
+  assertNotMigratedLockPath(resolvedPath);
   if (heldLocks.has(resolvedPath)) throw new Error(`File lock: reentrant lock detected: ${lockPath}`);
   heldLocks.add(resolvedPath);
   try {

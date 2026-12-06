@@ -17,6 +17,9 @@ import { addDirectorManager, fireDirectorManager } from '../director/managerLife
 import { getErrorMessage } from '../../shared/utils/error.js';
 import { sanitizeSensitiveText } from '../../shared/utils/sensitiveText.js';
 import { reportDaemonMessage } from '../../infra/daemon/diagnostics.js';
+import { sqliteLocksEnabled } from '../../shared/utils/sqlite-lock-activation.js';
+import { withRepositoryAssignmentLocks } from '../../infra/conversations/assignmentLock.js';
+import { reserveRepositoryLocks } from '../../infra/config/global/workspaceRegistry.js';
 import { ManagerLifecycleError } from '../../core/daemon/managerLifecycleFailure.js';
 import { randomUUID } from 'node:crypto';
 import { FileLockBusyError, FileLockReleaseError } from '../../infra/daemon/lock.js';
@@ -110,6 +113,20 @@ export function createDaemonStateRequests(options: {
       } catch (error) {
         if (!(error instanceof ManagerResultNotificationConflictError)) throw error;
         return { kind: 'error', code: 'forbidden', message: error.message };
+      }
+    }
+    if (request.kind === 'add_director_manager' && sqliteLocksEnabled()) {
+      // The daemon reserves and takes the assignment locks outside its queue, so a dead turn cannot release them mid-write.
+      const directories = [...new Set(request.repositoryDirectories)];
+      try {
+        await reserveRepositoryLocks(conversations.routing.directory, directories);
+        return await withRepositoryAssignmentLocks(conversations.routing.directory, directories, signal, () => ordered(async () => {
+          signal.throwIfAborted();
+          return { kind: 'director_manager_added', ...await addDirectorManager(conversations, request.repositoryDirectories, signal) } as const;
+        }));
+      } catch (error) {
+        signal.throwIfAborted();
+        return { kind: 'error', code: 'forbidden', message: sanitizeSensitiveText(getErrorMessage(error)) };
       }
     }
     return ordered(async (): Promise<DaemonStateReply> => {

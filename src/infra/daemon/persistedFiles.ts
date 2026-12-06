@@ -10,6 +10,8 @@ import type { IoOptions } from '../../core/daemon/io.js';
 import type { Language } from '../../core/models/types.js';
 import { managerTurnFailureNotification } from '../goals/notifications.js';
 import { FileAsyncLock } from './lock.js';
+import { sqliteLocksEnabled } from '../../shared/utils/sqlite-lock-activation.js';
+import { withSqliteLocks } from '../locks/acquireAsync.js';
 import { readDisplayFile } from './displayFiles.js';
 import { hasCode, readEntirePrivateFile, readPrivateFile, writePrivateFile } from './privateFile.js';
 import { readInboxJson } from './inboxFiles.js';
@@ -162,15 +164,19 @@ export class DaemonPersistedFiles {
   // GoalStore.update と同じ 2 つのロックファイル（goal.json.lock と goal-execution.lock）を同じ順で取る。
   private async updateGoal(repositoryDirectory: string, goalId: string, transform: (goal: Goal) => Goal, options: IoOptions): Promise<Goal> {
     const path = this.goalPath(repositoryDirectory, goalId);
-    const lock = new FileAsyncLock();
-    return lock.exclusive(`${path}.lock`, () => lock.exclusive(join(repositoryDirectory, '.takt', 'goal-execution.lock'), async () => {
+    const save = async (): Promise<Goal> => {
       const goal = await this.readStoredGoal(path, goalId);
       const updated = transform(goal);
       if (updated === goal) return goal;
       const saved = GoalSchema.parse(updated);
       await writePrivateFile(path, JSON.stringify(saved), options.signal);
       return saved;
-    }, options), options);
+    };
+    if (sqliteLocksEnabled()) {
+      return withSqliteLocks(repositoryDirectory, [{ kind: 'goal', goalId }, { kind: 'goal-execution' }], save, options);
+    }
+    const lock = new FileAsyncLock();
+    return lock.exclusive(`${path}.lock`, () => lock.exclusive(join(repositoryDirectory, '.takt', 'goal-execution.lock'), save, options), options);
   }
 
   private goalPath(repositoryDirectory: string, goalId: string): string {
@@ -249,8 +255,10 @@ export class DaemonPersistedFiles {
    */
   async markGoalTaskCompletionPublished(repositoryDirectory: string, identity: GoalTaskCompletionIdentity): Promise<boolean> {
     const path = join(repositoryDirectory, '.takt', 'tasks.yaml');
-    const lock = new FileAsyncLock();
-    return lock.exclusive(`${path}.lock`, async () => {
+    const lockTasks = <T>(action: () => Promise<T>): Promise<T> => sqliteLocksEnabled()
+      ? withSqliteLocks(repositoryDirectory, [{ kind: 'tasks' }], action, { signal: new AbortController().signal, timeoutMs: 5000 })
+      : new FileAsyncLock().exclusive(`${path}.lock`, action, { signal: new AbortController().signal, timeoutMs: 5000 });
+    return lockTasks(async () => {
       const content = await readEntirePrivateFile(path);
       if (content === undefined) return false;
       const document = parseYamlDocument(content.toString('utf8'), { warningPolicy: 'suppress' });
@@ -328,7 +336,7 @@ export class DaemonPersistedFiles {
       }
       await writePrivateFile(path, rewritten);
       return true;
-    }, { signal: new AbortController().signal, timeoutMs: 5000 });
+    });
   }
 
   async readInboxEvent(repositoryDirectory: string, name: string) {
