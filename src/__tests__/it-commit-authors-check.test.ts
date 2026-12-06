@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { throwawayGitEnv } from './helpers/throwaway-git-env.js';
 
 const script = fileURLToPath(new URL('../../scripts/check-commit-authors.mjs', import.meta.url));
 
@@ -15,7 +16,7 @@ describe('commit author check', () => {
   let repo: string;
 
   function git(...args: string[]): string {
-    return execFileSync('git', args, { cwd: repo, encoding: 'utf8', stdio: 'pipe' }).trim();
+    return execFileSync('git', args, { cwd: repo, env: throwawayGitEnv(), encoding: 'utf8', stdio: 'pipe' }).trim();
   }
 
   function commitAs(name: string, subject: string): string {
@@ -25,7 +26,7 @@ describe('commit author check', () => {
   }
 
   function check(base: string, head: string, ...excluded: string[]) {
-    return spawnSync(process.execPath, [script, base, head, ...excluded], { cwd: repo, encoding: 'utf8' });
+    return spawnSync(process.execPath, [script, base, head, ...excluded], { cwd: repo, env: throwawayGitEnv(), encoding: 'utf8' });
   }
 
   beforeEach(() => {

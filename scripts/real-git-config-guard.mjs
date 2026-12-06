@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 
 // The keys that decide who a commit belongs to. Other workers sharing the clone add
@@ -13,7 +14,10 @@ function runGit(args, env) {
 
 function sharedConfigPath(directory, env) {
   const result = runGit(['-C', directory, 'rev-parse', '--path-format=absolute', '--git-common-dir'], env);
-  return result.status === 0 ? join(result.stdout.trim(), 'config') : undefined;
+  if (result.status === 0) return join(result.stdout.trim(), 'config');
+  // No repository (a packed or Nix source tree) means nothing to watch; a broken one must not.
+  if (!existsSync(join(directory, '.git'))) return undefined;
+  throw new Error(`git rev-parse failed in ${directory}: ${result.stderr.trim()}`);
 }
 
 function readIdentity(configPath, env) {

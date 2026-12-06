@@ -7,14 +7,15 @@
  * throwaway one under tmp; the checkout running the tests is never written.
  */
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { watchRealGitIdentity } from '../../scripts/real-git-config-guard.mjs';
+import { throwawayGitEnv } from './helpers/throwaway-git-env.js';
 
 function git(cwd: string, ...args: string[]): string {
-  return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: 'pipe' }).trim();
+  return execFileSync('git', args, { cwd, env: throwawayGitEnv(), encoding: 'utf8', stdio: 'pipe' }).trim();
 }
 
 describe('real Git config identity guard', () => {
@@ -67,6 +68,14 @@ describe('real Git config identity guard', () => {
     git(mainRepo, 'config', 'branch.main.description', 'another worker adds branch settings');
 
     expect(() => watch.check('the guarded test file')).not.toThrow();
+  });
+
+  it('refuses to start when a .git is present but Git cannot resolve it', () => {
+    const broken = join(workspace, 'broken');
+    git(workspace, 'init', '-q', broken);
+    writeFileSync(join(broken, '.git', 'HEAD'), 'not a ref\n');
+
+    expect(() => watchRealGitIdentity(broken)).toThrow(/rev-parse failed in .*broken/);
   });
 
   it('does nothing outside a Git repository', () => {
