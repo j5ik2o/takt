@@ -124,6 +124,17 @@ function matchesIndexed(entry: IndexedEntry, record: EventRecord): boolean {
     && sameRole(entry.role, roleOf(event));
 }
 
+function toStoredTurn(record: EventRecord): StoredTurn {
+  const { event } = record;
+  const message = event.event.kind === 'human_command' && event.event.command.kind === 'message'
+    && event.event.command.display !== false ? event.event.command.text : undefined;
+  return { operationId: event.operationId, ...(message === undefined ? {} : { message }),
+    acceptedSequence: event.acceptedSequence, pending: record.state === 'queued',
+    ...(event.event.kind === 'human_command' && event.event.command.kind === 'delete_director_goal'
+      ? { directorGoalDeletion: true } : {}),
+    ...(record.state === 'settled' ? { outcome: record.result.outcome } : {}) };
+}
+
 function deepFreeze<T>(value: T): T {
   if (value !== null && typeof value === 'object' && !Object.isFrozen(value)) {
     Object.freeze(value);
@@ -265,6 +276,21 @@ export class FileEventStore implements EventStore, ConversationTurns {
       this.directorObservations.set(event.operationId, path);
     }
     this.lastSequence = Math.max(this.lastSequence, event.acceptedSequence);
+    // Restore and refresh already read the record, so a settled turn needs no second read.
+    this.cacheSettledTurn(path, record, stamp);
+  }
+
+  private cacheSettledTurn(path: string, record: EventRecord, stamp: FileStamp): StoredTurn | undefined {
+    if (record.state !== 'settled') return undefined;
+    // Later reads return the same object, so a caller must not be able to change it.
+    const turn = deepFreeze(toStoredTurn(record));
+    this.settledTurns.delete(path);
+    this.settledTurns.set(path, { turn, stamp });
+    for (const oldest of this.settledTurns.keys()) {
+      if (this.settledTurns.size <= this.settledTurnLimit) break;
+      this.settledTurns.delete(oldest);
+    }
+    return turn;
   }
 
   // Removes every index entry derived from a path in O(1). The secondary
@@ -348,23 +374,7 @@ export class FileEventStore implements EventStore, ConversationTurns {
         // This check runs on every read, not only after a cache miss, so an
         // unsettled or evicted record never leaks into another conversation.
         if (record.event.conversationId !== conversationId) continue;
-        const { event } = record;
-        const message = event.event.kind === 'human_command' && event.event.command.kind === 'message'
-          && event.event.command.display !== false ? event.event.command.text : undefined;
-        const turn: StoredTurn = { operationId: event.operationId, ...(message === undefined ? {} : { message }),
-          acceptedSequence: event.acceptedSequence, pending: record.state === 'queued',
-          ...(event.event.kind === 'human_command' && event.event.command.kind === 'delete_director_goal'
-            ? { directorGoalDeletion: true } : {}),
-          ...(record.state === 'settled' ? { outcome: record.result.outcome } : {}) };
-        // Later reads return the same object, so a caller must not be able to change it.
-        if (record.state === 'settled') {
-          this.settledTurns.set(path, { turn: deepFreeze(turn), stamp });
-          for (const oldest of this.settledTurns.keys()) {
-            if (this.settledTurns.size <= this.settledTurnLimit) break;
-            this.settledTurns.delete(oldest);
-          }
-        }
-        history.push(turn);
+        history.push(this.cacheSettledTurn(path, record, stamp) ?? toStoredTurn(record));
       }
       return history.sort((left, right) => left.acceptedSequence - right.acceptedSequence);
     });
