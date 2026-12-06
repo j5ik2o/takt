@@ -15,6 +15,7 @@ import { executionDims, secretPositions } from './lib/execution.js';
 import { loadImpl, type Impl } from './lib/impl.js';
 import { AB_MAX_WRITES, MAX_SCREEN_WRITES, modesFor } from './lib/modes.js';
 import { compareRun, displayRuns, loadDisplay, writtenPositions, type DisplayModules } from './lib/stdout.js';
+import { dimensionOf } from './lib/keys.js';
 import { WORK } from './lib/work.js';
 
 const arg = (name: string, fallback?: string): string | undefined => {
@@ -109,25 +110,28 @@ export async function main(): Promise<void> {
     if (l.length < 20) l.push(c.id);
   };
   for (const c of cases) {
-    bump(c, 'inputs');
+    const keys = new Set<string>(['inputs']);
     if (set === 'gate') {
       if (candidateName === 'base' || candidateName === 'candidate') {
         if (!adapterFaithful(base, c) || !adapterFaithful(cand, c)) unfaithful++;
       }
-      if (dims.has('oneshot')) for (const k of oneShotDims(base, cand, c)) bump(c, k);
+      if (dims.has('oneshot')) for (const k of oneShotDims(base, cand, c)) keys.add(k);
       if (dims.has('stream')) {
         const s = streamDims(base, cand, c);
-        for (const k of [...s.gates, ...s.records]) bump(c, k);
+        for (const k of [...s.gates, ...s.records]) keys.add(k);
       }
       if (dims.has('stdout') && display !== undefined) {
         const s = stdoutDims(display, base, cand, c);
-        for (const k of [...s.gates, ...s.records, ...s.origins]) bump(c, k);
+        for (const k of [...s.gates, ...s.records, ...s.origins]) keys.add(k);
       }
     }
-    if (dims.has('exec')) for (const k of executionDims(cand, c)) bump(c, k);
+    if (dims.has('exec')) for (const k of executionDims(cand, c)) keys.add(k);
     if (dims.has('stdout') && display !== undefined && (set === 'execution' || dims.has('exec'))) {
-      for (const k of executionStdout(display, cand, c)) bump(c, k);
+      for (const k of executionStdout(display, cand, c)) keys.add(k);
     }
+    // Each key once per input, and each dimension once per input (`#<dimension>`): distinct inputs per dimension.
+    for (const k of keys) bump(c, k);
+    for (const d of new Set([...keys].filter((k) => k !== 'inputs').map(dimensionOf))) bump(c, `#${d}`);
   }
   if (unfaithful > 0) throw new Error(`rig error: the commit adapter does not compose the public redactor on ${unfaithful} inputs`);
   const result = {
