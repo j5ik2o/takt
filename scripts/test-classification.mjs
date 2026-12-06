@@ -11,6 +11,7 @@ export const parallelIntegrationTestGlobs = Object.freeze([
 // membership here for tests that run complete workflow engines, team leaders,
 // real child processes, or real Git boundaries.
 const legacyParallelIntegrationTestFiles = Object.freeze([
+  'src/__tests__/it-director-goal-registration.test.ts',
   'src/__tests__/it-daemon-process.test.ts',
   'src/__tests__/daemon-storage.integration.test.ts',
   'src/__tests__/daemon-watch-goals.integration.test.ts',
@@ -144,6 +145,7 @@ export const auditedIntegrationBoundaryTestFiles = Object.freeze([
   // Launches a real Chrome/Chromium child process for browser layout assertions.
   'src/__tests__/it-web-ui-retry-dom.test.ts',
   'src/__tests__/kiro-config.test.ts',
+  'src/__tests__/machine-check-engine.test.ts',
   'src/__tests__/manager-slack-conversation.integration.test.ts',
   'src/__tests__/mcp-enqueue-draft-pr.integration.test.ts',
   'src/__tests__/mcp-scope-approvals.integration.test.ts',
@@ -290,6 +292,7 @@ export const fileSystemIntegrationTestFiles = Object.freeze([
   'src/__tests__/config-parse-error-message.test.ts',
   'src/__tests__/config-path-collision.test.ts',
   'src/__tests__/context-window.test.ts',
+  'src/__tests__/conversation-plan.test.ts',
   'src/__tests__/conversation-session-failure.test.ts',
   'src/__tests__/conversationLoop-resume.test.ts',
   'src/__tests__/conversationSession.test.ts',
@@ -454,6 +457,7 @@ export const lightContractIntegrationTestFiles = Object.freeze([
   'src/__tests__/daemon-manager-patrol.integration.test.ts',
   'src/__tests__/daemon-reachability.integration.test.ts',
   'src/__tests__/daemon-slack-ports.test.ts',
+  'src/__tests__/director-goal-registration-storage.integration.test.ts',
   'src/__tests__/manager-conversation-transfer.test.ts',
   'src/__tests__/manager-image-attachments.integration.test.ts',
   'src/__tests__/sigint-interrupt.test.ts',
@@ -464,6 +468,7 @@ export const lightContractIntegrationTestFiles = Object.freeze([
 // precedence over the broad filename globs so these stay in the normal light
 // IT gate instead of being promoted solely because of their names.
 export const lightNamedIntegrationTestFiles = Object.freeze([
+  'src/__tests__/claude-turn-text-recording.integration.test.ts',
   'src/__tests__/daemon-configuration.integration.test.ts',
   'src/__tests__/daemon-conversation-events.integration.test.ts',
   'src/__tests__/daemon-conversation-ipc.integration.test.ts',
@@ -471,6 +476,8 @@ export const lightNamedIntegrationTestFiles = Object.freeze([
   'src/__tests__/deepseek-runtime-mode-input.integration.test.ts',
   'src/__tests__/director-evaluation-exchange.integration.test.ts',
   'src/__tests__/director-foundation.integration.test.ts',
+  'src/__tests__/director-image-conversation.integration.test.ts',
+  'src/__tests__/director-image-input.integration.test.tsx',
   'src/__tests__/director-manager-goals.integration.test.ts',
   'src/__tests__/epic-storage.integration.test.ts',
   'src/__tests__/exec-workflowRunner.integration.test.ts',
@@ -522,6 +529,9 @@ export const lightNamedIntegrationTestFiles = Object.freeze([
   'src/__tests__/it-workflow-policy.test.ts',
   'src/__tests__/kiro-provider-integration.test.ts',
   'src/__tests__/local-mcp-response-resources.integration.test.ts',
+  'src/__tests__/machine-check-directives.integration.test.ts',
+  'src/__tests__/machine-check-evidence.integration.test.ts',
+  'src/__tests__/machine-check-loader.integration.test.ts',
   'src/__tests__/manager-conversation-answers.integration.test.ts',
   'src/__tests__/manager-conversation-client.integration.test.ts',
   'src/__tests__/manager-conversation-sequential-reads.integration.test.ts',
@@ -545,6 +555,7 @@ export const lightNamedIntegrationTestFiles = Object.freeze([
   'src/__tests__/prMergeCloneJournal.test.ts',
   'src/__tests__/prMergeClonePreparedRecord.test.ts',
   'src/__tests__/prMergeCloneRetryGate.test.ts',
+  'src/__tests__/provider-turn-text-reporting.integration.test.ts',
   'src/__tests__/repertoire/add-integration.test.ts',
   'src/__tests__/repertoire/remove-integration.test.ts',
   'src/__tests__/runtime-assignment.integration.test.ts',

@@ -1,4 +1,5 @@
 import { realpath, stat } from 'node:fs/promises';
+import { handoffDirectorGoal } from '../director/goalRegistration.js';
 import { DaemonEpicFiles } from '../../infra/daemon/epicFiles.js';
 import { publishEpicEvents } from './epicEvents.js';
 import { WaitCommandInputSchema } from '../../core/daemon/waitCommand.js';
@@ -23,6 +24,8 @@ import { reserveRepositoryLocks } from '../../infra/config/global/workspaceRegis
 import { ManagerLifecycleError } from '../../core/daemon/managerLifecycleFailure.js';
 import { randomUUID } from 'node:crypto';
 import { FileLockBusyError, FileLockReleaseError } from '../../infra/daemon/lock.js';
+import { ManagerImageAttachments, managerImageDirectory } from '../manager/imageAttachments.js';
+import { FileEventStore } from '../../infra/daemon/eventStore.js';
 
 type LifecycleFailureRole = 'acquisition' | 'action' | 'release';
 
@@ -100,6 +103,10 @@ export function createDaemonStateRequests(options: {
       return { kind: 'event_accepted', admission };
     }
     if (source?.state.assignment.kind !== 'daemon' || turn.conversationId !== conversationId({ kind: 'daemon' })) return forbidden();
+    if (request.kind === 'handoff_director_goal') {
+      if (context?.kind !== 'human_approval' || context.revision !== request.revision) return forbidden();
+      return { kind: 'event_accepted', admission: await handoffDirectorGoal(conversations, options.ingress, turn, request.revision, signal) };
+    }
     if (request.kind === 'notify_director') {
       const managerResult = context?.kind === 'manager_result' ? context : undefined;
       const notificationId = managerResult === undefined ? request.notificationId : managerResultNotificationId(managerResult.operationId);
@@ -165,10 +172,17 @@ export function createDaemonStateRequests(options: {
         if (!assignment.repositoryDirectories.includes(request.repositoryDirectory)) return forbidden();
       }
       signal.throwIfAborted();
-      const admission = await options.ingress.accept({ eventId: request.eventId, requestId: request.requestId, conversationId: request.conversationId,
-        occurredAt: request.occurredAt, source: 'director', event: { kind: 'director_message', directorConversationId: turn.conversationId, text: request.text, origin: request.origin,
+      const accept = (text: string, imageAttachmentIds?: string[]) => options.ingress.accept({ eventId: request.eventId, requestId: request.requestId, conversationId: request.conversationId,
+        occurredAt: request.occurredAt, source: 'director', event: { kind: 'director_message', directorConversationId: turn.conversationId, text, origin: request.origin,
+          ...(imageAttachmentIds === undefined ? {} : { imageAttachmentIds }),
           ...(context?.kind === 'human_instruction' ? { humanInstructionAt: context.occurredAt } : {}),
           ...(request.repositoryDirectory === undefined ? {} : { repositoryDirectory: request.repositoryDirectory }) } });
+      const ids = request.imageAttachmentIds;
+      const admission = ids === undefined || ids.length === 0 ? await accept(request.text)
+        : await new ManagerImageAttachments(new FileEventStore(conversations.routing.directory)).acceptTransfer(
+          { cwd: await managerImageDirectory({ kind: 'daemon' }, conversations.routing.directory), conversationId: turn.conversationId },
+          { cwd: await managerImageDirectory(target.state.assignment, conversations.routing.directory), conversationId: request.conversationId },
+          request.text, ids, signal, accept);
       return { kind: 'event_accepted', admission };
     });
   } };

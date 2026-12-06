@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { forceTerminateWindowsProcess } from './spawn.js';
 import { truncateUtf8 } from './utf8.js';
 
@@ -24,6 +24,7 @@ export interface BoundedCommandResult {
   timedOut: boolean;
   aborted: boolean;
   outputLimitExceeded: boolean;
+  signal?: NodeJS.Signals;
   error?: Error;
   /**
    * The child process never started: `spawn` raised `error` before the child emitted `spawn`.
@@ -37,6 +38,7 @@ export function runBoundedCommand(options: {
   command: string;
   /** When set, `command` is an executable started with these literal arguments and no shell. */
   args?: readonly string[];
+  argv0?: string;
   cwd: string;
   timeoutMs: number;
   env: NodeJS.ProcessEnv;
@@ -57,17 +59,19 @@ export function runBoundedCommand(options: {
       resolve(result);
       return;
     }
-    const spawnOptions = {
+    const spawnOptions: SpawnOptions = {
       cwd: options.cwd,
+      shell: options.args === undefined,
+      ...(options.argv0 === undefined ? {} : { argv0: options.argv0 }),
       detached: process.platform !== 'win32',
       stdio: ['ignore', 'pipe', 'pipe'] as ['ignore', 'pipe', 'pipe'],
       env: options.env,
     };
-    let child: ReturnType<typeof spawn>;
+    let child: ChildProcess;
     try {
       child = options.args === undefined
-        ? spawn(options.command, { ...spawnOptions, shell: true })
-        : spawn(options.command, [...options.args], { ...spawnOptions, shell: false });
+        ? spawn(options.command, spawnOptions)
+        : spawn(options.command, [...options.args], spawnOptions);
     } catch (error) {
       // The child never started, so only the finish hook may see this as its result.
       if (options.startFailureInResult !== true) {
@@ -191,9 +195,10 @@ export function runBoundedCommand(options: {
       result.startFailed = true;
       settle();
     });
-    child.once('close', (code: number | null) => {
+    child.once('close', (code: number | null, signal: NodeJS.Signals | null) => {
       if (settled) return;
       result.exitCode = code;
+      if (signal != null) result.signal = signal;
       // A process-group leader can close on TERM while descendants still need KILL.
       if (terminating && !forceKillSent) return;
       settle();

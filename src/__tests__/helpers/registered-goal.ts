@@ -1,4 +1,4 @@
-import { createGoal } from '../../infra/goals/service.js';
+import { createGoal } from '../../infra/goals/registrationService.js';
 import type { GoalCreateInput } from '../../infra/goals/schema.js';
 import { goalId, goalInput } from './goal-fixtures.js';
 

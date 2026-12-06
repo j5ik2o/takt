@@ -1,4 +1,4 @@
-# Using director (experimental)
+# Using director
 
 [English](./director.md) | [日本語](./director.ja.md) | [简体中文](./director.zh-CN.md)
 
@@ -14,7 +14,19 @@ takt director
 
 The daemon starts if needed and owns the conversation. Closing and reopening the TUI continues it, even when launched from another assigned repository. Previous messages and replies are not redisplayed.
 
-Director is experimental. Behavior, settings, and saved data formats may change without notice. Human and event turns incur provider costs.
+Human and event turns incur provider costs.
+
+## Discuss pasted images
+
+Clipboard image paste with `Ctrl+V` in the conversation input is supported on macOS only. You can also paste an image directly in a compatible terminal. The message contains a reference such as `[Image #1]`. Press `Enter` to send the text and image; if preparation is still running, submission waits for it to finish. Images also work when discussing a human inquiry with director.
+
+Images are stored under `~/.takt/director` by default. Closing the TUI releases unsent images. Sent images remain while referenced by an unprocessed message, an interrupted message, or a continuing session. Images without references, for example after `/clear`, become eligible for daemon cleanup. An interrupted message uses the same images when carried into the next turn.
+
+Claude providers with native image input receive the images directly. Other providers receive image paths in the prompt. The current OpenCode director can use only its dedicated MCP tools, so receiving a path does not let it read the image file. Image support adds no permissions to read or write files or run shell commands.
+
+Director decides whether a manager needs an image. It can supply the optional `imageAttachmentIds` field to `takt_tell_manager`, choosing IDs from the image information in its conversation. Only images already received in that Director conversation are eligible; unsent drafts and other conversations' images are excluded. An unknown, cleaned-up, or otherwise unavailable image rejects the entire message. Omitting the field sends text only, even when Director has images.
+
+Selected images are copied into the target manager's image store and passed to its AI during the `director_message` turn. Existing manager images are preserved. The copies remain usable after Director's originals are cleaned up; unprocessed messages protect their copies from cleanup. Copies become eligible for the manager's existing release and cleanup once their references end. Slack image input remains unsupported.
 
 ## Choose a manager
 
@@ -34,11 +46,15 @@ Names such as `takt_add_manager` are tools used by director. As a user, make the
 
 ## Confirm the proposal once
 
-Once the manager is selected, director presents a proposal containing the manager, repository, objective, out-of-scope items, acceptance criteria, and constraints. Review it. If changes are needed, describe them in the conversation and review the revised proposal.
+When the assignment and work are settled, director prompts you to request a proposal. Enter `/make-goal` on its own in the TUI, or send `make-goal` as a standalone message in a Slack conversation thread. Review the proposal's manager, repository, objective, out-of-scope items, acceptance criteria, Gherkin, and constraints. To make changes, discuss them and repeat the same action when you're ready to review the revised proposal.
 
 When the TUI is idle and the input field is empty, use `↑↓` to select “Register goal” and press `Enter`. In that state, confirm the default “Dismiss proposal” option or press `Esc` to dismiss the proposal. While a turn is running, `Esc` interrupts the turn even with an empty input field. Interrupting a turn or discussing other requests leaves the proposal pending. Use `/clear` to reset the conversation session while keeping the proposal.
 
-One human confirmation registers the goal with the selected manager. No second confirmation in manager is required. The goal records `director` as its creation origin and saves the approved proposal revision. AI text or a message to manager cannot register it without human confirmation.
+Clicking the registration button durably hands the agreed original to the selected manager. Handoff completion is separate from registration completion. The manager registers one goal when a single repository can satisfy it, or an Epic with repository-specific child goals when several repositories must change. No second approval of the same proposal in manager is required.
+
+The objective, acceptance criteria, Gherkin, constraints, and scope exclusions are preserved. The Epic's creation history retains the original, and every acceptance criterion belongs to a child goal. If the agreement must change, the manager calls `takt_register_director_goal` with `decision: { kind: 'return', reason }` to return the approved original and the reason registration cannot proceed to Director without creating a human inquiry, goal, or Epic. Director's AI reads the saved original and reason and discusses revisions with the human in the Director conversation. Returning ends that handoff; answers and restarts never resume registration of the original proposal. A new human registration-button action sends the revised proposal as a new handoff. Goals retain `creationOrigin: director`, initial `questionRoute: director`, and the approved proposal revision. AI output and ordinary relayed messages grant no approval.
+
+The registration decision and goal/Epic IDs are recorded and notified to the human. Handoff or registration failures retain the original and partial results and notify the human. They never retry automatically, and daemon or manager restarts do not create duplicate artifacts from the same proposal.
 
 ## Confirm through Slack
 
@@ -53,11 +69,11 @@ director:
 
 Use the same Slack App as manager and invite the bot to the director channel. Set `TAKT_SLACK_APP_TOKEN` and `TAKT_SLACK_BOT_TOKEN` in the shell that starts the daemon. Keep tokens out of configuration files. Restart the daemon after changing Slack settings. See the [configuration guide](./configuration.md#slack-conversations-with-director) for setup.
 
-Proposals also appear in the configured channel. Click “Register goal” to register or “Dismiss proposal” to dismiss. In Japanese these buttons are “登録する” and “登録案を取り下げる.” Confirm the current proposal rather than an older revision.
+Proposals also appear in the configured channel. Click “Register goal” to hand the proposal to its manager or “Dismiss proposal” to dismiss. In Japanese these buttons are “登録する” and “登録案を取り下げる.” Confirm the current proposal rather than an older revision.
 
 `director.slack.allowed_user_ids` applies to messages and director registration and inquiry buttons. A registration click from a user outside the list does not register a goal. The key is required when Slack is configured; an empty list accepts no users' messages or actions. Manager inquiry operations use the separate `manager.slack.allowed_user_ids` list.
 
-Replies to permitted users stay in the original thread, and new notifications are grouped by turn. Acceptance and completion are separate: check the registration result. Without `director.slack`, director neither sends nor receives Slack messages.
+Director acknowledges permitted users' messages in the original thread. Reply bodies are new posts in the configured channel, without a link to the original message or a mention of its author. This also applies to messages sent within an existing thread. Human inquiries continue in their own threads. New notifications are grouped by turn and posted to the channel. Acceptance and completion are separate: check the registration result. Without `director.slack`, director neither sends nor receives Slack messages.
 
 ## Decide who answers questions
 

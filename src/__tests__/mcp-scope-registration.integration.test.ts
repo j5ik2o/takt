@@ -13,6 +13,12 @@ import { getGlobalConfigDir } from '../infra/config/paths.js';
 import { conversationId } from '../infra/conversations/identity.js';
 import { ConversationRecordSchema } from '../infra/conversations/schema.js';
 import { goalId, goalInput } from './helpers/goal-fixtures.js';
+import { DIRECTOR_REGISTRATION_TOOL } from '../features/mcp/directorGoalRegistration.js';
+import type { ManagerAssignmentIdentity } from '../features/manager/assignment.js';
+import type { DirectorRegistrationContext } from '../core/daemon/goalRegistration.js';
+import { ConversationStateStore } from '../infra/daemon/conversationStateStore.js';
+import { FileEventStore } from '../infra/daemon/eventStore.js';
+import { conversationRecord } from './helpers/conversation-fixtures.js';
 import {
   APPROVAL_KINDS, connectInMemory, createObservedTaktServer, createScopeSandbox, listStdioToolNames, listToolNames,
   loadScopeModule, resultText, saveGoal, SCOPE_MODULES,
@@ -79,6 +85,27 @@ async function managerEntry(calls: (repository: string) => Entry['calls']): Prom
   };
 }
 
+/** daemon が人の承認を受けて manager に渡した Director の登録案を、受け付け済みの実行中イベントとして置く。 */
+async function saveApprovedDirectorProposal(owner: ManagerAssignmentIdentity, repositoryDirectory: string): Promise<DirectorRegistrationContext> {
+  const directory = getGlobalConfigDir();
+  const managerId = conversationId(owner);
+  await new ConversationStateStore(directory).create({ ...conversationRecord(repositoryDirectory), id: managerId, assignment: owner, revision: 0, pending: null });
+  const context: DirectorRegistrationContext = { operationId: randomUUID(), proposal: {
+    directorConversationId: conversationId({ kind: 'daemon' }), revision: 1, managerId, repositoryDirectory,
+    summary: { objective: 'objective', acceptanceCriteria: ['criterion'], constraints: [], outOfScope: [],
+      specifications: { gherkin: 'Feature: scope\n  Scenario: register\n    Then it is approved' },
+      startBranch: 'main', integrationBranch: 'main' },
+  } };
+  const eventId = `approved-${randomUUID()}`;
+  const events = new FileEventStore(directory);
+  await events.accept({ eventId, requestId: `request-${randomUUID()}`, operationId: context.operationId, acceptedSequence: 1,
+    lane: 'other', source: 'director', conversationId: managerId, occurredAt: new Date().toISOString(),
+    event: { kind: 'director_message', directorConversationId: context.proposal.directorConversationId, text: 'approved',
+      origin: 'human', repositoryDirectory, registration: context.proposal } });
+  await events.markStarted(eventId, { conversationId: managerId, operationId: context.operationId, generation: 1 });
+  return context;
+}
+
 /** 登録案の4つの別名が成功するように、起動元の会話に保留中の案を1件置く。 */
 function savePendingProposal(repositoryDirectory: string): string {
   const assignment = { kind: 'repository' as const, repositoryDirectory };
@@ -130,6 +157,17 @@ const ENTRY_KINDS: Record<string, () => Promise<Entry>> = {
   '接続条件付きの wait_command': () => managerEntry((cwd) => async function* () {
     yield { name: 'takt_wait_command', arguments: { cwd, command: 'true', description: 'wait' } };
   }),
+  'Director の登録案（D）': async () => {
+    let repositoryDirectory = '';
+    const entry = await managerEntry((repository) => {
+      repositoryDirectory = repository;
+      return async function* () {
+        yield { name: DIRECTOR_REGISTRATION_TOOL, arguments: { decision: { kind: 'return', reason: 'scope' } } };
+      };
+    });
+    const context = await saveApprovedDirectorProposal(entry.options.managerAssignment!, repositoryDirectory);
+    return { ...entry, options: { ...entry.options, conversationTurn: () => ({ patrol: false, directorRegistration: context }) } };
+  },
   '登録案の別名': async () => {
     const cwd = sandbox.repository('project');
     const owner = savePendingProposal(cwd);

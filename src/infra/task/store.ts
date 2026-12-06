@@ -1,4 +1,4 @@
-import { lstatSync, type BigIntStats } from 'node:fs';
+import { lstatSync, realpathSync, type BigIntStats } from 'node:fs';
 import * as path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { stringify as stringifyYaml } from 'yaml';
@@ -9,6 +9,7 @@ import { withSqliteLockSync } from '../locks/acquireSync.js';
 import { TasksFileSchema, serializeTasksFileData, type TaskRecord, type TasksFileData } from './schema.js';
 import { normalizePersistedTasksFile } from './taskConfigSerialization.js';
 import { createLogger } from '../../shared/utils/index.js';
+import { lstatIfExists } from '../../shared/utils/pathBoundary.js';
 import {
   ensurePrivateDirectory,
   isPublishedPrivateArtifactError,
@@ -20,6 +21,7 @@ import { sanitizeSensitiveText } from '../../shared/utils/sensitiveText.js';
 import { UnsafePrivateArtifactPathError } from '../../shared/utils/private-path-identity.js';
 
 const log = createLogger('task-store');
+const TASKS_FILE_NAME = 'tasks.yaml';
 
 const MAX_TASK_STORE_CACHE_ENTRIES = 64;
 const TASK_STORE_CACHE_TTL_MS = 5 * 60_000;
@@ -96,14 +98,12 @@ export type TaskUpdateOutcome =
 
 export class TaskStore {
   private readonly tasksFile: string;
-  private readonly lockFile: string;
   private readonly taktDir: string;
   private locked = false;
 
   constructor(private readonly projectDir: string, private readonly onAcquisitionError?: FileLockAcquisitionErrorHandler) {
     this.taktDir = path.join(projectDir, '.takt');
-    this.tasksFile = path.join(this.taktDir, 'tasks.yaml');
-    this.lockFile = `${this.tasksFile}.lock`;
+    this.tasksFile = path.join(this.taktDir, TASKS_FILE_NAME);
   }
 
   getTasksFilePath(): string {
@@ -111,28 +111,28 @@ export class TaskStore {
   }
 
   ensureDirs(): void {
-    ensurePrivateDirectory(this.taktDir);
+    this.ensureTaskDirectory();
   }
 
   read(): TasksFileData {
-    return this.withLock(() => structuredClone(this.readCachedFrozen()) as TasksFileData);
+    return this.withLock((tasksFile) => structuredClone(this.readCachedFrozen(tasksFile)) as TasksFileData);
   }
 
   readReadOnly(): Readonly<TasksFileData> {
-    return this.withLock(() => this.readCachedFrozen());
+    return this.withLock((tasksFile) => this.readCachedFrozen(tasksFile));
   }
 
   update(
     mutator: (current: TasksFileData) => TasksFileData | undefined,
     options?: { deletionId?: string; onAcquisitionError?: FileLockAcquisitionErrorHandler; onWritten?: () => void },
   ): TasksFileData {
-    return this.withLock(() => {
-      const current = this.clearStaleDeletions(this.readUnsafe());
+    return this.withLock((tasksFile) => {
+      const current = this.clearStaleDeletions(this.readUnsafe(tasksFile));
       const mutation = mutator(current);
       if (mutation === undefined) return current;
       const updated = TasksFileSchema.parse(mutation);
       this.assertDeletionsUnchanged(current, updated, options?.deletionId);
-      this.writeUnsafe(updated);
+      this.writeUnsafe(tasksFile, updated);
       options?.onWritten?.();
       return updated;
     }, options?.onAcquisitionError);
@@ -142,8 +142,8 @@ export class TaskStore {
   updateTask(name: string, mutate: (current: TaskRecord | undefined) => TaskRecord | undefined): TaskUpdateOutcome {
     let written: Extract<TaskUpdateOutcome, { kind: 'written' }> | undefined;
     try {
-      return this.withLock(() => {
-        const state = this.readUnsafe();
+      return this.withLock((tasksFile) => {
+        const state = this.readUnsafe(tasksFile);
         const index = state.tasks.findIndex((task) => task.name === name);
         const current = state.tasks[index];
         const replacement = mutate(structuredClone(current));
@@ -159,7 +159,7 @@ export class TaskStore {
         const warnings: string[] = [];
         let persistence: 'confirmed' | 'unconfirmed' = 'confirmed';
         try {
-          this.writeUnsafe(updated);
+          this.writeUnsafe(tasksFile, updated);
         } catch (error) {
           if (!isPublishedPrivateArtifactError(error)) throw error;
           persistence = 'unconfirmed';
@@ -213,10 +213,8 @@ export class TaskStore {
     }
   }
 
-  private readCachedFrozen(): Readonly<TasksFileData> {
-    this.ensureDirs();
-
-    const absolute = path.resolve(this.tasksFile);
+  private readCachedFrozen(tasksFile: string): Readonly<TasksFileData> {
+    const absolute = path.resolve(tasksFile);
     const statBefore = lstatBigIntOrUndefined(absolute);
     if (statBefore === undefined) {
       taskStoreCache.delete(absolute);
@@ -238,7 +236,7 @@ export class TaskStore {
       taskStoreCache.delete(absolute);
     }
 
-    const data = this.readUnsafe();
+    const data = this.readUnsafe(tasksFile);
     const frozen = deepFreeze(data);
     const statAfter = lstatBigIntOrUndefined(absolute);
     if (statAfter !== undefined && statAfter.isFile() && sameBigIntStats(statBefore, statAfter)) {
@@ -255,10 +253,16 @@ export class TaskStore {
     return frozen;
   }
 
-  private readUnsafe(): TasksFileData {
-    this.ensureDirs();
+  private ensureTaskDirectory(): string {
+    const directory = lstatIfExists(this.taktDir)?.isSymbolicLink()
+      ? realpathSync(this.taktDir)
+      : this.taktDir;
+    ensurePrivateDirectory(directory);
+    return directory;
+  }
 
-    const snapshot = readPrivateFileState(this.tasksFile);
+  private readUnsafe(tasksFile: string): TasksFileData {
+    const snapshot = readPrivateFileState(tasksFile);
     if (!snapshot.state.exists || !('content' in snapshot)) {
       return { tasks: [] };
     }
@@ -277,32 +281,32 @@ export class TaskStore {
     }
   }
 
-  private writeUnsafe(state: TasksFileData): void {
-    const absolute = path.resolve(this.tasksFile);
+  private writeUnsafe(tasksFile: string, state: TasksFileData): void {
+    const absolute = path.resolve(tasksFile);
     taskStoreCache.delete(absolute);
     try {
-      this.ensureDirs();
       const yaml = stringifyYaml(serializeTasksFileData(state));
-      writePrivateFileWithMode(this.tasksFile, yaml, 0o600);
+      writePrivateFileWithMode(tasksFile, yaml, 0o600);
     } finally {
       taskStoreCache.delete(absolute);
     }
   }
 
-  private withLock<T>(fn: () => T, onAcquisitionError?: FileLockAcquisitionErrorHandler): T {
+  private withLock<T>(fn: (tasksFile: string) => T, onAcquisitionError?: FileLockAcquisitionErrorHandler): T {
     if (this.locked) {
       throw new Error('TaskStore: reentrant lock detected');
     }
     this.locked = true;
     try {
-      this.ensureDirs();
+      const tasksFile = path.join(this.ensureTaskDirectory(), TASKS_FILE_NAME);
+      const lockFile = `${tasksFile}.lock`;
       const handler = onAcquisitionError ?? this.onAcquisitionError;
       if (sqliteLocksEnabled()) {
-        return withSqliteLockSync(this.projectDir, { kind: 'tasks' }, fn, {
-          timeoutMs: FILE_LOCK_TIMEOUT_MS, timeoutError: () => fileLockTimeoutError(this.lockFile), onAcquisitionError: handler,
+        return withSqliteLockSync(this.projectDir, { kind: 'tasks' }, () => fn(tasksFile), {
+          timeoutMs: FILE_LOCK_TIMEOUT_MS, timeoutError: () => fileLockTimeoutError(lockFile), onAcquisitionError: handler,
         });
       }
-      return withFileLock(this.lockFile, fn, { onAcquisitionError: handler, directCreate: true });
+      return withFileLock(lockFile, () => fn(tasksFile), { onAcquisitionError: handler, directCreate: true });
     } finally {
       this.locked = false;
     }

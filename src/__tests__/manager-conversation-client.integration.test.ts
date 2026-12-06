@@ -9,6 +9,10 @@ import { cleanup, render } from 'ink-testing-library';
 import { createSessionImageAttachmentStore } from '../features/interactive/imageAttachments.js';
 import { readClipboardImage } from '../features/interactive/clipboardImage.js';
 import { ManagerView } from '../features/manager/ManagerView.js';
+import { DirectorView } from '../features/director/DirectorView.js';
+import { createDirectorTurnExecutor } from '../features/director/turnExecutor.js';
+import { MAX_CONVERSATION_TEXT_BYTES } from '../shared/types/conversation-activity.js';
+import { PROVIDER_NATIVE_STRUCTURED_OUTPUT_TOOL_NAME } from '../shared/types/provider.js';
 import * as selectionDialog from '../features/manager/ManagerSelectionDialog.js';
 import * as transcriptView from '../features/tui/TranscriptEntryView.js';
 import * as toolActivityView from '../features/tui/ToolActivityView.js';
@@ -17,7 +21,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { ConversationIpcClient } from '../features/manager/conversationIpcClient.js';
 import { ConversationTransferReceiver } from '../features/manager/conversationTransferReceiver.js';
 import * as frames from '../features/daemon/conversationFrames.js';
-import * as goalService from '../infra/goals/service.js';
+import * as goalRegistrationBoundary from '../infra/goals/registrationBoundary.js';
 import * as goalGit from '../infra/goals/git.js';
 import * as goalGitCommand from '../infra/goals/git-command.js';
 import * as formalVerification from '../infra/formal-spec/formalSpecVerifier.js';
@@ -130,10 +134,12 @@ function enableRegistrationVerification() {
   invalidateResolvedConfigCache(repository);
   vi.spyOn(goalGit, 'validateGoalBranchReferences').mockImplementation(() => {});
   vi.spyOn(goalGit, 'prepareGoalBranch').mockResolvedValue({
-    branch: goalRecord().branch, startBranch: 'main', integrationBranch: 'main', commit: 'a'.repeat(40),
+    branch: goalRecord().branch, startBranch: 'main', startRef: 'refs/heads/main', startCommit: 'a'.repeat(40),
+    integrationBranch: 'main', commit: 'a'.repeat(40),
   });
   vi.spyOn(goalGit, 'createGoalBranch').mockImplementation(() => {});
   vi.spyOn(goalGitCommand, 'runGoalGit').mockResolvedValue({ output: Buffer.alloc(0), truncated: false, code: 0 });
+  vi.spyOn(goalGitCommand, 'goalGitText').mockResolvedValue('a'.repeat(40));
   return vi.spyOn(formalVerification, 'runFormalSpecVerification').mockResolvedValue({
     verdict: 'passed', verificationStarted: true, quint: { status: 'passed' }, alloy: { status: 'passed' },
   });
@@ -218,6 +224,76 @@ function useToolProvider(call: ProviderAgent['call']): void {
   });
   doubles.resolve.mockResolvedValue({ provider: 'mock', model: null, language: 'en', contextKey: 'tool-history', executor });
 }
+
+it.each((['Manager', 'Director'] as const).flatMap((view) => [
+  { view, scenario: 'long text', text: 'a'.repeat(MAX_CONVERSATION_TEXT_BYTES) + 'b', expected: 'a'.repeat(MAX_CONVERSATION_TEXT_BYTES) + 'b', redacted: false },
+  ...[16378, 16383].flatMap((prefix) => [' ', 'x'].map((separator) => ({
+    view, scenario: `token boundary ${prefix}, separator=${JSON.stringify(separator)}`,
+    text: 'a'.repeat(prefix) + separator + 'sk-abcdefghijk\n末尾',
+    expected: 'a'.repeat(prefix) + separator + (separator === ' ' ? '[REDACTED]' : 'sk-abcdefghijk') + '\n末尾',
+    redacted: separator === ' ',
+  }))),
+]))('delivers complete progress over IPC to $view with $scenario and suppresses the final-output draft', async ({ view, text, expected, redacted }) => {
+  const draft = '非表示'.repeat(6000);
+  const finish = deferred<void>();
+  const call = vi.fn<ProviderAgent['call']>(async (_prompt, options) => {
+    options.onStream!({ type: 'text', data: { text } });
+    options.onStream!({ type: 'tool_use', data: { id: 'read', tool: 'Read', input: {} } });
+    await finish.promise;
+    options.onStream!({ type: 'text', data: { text: draft } });
+    options.onStream!({ type: 'tool_use', data: { id: 'final', tool: 'StructuredOutput', input: {} } });
+    return toolReply('確定C');
+  });
+  const ctx = { providerType: 'mock' as const, lang: 'en' as const, model: undefined,
+    provider: makeProvider({ setup: () => ({ call }), nativeStructuredOutputToolName: PROVIDER_NATIVE_STRUCTURED_OUTPUT_TOOL_NAME }) };
+  const executor = view === 'Director'
+    ? createDirectorTurnExecutor({ cwd: directory, ctx, systemPrompt: 'director' }, { type: 'http', url: 'http://127.0.0.1:12345/' })
+    : createManagerTurnExecutor(repository, { ctx, strategy: { systemPrompt: 'manager' } });
+  doubles.resolve.mockResolvedValue({ provider: 'mock', model: null, language: 'en', contextKey: 'long-text', executor });
+  if (view === 'Director') {
+    client.close();
+    client = new ConversationIpcClient({ kind: 'daemon' }, { provider: 'mock' });
+  }
+  const outputs = vi.fn();
+  client.onOutput(outputs);
+  await client.connect(); await complete();
+  const app = view === 'Director'
+    ? render(createElement(DirectorView, { client, startedAt: Date.now(), lang: 'en', onExit() {} }))
+    : await snapshotView();
+  const author = view === 'Director' ? 'Director｜' : '';
+  const chunks = () => outputs.mock.calls.flatMap(([output]) => output.kind === 'turn_text' ? [output.message as string] : []);
+  try {
+    expect(await client.submit({ kind: 'message', text: 'Show complete progress' })).toMatchObject({ kind: 'accepted' });
+    await waitFor(() => expect(chunks().join('')).toBe(expected));
+    expect(chunks().length).toBeGreaterThan(1);
+    for (const chunk of chunks()) expect(Buffer.byteLength(chunk)).toBeLessThanOrEqual(MAX_CONVERSATION_TEXT_BYTES);
+    if (redacted) expect(chunks().filter((chunk) => chunk.includes('[REDACTED]'))).toHaveLength(1);
+    await waitFor(() => {
+      const entries = vi.mocked(transcriptView.TranscriptView).mock.lastCall![0].entries;
+      const progressText = entries.filter((entry) => entry.role === 'thinking')
+        .map((entry) => view === 'Director' ? entry.content.slice(author.length) : entry.content).join('');
+      expect(progressText).toBe(expected);
+      const frame = stripAnsi(app.lastFrame()!).replace(/\s/gu, '');
+      const start = frame.indexOf(`◇${author}`);
+      expect(start).toBeGreaterThanOrEqual(0);
+      const progress = frame.slice(start).split(`◇${author}`).slice(1).join('');
+      expect(progress.startsWith(expected.replace(/\s/gu, ''))).toBe(true);
+    });
+    await waitFor(() => expect(outputs.mock.calls.some(([output]) => output.kind === 'activity' && output.activity.kind === 'tool')).toBe(true));
+    const delivered = outputs.mock.calls.map(([output]) => output);
+    const toolIndex = delivered.findIndex((output) => output.kind === 'activity' && output.activity.kind === 'tool');
+    for (const [index, output] of delivered.entries()) if (output.kind === 'turn_text') expect(index).toBeLessThan(toolIndex);
+    finish.resolve(); await fixture.settled();
+    await waitFor(() => {
+      const frame = stripAnsi(app.lastFrame()!).replace(/\s/gu, '');
+      expect(frame).toContain(`●${author}確定C`);
+      expect(frame.match(/確定C/gu)).toHaveLength(1);
+      expect(frame).not.toContain('非表示');
+    });
+    expect(chunks().join('')).toBe(expected);
+    expect(outputs.mock.calls.filter(([output]) => output.kind === 'result')).toHaveLength(1);
+  } finally { finish.resolve(); await fixture.settled(); }
+});
 
 function toolReply(message = 'Tool turn finished') {
   return { persona: 'manager', status: 'done' as const, content: '', timestamp: new Date(),
@@ -1282,7 +1358,7 @@ it.each([false, true])('delivers Bash descriptions and ordered text through IPC 
     expect(activityRow).toMatch(/^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] 見回りの予定のコードを読む.*\b\d+s\b/u);
     expect(measureWidth(activityRow)).toBeLessThanOrEqual(80);
     expect(transcript()).toEqual([...initialEntries, { role: 'user', content: 'Show activity' },
-      { role: 'assistant', content: prose }]);
+      { role: 'thinking', content: prose }]);
     const beforeTool = outputs.mock.calls.map(([output]) => output);
     const beforeIndex = beforeTool.findIndex((output) => output.message === prose);
     expect(beforeIndex).toBeGreaterThanOrEqual(0);
@@ -1305,7 +1381,7 @@ it.each([false, true])('delivers Bash descriptions and ordered text through IPC 
     ]);
     expect(activities().at(-1).activity).toEqual({ kind: 'responding' });
     expect(transcript()).toEqual([...initialEntries, { role: 'user', content: 'Show activity' },
-      { role: 'assistant', content: prose },
+      { role: 'thinking', content: prose },
       { role: 'tool', content: expect.stringContaining('private-result-marker') },
       { role: 'assistant', content: 'Final activity reply' }]);
     const delivered = outputs.mock.calls.map(([output]) => output);
@@ -1432,13 +1508,13 @@ it('keeps already displayed text but suppresses buffered and late text after int
   const transcript = () => vi.mocked(transcriptView.TranscriptView).mock.lastCall![0].entries;
   try {
     expect(await client.submit({ kind: 'message', text: 'Interrupt the running turn' })).toMatchObject({ kind: 'accepted' });
-    await waitFor(() => expect(transcript()).toContainEqual({ role: 'assistant', content: '中断前に表示する文' }));
+    await waitFor(() => expect(transcript()).toContainEqual({ role: 'thinking', content: '中断前に表示する文' }));
     const running = client.getSnapshot().state!.running!;
     expect(await client.submit({ kind: 'abort_turn', operationId: running.operationId, generation: running.generation! })).toMatchObject({ kind: 'accepted' });
     const deliveredBefore = outputs.mock.calls.length;
     finish.resolve(); await fixture.settled();
     await waitFor(() => expect(client.getSnapshot().state?.running).toBeNull());
-    expect(transcript()).toContainEqual({ role: 'assistant', content: '中断前に表示する文' });
+    expect(transcript()).toContainEqual({ role: 'thinking', content: '中断前に表示する文' });
     for (const message of ['中断時に未確定の文', '中断後に届く文', 'Cancelled final reply']) {
       expect(transcript().map((entry) => entry.content)).not.toContain(message);
       expect(outputs.mock.calls.slice(deliveredBefore).map(([output]) => output.message)).not.toContain(message);
@@ -1467,12 +1543,12 @@ it('displays next-turn text once after an interrupted turn on the same FIFO conn
   await client.connect(); await complete();
   const app = await snapshotView();
   const transcript = () => vi.mocked(transcriptView.TranscriptView).mock.lastCall![0].entries;
-  const textEntries = () => transcript().filter((entry) => entry.role === 'assistant' && entry.content === message);
+  const textEntries = () => transcript().filter((entry) => entry.role === 'thinking' && entry.content === message);
   try {
     await client.submit({ kind: 'message', text: 'Start the first turn' });
     await waitFor(() => {
       expect(client.getSnapshot().state?.running).not.toBeNull();
-      expect(transcript()).toContainEqual({ role: 'assistant', content: '中断前に表示する文' });
+      expect(transcript()).toContainEqual({ role: 'thinking', content: '中断前に表示する文' });
     });
     const first = client.getSnapshot().state!.running!;
     expect(await client.submit({ kind: 'abort_turn', operationId: first.operationId, generation: first.generation! })).toMatchObject({ kind: 'accepted' });
@@ -1488,13 +1564,13 @@ it('displays next-turn text once after an interrupted turn on the same FIFO conn
     await waitFor(() => expect(outputs).toHaveBeenCalledWith(expect.objectContaining({
       kind: 'turn_text', operationId: accepted.operationId, message,
     })));
-    await waitFor(() => expect(textEntries()).toEqual([{ role: 'assistant', content: message }]));
+    await waitFor(() => expect(textEntries()).toEqual([{ role: 'thinking', content: message }]));
     await waitFor(() => expect(client.getSnapshot().state?.running?.operationId).toBe(accepted.operationId));
     expect(textEntries()).toHaveLength(1);
     finishNext.resolve(); await fixture.settled();
     await waitFor(() => expect(app.lastFrame()).toContain('Next turn completed'));
     expect(textEntries()).toHaveLength(1);
-    expect(transcript()).toContainEqual({ role: 'assistant', content: '中断前に表示する文' });
+    expect(transcript()).toContainEqual({ role: 'thinking', content: '中断前に表示する文' });
     expect(transcript().findIndex((entry) => entry.content === message))
       .toBeLessThan(transcript().findIndex((entry) => entry.content === 'Next turn completed'));
   } finally {
@@ -1526,9 +1602,9 @@ it.each([false, true])('preserves next-turn text while settling with a snapshot 
   await client.connect(); await complete();
   const app = await snapshotView();
   const transcript = () => vi.mocked(transcriptView.TranscriptView).mock.lastCall![0].entries;
-  const assistantEntries = () => transcript().filter((entry) => entry.role === 'assistant');
-  await waitFor(() => expect(assistantEntries()).toHaveLength(1));
-  const initialEntries = [...assistantEntries()];
+  const replyAndProgressEntries = () => transcript().filter((entry) => entry.role === 'assistant' || entry.role === 'thinking');
+  await waitFor(() => expect(replyAndProgressEntries()).toHaveLength(1));
+  const initialEntries = [...replyAndProgressEntries()];
   const id = client.getSnapshot().state!.conversationId;
   const readState = async () => {
     const read = await fixture.dispatcher.snapshot(id);
@@ -1543,7 +1619,7 @@ it.each([false, true])('preserves next-turn text while settling with a snapshot 
     await client.submit({ kind: 'message', text: 'Start the first turn' });
     await waitFor(() => {
       expect(client.getSnapshot().state?.running).not.toBeNull();
-      expect(assistantEntries()).toEqual([...initialEntries, { role: 'assistant', content: '中断前に表示する文' }]);
+      expect(replyAndProgressEntries()).toEqual([...initialEntries, { role: 'thinking', content: '中断前に表示する文' }]);
     });
     const first = client.getSnapshot().state!.running!;
     expect(await client.submit({ kind: 'abort_turn', operationId: first.operationId, generation: first.generation! })).toMatchObject({ kind: 'accepted' });
@@ -1583,7 +1659,7 @@ it.each([false, true])('preserves next-turn text while settling with a snapshot 
     expect(settling).toMatchObject({ operationId: accepted.operationId, state: { running: { operationId: accepted.operationId } } });
     expect(apply).not.toHaveBeenCalled();
     expect(outputs).not.toHaveBeenCalledWith(expect.objectContaining({ kind: 'turn_text', message }));
-    expect(assistantEntries()).toEqual([...initialEntries, { role: 'assistant', content: '中断前に表示する文' }]);
+    expect(replyAndProgressEntries()).toEqual([...initialEntries, { role: 'thinking', content: '中断前に表示する文' }]);
     if (refreshBeforeText) await refreshSnapshot(client, connections[0]!);
     const beforeText = client.getSnapshot().state!;
     releaseText.resolve();
@@ -1597,15 +1673,15 @@ it.each([false, true])('preserves next-turn text while settling with a snapshot 
       startedInterrupted: started.state.interrupted,
       settlingInterrupted: settling.state.interrupted,
       clientBeforeText: { operationId: beforeText.running?.operationId ?? null, interrupted: beforeText.interrupted },
-      entries: assistantEntries(),
+      entries: replyAndProgressEntries(),
     }).toEqual({
       startedInterrupted: false,
       settlingInterrupted: false,
       clientBeforeText: { operationId: accepted.operationId, interrupted: false },
       entries: [
         ...initialEntries,
-        { role: 'assistant', content: '中断前に表示する文' },
-        { role: 'assistant', content: message },
+        { role: 'thinking', content: '中断前に表示する文' },
+        { role: 'thinking', content: message },
         { role: 'assistant', content: 'Next turn completed' },
       ],
     });
@@ -1885,7 +1961,7 @@ it('continues ordinary TUI consultation without saving or displaying an unsolici
   const summary = { objective: 'Unsolicited proposal', outOfScope: [], acceptanceCriteria: ['done'], constraints: [] };
   const generate = vi.fn(async (_input: ManagerTurnInput) => ({ message: 'Use /make-goal', summary, sessionId: 'session', assignment }));
   doubles.resolve.mockResolvedValue({ provider: 'mock', model: null, language: 'en', contextKey: 'test', executor: { execute: generate } });
-  const registration = vi.spyOn(goalService, 'registerReservedGoal');
+  const registration = vi.spyOn(goalRegistrationBoundary, 'registerGoalAtBoundary');
   await client.connect(); await complete();
   const app = render(createElement(ManagerView, { cwd: repository, lang: 'en', client, assignment, initialDiagnostics: [], onExit() {} }));
   await waitFor(() => expect(app.lastFrame()).toContain('CSV出力'));
@@ -1912,7 +1988,7 @@ it('regenerates with /make-goal on the same screen and registers the new proposa
   const summary = { objective: 'Replacement JSON export', outOfScope: ['CSV'], acceptanceCriteria: ['JSON exists'], constraints: [] };
   const generate = vi.fn(async (_input: ManagerTurnInput) => ({ message: 'Replacement ready', summary, sessionId: 'session', assignment }));
   doubles.resolve.mockResolvedValue({ provider: 'mock', model: null, language: 'en', contextKey: 'test', executor: { execute: generate } });
-  const registration = vi.spyOn(goalService, 'registerReservedGoal');
+  const registration = vi.spyOn(goalRegistrationBoundary, 'registerGoalAtBoundary');
   await client.connect(); await complete();
   const app = render(createElement(ManagerView, { cwd: repository, lang: 'en', client, assignment, initialDiagnostics: [], onExit() {} }));
   await waitFor(() => expect(app.lastFrame()).toContain('CSV出力'));
@@ -1944,7 +2020,7 @@ it('regenerates with /make-goal on the same screen and registers the new proposa
   expect(humanTurnText(generate.mock.calls[0]![0].prompt)).toBe(getLabel('manager.goSummaryRequest', 'en'));
   expect(registration).not.toHaveBeenCalled();
   expect((await new GoalStore(repository).list()).goals).toEqual([]);
-  registration.mockImplementation(async ({ id, objective, outOfScope, acceptanceCriteria, constraints }) => {
+  registration.mockImplementation(async ({ input: { id, objective, outOfScope, acceptanceCriteria, constraints } }) => {
     const goal = { ...goalRecord(), id, objective, outOfScope, acceptanceCriteria, constraints }; saveGoal(goal); return goal;
   });
   app.stdin.write('\x1b[A');
@@ -1952,6 +2028,7 @@ it('regenerates with /make-goal on the same screen and registers the new proposa
   await waitFor(async () => expect((await new ConversationStateStore(directory).read(record.id))?.record?.approval)
     .toMatchObject({ revision: 5, state: 'registered' }));
   const receipt = (await new ConversationStateStore(directory).read(record.id))?.record!.approval!;
+  if (!('goalId' in receipt)) throw new Error('Expected a manager registration receipt');
   const goals = (await new GoalStore(repository).list()).goals;
   expect(goals).toHaveLength(1);
   expect(await new GoalStore(repository).get(receipt.goalId)).toMatchObject(summary);
@@ -1968,7 +2045,7 @@ it.each(['response', 'transfer'] as const)('approves the displayed proposal once
     if (phase === 'transfer') { const held = heldRead(read, entered, released); request?.enqueueSnapshot?.(held); return held; }
     entered.release(); await released.promise; request?.enqueueSnapshot?.(read); return read;
   });
-  const registration = vi.spyOn(goalService, 'registerReservedGoal').mockImplementation(async ({ id, objective, outOfScope, acceptanceCriteria, constraints }) => {
+  const registration = vi.spyOn(goalRegistrationBoundary, 'registerGoalAtBoundary').mockImplementation(async ({ input: { id, objective, outOfScope, acceptanceCriteria, constraints } }) => {
     const goal = { ...goalRecord(), id, objective, outOfScope, acceptanceCriteria, constraints }; saveGoal(goal); return goal;
   });
   const app = render(createElement(ManagerView, { cwd: repository, lang: 'en', client, assignment, initialDiagnostics: [], onExit() {} }));
@@ -2113,7 +2190,7 @@ it.each([
   doubles.resolve.mockResolvedValue({ provider: 'mock', model: null, language: 'en', contextKey: 'test', executor: {
     execute: async () => ({ message: 'updated', summary: pending.summary, sessionId: 'session', assignment }),
   } });
-  const registration = vi.spyOn(goalService, 'registerReservedGoal').mockImplementation(async ({ id }) => {
+  const registration = vi.spyOn(goalRegistrationBoundary, 'registerGoalAtBoundary').mockImplementation(async ({ input: { id } }) => {
     const goal = { ...goalRecord(), ...pending.summary, id }; saveGoal(goal); return goal;
   });
   const trace: Array<{ kind: string; transferId?: string; requestId?: string }> = [];
@@ -2192,6 +2269,7 @@ it.each([
     await waitFor(async () => expect((await fixture.store.read(selected.conversationId))?.record).toMatchObject({ pending: null, running: null }));
     if (kind === 'approve_summary') {
       const receipt = (await fixture.store.read(selected.conversationId))!.record.approval!;
+      if (!('goalId' in receipt)) throw new Error('Expected a manager registration receipt');
       expect(receipt).toMatchObject({ revision: 5, state: 'registered' });
       expect((await new GoalStore(repository).get(receipt.goalId)).objective).toBe(pending.summary.objective);
       expect(registration).toHaveBeenCalledOnce();

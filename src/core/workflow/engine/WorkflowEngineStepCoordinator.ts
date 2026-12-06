@@ -73,6 +73,7 @@ interface WorkflowEngineStepCoordinatorDeps {
       prebuiltInstruction?: PreparedStepInstruction,
       runtime?: RuntimeStepResolution,
       preparedExecution?: PreparedNormalStepExecution,
+      machineCheckEntry?: import('../machine-checks/attempts.js').MachineCheckEntry,
     ) => Promise<StepRunResult>;
     prepareNormalStepExecution: (
       step: WorkflowStep,
@@ -81,6 +82,7 @@ interface WorkflowEngineStepCoordinatorDeps {
       maxSteps: WorkflowMaxSteps,
       stepIteration: number,
       runtime?: RuntimeStepResolution,
+      machineCheckEntry?: import('../machine-checks/attempts.js').MachineCheckEntry,
     ) => Promise<PreparedNormalStepExecution>;
     prepareInstruction: (
       step: WorkflowStep,
@@ -89,6 +91,9 @@ interface WorkflowEngineStepCoordinatorDeps {
       task: string,
       maxSteps: WorkflowMaxSteps,
       fallbackContext?: FallbackContext,
+      transaction?: import('./instruction-build-transaction.js').InstructionBuildTransaction,
+      parallelRetry?: { readonly gateFailure?: AgentResponse },
+      machineCheckEntry?: import('../machine-checks/attempts.js').MachineCheckEntry,
     ) => PreparedStepInstruction;
     buildPhase1Instruction: (instruction: string, step: WorkflowStep, runtime?: RuntimeStepResolution) => string;
     drainReportFiles: () => Array<{
@@ -108,6 +113,7 @@ interface WorkflowEngineStepCoordinatorDeps {
       runtime?: RuntimeStepResolution,
       activeStepIteration?: number,
       executionDeadlineContext?: WorkflowStepExecutionDeadlineContext,
+      machineCheckParentEntry?: import('../machine-checks/attempts.js').MachineCheckEntry,
     ) => Promise<StepRunResult>;
   };
   arpeggioRunner: {
@@ -128,6 +134,7 @@ interface WorkflowEngineStepCoordinatorDeps {
       runtime?: RuntimeStepResolution,
       activeStepIteration?: number,
       executionDeadlineContext?: WorkflowStepExecutionDeadlineContext,
+      machineCheckEntry?: import('../machine-checks/attempts.js').MachineCheckEntry,
     ) => Promise<StepRunResult>;
   };
   systemStepExecutor: {
@@ -364,6 +371,7 @@ export class WorkflowEngineStepCoordinator {
     stepIteration?: number,
     preparedExecution?: PreparedNormalStepExecution,
     workflowCallExecution?: WorkflowCallExecutionToken,
+    machineCheckEntry?: import('../machine-checks/attempts.js').MachineCheckEntry,
   ): Promise<StepRunResult> {
     const updateSession = this.deps.updatePersonaSession;
     const ciRecoveryStop = this.deps.ciRecoveryPreflight?.(step)
@@ -396,6 +404,7 @@ export class WorkflowEngineStepCoordinator {
           runtime,
           stepIteration,
           executionDeadlineContext,
+          machineCheckEntry,
         );
       } else if (step.arpeggio) {
         result = await this.deps.arpeggioRunner.runArpeggioStep(
@@ -414,6 +423,7 @@ export class WorkflowEngineStepCoordinator {
           runtime,
           stepIteration,
           executionDeadlineContext,
+          machineCheckEntry,
         );
       } else if (isSystemWorkflowStep(step)) {
         const response = await this.deps.systemStepExecutor.run(step, this.deps.state, runtime);
@@ -439,6 +449,7 @@ export class WorkflowEngineStepCoordinator {
             prebuiltInstruction,
             runtime,
             preparedExecution,
+            machineCheckEntry,
           );
         } catch (error) {
           if (!(error instanceof StepJudgmentRateLimitError)) {
@@ -530,6 +541,7 @@ export class WorkflowEngineStepCoordinator {
     step: WorkflowStep,
     stepIteration: number,
     fallbackContext?: FallbackContext,
+    machineCheckEntry?: import('../machine-checks/attempts.js').MachineCheckEntry,
   ): PreparedStepInstruction {
     // A step that stops before it starts must not build a prompt; `runStep` records the stop first.
     if (this.deps.ciRecoveryPreflight?.(step) !== undefined) {
@@ -542,6 +554,9 @@ export class WorkflowEngineStepCoordinator {
       this.deps.task,
       this.deps.getMaxSteps(),
       fallbackContext,
+      undefined,
+      undefined,
+      machineCheckEntry,
     );
   }
 
@@ -549,6 +564,7 @@ export class WorkflowEngineStepCoordinator {
     step: WorkflowStep,
     stepIteration: number,
     runtime?: RuntimeStepResolution,
+    machineCheckEntry?: import('../machine-checks/attempts.js').MachineCheckEntry,
   ): Promise<PreparedNormalStepExecution | undefined> {
     if (
       isDelegatedWorkflowStep(step)
@@ -566,6 +582,7 @@ export class WorkflowEngineStepCoordinator {
       this.deps.getMaxSteps(),
       stepIteration,
       runtime,
+      machineCheckEntry,
     );
   }
 

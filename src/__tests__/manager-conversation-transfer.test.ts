@@ -30,7 +30,7 @@ function fixture(assignment?: ConversationAssignment) {
   return { receiver, observer, state, metadata, event, frames };
 }
 
-it('restores a director proposal and its approval through snapshots and live state transfers', async () => {
+it('restores a director proposal and its handoff receipt through snapshots and live state transfers', async () => {
   const f = fixture({ kind: 'daemon' });
   const managerId = conversationId({ kind: 'repository', repositoryDirectory: '/blog' });
   const pending = { revision: 4, repositoryDirectory: '/blog', managerId,
@@ -41,11 +41,16 @@ it('restores a director proposal and its approval through snapshots and live sta
     { kind: 'assignment', assignment: { kind: 'daemon', repositoryDirectories: [] } }])) f.receiver.receive(frame);
   expect(f.observer.state).toHaveBeenLastCalledWith(state, read);
 
+  const handoffId = `director-goal-${'a'.repeat(64)}`;
   const approved = { ...state, revision: 5, pending: null, approval: { revision: 4, repositoryDirectory: '/blog', managerId,
-    state: 'registered', goalId: '11111111-1111-4111-8111-111111111111' } };
+    state: 'handed_off', operationId: handoffId } };
   const update = f.metadata(5, 2);
   for (const frame of await f.frames(update, [{ kind: 'pending', state: approved }], 'output')) f.receiver.receive(frame);
   expect(f.observer.state).toHaveBeenLastCalledWith(approved, expect.objectContaining({ revision: 5, stateSequence: 2 }));
+  const result = { kind: 'result', operationId: randomUUID(), result: { kind: 'goal_handed_off', revision: 4,
+    managerId, operationId: handoffId, message: 'The approved proposal was handed to the manager' } };
+  for (const frame of await f.frames(f.metadata(5, 3, result.operationId), [result], 'output')) f.receiver.receive(frame);
+  expect(f.observer.output).toHaveBeenLastCalledWith(result, expect.objectContaining({ revision: 5, stateSequence: 3 }));
 });
 
 it('transfers Director notice attribution with live and saved messages and accepts older notices without it', async () => {
@@ -197,6 +202,42 @@ it.each(['reply', 'notice'] as const)('preserves the %s result kind when receivi
   const read = metadata(5, 2, operationId);
   for (const frame of await frames(read, [output], 'output')) receiver.receive(frame);
   expect(observer.output).toHaveBeenCalledExactlyOnceWith(output, expect.objectContaining({ operationId }));
+});
+
+it.each(['output', 'snapshot'] as const)('preserves a created goal proposal through a daemon %s transfer', async (purpose) => {
+  const f = fixture();
+  const operationId = randomUUID();
+  const result = { kind: 'proposal_created', proposal: { revision: 7, repositoryDirectory: '/repository' },
+    message: 'ゴール案を作成しました' };
+  const read = f.metadata(7, 2, operationId);
+  const item = purpose === 'output' ? { kind: 'result', operationId, result }
+    : { kind: 'turn_result', operationId, acceptedSequence: 1, result };
+  const items = purpose === 'output' ? [item] : [{ kind: 'state', state: { ...f.state, revision: 7, pending: null } }, item];
+
+  for (const frame of await f.frames(read, items, purpose)) f.receiver.receive(frame);
+
+  if (purpose === 'output') expect(f.observer.output).toHaveBeenCalledExactlyOnceWith(item, expect.objectContaining({ operationId }));
+  else expect(f.observer.item).toHaveBeenCalledExactlyOnceWith(item, read.transferId, read);
+});
+
+it.each([
+  { proposal: { revision: 0, repositoryDirectory: '/repository' } },
+  { proposal: { revision: -1, repositoryDirectory: '/repository' } },
+  { proposal: { revision: 7 } },
+  { proposal: { revision: 7, repositoryDirectory: '' } },
+  { proposal: { revision: 7, repositoryDirectory: 'relative/repository' } },
+  { proposal: { revision: 7, repositoryDirectory: '/repository', extra: true } },
+  { message: null },
+  { extra: true },
+])('rejects malformed created goal proposals without delivering a result: %#', async (invalid) => {
+  const f = fixture();
+  const operationId = randomUUID();
+  const result = { kind: 'proposal_created', proposal: { revision: 7, repositoryDirectory: '/repository' },
+    message: 'ゴール案を作成しました', ...invalid };
+  const values = await f.frames(f.metadata(7, 2, operationId), [{ kind: 'result', operationId, result }], 'output');
+
+  expect(() => { for (const frame of values) f.receiver.receive(frame); }).toThrow();
+  expect(f.observer.output).not.toHaveBeenCalled();
 });
 
 it('rejects a user message belonging to a different operation', async () => {

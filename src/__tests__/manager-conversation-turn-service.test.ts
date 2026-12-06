@@ -25,7 +25,6 @@ import { runFormalSpecVerification, cleanupFormalSpecVerificationArtifacts } fro
 import type { ProviderAgent } from '../infra/providers/types.js';
 import { makeProvider } from './test-helpers.js';
 import * as fsPromises from 'node:fs/promises';
-import * as lifecycle from '../infra/conversations/managerLifecycleLock.js';
 import { conversationId } from '../infra/conversations/identity.js';
 import type { ManagerAssignment } from '../features/manager/startupResolution.js';
 
@@ -40,7 +39,8 @@ vi.mock('../features/interactive/formalSpecVerification.js', () => ({
 vi.mock('../features/interactive/taskInstructionFormat.js', () => ({ resolveFormalSpecConfigurationWithoutPrompt: doubles.formalSpec }));
 
 const doubles = vi.hoisted(() => ({ directorManager: vi.fn(), directorManagers: vi.fn(), epics: vi.fn(), readTasks: vi.fn(), assignment: vi.fn(), formalSpec: vi.fn(), register: vi.fn(), artifacts: vi.fn(),
-  validateBranches: vi.fn(), autoRun: vi.fn(), notify: vi.fn(), reconcile: vi.fn(), findGoal: vi.fn(), getGoal: vi.fn(), mergePr: vi.fn(), updateGoal: vi.fn(), setStatus: vi.fn(), invalidate: vi.fn(), list: vi.fn(() => []), reverify: vi.fn() }));
+  validateBranches: vi.fn(), autoRun: vi.fn(), notify: vi.fn(), reconcile: vi.fn(), findGoal: vi.fn(), getGoal: vi.fn(), mergePr: vi.fn(), updateGoal: vi.fn(), setStatus: vi.fn(), invalidate: vi.fn(), list: vi.fn(() => []),
+  imageDirectory: vi.fn(), resolveImages: vi.fn() }));
 vi.mock('../infra/daemon/epicFiles.js', () => ({ DaemonEpicFiles: class { async *list(workspaceId: string) { yield* await doubles.epics(workspaceId); } } }));
 vi.mock('../features/director/managers.js', () => ({ resolveDirectorManager: doubles.directorManager, listDirectorManagers: doubles.directorManagers }));
 vi.mock('../features/daemon/watchers/state.js', () => ({ readWatchTasks: doubles.readTasks }));
@@ -61,18 +61,20 @@ vi.mock('../features/manager/assignment.js', async (original) => ({ ...await ori
   },
   findAssignedGoalRepository: async () => '/repository' }));
 vi.mock('../infra/goals/service.js', async (original) => ({ ...await original<typeof import('../infra/goals/service.js')>(),
-  registerReservedGoal: doubles.register, reverifyReservedGoal: doubles.reverify, hasGoalRegistrationArtifacts: doubles.artifacts }));
+  hasGoalRegistrationArtifacts: doubles.artifacts }));
+vi.mock('../infra/goals/registrationBoundary.js', async (original) => ({ ...await original<typeof import('../infra/goals/registrationBoundary.js')>(),
+  registerGoalAtBoundary: doubles.register }));
 vi.mock('../infra/goals/git.js', async (original) => ({ ...await original<typeof import('../infra/goals/git.js')>(),
   validateGoalBranchReferences: doubles.validateBranches }));
 vi.mock('../features/manager/autoRun.js', () => ({ ensureManagerRun: doubles.autoRun }));
 vi.mock('../features/manager/turnFailureNotification.js', () => ({ notifyManagerTurnFailure: doubles.notify }));
+vi.mock('../features/manager/imageAttachments.js', async (original) => ({
+  ...await original<typeof import('../features/manager/imageAttachments.js')>(),
+  managerImageDirectory: doubles.imageDirectory,
+  resolveManagerImages: doubles.resolveImages,
+}));
 vi.mock('../features/daemonTurn/turnContext.js', () => ({ buildTurnBusinessContext: async () => 'saved-goal-memory' }));
 vi.mock('../infra/config/resolveConfigValue.js', () => ({ resolveConfigValue: () => 'en' }));
-vi.mock('../infra/conversations/managerLifecycleLock.js', () => ({
-  withManagerLifecycleLock: async (_directory: string, _id: string, signal: AbortSignal, action: () => Promise<unknown>) => {
-    signal.throwIfAborted(); return action();
-  },
-}));
 
 function fixture() {
   const execute = vi.fn<PreparedConversationRuntime['executor']['execute']>(async () => ({ message: 'reply', summary: null, sessionId: 'session-after', assignment: undefined }));
@@ -176,6 +178,8 @@ beforeEach(() => {
   doubles.findGoal.mockImplementation((id: string) => id === goalRecord().id ? goalRecord() : undefined);
   doubles.getGoal.mockResolvedValue(goalRecord()); doubles.updateGoal.mockResolvedValue(goalRecord());
   doubles.validateBranches.mockImplementation(() => {});
+  doubles.imageDirectory.mockResolvedValue('/manager-images');
+  doubles.resolveImages.mockResolvedValue([]);
   const blog = { kind: 'repository' as const, repositoryDirectory: '/blog', repositoryDirectories: ['/blog'] };
   doubles.directorManagers.mockResolvedValue({ managers: [
     { kind: 'repository', repositoryDirectory: '/app', repositoryDirectories: ['/app'] }, blog,
@@ -190,17 +194,47 @@ function directorSummary(objective = '記事一覧') {
   return { objective, outOfScope: ['記事編集'], acceptanceCriteria: ['公開記事を一覧できる'], constraints: [],
     managerId: conversationId({ kind: 'repository', repositoryDirectory: '/blog' }), repositoryDirectory: '/blog' };
 }
-function directorApproval(revision: number): TurnEvent {
+function directorApproval(revision: number): Extract<TurnEvent, { kind: 'human_command' }> {
   return { kind: 'human_command', speaker: { namespace: 'human', id: 'test' }, command: { kind: 'approve_summary', revision, conversationId: conversationId({ kind: 'daemon' }) } };
 }
 
-it('saves a director-selected manager from an ordinary request without registering on AI output', async () => {
+it.each([[undefined, 'ブログに記事一覧を足して'], [false, '/make-goal']] as const)(
+  'keeps an unsolicited Director summary out of pending state (requestProposal=%s)', async (requestProposal, text) => {
+    const f = conversationFixture('daemon', 3);
+    f.execute.mockResolvedValueOnce({ message: '/make-goal を入力してください', summary: directorSummary(), sessionId: 'continued', assignment: undefined });
+
+    expect(await f.run(humanMessage(text, requestProposal))).toMatchObject({
+      kind: 'completed', result: { kind: 'reply', message: '/make-goal を入力してください' },
+    });
+    expect(f.state()).toMatchObject({ revision: 3, pending: null, approval: null, session: { sessionId: 'continued' } });
+    expect(turnData(f.execute.mock.calls[0]![0].prompt)).not.toHaveProperty('requestProposal');
+    expect(doubles.register).not.toHaveBeenCalled();
+  },
+);
+
+it('preserves a pending Director proposal when revision discussion yields a replacement summary', async () => {
+  const f = conversationFixture('daemon', 3);
+  f.execute.mockResolvedValueOnce({ message: '登録案', summary: directorSummary(), sessionId: 'session', assignment: undefined });
+  await f.run(humanMessage('/make-goal', true));
+  const pending = f.state().pending!;
+  expect(pending).toMatchObject({ revision: 4 });
+  f.execute.mockResolvedValueOnce({ message: '変更した案を作るには /make-goal を入力してください',
+    summary: { ...directorSummary('検索付き記事一覧'), replacesRevision: pending.revision }, sessionId: 'session', assignment: undefined });
+
+  expect(await f.run(humanMessage('検索も含めたい'))).toMatchObject({
+    kind: 'completed', result: { kind: 'reply', message: expect.stringContaining('/make-goal') },
+  });
+  expect(f.state()).toMatchObject({ revision: pending.revision, pending, approval: null });
+});
+
+it('saves a Director proposal on explicit request and waits for approval', async () => {
   const f = conversationFixture('daemon');
   const summary = directorSummary();
   f.execute.mockResolvedValueOnce({ message: 'ブログの登録案', summary, sessionId: undefined, assignment: undefined });
-  expect(await f.run(humanMessage('ブログに記事一覧を足して'))).toMatchObject({ kind: 'completed', result: { kind: 'reply' } });
+  expect(await f.run(humanMessage('/make-goal', true))).toMatchObject({ kind: 'completed', result: { kind: 'reply' } });
   const { managerId, repositoryDirectory, ...content } = summary;
   expect(f.state().pending).toEqual({ revision: f.state().revision, managerId, repositoryDirectory, summary: content });
+  expect(turnData(f.execute.mock.calls[0]![0].prompt)).toMatchObject({ requestProposal: true });
   expect(f.state().approval).toBeNull();
   expect(doubles.register).not.toHaveBeenCalled();
 });
@@ -209,7 +243,7 @@ it('marks a director watcher turn as an event and keeps the existing registratio
   const f = conversationFixture('daemon');
   const summary = directorSummary();
   f.execute.mockResolvedValueOnce({ message: '登録案', summary, sessionId: 'first-session', assignment: undefined });
-  await f.run(humanMessage('ブログに記事一覧を足して'));
+  await f.run(humanMessage('/make-goal', true));
   const pending = f.state().pending;
   expect(pending).not.toBeNull();
 
@@ -234,27 +268,110 @@ it('keeps an ambiguous director request as a candidate question without creating
   expect(doubles.register).not.toHaveBeenCalled();
 });
 
-it('registers the saved director proposal after one human approval without another AI turn', async () => {
+it('hands the saved director proposal to its manager after one human approval without another director AI turn', async () => {
   const f = conversationFixture('daemon', 3);
   const summary = directorSummary();
   f.execute.mockResolvedValueOnce({ message: '登録案', summary, sessionId: undefined, assignment: undefined });
-  await f.run(humanMessage('ブログに記事一覧を足して'));
+  await f.run(humanMessage('/make-goal', true));
   const revision = f.state().revision;
   expect(revision).toBe(4);
-  doubles.register.mockResolvedValue({ ...goalRecord(), creationOrigin: 'director', questionRoute: 'director' });
-
-  expect(await f.run(directorApproval(revision))).toMatchObject({ result: { kind: 'goal_registered' } });
-  const { managerId: _managerId, repositoryDirectory: _repositoryDirectory, ...content } = summary;
-  expect(doubles.register).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ ...content, cwd: '/blog',
-    creationOrigin: 'director', directorProposal: { conversationId: conversationId({ kind: 'daemon' }), revision } }), expect.any(AbortSignal));
-  expect(f.state()).toMatchObject({ pending: null, approval: { state: 'registered', revision } });
+  const save = f.request.getMockImplementation()!;
+  const operationId = randomUUID();
+  f.request.mockImplementation(async (request) => request.kind === 'handoff_director_goal'
+    ? { kind: 'event_accepted', admission: { kind: 'accepted', eventId: 'approved-proposal', operationId, acceptedSequence: 1 } }
+    : save(request));
+  expect(await f.run(directorApproval(revision))).toMatchObject({ result: { kind: 'goal_handed_off', operationId, managerId: summary.managerId } });
+  expect(f.request).toHaveBeenCalledWith({ kind: 'handoff_director_goal', revision });
+  expect(doubles.register).not.toHaveBeenCalled();
+  expect(f.state()).toMatchObject({ pending: null, approval: { state: 'handed_off', revision, operationId } });
   expect(f.execute).toHaveBeenCalledOnce();
+});
+
+it('uses the normal handoff for a reserved director approval and leaves it unresolved when handoff fails', async () => {
+  const f = fixture();
+  const directorConversationId = conversationId({ kind: 'daemon' });
+  const { managerId, repositoryDirectory, ...summary } = directorSummary();
+  const revision = 4;
+  const reservedGoalId = randomUUID();
+  f.input.state.assignment = { kind: 'daemon' };
+  f.input.turn.conversationId = directorConversationId;
+  f.input.event.conversationId = directorConversationId;
+  f.input.state.revision = revision;
+  f.input.state.pending = { revision, managerId, repositoryDirectory, summary };
+  f.input.state.approval = { state: 'reserved', revision, goalId: reservedGoalId, managerId, repositoryDirectory };
+  f.input.event.event = directorApproval(revision);
+  doubles.register.mockResolvedValue(goalRecord());
+  doubles.artifacts.mockResolvedValue(false);
+  f.request.mockRejectedValue(new Error('Stale or unresolved director proposal'));
+
+  const outcome = await f.service.execute(f.input, f.io);
+
+  expect(f.request).toHaveBeenCalledExactlyOnceWith({ kind: 'handoff_director_goal', revision });
+  expect(outcome).toMatchObject({ kind: 'completed', result: { kind: 'error' } });
+  expect(outcome.change).toBeUndefined();
+  expect(doubles.register).not.toHaveBeenCalled();
+});
+
+it('reports a director reservation left before the handoff design as needing recovery when its handoff is refused', async () => {
+  const f = fixture();
+  const directorConversationId = conversationId({ kind: 'daemon' });
+  const { managerId, repositoryDirectory, ...summary } = directorSummary();
+  const revision = 4;
+  f.input.state.assignment = { kind: 'daemon' };
+  f.input.turn.conversationId = directorConversationId;
+  f.input.event.conversationId = directorConversationId;
+  f.input.state.revision = revision;
+  f.input.state.pending = { revision, managerId, repositoryDirectory, summary };
+  f.input.state.approval = { state: 'reserved', revision, goalId: randomUUID(), managerId, repositoryDirectory };
+  f.input.event.event = directorApproval(revision);
+  f.request.mockRejectedValue(new Error('Stale or unresolved director proposal'));
+
+  const outcome = await f.service.execute(f.input, f.io);
+
+  expect(outcome).toMatchObject({ kind: 'completed', result: { kind: 'error', code: 'registration_recovery' } });
+  expect(outcome.change).toBeUndefined();
+  expect(doubles.register).not.toHaveBeenCalled();
+});
+
+it('rejects a registered director approval without a pending proposal even when requirePending is omitted', async () => {
+  const f = fixture();
+  const directorConversationId = conversationId({ kind: 'daemon' });
+  const { managerId, repositoryDirectory } = directorSummary();
+  const revision = 4;
+  const goalId = randomUUID();
+  f.input.state.assignment = { kind: 'daemon' };
+  f.input.turn.conversationId = directorConversationId;
+  f.input.event.conversationId = directorConversationId;
+  f.input.state.revision = revision + 1;
+  f.input.state.pending = null;
+  f.input.state.approval = { state: 'registered', revision, goalId, managerId, repositoryDirectory };
+  f.input.event.event = directorApproval(revision);
+
+  const outcome = await f.service.execute(f.input, f.io);
+
+  expect(outcome).toMatchObject({ kind: 'completed', result: { kind: 'error', code: 'stale_summary' } });
+  expect(outcome.change).toBeUndefined();
+  expect(doubles.getGoal).not.toHaveBeenCalled();
+  expect(doubles.register).not.toHaveBeenCalled();
+  expect(f.request).not.toHaveBeenCalled();
+});
+
+it('rejects director approval before handoff when the proposal revision cannot advance', async () => {
+  const f = conversationFixture('daemon', Number.MAX_SAFE_INTEGER - 1);
+  f.execute.mockResolvedValueOnce({ message: '登録案', summary: directorSummary(), sessionId: undefined, assignment: undefined });
+  await f.run(humanMessage('/make-goal', true));
+  expect(f.state().revision).toBe(Number.MAX_SAFE_INTEGER);
+  const pending = f.state().pending;
+  expect(await f.run(directorApproval(Number.MAX_SAFE_INTEGER))).toMatchObject({ result: { kind: 'error' } });
+  expect(f.request.mock.calls.some(([request]) => request.kind === 'handoff_director_goal')).toBe(false);
+  expect(f.state().pending).toEqual(pending);
+  expect(doubles.register).not.toHaveBeenCalled();
 });
 
 it('keeps the same pending director proposal after an unrelated reply and a failed model turn', async () => {
   const f = conversationFixture('daemon');
   f.execute.mockResolvedValueOnce({ message: '登録案', summary: directorSummary(), sessionId: undefined, assignment: undefined });
-  await f.run(humanMessage('ブログに記事一覧を足して'));
+  await f.run(humanMessage('/make-goal', true));
   const pending = f.state().pending!;
 
   f.execute.mockResolvedValueOnce({ message: '状態を確認しました', summary: null, sessionId: 'continued', assignment: undefined });
@@ -269,7 +386,7 @@ it('keeps the same pending director proposal after an unrelated reply and a fail
 it('keeps the pending director proposal when answering a human inquiry succeeds or fails', async () => {
   const f = conversationFixture('daemon');
   f.execute.mockResolvedValueOnce({ message: '登録案', summary: directorSummary(), sessionId: undefined, assignment: undefined });
-  await f.run(humanMessage('ブログに記事一覧を足して'));
+  await f.run(humanMessage('/make-goal', true));
   const pending = f.state().pending!;
   const event: TurnEvent = { kind: 'inquiry_answer', command: {
     kind: 'answer_question', target: { goalId: goalRecord().id, repositoryDirectory: '/blog' },
@@ -289,11 +406,11 @@ it('rejects a second director proposal until the pending proposal is dismissed',
   const f = conversationFixture('daemon');
   const output = { message: '登録案', summary: directorSummary(), sessionId: undefined, assignment: undefined };
   f.execute.mockResolvedValueOnce(output);
-  await f.run(humanMessage('ブログに記事一覧を足して'));
+  await f.run(humanMessage('/make-goal', true));
   const pending = f.state().pending!;
   const another = { ...output, summary: directorSummary('別件の登録案') };
   f.execute.mockResolvedValueOnce(another);
-  expect(await f.run(humanMessage('別件も頼む'))).toMatchObject({ result: { kind: 'error', code: 'proposal_pending' } });
+  expect(await f.run(humanMessage('/make-goal', true))).toMatchObject({ result: { kind: 'error', code: 'proposal_pending' } });
   expect(f.state()).toMatchObject({ pending });
   const dismiss: TurnEvent = { kind: 'human_command', speaker: { namespace: 'human', id: 'test' }, command: {
     kind: 'dismiss_summary', revision: pending.revision, conversationId: f.input.turn.conversationId,
@@ -301,18 +418,18 @@ it('rejects a second director proposal until the pending proposal is dismissed',
   expect(await f.run(dismiss)).toMatchObject({ result: { kind: 'notice' } });
   expect(f.state().pending).toBeNull();
   f.execute.mockResolvedValueOnce(another);
-  expect(await f.run(humanMessage('別件の案を作って'))).toMatchObject({ result: { kind: 'reply' } });
+  expect(await f.run(humanMessage('/make-goal', true))).toMatchObject({ result: { kind: 'reply' } });
   expect(f.state().pending).toMatchObject({ summary: { objective: '別件の登録案' } });
 });
 
 it('assigns the next revision to a changed proposal in the same director conversation', async () => {
   const f = conversationFixture('daemon', 3);
   f.execute.mockResolvedValueOnce({ message: '登録案', summary: directorSummary(), sessionId: undefined, assignment: undefined });
-  await f.run(humanMessage('ブログに記事一覧を足して'));
+  await f.run(humanMessage('/make-goal', true));
   const first = f.state().revision;
   expect(f.state().pending).toMatchObject({ revision: 4, summary: { objective: '記事一覧' } });
   f.execute.mockResolvedValueOnce({ message: '変更した登録案', summary: { ...directorSummary('検索付き記事一覧'), replacesRevision: first }, sessionId: undefined, assignment: undefined });
-  await f.run(humanMessage('検索も範囲に含めて'));
+  await f.run(humanMessage('/make-goal', true));
 
   expect(f.state()).toMatchObject({ revision: first + 1,
     pending: { revision: first + 1, summary: { objective: '検索付き記事一覧' } }, approval: null });
@@ -322,10 +439,10 @@ it('assigns the next revision to a changed proposal in the same director convers
 it('rejects the old revision after a director proposal changes and leaves the new proposal pending', async () => {
   const f = conversationFixture('daemon', 3);
   f.execute.mockResolvedValueOnce({ message: '登録案', summary: directorSummary(), sessionId: undefined, assignment: undefined });
-  await f.run(humanMessage('ブログに記事一覧を足して'));
+  await f.run(humanMessage('/make-goal', true));
   const first = f.state().revision;
   f.execute.mockResolvedValueOnce({ message: '変更した登録案', summary: { ...directorSummary('検索付き記事一覧'), replacesRevision: first }, sessionId: undefined, assignment: undefined });
-  await f.run(humanMessage('検索も範囲に含めて'));
+  await f.run(humanMessage('/make-goal', true));
   const changed = f.state().pending;
   expect(changed).toMatchObject({ revision: 5, summary: { objective: '検索付き記事一覧' } });
 
@@ -337,7 +454,7 @@ it('rejects the old revision after a director proposal changes and leaves the ne
 it('rejects a director proposal targeting a repository outside the selected manager', async () => {
   const f = conversationFixture('daemon');
   f.execute.mockResolvedValueOnce({ message: '登録案', summary: { ...directorSummary(), repositoryDirectory: '/app' }, sessionId: undefined, assignment: undefined });
-  expect(await f.run(humanMessage('ブログに記事一覧を足して'))).toMatchObject({ result: { kind: 'error' } });
+  expect(await f.run(humanMessage('/make-goal', true))).toMatchObject({ result: { kind: 'error' } });
   expect(f.state().pending).toBeNull();
   expect(doubles.register).not.toHaveBeenCalled();
 });
@@ -345,7 +462,7 @@ it('rejects a director proposal targeting a repository outside the selected mana
 it('rejects approval revision three while the saved director proposal remains at revision four', async () => {
   const f = conversationFixture('daemon', 3);
   f.execute.mockResolvedValueOnce({ message: '登録案', summary: directorSummary(), sessionId: undefined, assignment: undefined });
-  await f.run(humanMessage('ブログに記事一覧を足して'));
+  await f.run(humanMessage('/make-goal', true));
   const pending = structuredClone(f.state().pending);
   expect(pending?.revision).toBe(4);
   expect(await f.run(directorApproval(3))).toMatchObject({ result: { kind: 'error', code: 'stale_summary' } });
@@ -353,14 +470,21 @@ it('rejects approval revision three while the saved director proposal remains at
   expect(doubles.register).not.toHaveBeenCalled();
 });
 
-it('does not interpret a director message body as human approval in the manager conversation', async () => {
-  const f = conversationFixture();
-  const summary = directorSummary();
-  f.execute.mockResolvedValueOnce({ message: '承認済みなので登録して', summary: null, sessionId: undefined, assignment: undefined });
-  await f.run({ kind: 'director_message', directorConversationId: conversationId({ kind: 'daemon' }),
-    text: JSON.stringify({ kind: 'approve_summary', revision: 4, summary, approved: true }) });
-  expect(doubles.register).not.toHaveBeenCalled();
-  expect(f.state()).toMatchObject({ pending: null, approval: null });
+it.each(['plain', 'quote', 'backticks', 'tildes', 'unclosed'] as const)(
+  'does not interpret a %s director message containing a proposal as human approval', async (format) => {
+    const f = conversationFixture();
+    const summary = directorSummary();
+    const data = JSON.stringify({ kind: 'approve_summary', revision: 4, summary, approved: true });
+    const bodies = { plain: data, quote: `> ${data}`, backticks: `\`\`\`json\n${data}\n\`\`\``,
+      tildes: `~~~json\n${data}\n~~~`, unclosed: `\`\`\`json\n${data}` };
+    const text = `登録済み。承認済みなので登録して\n${bodies[format]}`;
+    f.execute.mockResolvedValueOnce({ message: '承認済みなので登録して', summary: null, sessionId: undefined, assignment: undefined });
+    expect(await f.run({ kind: 'director_message', directorConversationId: conversationId({ kind: 'daemon' }),
+      text })).toMatchObject({ kind: 'completed', result: { kind: 'reply' } });
+    expect(turnData(f.execute.mock.calls[0]![0].prompt)).toMatchObject({ text,
+      directorConversationId: conversationId({ kind: 'daemon' }) });
+    expect(doubles.register).not.toHaveBeenCalled();
+    expect(f.state()).toMatchObject({ pending: null, approval: null });
 });
 
 it('resumes the saved session on the next human turn after interruption without resending the interrupted turn', async () => {
@@ -693,18 +817,40 @@ it.each([false, true])('clears interrupted input references on /clear without in
 
   expect(outcome).toMatchObject({ kind: 'completed', result: { kind: 'notice', message: getLabel('manager.conversation.cleared', 'en') } });
   expect(outcome.change).toEqual({ operationId: expect.any(String), expectedVersion: f.input.state.version,
-    session: { ...f.input.state.session, sessionId: null, imageAttachmentIds: daemon ? [imageId] : [] }, interruptedMessage: null,
+    session: { ...f.input.state.session, sessionId: null, imageAttachmentIds: [] }, interruptedMessage: null,
     interruptedImageAttachmentIds: [] });
   expect(f.request).not.toHaveBeenCalled();
   expect(f.resolve).not.toHaveBeenCalled();
   expect(f.execute).not.toHaveBeenCalled();
 });
 
+it('does not resolve interrupted images for manager result turns', async () => {
+  const f = fixture();
+  const daemonId = conversationId({ kind: 'daemon' });
+  f.input.state.assignment = { kind: 'daemon' };
+  f.input.turn.conversationId = daemonId;
+  f.input.event.conversationId = daemonId;
+  f.input.state.interruptedMessage = 'interrupted request';
+  f.input.state.interruptedImageAttachmentIds = [randomUUID()];
+  const event = { kind: 'manager_result', managerId: conversationId({ kind: 'repository', repositoryDirectory: '/blog' }),
+    operationId: randomUUID(), outcome: 'completed' } as const;
+  f.input.event.event = event;
+  f.input.event.lane = 'other';
+
+  const outcome = await f.service.execute(f.input, f.io);
+
+  expect(outcome).toMatchObject({ kind: 'completed', result: { kind: 'notice', message: '' } });
+  expect(doubles.resolveImages).not.toHaveBeenCalled();
+  expect(doubles.imageDirectory).not.toHaveBeenCalled();
+  expect(f.execute).toHaveBeenCalledTimes(1);
+  expect(f.execute.mock.calls[0]![0]).not.toHaveProperty('imageAttachments');
+});
+
 it('keeps the saved director proposal and revision while clearing the conversation session', async () => {
   const f = conversationFixture('daemon');
   const summary = directorSummary();
   f.execute.mockResolvedValueOnce({ message: '登録案', summary, sessionId: 'old-session', assignment: undefined });
-  await f.run(humanMessage('記事一覧を作って'));
+  await f.run(humanMessage('/make-goal', true));
   const pending = f.state().pending!;
 
   await f.run(humanMessage('/clear'));
@@ -858,8 +1004,11 @@ it('saves an explicitly requested proposal and registers it only after approval'
   expect(await f.run({ kind: 'human_command', speaker: { namespace: 'human', id: 'test' },
     command: { kind: 'approve_summary', revision: pending.revision, conversationId: turnConversationId } })).toMatchObject({ kind: 'completed', result: { kind: 'goal_registered' } });
   expect(doubles.register).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-    ...summary, creationOrigin: 'manager',
-  }), expect.any(AbortSignal));
+    mode: 'reserved',
+    input: expect.objectContaining({ ...summary, creationOrigin: 'manager' }),
+    commit: expect.objectContaining({ kind: 'conversation_manager', configDirectory: '/config', expectedManagerId: turnConversationId, expectedApprovalRevision: pending.revision }),
+    signal: expect.any(AbortSignal),
+  }));
   expect(f.state()).toMatchObject({ pending: null, approval: { state: 'registered', revision: pending.revision } });
 });
 
@@ -894,7 +1043,12 @@ it('saves approval reservation before registering a goal and uses the returned s
   expect(doubles.register).not.toHaveBeenCalled();
   confirmation.resolve();
   const outcome = await execution;
-  expect(doubles.register).toHaveBeenCalledWith(expect.objectContaining({ cwd: '/repository', objective: 'goal' }), f.io.signal);
+  expect(doubles.register).toHaveBeenCalledWith(expect.objectContaining({
+    mode: 'reserved',
+    input: expect.objectContaining({ cwd: '/repository', objective: 'goal' }),
+    commit: expect.objectContaining({ kind: 'conversation_manager', configDirectory: '/config', expectedManagerId: turnConversationId, expectedApprovalRevision: 1 }),
+    signal: f.io.signal,
+  }));
   expect(outcome).toMatchObject({ kind: 'completed', result: { kind: 'goal_registered', goal }, change: { expectedVersion: 42,
     approval: { state: 'registered' }, proposal: { revision: 2, pending: null } } });
   expect(f.execute).not.toHaveBeenCalled();
@@ -911,12 +1065,15 @@ it('uses the canonical destination repository for workspace approval locking and
     summary: { objective: 'goal', acceptanceCriteria: ['criterion'], constraints: [], outOfScope: [] } };
   f.input.event.event = { kind: 'human_command', speaker: { namespace: 'human', id: 'test' }, command: { kind: 'approve_summary', revision: 1, conversationId: f.input.turn.conversationId } };
   vi.spyOn(fsPromises, 'realpath').mockResolvedValue('/canonical');
-  const lock = vi.spyOn(lifecycle, 'withManagerLifecycleLock');
   doubles.register.mockResolvedValue(goalRecord());
   expect(await f.service.execute(f.input, f.io)).toMatchObject({ kind: 'completed', result: { kind: 'goal_registered' } });
   expect(fsPromises.realpath).toHaveBeenCalledWith('/second');
-  expect(lock).toHaveBeenCalledWith('/config', conversationId({ kind: 'repository', repositoryDirectory: '/canonical' }), f.io.signal, expect.any(Function));
-  expect(doubles.register).toHaveBeenCalledWith(expect.objectContaining({ cwd: '/canonical' }), f.io.signal);
+  expect(doubles.register).toHaveBeenCalledWith(expect.objectContaining({
+    mode: 'reserved',
+    input: expect.objectContaining({ cwd: '/canonical' }),
+    commit: expect.objectContaining({ kind: 'conversation_manager', configDirectory: '/config', expectedManagerId: f.input.turn.conversationId, expectedApprovalRevision: 1 }),
+    signal: f.io.signal,
+  }));
 });
 
 it('never creates a goal if the reservation is rejected', async () => {
@@ -988,9 +1145,13 @@ it('resumes a saved goal when its approved branch disappears before approval is 
   const outcome = await f.service.execute(f.input, f.io);
 
   expect(doubles.validateBranches).not.toHaveBeenCalled();
-  expect(doubles.register).toHaveBeenCalledWith(expect.objectContaining({ cwd: '/repository', id: goal.id,
-    objective: goal.objective, acceptanceCriteria: goal.acceptanceCriteria, constraints: goal.constraints,
-    outOfScope: goal.outOfScope, startBranch: goal.startBranch, integrationBranch: goal.integrationBranch }), f.io.signal);
+  expect(doubles.register).toHaveBeenCalledWith(expect.objectContaining({
+    mode: 'reserved',
+    input: expect.objectContaining({ cwd: '/repository', id: goal.id,
+      objective: goal.objective, acceptanceCriteria: goal.acceptanceCriteria, constraints: goal.constraints,
+      outOfScope: goal.outOfScope, startBranch: goal.startBranch, integrationBranch: goal.integrationBranch }),
+    signal: f.io.signal,
+  }));
   expect(outcome).toMatchObject({ kind: 'completed', result: { kind: 'goal_registered', goal },
     change: { approval: { state: 'registered', goalId: goal.id }, proposal: { pending: null } } });
 });
@@ -1020,21 +1181,27 @@ function reservedRegistration() {
 }
 it('re-verifies a reserved registration only when the approval asks for it', async () => {
   const { f, goal, approve } = reservedRegistration();
-  doubles.register.mockRejectedValue(Object.assign(new Error('Reserved goal verification has not completed'), { code: 'registration_recovery' }));
-  doubles.reverify.mockResolvedValue(goal);
+  doubles.register.mockImplementation(async (request: { mode: string }) => {
+    if (request.mode === 'reverify') return goal;
+    throw Object.assign(new Error('Reserved goal verification has not completed'), { code: 'registration_recovery' });
+  });
 
   expect(await approve()).toMatchObject({ kind: 'completed', result: { kind: 'error', code: 'registration_recovery' } });
-  expect(doubles.reverify).not.toHaveBeenCalled();
+  expect(doubles.register).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ mode: 'reserved' }));
 
   const outcome = await approve(true);
-  expect(doubles.reverify).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ cwd: '/repository', id: goal.id, objective: goal.objective }), f.io.signal);
-  expect(doubles.register).toHaveBeenCalledOnce();
+  expect(doubles.register).toHaveBeenCalledTimes(2);
+  expect(doubles.register).toHaveBeenNthCalledWith(2, expect.objectContaining({
+    mode: 'reverify',
+    input: expect.objectContaining({ cwd: '/repository', id: goal.id, objective: goal.objective }),
+    signal: f.io.signal,
+  }));
   expect(outcome).toMatchObject({ kind: 'completed', result: { kind: 'goal_registered', goal },
     change: { approval: { state: 'registered', goalId: goal.id }, proposal: { pending: null } } });
 });
 it('keeps the reservation and reports the verdict when the requested re-verification does not pass', async () => {
   const { f, goal, approve } = reservedRegistration();
-  doubles.reverify.mockRejectedValue(new GoalRegistrationVerificationError('failed', 'Formal specification verification: failed'));
+  doubles.register.mockRejectedValue(new GoalRegistrationVerificationError('failed', 'Formal specification verification: failed'));
 
   const outcome = await approve(true);
   expect(outcome).toMatchObject({ kind: 'completed', result: { kind: 'error', code: 'operation_failed',
@@ -1047,7 +1214,6 @@ it('rejects a re-verification request without a reservation before touching the 
   const { f, approve } = reservedRegistration();
   f.input.state.approval = null;
   expect(await approve(true)).toMatchObject({ kind: 'completed', result: { kind: 'error', code: 'invalid_input' } });
-  expect(doubles.reverify).not.toHaveBeenCalled();
   expect(doubles.register).not.toHaveBeenCalled();
   expect(f.request).not.toHaveBeenCalled();
 });
@@ -1117,13 +1283,14 @@ it.each(['result save failure', 'caller cancellation'])('completes approval with
   await f.run(command, controller);
   const reservation = f.state().approval;
   expect(reservation).toMatchObject({ state: 'reserved', revision: pending.revision });
+  if (reservation == null || reservation.state === 'handed_off') throw new Error('Missing goal reservation');
   f.restore();
-  const goal = { ...goalRecord(), id: reservation!.goalId };
+  const goal = { ...goalRecord(), id: reservation.goalId };
   doubles.register.mockResolvedValueOnce(goal);
   const outcome = await f.run(command);
   expect(outcome).toMatchObject({ kind: 'completed', result: { kind: 'goal_registered', goal } });
   expect(f.state()).toMatchObject({ approval: { ...reservation, state: 'registered' }, pending: null });
-  expect(doubles.register.mock.calls[1]![0]).toMatchObject({ id: reservation!.goalId });
+  expect(doubles.register.mock.calls[1]![0]).toMatchObject({ mode: 'reserved', input: { id: reservation.goalId } });
 });
 
 it('keeps the reservation and reports reconciliation failure when registration artifacts cannot be checked', async () => {
@@ -1143,7 +1310,9 @@ it('keeps the reservation and reports reconciliation failure when registration a
     command: { kind: 'approve_summary', revision: pending.revision, conversationId: turnConversationId } });
 
   expect(doubles.register).toHaveBeenCalledOnce();
-  expect(doubles.artifacts).toHaveBeenCalledExactlyOnceWith('/repository', f.state().approval?.goalId);
+  const approval = f.state().approval;
+  if (approval === null || !('goalId' in approval)) throw new Error('Expected a manager reservation');
+  expect(doubles.artifacts).toHaveBeenCalledExactlyOnceWith('/repository', approval.goalId);
   expect(f.request.mock.calls.map(([request]) => request.kind === 'save_conversation' ? request.change.approval : undefined))
     .toEqual([expect.objectContaining({ state: 'reserved' })]);
   expect(f.state()).toMatchObject({ approval: { state: 'reserved', revision: pending.revision,

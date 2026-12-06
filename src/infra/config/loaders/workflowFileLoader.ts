@@ -32,6 +32,7 @@ import type { WorkflowCallArgResolutionPolicy } from './workflowCallableArgResol
 import { resolveWorkflowTrustInfo, type WorkflowTrustInfo } from './workflowTrustSource.js';
 import { buildConfiguredCompanionLookupDirs } from './companionLookupDirectories.js';
 import { loadCompanionDefinition } from './companionDefinitionLoader.js';
+import { createWorkflowMachineCheckResolver } from './workflowMachineCheckResolver.js';
 
 interface LoadWorkflowFromFileOptions {
   workflowSystemCommandsPolicy?: WorkflowSystemCommandsConfig;
@@ -82,12 +83,18 @@ function loadWorkflowFromFileInternal(
   const workflowDir = useLogicalRepertoireBoundary
     ? logicalWorkflowDir
     : dirname(canonicalFilePath);
+  const { workflowMachineChecksPolicy, machineCheckRegistry } = createWorkflowMachineCheckResolver({
+    projectDir,
+    globalConfig,
+    projectConfig,
+  });
   const context: FacetResolutionContext = {
     lang: resolveWorkflowConfigValue(projectDir, 'language'),
     projectDir,
     workflowDir,
     repertoireDir,
     resourceRoot: options?.resourceRoot,
+    assertMachineCheckExists: (uses) => machineCheckRegistry.assertDirectiveAllowed(uses),
   };
 
   const config = normalizeWorkflowConfig(
@@ -116,6 +123,8 @@ function loadWorkflowFromFileInternal(
         globalConfig.workflowCommandGates,
         projectConfig.workflowCommandGates,
       ),
+      workflowMachineChecksPolicy,
+      machineCheckRegistry,
       workflowSystemCommandsPolicy: options?.workflowSystemCommandsPolicy ?? resolveWorkflowSystemCommandsForProject(
         globalConfig, projectConfig,
       ),

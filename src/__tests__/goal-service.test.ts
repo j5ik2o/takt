@@ -1,6 +1,6 @@
 vi.mock('../infra/goals/events.js', () => ({ saveManagerEvent: vi.fn(), readManagerEvents: doubles.readEvents }));
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { createGoal, GoalRegistrationRecoveryError, hasGoalRegistrationArtifacts, registerReservedGoal, reverifyReservedGoal } from '../infra/goals/service.js';
+import { createGoal, GoalRegistrationRecoveryError, hasGoalRegistrationArtifacts, registerReservedGoal, reverifyReservedGoal } from '../infra/goals/registrationService.js';
 import { GoalRegistrationVerificationError } from '../infra/goals/registrationVerification.js';
 import { readManagerEvents, saveManagerEvent } from '../infra/goals/events.js';
 import { registerProject } from '../infra/config/global/projectRegistry.js';

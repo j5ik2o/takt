@@ -116,7 +116,7 @@ program
 
 program
   .command('director')
-  .description('Open the experimental director conversation TUI')
+  .description('Open the director conversation TUI')
   .action(async () => {
     const { getCliExecutionContext } = await import('./initialization.js');
     const { runDirector } = await import('../../features/director/runDirector.js');
@@ -125,7 +125,7 @@ program
 
 program
   .command('manager')
-  .description('Open the experimental manager conversation TUI')
+  .description('Open the manager conversation TUI')
   .action(async () => {
     const { getCliExecutionContext } = await import('./initialization.js');
     const { runManager } = await import('../../features/manager/runManager.js');
