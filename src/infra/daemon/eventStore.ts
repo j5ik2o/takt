@@ -473,7 +473,7 @@ export class FileEventStore implements EventStore, ConversationTurns {
       if (record.event.event.kind !== 'director_message' || record.event.event.registration === undefined) {
         throw new Error('Approved director proposal required');
       }
-      await this.write({ ...record, registration: value });
+      await this.writeIndexed({ ...record, registration: value });
     });
   }
 

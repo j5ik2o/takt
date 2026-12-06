@@ -221,7 +221,11 @@ export function createConversationTurnService(configDirectory: string, runtime: 
               throw new ConversationError('stale_summary');
             }
             const revision = nextRevision(state.current.revision);
-            const reply = await io.request({ kind: 'handoff_director_goal', revision: command.revision });
+            const reply = await io.request({ kind: 'handoff_director_goal', revision: command.revision }).catch((error: unknown) => {
+              // A reservation saved by the fork's direct director registration (before the handoff design) is never handed off.
+              if (existing?.state === 'reserved') throw new ConversationError('registration_recovery');
+              throw error;
+            });
             if (reply.kind !== 'event_accepted' || reply.admission.kind !== 'accepted') throw new Error('Director proposal handoff failed');
             if (priorPending.managerId === undefined) throw new ConversationError('invalid_assignment');
             return { kind: 'completed', result: { kind: 'goal_handed_off', revision: command.revision,

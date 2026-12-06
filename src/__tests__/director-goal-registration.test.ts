@@ -48,8 +48,9 @@ it.each([false, true])('returns the saved registration result or explicit busine
   else operation.mockResolvedValue(progress);
   const server = new McpServer({ name: 'registration-unit', version: '1.0.0' });
   const context = { operationId: 'approved-operation', proposal };
-  registerDirectorGoalTool(server, { configDirectory: '/unused', currentAssignment: async () => assignment,
-    currentProposal: () => context, withTurn: async (action) => action(), turnSignal: (signal) => signal });
+  const authorize = vi.fn();
+  registerDirectorGoalTool(server.registerTool.bind(server), { configDirectory: '/unused', currentAssignment: async () => assignment,
+    currentProposal: () => context, withTurn: async (action) => action(), turnSignal: (signal) => signal, authorize });
   const client = new Client({ name: 'registration-unit-client', version: '1.0.0' });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   try {
@@ -62,7 +63,7 @@ it.each([false, true])('returns the saved registration result or explicit busine
       expect(response.isError).not.toBe(true);
       expect(JSON.parse(firstTextContent(response.content))).toEqual(progress);
     }
-    expect(operation).toHaveBeenCalledWith('/unused', assignment, context, { kind: 'goal' }, expect.any(AbortSignal));
+    expect(operation).toHaveBeenCalledWith('/unused', assignment, context, { kind: 'goal' }, expect.any(AbortSignal), authorize);
   } finally { await client.close(); await server.close(); }
 });
 
@@ -154,7 +155,9 @@ it('rejects registration by a different manager', () => {
 });
 
 it('rejects registration without an approved turn context', async () => {
-  await expect(registerDirectorGoal('/unused', assignment, undefined, { kind: 'goal' }, new AbortController().signal)).rejects.toThrow();
+  const authorize = vi.fn();
+  await expect(registerDirectorGoal('/unused', assignment, undefined, { kind: 'goal' }, new AbortController().signal, authorize)).rejects.toThrow();
+  expect(authorize).not.toHaveBeenCalled();
 });
 
 it('does not accept replacement agreement content in a single-goal decision', () => {

@@ -508,8 +508,9 @@ export function createTaktMcpServer(
   };
   if (options.toolSet === 'all') registerGoalExecutionTools('external');
   if (options.toolSet === 'manager') {
-    registerDirectorGoalTool(server, { configDirectory: globalConfigDirectory, currentAssignment, withTurn, turnSignal,
-      currentProposal: () => options.conversationTurn?.()?.directorRegistration });
+    registerDirectorGoalTool(registerTool, { configDirectory: globalConfigDirectory, currentAssignment, withTurn, turnSignal,
+      currentProposal: () => options.conversationTurn?.()?.directorRegistration,
+      authorize: () => { approvalIssuerStorage.getStore()?.issuer.issueForTool(); } });
     registerEpicTools(server, { globalConfigDirectory, currentAssignment, withTurn: withBusinessTurn, turnSignal, observeApproval: options.observeApproval,
       changed: options.requestDaemon === undefined ? undefined : async (workspaceId, epicId, reason) => {
         const reply = await options.requestDaemon!({ kind: 'publish_epic_events', workspaceId, epicId, reason });

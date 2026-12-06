@@ -37,7 +37,8 @@ export function validateDirectorRegistrationDecision(proposal: ApprovedDirectorG
 }
 
 export async function registerDirectorGoal(configDirectory: string, owner: ManagerAssignmentIdentity,
-  context: DirectorRegistrationContext | undefined, rawDecision: DirectorRegistrationDecision, signal: AbortSignal): Promise<DirectorRegistrationProgress> {
+  context: DirectorRegistrationContext | undefined, rawDecision: DirectorRegistrationDecision, signal: AbortSignal,
+  authorize: () => void): Promise<DirectorRegistrationProgress> {
   if (context === undefined) throw new Error('No approved director proposal in the current turn');
   const decision = DirectorRegistrationDecisionSchema.parse(rawDecision);
   const events = new FileEventStore(configDirectory);
@@ -50,6 +51,8 @@ export async function registerDirectorGoal(configDirectory: string, owner: Manag
     return withManagerLifecycleLocks(configDirectory, managers, signal, async () => {
       const previous = await events.readDirectorRegistration(context.operationId, signal);
       if (previous !== undefined) {
+        // The proposal and its owner matched; the saved outcome was checked against the assignment when it was made.
+        authorize();
         if (previous.state === 'running') {
           const recovered = await reconcileRegistration(configDirectory, context, previous);
           await events.saveDirectorRegistration(context.operationId, recovered);
@@ -63,6 +66,7 @@ export async function registerDirectorGoal(configDirectory: string, owner: Manag
         const assignment = await resolveCurrentManagerAssignment(owner, configDirectory);
         validateDirectorRegistrationDecision(proposal, assignment, decision);
         if (decision.kind === 'return') {
+          authorize();
           progress = { ...progress, state: 'returned' };
           await events.saveDirectorRegistration(context.operationId, progress);
           return progress;
@@ -74,6 +78,7 @@ export async function registerDirectorGoal(configDirectory: string, owner: Manag
           await resolveAssignedProjectRoot(member.repositoryDirectory, assignment);
           validateGoalBranchReferences(member.repositoryDirectory, proposal.summary.startBranch, proposal.summary.integrationBranch);
         }
+        authorize();
         progress.goals = members.map((member) => ({ ...member, id: randomUUID() }));
         await events.saveDirectorRegistration(context.operationId, progress);
         if (decision.kind === 'epic') {
