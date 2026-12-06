@@ -269,6 +269,52 @@ jobs:
       - run: npm run build
       - run: npm test -- src/__tests__/deepseek-harness-client.test.ts
 
+  sqlite-lock-preflight:
+    name: ${{ github.event.action == 'edited' && !github.event.changes.base && 'PR text edit / ' || '' }}SQLite lock preflight (${{ matrix.os }})
+    if: ${{ github.event.action != 'edited' || github.event.changes.base }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-latest]
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - *verify-pr-merge
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22.22.0
+      - run: node scripts/sqlite-lock-preflight.mjs
+
+  sqlite-lock-product-floor:
+    name: ${{ github.event.action == 'edited' && !github.event.changes.base && 'PR text edit / ' || '' }}SQLite lock product floor (${{ matrix.os }})
+    if: ${{ github.event.action != 'edited' || github.event.changes.base }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-latest]
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - *verify-pr-merge
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22.22.0
+          cache: npm
+      - run: npm ci
+        env:
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
+      - run: npm run build
+      - run: npm test -- src/__tests__/sqlite-lock-storage.test.ts
+      - run: npm test -- src/__tests__/it-lock-recovery-race.test.ts
+
   windows-private-artifacts:
     name: ${{ github.event.action == 'edited' && !github.event.changes.base && 'PR text edit / ' || '' }}windows-private-artifacts
     if: ${{ github.event.action != 'edited' || github.event.changes.base }}
