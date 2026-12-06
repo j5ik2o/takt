@@ -66,6 +66,11 @@ describe('Phase 3 rate limit (#378)', () => {
         'phase3_tag',
       ]);
       expect(observed.aborts).toEqual([expect.objectContaining({ kind: 'rate_limited', step: 'review-adjudication' })]);
+      expect(observed.judgeStages.map(({ method, status, failureKind, provider, model }) => ({ method, status, failureKind, provider, model })))
+        .toEqual([
+          { method: 'structured_output', status: 'done', failureKind: undefined, provider: undefined, model: undefined },
+          { method: 'phase3_tag', status: 'error', failureKind: 'rate_limited', provider: 'claude', model: 'opus' },
+        ]);
     });
 
     it.each(['claude', 'codex'] as const)(

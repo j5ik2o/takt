@@ -5,7 +5,7 @@
  */
 import { vi } from 'vitest';
 import type { AgentResponse, WorkflowConfig, WorkflowStep } from '../../core/models/index.js';
-import type { ProviderType } from '../../core/workflow/types.js';
+import type { JudgeStageEntry, ProviderType } from '../../core/workflow/types.js';
 import { parseWorkflowRuleCondition } from '../../core/models/workflow-rule-condition.js';
 import type { WorkflowEngine, WorkflowEngineOptions } from '../../core/workflow/index.js';
 import { runAgent } from '../../agents/runner.js';
@@ -145,11 +145,12 @@ export interface Observed {
   aborts: Array<{ kind: string; reason: string; step: string | undefined }>;
   rateLimitedSteps: string[];
   phase3Completions: Array<{ step: string; status: string; error: string | undefined }>;
+  judgeStages: Array<{ step: string } & JudgeStageEntry>;
   startedSteps: string[];
 }
 
 export function observe(engine: WorkflowEngine): Observed {
-  const observed: Observed = { aborts: [], rateLimitedSteps: [], phase3Completions: [], startedSteps: [] };
+  const observed: Observed = { aborts: [], rateLimitedSteps: [], phase3Completions: [], judgeStages: [], startedSteps: [] };
   engine.on('workflow:abort', (_state, reason, kind, failure) => {
     observed.aborts.push({ kind, reason, step: failure?.step });
   });
@@ -157,6 +158,9 @@ export function observe(engine: WorkflowEngine): Observed {
   engine.on('step:start', (step: WorkflowStep) => observed.startedSteps.push(step.name));
   engine.on('phase:complete', (step: WorkflowStep, phase, _name, _content, status, error) => {
     if (phase === 3) observed.phase3Completions.push({ step: step.name, status, error });
+  });
+  engine.on('phase:judge_stage', (step: WorkflowStep, _phase, _name, entry) => {
+    observed.judgeStages.push({ step: step.name, ...entry });
   });
   return observed;
 }

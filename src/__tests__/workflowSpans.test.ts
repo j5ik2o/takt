@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { ReadableSpan, SpanExporter } from '@opentelemetry/sdk-trace-base';
-import type { WorkflowStep } from '../core/models/types.js';
+import type { NormalAgentWorkflowStep, WorkflowStep } from '../core/models/types.js';
 import type { StepProviderInfo, StepRunResult } from '../core/workflow/types.js';
 import { normalizeRule } from '../infra/config/loaders/workflowRuleNormalizer.js';
 import { TeamLeaderPartCancellation } from '../core/workflow/engine/team-leader-part-cancellation.js';
@@ -177,10 +177,11 @@ async function loadWorkflowSpansWithRealSdk() {
   return { module, exporter, shutdown };
 }
 
-function makeStep(overrides: Partial<WorkflowStep> = {}): WorkflowStep {
+function makeStep(overrides: Partial<NormalAgentWorkflowStep> = {}): WorkflowStep {
   return {
     name: 'implement',
     persona: '../agents/coder.md',
+    personaDisplayName: 'coder',
     instruction: 'Implement',
     rules: [normalizeRule({ condition: 'done', next: 'COMPLETE' })],
     ...overrides,
@@ -1239,6 +1240,34 @@ describe('workflow OpenTelemetry spans', () => {
         'takt.judge.status': 'done',
       }) as unknown,
     }));
+  });
+
+  it('records the rate limit kind on a judge stage refused by the provider', async () => {
+    const { module, spans } = await loadWorkflowSpansWithMockedApi();
+
+    module.recordJudgeStageSpan({
+      enabled: true,
+      workflowName: 'test-workflow',
+      step: makeStep(),
+      phaseExecutionId: 'implement:3:1:1',
+      sanitizeText: (text: string) => text,
+      entry: {
+        stage: 2,
+        method: 'phase3_tag',
+        status: 'error',
+        failureKind: 'rate_limited',
+        instruction: 'judge instruction',
+        response: 'rate limited',
+      },
+      providerInfo: { provider: 'claude-sdk', model: 'opus' },
+    });
+
+    expect(spans[0]?.attributes).toMatchObject({
+      'takt.judge.status': 'error',
+      'takt.judge.failure_kind': 'rate_limited',
+      'takt.provider.name': 'claude-sdk',
+      'takt.model.name': 'opus',
+    });
   });
 
   it('marks thrown step spans as errors without swallowing the original error', async () => {
