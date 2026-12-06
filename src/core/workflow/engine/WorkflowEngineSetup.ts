@@ -508,6 +508,7 @@ export function createWorkflowEngineServices(params: WorkflowEngineSetupParams):
     getAbortSignal: stepAbortSignalContext.getAbortSignal,
     runWithoutInactivityTimeout: stepAbortSignalContext.runWithoutInactivityTimeout,
     getCwd: params.getCwd,
+    getReportDir: () => params.runPaths.reportsAbs,
     dynamicParallelSelector,
     getWorkflowName: () => params.config.name,
     getTask: () => params.task,

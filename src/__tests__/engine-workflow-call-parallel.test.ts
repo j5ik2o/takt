@@ -1121,7 +1121,7 @@ steps:
     expect(state.iteration).toBe(4);
   });
 
-  it('parallel fallback retry は非対象 workflow_call の child 固有 provider 解決を維持する', async () => {
+  it('parallel fallback retry は成功した workflow_call を呼び直さず、その child 固有 provider 解決を維持する', async () => {
     writeWorkflow(tmpDir, 'shared/review.yaml', `name: shared/review
 subworkflow:
   callable: true
@@ -1165,6 +1165,7 @@ steps:
       ],
     });
     const childProviderCalls: Array<{ resolvedProvider: string | undefined; resolvedModel: string | undefined }> = [];
+    const localProviderCalls: Array<{ resolvedProvider: string | undefined; resolvedModel: string | undefined }> = [];
     let localAttempts = 0;
     vi.mocked(runAgent).mockImplementation(async (persona, prompt, options) => {
       options?.onPromptResolved?.({
@@ -1180,6 +1181,10 @@ steps:
       }
       if (persona === 'local-reviewer') {
         localAttempts += 1;
+        localProviderCalls.push({
+          resolvedProvider: options?.resolvedProvider,
+          resolvedModel: options?.resolvedModel,
+        });
         if (localAttempts === 1) {
           return makeResponse({
             persona,
@@ -1201,7 +1206,6 @@ steps:
     mockRuleEvaluationSequence([
       { index: 0, method: 'phase3_tag' },
       { index: 0, method: 'phase3_tag' },
-      { index: 0, method: 'phase3_tag' },
       { index: 0, method: 'aggregate' },
     ]);
     engine = new WorkflowEngine(config, tmpDir, 'Run delegated parallel review', createWorkflowCallOptions(tmpDir, {
@@ -1214,8 +1218,11 @@ steps:
 
     expect(state.status).toBe('completed');
     expect(localAttempts).toBe(2);
-    expect(childProviderCalls).toEqual([
+    expect(localProviderCalls).toEqual([
       { resolvedProvider: 'mock', resolvedModel: 'parent-model' },
+      { resolvedProvider: 'codex', resolvedModel: 'gpt-5' },
+    ]);
+    expect(childProviderCalls).toEqual([
       { resolvedProvider: 'mock', resolvedModel: 'parent-model' },
     ]);
   });

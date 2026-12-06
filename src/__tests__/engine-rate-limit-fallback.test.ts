@@ -781,11 +781,10 @@ describe('WorkflowEngine rate limit fallback', () => {
       'claude',
       'claude',
       'codex',
-      'claude',
+      'codex',
     ]);
     const calls = providerCalls();
-    expect(calls[1]?.sessionId).toBeUndefined();
-    expect(calls[3]?.sessionId).toEqual(expect.any(String));
+    expect(calls.map((call) => call.sessionId)).toEqual([undefined, undefined, undefined, undefined]);
     expect(runAgent).toHaveBeenCalledTimes(4);
     expect(mockRuleEvaluation).toHaveBeenCalledTimes(3);
   });
@@ -895,16 +894,8 @@ describe('WorkflowEngine rate limit fallback', () => {
     const state = await engine.run();
 
     expect(state.status).toBe('completed');
-    expect(estimate).toHaveBeenCalledTimes(4);
-    const fallbackInputs = estimate.mock.calls.slice(2).map(([input]) => input);
-    expect(fallbackInputs.map((input) => input.step.name).sort()).toEqual([
-      'arch-review',
-      'security-review',
-    ]);
-    expect(fallbackInputs.every((input) => (
-      !input.remainingWork.some((work) => work.source === 'prior-result')
-      && !JSON.stringify(input).includes(hostileText)
-    ))).toBe(true);
+    expect(estimate).toHaveBeenCalledTimes(2);
+    expect(estimate.mock.calls.every(([input]) => !JSON.stringify(input).includes(hostileText))).toBe(true);
     expect(providerCalls().map((call) => call.resolvedProvider)).toEqual([
       'claude-sdk',
       'claude-sdk',
@@ -919,18 +910,16 @@ describe('WorkflowEngine rate limit fallback', () => {
       resolvedProvider: 'codex',
       resolvedModel: 'gpt-5',
     });
-    expect(routingEvents).toHaveLength(4);
-    expect(routingEvents[2]?.[0]).toMatchObject({ name: 'arch-review' });
-    expect(routingEvents[2]?.[2]).toContain(RATE_LIMIT_ERROR_MESSAGE);
-    expect(routingEvents[2]?.[2]).toContain('codex');
-    expect(routingEvents[2]?.[2]).toContain('gpt-5');
-    expect(routingEvents[3]?.[0]).toMatchObject({ name: 'security-review' });
-    expect(routingEvents[3]?.[2]).not.toContain(RATE_LIMIT_ERROR_MESSAGE);
-    expect(routingEvents[3]?.[3]).toMatchObject({
-      provider: 'codex',
-      model: 'gpt-5',
-      autoRoutingDecision: { candidateName: 'coding' },
-    });
+    expect(routingEvents.map((event) => [
+      (event[0] as { name: string }).name,
+      (event[1] as AgentResponse).status,
+      (event[3] as { provider: string }).provider,
+    ])).toEqual([
+      ['arch-review', 'rate_limited', 'claude-sdk'],
+      ['security-review', 'rate_limited', 'claude-sdk'],
+    ]);
+    const fallbackPrompts = vi.mocked(runAgent).mock.calls.slice(2).map((call) => call[1]);
+    expect(fallbackPrompts.every((prompt) => prompt.includes(RATE_LIMIT_ERROR_MESSAGE) && prompt.includes('gpt-5'))).toBe(true);
   });
 
   it('parallel fallback の全 instruction 形式から親の provider error を previous response として除外する', async () => {
@@ -999,6 +988,8 @@ describe('WorkflowEngine rate limit fallback', () => {
     expect(prompts[2]).toContain('codex');
     expect(prompts[2]).toContain('gpt-5');
     expect(prompts[2]).toContain('Explicit previous=');
+    expect(prompts[3]).toContain(RATE_LIMIT_ERROR_MESSAGE);
+    expect(prompts[3]).toContain('gpt-5');
     expect(prompts[3]).toContain('Automatic previous response follows.');
     expect(prompts.slice(2).every((prompt) => !prompt.includes(hostileText))).toBe(true);
   });
@@ -1062,6 +1053,11 @@ describe('WorkflowEngine rate limit fallback', () => {
       'codex',
       'claude',
     ]);
+    expect(state.iteration).toBe(1);
+    expect(state.stepIterations.get('reviewers')).toBe(1);
+    expect(state.stepIterations.get(
+      buildScopedStepIterationIdentity('security-review', ['reviewers']),
+    )).toBe(1);
   });
 
   it('parallel sub-step の report phase が rate_limited の場合も fallback provider で再実行する', async () => {
@@ -1096,7 +1092,6 @@ describe('WorkflowEngine rate limit fallback', () => {
       makeResponse({ persona: 'arch-review', content: '[STEP:1] done' }),
       makeResponse({ persona: 'security-review', content: '[STEP:1] done' }),
       makeResponse({ persona: 'arch-review', content: '[STEP:1] done' }),
-      makeResponse({ persona: 'security-review', content: '[STEP:1] done' }),
     ]);
     let rateLimitedArchReview = true;
     vi.mocked(runReportPhase)
@@ -1113,7 +1108,6 @@ describe('WorkflowEngine rate limit fallback', () => {
         return undefined;
       });
     mockRuleEvaluationSequence([
-      { index: 0, method: 'phase3_tag' },
       { index: 0, method: 'phase3_tag' },
       { index: 0, method: 'phase3_tag' },
       { index: 0, method: 'aggregate' },
@@ -1137,10 +1131,10 @@ describe('WorkflowEngine rate limit fallback', () => {
     const providersByPersona = providerCallsByPersona();
     expect(providersByPersona).toEqual(new Map([
       ['../personas/arch-review.md', ['claude', 'codex']],
-      ['../personas/security-review.md', ['claude', 'claude']],
+      ['../personas/security-review.md', ['claude']],
     ]));
-    expect(runReportPhase).toHaveBeenCalledTimes(4);
-    expect(mockRuleEvaluation).toHaveBeenCalledTimes(4);
+    expect(runReportPhase).toHaveBeenCalledTimes(3);
+    expect(mockRuleEvaluation).toHaveBeenCalledTimes(3);
   });
 
   it('parallel sub-step の provider が親 step と異なる場合は rate limit した sub-step provider を再選択しない', async () => {
@@ -1181,10 +1175,8 @@ describe('WorkflowEngine rate limit fallback', () => {
       makeRateLimitedResponse('codex', { persona: 'arch-review' }),
       makeResponse({ persona: 'security-review', content: '[STEP:1] done' }),
       makeResponse({ persona: 'arch-review', content: '[STEP:1] done' }),
-      makeResponse({ persona: 'security-review', content: '[STEP:1] done' }),
     ]);
     mockRuleEvaluationSequence([
-      { index: 0, method: 'phase3_tag' },
       { index: 0, method: 'phase3_tag' },
       { index: 0, method: 'phase3_tag' },
       { index: 0, method: 'aggregate' },
@@ -1199,10 +1191,9 @@ describe('WorkflowEngine rate limit fallback', () => {
       'codex',
       'claude',
       'opencode',
-      'claude',
     ]);
-    expect(runAgent).toHaveBeenCalledTimes(4);
-    expect(mockRuleEvaluation).toHaveBeenCalledTimes(4);
+    expect(runAgent).toHaveBeenCalledTimes(3);
+    expect(mockRuleEvaluation).toHaveBeenCalledTimes(3);
   });
 
   it('team_leader の report phase が rate_limited の場合は previous response snapshot に保存しない', async () => {

@@ -159,6 +159,7 @@ function makeParallelRunner(): ParallelRunner {
       projectCwd: '/tmp/project',
     },
     getCwd: () => '/tmp/project',
+    getReportDir: () => '/tmp/project/.takt/runs/test/reports',
     dynamicParallelSelector: {
       selectParticipants: vi.fn(),
     } as unknown as ParallelRunnerDeps['dynamicParallelSelector'],
