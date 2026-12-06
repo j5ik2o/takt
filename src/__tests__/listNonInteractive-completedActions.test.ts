@@ -1,6 +1,9 @@
+import { readFileSync } from 'node:fs';
 import { scaledMs } from '../../scripts/test-time-factor.mjs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { TaskListItem } from '../infra/task/types.js';
+
+const RUNNING_VERSION_NOTE = `[takt ${(JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { version: string }).version}]`;
 
 const {
   mockDeleteTask,
@@ -339,7 +342,7 @@ describe('completed task actions through the CLI', () => {
       const output = result.stdout + result.stderr;
       const restricted = pr && ['sync','try','merge','diff'].includes(action);
       expect(result.status, output).toBe(restricted ? 1 : 0);
-      if (restricted) expect(output.split(/\r?\n/).map(line => line.replace(/^\[INFO\]\s*/u, '').trim())).toContain('PR merge tasks support only --action delete.');
+      if (restricted) expect(output.split(/\r?\n/).map(line => line.replace(/^\[INFO\]\s*/u, '').trim())).toContain(`PR merge tasks support only --action delete. ${RUNNING_VERSION_NOTE}`);
       if (action === 'merge' && !pr) {
         const { TaskStore } = await import('../infra/task/store.js');
         expect(new TaskStore(project).read().tasks).toEqual([]);
