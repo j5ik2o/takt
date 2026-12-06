@@ -193,3 +193,28 @@ it('routes MCP requests to the current turn and releases the request route when 
     expect(() => requestDaemon(request)).toThrow();
   }
 });
+
+it.each([
+  ['the same', 'model-A'],
+  ['a different', 'model-B'],
+])('disposes every MCP connection after concurrent resolves with %s context key for one conversation', async (_label, secondModel) => {
+  const gate = deferred<void>();
+  const disposals: Array<ReturnType<typeof vi.fn>> = [];
+  doubles.connect.mockImplementation(async () => {
+    const dispose = vi.fn().mockResolvedValue(undefined);
+    disposals.push(dispose);
+    if (disposals.length === 1) await gate.promise;
+    return { servers: {}, dispose };
+  });
+
+  const first = runtime.resolve(assignment, signal);
+  await vi.waitFor(() => expect(doubles.connect).toHaveBeenCalledOnce());
+  plan = { ...plan, ctx: { ...plan.ctx, model: secondModel } };
+  const second = runtime.resolve(assignment, signal);
+  gate.resolve();
+  await Promise.allSettled([first, second]);
+  await runtime.close();
+
+  expect(disposals.length).toBeGreaterThan(0);
+  for (const dispose of disposals) expect(dispose).toHaveBeenCalledOnce();
+});
