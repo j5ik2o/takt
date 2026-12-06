@@ -2679,9 +2679,8 @@ describe('Replan-family judge transitions (runtime)', () => {
  *
  * 子の内側（review-remediation 4 周・development-remediation-dynamic の fix 4 周）の monitor は、
  * 呼び出しごとに新しい子engine で 0 周から始まるため、親の外側往復を数えない。
- * ここでは定義から実際に往復する閉路（cycle）を求め、simple に monitor が無いこと、
- * それでも外側往復を閾値より多く繰り返すと judge に届くこと、子内の monitor が 0 周から
- * 始まることを同時に確認する。
+ * ここでは定義から実際に往復する閉路（cycle）を求め、外側往復が閾値で発火すること、
+ * 宣言した report 入力に実在する生成元があること、子内の monitor が 0 周から始まることを確認する。
  */
 describe('Outer loop over nested workflow_call steps (simple)', () => {
   const repoRoot = join(fileURLToPath(new URL('../../', import.meta.url)), 'builtins');
@@ -2779,6 +2778,37 @@ describe('Outer loop over nested workflow_call steps (simple)', () => {
     }
     childOnly.recordAndCheck('supervise', 'remediation');
     expect(childOnly.recordAndCheck('remediation', 'supervise').triggered).toBe(false);
+  });
+  // development-core の replan → implement → peer-review は、[replan, peer-review] の監視（min_trigger_visits: 2）が
+  // 2 周目で judge に渡す。その順序は development-core-replan-guard.integration.test.ts が確かめる。
+
+  it.each(['ja', 'en'].flatMap(language => [
+    { language, name: 'simple', first: 'supervise', second: 'remediation', third: 'follow-up-review', exit: 'remediation' },
+  ]))('$language/$name detects its three-step round trip on the third return', ({ language, name, first, second, third, exit }) => {
+    const config = loadShipped(language, name);
+    expect(outgoing(config, first)).toContain(second);
+    expect(outgoing(config, second)).toContain(third);
+    expect(outgoing(config, third)).toContain(first);
+    expect(outgoing(config, third)).toContain(exit);
+
+    const detector = new CycleDetector(config.loopMonitors);
+    const exiting = new CycleDetector(config.loopMonitors);
+    for (let round = 1; round <= 3; round++) {
+      for (const history of [detector, exiting]) {
+        expect(history.recordAndCheck(first, second).triggered).toBe(false);
+        expect(history.recordAndCheck(second, third).triggered).toBe(false);
+      }
+      const returning = detector.recordAndCheck(third, first);
+      if (round < 3) {
+        expect(returning.triggered).toBe(false);
+      } else {
+        expect(returning).toMatchObject({ triggered: true, cycleCount: 3, monitor: { cycle: [first, second, third] } });
+        for (const rule of returning.monitor?.judge.rules ?? []) {
+          expect([first, 'ABORT']).toContain(rule.next);
+        }
+      }
+      expect(exiting.recordAndCheck(third, round < 3 ? first : exit).triggered).toBe(false);
+    }
   });
 
   it.each(['ja', 'en'] as const)('%s: development-core monitors its re-planning round trips', (language) => {

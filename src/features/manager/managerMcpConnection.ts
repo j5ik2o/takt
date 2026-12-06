@@ -7,7 +7,7 @@ import type { McpHttpServerConfig } from '../../core/models/workflow-provider-op
 
 export type ManagerMcpConnection = LocalMcpConnection;
 
-export async function startManagerMcpConnection(cwd: string, assignment?: ManagerAssignmentIdentity, turnScope?: TurnToolScope, conversationTurn?: () => { patrol: boolean } | undefined, requestDaemon?: TaktMcpServerOptions['requestDaemon']) {
+export async function startManagerMcpConnection(cwd: string, assignment?: ManagerAssignmentIdentity, turnScope?: TurnToolScope, conversationTurn?: TaktMcpServerOptions['conversationTurn'], requestDaemon?: TaktMcpServerOptions['requestDaemon']) {
   const allowedProjectRoot = freezeMcpRoot(cwd);
   const connection = await startLocalMcpConnection((request, goalExecutionConnection) => {
     const raw = request.headers[MANAGER_ASSIGNMENT_HEADER];

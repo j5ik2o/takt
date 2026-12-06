@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { getErrorMessage } from '../../shared/utils/error.js';
 import { spawnManagedProcess } from '../../shared/utils/spawn.js';
@@ -37,6 +38,8 @@ export class BuiltinProjectHost implements WorkerProject {
   private ended = false;
   private stderr = '';
   private hookTaskNames: readonly string[] = [];
+  private readonly stderrDecoder = new StringDecoder('utf8');
+  private stderrDecoderEnded = false;
 
   constructor(private readonly cwd: string, configDirectory: string, private readonly finished: (taskName?: string) => void, remoteEnabled = false) {
     // Source execution uses the repository's installed tsx ESM loader; packaged execution needs no loader.
@@ -49,16 +52,25 @@ export class BuiltinProjectHost implements WorkerProject {
         NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''}${sourceLoader}`,
         TAKT_SLACK_APP_TOKEN: undefined, TAKT_SLACK_BOT_TOKEN: undefined },
     }, undefined);
-    this.managed.child.stderr?.on('data', (chunk: Buffer) => {
-      this.stderr = (this.stderr + chunk.toString('utf8')).slice(-8_192);
+    this.managed.child.stderr?.on('data', (chunk: Buffer | string) => {
+      this.appendStderr(typeof chunk === 'string' ? chunk : this.stderrDecoder.write(chunk));
     });
+    this.managed.child.stderr?.once('end', () => this.finishStderr());
+    // `waitForExit()` resolves on the leader's `exit`; stderr can still receive
+    // bytes after that, so finalize the decoder on EOF/`close` instead.
+    this.managed.child.once('close', () => this.finishStderr());
     this.exited = this.managed.waitForExit().then(async (exit) => {
       const describeExit = () => new Error(`Builtin worker process exited (code=${exit.code}, signal=${exit.signal}): ${this.stderr}`);
-      // recordFailure writes the line that names a failed exit through report(); reporting the same text
-      // again here would name one failed exit twice on the daemon outlet.
-      if (exit.code !== 0 || this.closing === undefined) this.recordFailure(describeExit());
+      // recordFailure writes the line that names a failed exit through report(); the daemon outlet names it once.
+      const atExit = exit.code !== 0 || this.closing === undefined ? describeExit() : undefined;
+      if (atExit !== undefined) this.recordFailure(atExit);
       try { await this.managed.terminate(); }
-      finally { this.end(describeExit()); }
+      finally {
+        // The line written at exit can stop inside a split character; the caller gets the stderr decoded through EOF.
+        const failure = describeExit();
+        if (atExit !== undefined && this.failure?.reason === atExit) this.failure = { reason: failure };
+        this.end(failure);
+      }
     }, async (error: unknown) => {
       this.recordFailure(error);
       try { if (this.managed.child.pid !== undefined) await this.managed.terminate(); }
@@ -92,6 +104,16 @@ export class BuiltinProjectHost implements WorkerProject {
     this.managed.child.on('disconnect', () => {
       if (this.closing === undefined) this.closeAfterFailure(new Error('Builtin worker IPC disconnected'));
     });
+  }
+
+  private appendStderr(text: string): void {
+    this.stderr = (this.stderr + text).slice(-8_192);
+  }
+
+  private finishStderr(): void {
+    if (this.stderrDecoderEnded) return;
+    this.stderrDecoderEnded = true;
+    this.appendStderr(this.stderrDecoder.end());
   }
 
   private report(error: unknown): void {

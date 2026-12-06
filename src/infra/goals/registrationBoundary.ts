@@ -92,6 +92,12 @@ export type GoalRegistrationCommitContext =
       readonly kind: 'direct_mcp';
       readonly configDirectory: string;
       readonly expectedManagerId?: string;
+    }
+  | {
+      /** A director proposal handed to its manager; serialized by the operation lock and its saved progress. */
+      readonly kind: 'director_registration';
+      readonly configDirectory: string;
+      readonly expectedManagerId: string;
     };
 
 export interface RegisterGoalAtBoundaryRequest {
@@ -224,15 +230,37 @@ export async function commitGoalRegistration(
   signal: AbortSignal,
 ): Promise<Goal> {
   signal.throwIfAborted();
+  const repositoryManagerId = conversationId({ kind: 'repository', repositoryDirectory: preparedGoal.canonicalRepositoryDirectory });
+  return withManagerLifecycleLock(context.configDirectory, repositoryManagerId, signal, () =>
+    commitUnderAssignmentLock(preparedGoal, context, signal));
+}
+
+/**
+ * Phase two for a caller that already holds L_mgr(repo) of the prepared repository: takes only
+ * L_assign(repo). Taking L_mgr(repo) again here would wait on the caller's own lock.
+ */
+export async function commitGoalRegistrationUnderLifecycleLock(
+  preparedGoal: PreparedGoalRegistration,
+  context: GoalRegistrationCommitContext,
+  signal: AbortSignal,
+): Promise<Goal> {
+  signal.throwIfAborted();
+  return commitUnderAssignmentLock(preparedGoal, context, signal);
+}
+
+function commitUnderAssignmentLock(
+  preparedGoal: PreparedGoalRegistration,
+  context: GoalRegistrationCommitContext,
+  signal: AbortSignal,
+): Promise<Goal> {
   const repositoryDirectory = preparedGoal.canonicalRepositoryDirectory;
   const repositoryManagerId = conversationId({ kind: 'repository', repositoryDirectory });
-  return withManagerLifecycleLock(context.configDirectory, repositoryManagerId, signal, () =>
-    withRepositoryAssignmentLocks(context.configDirectory, [repositoryDirectory], signal, async () => {
-      await assertCurrentManager(preparedGoal, context, repositoryManagerId);
-      if (preparedGoal.action === 'idempotent_existing') return commitExisting(preparedGoal);
-      if (preparedGoal.action === 'reverify') return commitReverification(preparedGoal);
-      return commitCreation(preparedGoal, signal);
-    }));
+  return withRepositoryAssignmentLocks(context.configDirectory, [repositoryDirectory], signal, async () => {
+    await assertCurrentManager(preparedGoal, context, repositoryManagerId);
+    if (preparedGoal.action === 'idempotent_existing') return commitExisting(preparedGoal);
+    if (preparedGoal.action === 'reverify') return commitReverification(preparedGoal);
+    return commitCreation(preparedGoal, signal);
+  });
 }
 
 async function assertCurrentManager(
@@ -250,7 +278,7 @@ async function assertCurrentManager(
   if (await new DirectorManagerStateStore(context.configDirectory).isFired(currentManagerId)) {
     throw new GoalRegistrationConflictError('manager_fired', `Manager ${currentManagerId} has been fired`);
   }
-  if (context.kind !== 'direct_mcp') context.assertReservationCurrent();
+  if (context.kind === 'conversation_manager' || context.kind === 'conversation_director') context.assertReservationCurrent();
 }
 
 async function assertRefFresh(

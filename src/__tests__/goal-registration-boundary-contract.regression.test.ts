@@ -86,6 +86,19 @@ describe('Issue #289 goal registration boundary contract', () => {
     expect(serviceImport?.names ?? []).not.toContain('createGoal');
   });
 
+  it('routes director registration (directorGoalRegistration.ts) through the prepare/commit boundary that keeps the caller-held lifecycle lock', () => {
+    const imports = listImports(readSource('src/features/manager/directorGoalRegistration.ts'));
+
+    const boundaryImport = imports.find((entry) => entry.specifier === '../../infra/goals/registrationBoundary.js');
+    expect(boundaryImport?.names ?? []).toEqual(expect.arrayContaining(['prepareGoalRegistration', 'commitGoalRegistrationUnderLifecycleLock']));
+    // The caller holds L_mgr(repo); commitGoalRegistration would take it again and wait on itself.
+    expect(boundaryImport?.names ?? []).not.toContain('commitGoalRegistration');
+    expect(boundaryImport?.names ?? []).not.toContain('registerGoalAtBoundary');
+    for (const { specifier, names } of imports) {
+      for (const name of legacyRegistrationFunctions) expect(names, specifier).not.toContain(name);
+    }
+  });
+
   it('does not publicly export createGoal, registerReservedGoal, or reverifyReservedGoal from src/infra/goals/service.ts', async () => {
     const serviceModule = await import('../infra/goals/service.js') as Record<string, unknown>;
 

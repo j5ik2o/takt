@@ -67,7 +67,7 @@ describe('spawnManagedProcess', () => {
         expect(isProcessRunning(pids.leader)).toBe(false);
         expect(isProcessRunning(pids.grandchild)).toBe(true);
 
-        // #177: macOS で孫が SIGKILL のあと未回収ゾンビだけになったグループに当たっても、EPERM を漏らさない。
+        // macOS で孫が SIGKILL のあと未回収ゾンビだけになったグループに当たっても、EPERM を漏らさない。
         await expect(managed.terminate()).resolves.toBeUndefined();
 
         await vi.waitFor(() => expect(isProcessRunning(pids.grandchild)).toBe(false));
@@ -363,9 +363,9 @@ it('cleans up managed providers while leaving independently spawned runs alive',
   } finally { run.kill('SIGKILL'); await once(run, 'exit'); await provider.terminate(); }
 });
 
-// #177: macOS（XNU）では、残るメンバーがすべて未回収ゾンビのグループへの kill(-pgid, sig)（sig=0 を含む）が ESRCH ではなく EPERM を返す。
+// macOS（XNU）では、残るメンバーがすべて未回収ゾンビのグループへの kill(-pgid, sig)（sig=0 を含む）が ESRCH ではなく EPERM を返す。
 // Linux では同じ状況で送信が成功する。どちらも回収されたあとは ESRCH になる。
-describe('terminatePosixProcessTree on a group whose members are unreaped zombies (#177)', () => {
+describe('terminatePosixProcessTree on a group whose members are unreaped zombies', () => {
   const holders: { holder: ChildProcess; pgid?: number }[] = [];
   afterEach(() => {
     // 子は別のグループにいる（setpgrp）。準備の途中で失敗しても子が残らないよう、
@@ -373,6 +373,9 @@ describe('terminatePosixProcessTree on a group whose members are unreaped zombie
     for (const { holder, pgid } of holders.splice(0)) {
       if (pgid !== undefined) {
         try { process.kill(-pgid, 'SIGKILL'); } catch { /* already gone */ }
+      } else {
+        // PGID の通知前でも、子は stdin の EOF で終了する。
+        holder.stdin?.destroy();
       }
       holder.kill('SIGKILL');
     }
@@ -390,7 +393,7 @@ describe('terminatePosixProcessTree on a group whose members are unreaped zombie
   /**
    * perl の親は子を回収しない（SIGCHLD の既定の動作）。子は自分のグループを作って率いる。
    * `exit`: 子はすぐ終わり、グループには未回収ゾンビだけが残る。
-   * `wait-for-term`: 子は SIGTERM の既定の動作で終わるまで待ち、終わると未回収ゾンビになる。
+   * `wait-for-term`: 子は SIGTERM の既定の動作で終わるまで、または stdin が閉じるまで待つ。
    * 親は SIGUSR1 を受けると子を回収して `reaped` を出す。
    */
   async function startUnreapedGroupLeader(behavior: 'exit' | 'wait-for-term'): Promise<{ pgid: number; requestReap(): void; reaped: Promise<void> }> {
@@ -398,12 +401,12 @@ describe('terminatePosixProcessTree on a group whose members are unreaped zombie
       '$| = 1;',
       'my $pid = fork();',
       'die "fork failed" unless defined $pid;',
-      'if ($pid == 0) { setpgrp(0, 0); exit 0 if $ARGV[0] eq "exit"; sleep 1 while 1; }',
+      'if ($pid == 0) { setpgrp(0, 0); exit 0 if $ARGV[0] eq "exit"; sysread(STDIN, my $byte, 1); exit 0; }',
       '$SIG{USR1} = sub { waitpid($pid, 0); print "reaped\\n"; };',
       'print "$pid\\n";',
       'sleep 1 while 1;',
     ].join('\n');
-    const holder = spawn('perl', ['-e', script, behavior], { stdio: ['ignore', 'pipe', 'inherit'] });
+    const holder = spawn('perl', ['-e', script, behavior], { stdio: ['pipe', 'pipe', 'inherit'] });
     const entry: { holder: ChildProcess; pgid?: number } = { holder };
     holders.push(entry);
     let output = '';
@@ -479,8 +482,8 @@ describe('terminatePosixProcessTree on a group whose members are unreaped zombie
   );
 });
 
-// #177: kill(-pgid, ...) の結果を差し替えて、OS ごとの EPERM の扱いを確かめる。差し替えた番号には本物のシグナルを送らない。
-describe('terminatePosixProcessTree EPERM handling by platform (#177)', () => {
+// kill(-pgid, ...) の結果を差し替えて、OS ごとの EPERM の扱いを確かめる。差し替えた番号には本物のシグナルを送らない。
+describe('terminatePosixProcessTree EPERM handling by platform', () => {
   const fakeGroup = 4_193_987;
   const originalPlatform = process.platform;
   afterEach(() => {
@@ -546,12 +549,13 @@ describe('terminatePosixProcessTree EPERM handling by platform (#177)', () => {
     expect(calls.filter((signal) => signal === 0).length).toBeGreaterThan(1);
   }, scaledMs(10_000));
 
-  it.runIf(process.platform !== 'win32')('on Linux, rethrows EPERM without waiting for the settle timeout', async () => {
-    simulateGroup('linux', () => 'EPERM');
+  it.runIf(process.platform !== 'win32')('on Linux, rethrows EPERM without retrying the settle probe', async () => {
+    const calls = simulateGroup('linux', () => 'EPERM');
     const startedAt = Date.now();
 
     await expect(terminatePosixProcessTree(fakeGroup)).rejects.toMatchObject({ code: 'EPERM' });
 
+    expect(calls.filter((signal) => signal === 0)).toHaveLength(1);
     expect(Date.now() - startedAt).toBeLessThan(1_500);
   }, scaledMs(10_000));
 });
