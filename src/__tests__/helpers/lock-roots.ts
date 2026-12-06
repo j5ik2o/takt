@@ -13,10 +13,10 @@ export interface LockRaceRoots {
   readonly goalId: string;
 }
 
-export async function prepareLockRoots(roots: LockRaceRoots): Promise<void> {
+export async function prepareLockRoots(roots: LockRaceRoots, options: { readonly reserveRepository?: boolean } = {}): Promise<void> {
   await initializeLockRoot('repository', roots.repository, [{ kind: 'goal-execution' }, { kind: 'tasks' }, { kind: 'goal', goalId: roots.goalId }]);
   await initializeLockRoot('config', roots.config, workspaceKeys(roots.workspaceId));
-  await issueLockKeys({ side: 'config', directory: roots.config }, repositoryManagerKeys(roots.repository));
+  if (options.reserveRepository !== false) await issueLockKeys({ side: 'config', directory: roots.config }, repositoryManagerKeys(roots.repository));
 }
 
 /** Runs in each lock-race child before it touches a lock. */

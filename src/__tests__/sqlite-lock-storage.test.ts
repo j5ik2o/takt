@@ -19,6 +19,13 @@ import { runPrivateFileExclusive } from '../shared/utils/private-file-lock.js';
 import { GoalStore } from '../infra/goals/store.js';
 import { TaskStore } from '../infra/task/store.js';
 import { initLocks } from '../features/locks/initLocks.js';
+import { withRepositoryAssignmentLocks, acquireRepositoryAssignmentLocks } from '../infra/conversations/assignmentLock.js';
+import { withManagerLifecycleLock } from '../infra/conversations/managerLifecycleLock.js';
+import { conversationId } from '../infra/conversations/identity.js';
+import { withGoalReferenceLock } from '../infra/locks/goalReferenceLock.js';
+import { withWorkspaceEpicLock } from '../infra/epics/lock.js';
+import { DaemonPersistedFiles } from '../infra/daemon/persistedFiles.js';
+import { addWorkspaceRepository, createWorkspace } from '../infra/config/global/workspaceRegistry.js';
 import { goalRecord } from './helpers/goal-fixtures.js';
 
 const signal = () => new AbortController().signal;
@@ -54,7 +61,7 @@ describe('activation', () => {
     expect(sqliteLocksEnabled()).toBe(false);
     const source = fileURLToPath(new URL('..', import.meta.url));
     const importers = execFileSync('git', ['grep', '-l', 'enableSqliteLocksForTests', '--', source], { encoding: 'utf8' })
-      .trim().split('\n').map((path) => relative(source, path));
+      .trim().split('\n').map((path) => relative(source, path).replaceAll('\\', '/'));
     expect(importers.filter((path) => !path.startsWith('__tests__/') && path !== 'shared/utils/sqlite-lock-activation.ts')).toEqual([]);
     const environment = Object.fromEntries(Object.entries(process.env).filter(([name]) => name !== 'VITEST'));
     const child = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
@@ -199,5 +206,79 @@ describe('takt locks init', () => {
     await release();
     expect(await initLocks({ repositoryDirectory: repository, configDirectory: config }))
       .toEqual({ repository: 'reused', config: 'reused', repositoryDirectory: repository });
+  });
+});
+
+describe('generations', () => {
+  it('refuses a waiter whose request started before a recovery replaced the generation', async () => {
+    await initializeLockRoot('repository', repository, [{ kind: 'tasks' }]);
+    const release = await acquireSqliteLocks(repository, [{ kind: 'tasks' }], { signal: signal(), timeoutMs: 100 });
+    const waiter = acquireSqliteLocks(repository, [{ kind: 'tasks' }], { signal: signal(), timeoutMs: 5000 });
+    const refused = expect(waiter).rejects.toThrow(/recovered into a new generation/);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await recoverLockRoot('repository', repository, [{ kind: 'tasks' }]);
+    await release();
+    await refused;
+    await expect(withSqliteLocks(repository, [{ kind: 'tasks' }], async () => 'new request', { signal: signal(), timeoutMs: 100 }))
+      .resolves.toBe('new request');
+  });
+
+  it('keeps every reservation of other repositories when the configuration root is recovered', async () => {
+    const other = join(base, 'other');
+    mkdirSync(other);
+    for (const directory of [repository, other]) await initializeLockRoot('repository', directory, []);
+    await initializeLockRoot('config', config, []);
+    for (const directory of [repository, other]) await reserveRepositoryLockKeys(config, directory);
+    await recoverLockRoot('config', config, []);
+    const release = await acquireSqliteLocks(config, [...repositoryManagerKeys(repository), ...repositoryManagerKeys(other)],
+      { signal: signal(), timeoutMs: 100 });
+    await release();
+  });
+});
+
+describe('every writer entry on SQLite locks', () => {
+  function gitRepository(name: string): string {
+    const directory = join(base, name);
+    execFileSync('git', ['init', '-q', '-b', 'main', directory]);
+    return realpathSync(directory);
+  }
+
+  it('creates a workspace, adds a member and takes the Epic, lifecycle, assignment and goal reference locks', async () => {
+    const first = gitRepository('first');
+    const second = gitRepository('second');
+    for (const directory of [first, second]) await initializeLockRoot('repository', directory, []);
+    await initializeLockRoot('config', config, []);
+    const workspace = await createWorkspace({ globalConfigDirectory: config, name: 'apps', repositoryDirectories: [first] });
+    await addWorkspaceRepository(config, workspace.id, second);
+    expect(await withWorkspaceEpicLock(config, workspace.id, async () => 'epics')).toBe('epics');
+    expect(await withManagerLifecycleLock(config, conversationId({ kind: 'workspace', workspaceId: workspace.id }), signal(), async () => '2a')).toBe('2a');
+    expect(await withManagerLifecycleLock(config, conversationId({ kind: 'repository', repositoryDirectory: second }), signal(), async () => '2b')).toBe('2b');
+    expect(await withRepositoryAssignmentLocks(config, [first, second], signal(), async () => '3')).toBe('3');
+    const release = await acquireRepositoryAssignmentLocks(config, [second], signal());
+    await expect(withRepositoryAssignmentLocks(config, [second], signal(), async () => 'second', { failIfLocked: true }))
+      .rejects.toBeInstanceOf(FileLockBusyError);
+    await release();
+    expect(await withGoalReferenceLock(config, second, signal(), async () => '4')).toBe('4');
+  });
+
+  it('refuses to create a workspace for a repository whose lock storage is not initialized', async () => {
+    const first = gitRepository('first');
+    await initializeLockRoot('config', config, []);
+    await expect(createWorkspace({ globalConfigDirectory: config, name: 'apps', repositoryDirectories: [first] }))
+      .rejects.toBeInstanceOf(LockStorageUnavailableError);
+    expect(existsSync(join(config, 'workspaces'))).toBe(false);
+  });
+
+  it('runs the daemon goal and task writers and deletes a goal under the goal locks', async () => {
+    await initializeLockRoot('repository', repository, [{ kind: 'goal-execution' }, { kind: 'tasks' }]);
+    const goal = goalRecord();
+    await new GoalStore(repository).create(goal);
+    const files = new DaemonPersistedFiles(config);
+    const operationId = randomUUID();
+    await files.saveTurnFailure(repository, goal.id, operationId, 'turn failed', 'en');
+    expect((await new GoalStore(repository).get(goal.id)).notifications?.map((notice) => notice.id)).toEqual([operationId]);
+    expect(await files.markGoalTaskCompletionPublished(repository, { goalId: goal.id, taskName: 'task', status: 'completed' })).toBe(false);
+    await new GoalStore(repository).delete(goal.id, () => {});
+    expect(existsSync(join(repository, '.takt', 'goals', goal.id))).toBe(false);
   });
 });

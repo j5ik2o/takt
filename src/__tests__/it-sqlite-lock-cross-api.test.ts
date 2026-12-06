@@ -7,6 +7,9 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, expect, it } from 'vitest';
 import { conversationId } from '../infra/conversations/identity.js';
 import { prepareLockRoots, type LockRaceRoots } from './helpers/lock-roots.js';
+import { acquireSqliteLocks } from '../infra/locks/acquireAsync.js';
+import { repositoryManagerKeys } from '../infra/locks/registry.js';
+import { enableSqliteLocksForTests } from '../shared/utils/sqlite-lock-activation.js';
 
 /**
  * #373 after the fix: the same SQLite key taken through the synchronous entry (TaskStore, goal execution lock)
@@ -27,7 +30,7 @@ async function until(check: () => boolean, timeoutMs: number): Promise<boolean> 
   return true;
 }
 
-async function fixture() {
+async function fixture(options: { readonly reserveRepository?: boolean } = {}) {
   const base = realpathSync(mkdtempSync(join(tmpdir(), 'takt-lock-cross-')));
   cleanups.push(() => rmSync(base, { recursive: true, force: true }));
   const directory = join(base, 'markers');
@@ -36,7 +39,7 @@ async function fixture() {
   for (const path of [directory, config, repository]) mkdirSync(path);
   const roots: LockRaceRoots = { config, repository, workspaceId: randomUUID(), goalId: randomUUID(),
     managerId: conversationId({ kind: 'repository', repositoryDirectory: repository }) };
-  await prepareLockRoots(roots);
+  await prepareLockRoots(roots, options);
   const marker = (role: string, name: string) => join(directory, `${role}-${name}`);
   const ledger = () => existsSync(join(directory, 'ledger')) ? readFileSync(join(directory, 'ledger'), 'utf8').trim().split('\n') : [];
   const start = (scenario: string, role: string, extra: Record<string, string> = {}) => {
@@ -51,7 +54,7 @@ async function fixture() {
     return { child, exited, stderr: () => stderr };
   };
   const failure = (role: string) => existsSync(marker(role, 'error')) ? readFileSync(marker(role, 'error'), 'utf8') : undefined;
-  return { marker, ledger, start, failure };
+  return { roots, marker, ledger, start, failure, directory };
 }
 
 it.each([
@@ -98,4 +101,19 @@ it('frees the key as soon as its holder is killed, without any record to recover
   writeFileSync(f.marker('A', 'go'), '');
   await next.exited;
   expect({ A: f.failure('A'), ledger: f.ledger() }).toEqual({ A: undefined, ledger: ['A'] });
+}, 90_000);
+
+it('publishes one reservation set when several processes reserve the same repository at once', async () => {
+  const f = await fixture({ reserveRepository: false });
+  const roles = ['R1', 'R2', 'R3', 'R4'];
+  const children = roles.map((role) => f.start('reserve', role));
+  expect(await until(() => roles.every((role) => existsSync(f.marker(role, 'ready'))), START_TIMEOUT_MS)).toBe(true);
+  for (const role of roles) writeFileSync(f.marker(role, 'go'), '');
+  await Promise.all(children.map(({ exited }) => exited));
+  expect(Object.fromEntries(roles.map((role) => [role, f.failure(role)]))).toEqual(Object.fromEntries(roles.map((role) => [role, undefined])));
+  enableSqliteLocksForTests(true);
+  try {
+    const release = await acquireSqliteLocks(f.roots.config, repositoryManagerKeys(f.roots.repository), { signal: new AbortController().signal, timeoutMs: 100 });
+    await release();
+  } finally { enableSqliteLocksForTests(false); }
 }, 90_000);

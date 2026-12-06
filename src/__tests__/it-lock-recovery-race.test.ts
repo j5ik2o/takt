@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, expect, it } from 'vitest';
 import { conversationId } from '../infra/conversations/identity.js';
 import { prepareLockRoots, type LockRaceRoots } from './helpers/lock-roots.js';
@@ -54,7 +54,7 @@ function race(scenario: string) {
 
   const start = (role: string, gate?: string): { child: ChildProcess; exited: Promise<number | null> } => {
     const child = spawn(process.execPath, ['--import', 'tsx',
-      '--import', fileURLToPath(new URL('./helpers/lock-race-gate.ts', import.meta.url)),
+      '--import', pathToFileURL(fileURLToPath(new URL('./helpers/lock-race-gate.ts', import.meta.url))).href,
       fileURLToPath(new URL('./helpers/lock-race-child.ts', import.meta.url)), scenario, role, directory, JSON.stringify(roots)], {
       env: { ...process.env, HOME: base, TAKT_CONFIG_DIR: config, LOCK_RACE_DIR: directory, LOCK_RACE_ROLE: role,
         ...(gate === undefined ? {} : { LOCK_RACE_GATE: gate }) },

@@ -6,6 +6,7 @@ import { withGoalExecutionLock } from '../../infra/goals/execution-lock.js';
 import { withGoalRecordLock } from '../../infra/goals/goal-lock.js';
 import { TaskStore } from '../../infra/task/store.js';
 import { withSqliteLocks } from '../../infra/locks/acquireAsync.js';
+import { reserveRepositoryLockKeys } from '../../infra/locks/registry.js';
 import { useLockImplementationInThisProcess, type LockRaceRoots } from './lock-roots.js';
 
 const [scenario, roleArgument, directoryArgument, serializedRoots] = process.argv.slice(2);
@@ -37,6 +38,11 @@ const scenarios: Record<string, () => unknown> = {
   'file-lock-direct-create-tasks': () => new TaskStore(roots.repository).update(() => { critical(); return undefined; }),
   // The asynchronous entry the daemon uses for the same keys; LOCK_RACE_IMMEDIATE tries once without waiting.
   'async-tasks': () => withSqliteLocks(roots.repository, [{ kind: 'tasks' }], async () => critical(), asyncOptions()),
+  // Several processes reserve the same repository at once, released together by the parent's go marker.
+  'reserve': async () => {
+    while (!existsSync(marker('go'))) await new Promise((resolve) => setTimeout(resolve, 2));
+    await reserveRepositoryLockKeys(roots.config, roots.repository);
+  },
   'async-goal-execution': () => withSqliteLocks(roots.repository, [{ kind: 'goal-execution' }], async () => critical(), asyncOptions()),
 };
 
