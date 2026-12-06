@@ -33,7 +33,7 @@
             # 取り込み後の package-lock.json（フォークと上流のどちらとも一致しない）に合わせた値。
             # 手元の prefetch-npm-deps では CI と同じ値にならなかったため、CI（ubuntu-latest / macos-latest）が
             # 返した got の値で更新した。
-            npmDepsHash = "sha256-j6ichkSAx+8Tl6XO1I1OfuH/J28a3Dmn4RncxDdEvd4=";
+            npmDepsHash = "sha256-wzDZcCzsrZCgpS3lfDGXSGUzQFOJSksDeGwmb8CJ+a4=";
             npmDepsFetcherVersion = 2;
             nodejs = nodejs;
             ONNXRUNTIME_NODE_INSTALL = "skip";
