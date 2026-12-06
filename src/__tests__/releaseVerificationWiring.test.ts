@@ -258,6 +258,7 @@ function executeHeavyItFixture(
     mkdirSync(join(root, 'scripts'));
     writeFileSync(join(root, 'scripts/test-child-isolation.cjs'), '');
     writeFileSync(join(root, 'scripts/test-notification-silence.cjs'), '');
+    writeFileSync(join(root, 'scripts/test-real-git-config-watch.mjs'), '');
     writeFileSync(join(testDir, 'test-setup.ts'), '');
     writeFileSync(join(testDir, 'it-heavy-guard-target.test.ts'), 'test("requested", () => expect(1).toBe(1));');
     writeFileSync(join(testDir, 'it-collision-it-heavy-guard-target.test.ts'), 'test("outside selection", () => expect(1).toBe(1));');

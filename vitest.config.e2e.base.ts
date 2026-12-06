@@ -21,5 +21,5 @@ export const e2eBaseTestConfig: TestUserConfig = {
   pool: 'threads',
   maxWorkers: 1,
   reporters: ['verbose', 'json'],
-  setupFiles: ['scripts/test-child-isolation.cjs'],
+  setupFiles: ['scripts/test-child-isolation.cjs', 'scripts/test-real-git-config-watch.mjs'],
 };

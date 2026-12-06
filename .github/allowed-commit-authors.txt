@@ -1,0 +1,3 @@
+# Author names (git author name) allowed on the commits a pull request adds. One per line.
+# Commits that reach the fork from nrslib/takt main are not checked.
+Junichi Kato

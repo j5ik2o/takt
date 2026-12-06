@@ -1,0 +1,30 @@
+name: Commit authors
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: commit-authors-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  commit-authors:
+    name: commit-authors
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Fetch nrslib/takt main
+        run: git fetch --no-tags --no-prune-tags https://github.com/nrslib/takt.git +refs/heads/main:refs/remotes/upstream/main
+      - name: Check the authors of the commits this pull request adds
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: node scripts/check-commit-authors.mjs "$BASE_SHA" "$HEAD_SHA" refs/remotes/upstream/main
