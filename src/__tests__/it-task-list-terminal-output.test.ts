@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
@@ -46,6 +46,8 @@ import { forceFailRunningTask } from '../features/tasks/list/taskForceFailAction
 import { createPullRequestForTask } from '../features/tasks/list/taskPullRequestActions.js';
 import { syncBranchWithRoot } from '../features/tasks/list/taskSyncAction.js';
 import { pullFromRemote } from '../features/tasks/list/taskPullAction.js';
+
+const RUNNING_VERSION_NOTE = `[takt ${(JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { version: string }).version}]`;
 
 const names = [
   ['alpha', 'alpha'],
@@ -189,7 +191,7 @@ describe.each(names)('saved task name %j', (name, displayName) => {
     const error = consoleLog.mock.calls.flat().map(String).find((line) => line.includes('Failed to delete'))!;
     expectSafeName(error, displayName);
     expect(error.split(displayName)).toHaveLength(2);
-    expect(stripVTControlCharacters(error)).toBe(`[ERROR] Failed to delete task: ${displayName}`);
+    expect(stripVTControlCharacters(error)).toBe(`[ERROR] Failed to delete task: ${displayName} ${RUNNING_VERSION_NOTE}`);
   });
 
   it('prints bulk cleanup failure safely and preserves the saved target', async () => {
@@ -202,7 +204,7 @@ describe.each(names)('saved task name %j', (name, displayName) => {
     expect(new TaskRunner(projectDir).listAllTaskItems()[0]?.name).toBe(name);
     const error = consoleLog.mock.calls.flat().map(String).find((line) => line.includes('Failed to delete'))!;
     expectSafeName(error, displayName);
-    expect(stripVTControlCharacters(error)).toBe(`[ERROR] Failed to delete task: ${displayName}`);
+    expect(stripVTControlCharacters(error)).toBe(`[ERROR] Failed to delete task: ${displayName} ${RUNNING_VERSION_NOTE}`);
   });
 
   it.each([undefined, process.pid])('confirms force-fail for owner %s and saves the original name', async (ownerPid) => {
