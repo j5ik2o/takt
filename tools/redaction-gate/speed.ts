@@ -6,7 +6,7 @@
 //                                           output equal write by write, time ≤ 1.2 ×
 // Every number carries the 1-minute load average; rows taken at load ≥ 20 are marked not gate-valid, and the run
 // waits while it is above 50. Trees are names under .work/impl (base, candidate, or ones prepare.ts --tree added).
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { loadavg } from 'node:os';
 import { join } from 'node:path';
 import { loadImpl, printCommit, type Impl, type PublicRedactor } from './lib/impl.js';
@@ -62,6 +62,15 @@ const best = (impl: Impl, writes: readonly string[], preview: boolean, reps: num
 type Row = Record<string, string | number | boolean>;
 const rows: Row[] = [];
 const loads: number[] = [];
+const kind = process.argv[2] ?? 'gate';
+mkdirSync(join(WORK, 'results'), { recursive: true });
+const progress = join(WORK, 'results', `speed-${kind}.ndjson`);
+writeFileSync(progress, '');
+/** Keeps every row as soon as it is measured: a long run that stops early still leaves what it measured. */
+const record = (row: Row) => {
+  rows.push(row);
+  appendFileSync(progress, `${JSON.stringify(row)}\n`);
+};
 const note = (l: number) => (loads.push(l), l);
 
 async function gate(base: Impl, cand: Impl, reps: number): Promise<void> {
@@ -81,7 +90,7 @@ async function gate(base: Impl, cand: Impl, reps: number): Promise<void> {
         }
         const ratio = t.cand![256]! / t.cand![64]!;
         const vsBase = t.cand![256]! / t.base![256]!;
-        rows.push({
+        record({
           shape: name, write: mode, preview, base64: t.base![64]!, base256: t.base![256]!, cand64: t.cand![64]!, cand256: t.cand![256]!,
           ratio, baseRatio: t.base![256]! / t.base![64]!, vsBase, ratioOk: ratio <= 4.32, vsBaseOk: vsBase <= 2.0, load: l, gateValid: l < 20,
         });
@@ -114,7 +123,7 @@ function edge(base: Impl, cand: Impl, rounds: number): void {
     const writes = writesOf(build(head, line, 256 * 1024), 'lines');
     const m = alternate(cand, base, writes, writes, preview, rounds);
     const ratios = m.a.map((x, i) => x / m.b[i]!);
-    rows.push({
+    record({
       shape: name, write: 'lines', preview, base256: Math.min(...m.b), cand256: Math.min(...m.a),
       vsBase: Math.min(...m.a) / Math.min(...m.b), perRound: ratios.map((r) => r.toFixed(3)).join('/'),
       vsBaseOk: Math.min(...m.a) / Math.min(...m.b) <= 2.0, load: m.load, gateValid: m.load < 20,
@@ -137,7 +146,7 @@ function source(base: Impl, cand: Impl, rounds: number): void {
     for (const n of [4, 16]) {
       const writes = chunks(text, n);
       const m = alternate(cand, base, writes, writes, false, rounds);
-      rows.push({ shape: name, write: `${n} chars`, base256: Math.min(...m.b), cand256: Math.min(...m.a), vsBase: Math.min(...m.a) / Math.min(...m.b), vsBaseOk: Math.min(...m.a) / Math.min(...m.b) <= 2.0, load: m.load, gateValid: m.load < 20 });
+      record({ shape: name, write: `${n} chars`, base256: Math.min(...m.b), cand256: Math.min(...m.a), vsBase: Math.min(...m.a) / Math.min(...m.b), vsBaseOk: Math.min(...m.a) / Math.min(...m.b) <= 2.0, load: m.load, gateValid: m.load < 20 });
     }
   }
 }
@@ -178,7 +187,7 @@ function pair(a: Impl, b: Impl, rounds: number): void {
       const diverged = sameTrace(a, b, s.writes);
       const m = alternate(a, b, s.writes, s.writes, true, rounds);
       const ratio = Math.min(...m.a) / Math.min(...m.b);
-      rows.push({ shape: s.name, executionSecrets: supported, a: Math.min(...m.a), b: Math.min(...m.b), ratio, ratioOk: ratio <= 1.2, sameOutput: diverged ?? 'same', load: m.load, gateValid: m.load < 20 });
+      record({ shape: s.name, executionSecrets: supported, a: Math.min(...m.a), b: Math.min(...m.b), ratio, ratioOk: ratio <= 1.2, sameOutput: diverged ?? 'same', load: m.load, gateValid: m.load < 20 });
     } finally {
       a.setExecutionSecrets([]);
       b.setExecutionSecrets([]);
@@ -191,7 +200,6 @@ const arg = (name: string, fallback: string) => {
   return at >= 0 ? process.argv[at + 1]! : fallback;
 };
 
-const kind = process.argv[2] ?? 'gate';
 const rounds = Number(arg('rounds', '3'));
 if (kind === 'pair') {
   const [na, nb] = arg('pair', 'candidate,base').split(',') as [string, string];
@@ -209,5 +217,4 @@ const cols = [...new Set(rows.flatMap((r) => Object.keys(r)))];
 console.log(`| ${cols.join(' | ')} |\n|${cols.map(() => '---').join('|')}|`);
 for (const r of rows) console.log(`| ${cols.map((c) => (r[c] === undefined ? '' : fmt(r[c]!))).join(' | ')} |`);
 console.log(`load average over the run: ${Math.min(...loads).toFixed(1)}–${Math.max(...loads).toFixed(1)}`);
-mkdirSync(join(WORK, 'results'), { recursive: true });
 writeFileSync(join(WORK, 'results', `speed-${kind}.json`), JSON.stringify({ kind, rows, load: { min: Math.min(...loads), max: Math.max(...loads) } }, null, 1));
