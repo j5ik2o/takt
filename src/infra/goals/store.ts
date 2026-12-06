@@ -10,7 +10,7 @@ import {
   writePrivateFile,
 } from '../../shared/utils/private-file.js';
 import { assertSafePath, lstatOrUndefined, inspectPrivateArtifactPath, assertAncestorIdentities, hasMatchingIdentity } from '../../shared/utils/private-path-identity.js';
-import { withFileLock } from '../fs/file-lock.js';
+import { withGoalRecordLock } from './goal-lock.js';
 import { GoalIdSchema, GoalSchema, type Goal } from './schema.js';
 import { withGoalExecutionLock } from './execution-lock.js';
 
@@ -126,7 +126,7 @@ export class GoalStore {
   async update(id: string, transform: (goal: Goal) => Goal, onSaved?: () => void): Promise<Goal> {
     const filePath = this.filePath(id);
     assertSafePath(filePath, false);
-    return withFileLock(`${filePath}.lock`, () => withGoalExecutionLock(this.cwd, () => {
+    return withGoalRecordLock(this.cwd, id, () => withGoalExecutionLock(this.cwd, () => {
       const goal = GoalSchema.parse(transform(this.getSync(id)));
       if (goal.id !== id) throw new Error('Goal update cannot change its ID');
       writePrivateFile(filePath, JSON.stringify(goal));
@@ -140,7 +140,7 @@ export class GoalStore {
     const filePath = this.filePath(id);
     assertSafePath(filePath, false);
     const removed = join(this.cwd, '.takt', 'tmp', 'deleted-goals', randomUUID());
-    withFileLock(`${filePath}.lock`, () => withGoalExecutionLock(this.cwd, () => {
+    withGoalRecordLock(this.cwd, id, () => withGoalExecutionLock(this.cwd, () => {
       beforeDelete(this.getSync(id));
       ensurePrivateDirectory(dirname(removed));
       // 中身を消す途中で失敗しても一覧に半端なディレクトリを残さないよう、一覧の外へ一度で移してから消す。
