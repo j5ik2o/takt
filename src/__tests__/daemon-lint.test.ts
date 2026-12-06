@@ -30,6 +30,8 @@ describe('daemon lint prohibition rules', () => {
     'const { readSync } = await opendir(path);',
     "const sqlite = await import('node:sqlite'); sqlite['DatabaseSync'];",
     "const { DatabaseSync } = await import('node:sqlite');",
+    "const sqlite = await import('node:sqlite'); new sqlite.StatementSync();",
+    "const sqlite = await import('node:sqlite'); const db = new sqlite.DatabaseSync(':memory:'); db.closeSync();",
     'Atomics.wait(new Int32Array(), 0, 0);',
     'const { wait } = Atomics;',
     "const blocking = globalThis['Atomics'];",

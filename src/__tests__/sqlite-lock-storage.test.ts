@@ -1,6 +1,6 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,7 +12,7 @@ import { keyDatabasePath, lockKeyName, registryDatabasePath, type LockRoot } fro
 import {
   initializeLockRoot, issueLockKeys, recoverLockRoot, repositoryManagerKeys, reserveRepositoryLockKeys,
 } from '../infra/locks/registry.js';
-import { LockStorageUnavailableError } from '../infra/locks/sqliteLock.js';
+import { LockStorageUnavailableError, tryLockDatabase } from '../infra/locks/sqliteLock.js';
 import { FileAsyncLock, FileLockBusyError } from '../infra/daemon/lock.js';
 import { withFileLock } from '../infra/fs/file-lock.js';
 import { runPrivateFileExclusive } from '../shared/utils/private-file-lock.js';
@@ -210,15 +210,16 @@ describe('takt locks init', () => {
 });
 
 describe('generations', () => {
-  it('refuses a waiter whose request started before a recovery replaced the generation', async () => {
+  it('refuses a request that saw a generation a recovery has since replaced', async () => {
     await initializeLockRoot('repository', repository, [{ kind: 'tasks' }]);
-    const release = await acquireSqliteLocks(repository, [{ kind: 'tasks' }], { signal: signal(), timeoutMs: 100 });
-    const waiter = acquireSqliteLocks(repository, [{ kind: 'tasks' }], { signal: signal(), timeoutMs: 5000 });
-    const refused = expect(waiter).rejects.toThrow(/recovered into a new generation/);
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    const sqlite = await import('node:sqlite');
+    const busy = await acquireSqliteLocks(repository, [{ kind: 'tasks' }], { signal: signal(), timeoutMs: 100 });
+    const seen = tryLockDatabase(sqlite, repositoryRoot(), { kind: 'tasks' });
+    expect(seen.kind).toBe('busy');
+    await busy();
     await recoverLockRoot('repository', repository, [{ kind: 'tasks' }]);
-    await release();
-    await refused;
+    expect(() => tryLockDatabase(sqlite, repositoryRoot(), { kind: 'tasks' }, { requestedGeneration: seen.generation }))
+      .toThrow(/recovered into a new generation/);
     await expect(withSqliteLocks(repository, [{ kind: 'tasks' }], async () => 'new request', { signal: signal(), timeoutMs: 100 }))
       .resolves.toBe('new request');
   });
@@ -280,5 +281,40 @@ describe('every writer entry on SQLite locks', () => {
     expect(await files.markGoalTaskCompletionPublished(repository, { goalId: goal.id, taskName: 'task', status: 'completed' })).toBe(false);
     await new GoalStore(repository).delete(goal.id, () => {});
     expect(existsSync(join(repository, '.takt', 'goals', goal.id))).toBe(false);
+  });
+});
+
+describe('repository aliases', () => {
+  it('names the same 2b, 3 and 4 keys through a symbolic link to the repository', async () => {
+    const alias = join(base, 'alias');
+    symlinkSync(repository, alias, process.platform === 'win32' ? 'junction' : 'dir');
+    await initializeLockRoot('repository', repository, []);
+    await initializeLockRoot('config', config, []);
+    await reserveRepositoryLockKeys(config, alias);
+    const release = await acquireRepositoryAssignmentLocks(config, [repository], signal());
+    await expect(withRepositoryAssignmentLocks(config, [alias], signal(), async () => 'alias', { failIfLocked: true }))
+      .rejects.toBeInstanceOf(FileLockBusyError);
+    await release();
+    expect(await withGoalReferenceLock(config, alias, signal(), async () => 'reference')).toBe('reference');
+    const files = readdirSync(join(registryDatabasePath(configRoot()), '..', generationOf(configRoot())));
+    expect(files.sort()).toEqual(repositoryManagerKeys(repository).map((key) => `${lockKeyName(key)}.db`).sort());
+  });
+});
+
+describe('a lost registry', () => {
+  it('holds writes, is never recreated by a plain init, and is recovered only after every old holder released', async () => {
+    await initializeLockRoot('repository', repository, [{ kind: 'tasks' }]);
+    const oldHolder = await acquireSqliteLocks(repository, [{ kind: 'tasks' }], { signal: signal(), timeoutMs: 100 });
+    unlinkSync(registryDatabasePath(repositoryRoot()));
+    await expect(acquireSqliteLocks(repository, [{ kind: 'tasks' }], { signal: signal(), timeoutMs: 100 })).rejects.toThrow(/not initialized/);
+    await expect(initializeLockRoot('repository', repository, [{ kind: 'tasks' }])).rejects.toThrow(/registry .* is missing/);
+    expect(existsSync(registryDatabasePath(repositoryRoot()))).toBe(false);
+    await expect(recoverLockRoot('repository', repository, [{ kind: 'tasks' }])).rejects.toThrow(/still held/);
+    await oldHolder();
+    await recoverLockRoot('repository', repository, [{ kind: 'tasks' }]);
+    const newHolder = await acquireSqliteLocks(repository, [{ kind: 'tasks' }], { signal: signal(), timeoutMs: 100 });
+    await expect(acquireSqliteLocks(repository, [{ kind: 'tasks' }], { signal: signal(), timeoutMs: 100, failIfLocked: true }))
+      .rejects.toBeInstanceOf(FileLockBusyError);
+    await newHolder();
   });
 });
