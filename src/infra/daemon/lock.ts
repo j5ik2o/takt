@@ -6,6 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { AsyncLock, IoOptions } from '../../core/daemon/io.js';
 import { ensurePrivateDirectory, hasCode, readPrivateFile } from './privateFile.js';
 import { ioScope } from './io.js';
+import { assertNotMigratedLockPath } from '../../shared/utils/sqlite-lock-activation.js';
 import { observeProcess, readProcessOwner } from './process.js';
 
 const RETRY_MS = 25;
@@ -149,6 +150,7 @@ export class FileAsyncLock implements AsyncLock {
   async acquire(path: string, options: IoOptions & FileLockContentionOptions): Promise<() => Promise<void>> {
     const scope = ioScope(options);
     const absolute = resolve(path);
+    assertNotMigratedLockPath(absolute);
     let content: Buffer | undefined;
     let releaseLocal: (() => void) | undefined;
     let waitingForHolder = localQueues.has(absolute);

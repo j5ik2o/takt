@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { closeSync, fstatSync, linkSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync, type Stats } from 'node:fs';
 import { resolve } from 'node:path';
+import { assertNotMigratedLockPath } from '../../shared/utils/sqlite-lock-activation.js';
 import {
   getProcessIdentity, getSelfProcessIdentity, hasProcessIdentityMismatch, isProcessAlive,
   type ProcessIdentity,
@@ -260,6 +261,7 @@ export function withFileLock<T>(
   options?: { timeoutMs?: number; onAcquisitionError?: FileLockAcquisitionErrorHandler; directCreate?: boolean },
 ): T {
   const resolvedPath = resolve(lockPath);
+  assertNotMigratedLockPath(resolvedPath);
   if (heldLocks.has(resolvedPath)) throw new Error(`File lock: reentrant lock detected: ${lockPath}`);
   heldLocks.add(resolvedPath);
   try {
