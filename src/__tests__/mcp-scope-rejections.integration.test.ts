@@ -138,7 +138,7 @@ async function callDirector(name: string, input: Record<string, unknown>, turnAc
   const tellManager = vi.fn(async () => ({ managerId }));
   const unused = async (): Promise<never> => { throw new Error(`Unexpected director action for ${name}`); };
   const actions: DirectorStateActions = {
-    setQuestionRoute: unused, authorizeAddManager: () => {}, addManager: unused, fireManager: unused, tellManager,
+    setQuestionRoute: unused, authorizeAddManager: () => {}, authorizeFireManager: () => {}, addManager: unused, fireManager: unused, tellManager,
     withdrawManagerInquiry: unused, notifyHuman: unused,
   };
   const connection = await startLocalMcpConnection((_request, _connection, resources) => createObservedDirectorServer(
@@ -172,6 +172,11 @@ const NOT_IN_A_WORKSPACE = 'Manager does not belong to a workspace';
 
 /** 通る呼出しの守りを、下の PAIRS の同じ道具と共有する拒否。 */
 const REJECTIONS_SHARING_A_GUARD: Record<string, Omit<Pair, 'accepted'>> = {
+  'director の takt_fire_manager': {
+    tool: 'takt_fire_manager', condition: '担当の中の manager を指す、人の指示でない巡回のターン',
+    reason: 'Manager changes require a human message turn',
+    rejected: () => callDirectorInTurn('takt_fire_manager', { managerId }, 'patrol'),
+  },
   'director の takt_set_goal_question_route': {
     tool: 'takt_set_goal_question_route', condition: '人の指示でない巡回のターン',
     reason: NOT_A_HUMAN_INSTRUCTION,

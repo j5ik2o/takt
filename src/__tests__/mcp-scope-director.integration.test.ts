@@ -64,7 +64,7 @@ afterEach(() => { fsListeners.clear(); sandbox.dispose(); });
 
 function directorActions(): DirectorStateActions {
   return {
-    setQuestionRoute: vi.fn(async () => ({})), authorizeAddManager: vi.fn<() => void>(),
+    setQuestionRoute: vi.fn(async () => ({})), authorizeAddManager: vi.fn<() => void>(), authorizeFireManager: vi.fn<() => void>(),
     addManager: vi.fn(async () => ({ managerId })), fireManager: vi.fn(async () => ({ managerId })),
     tellManager: vi.fn(async () => ({ managerId })),
     withdrawManagerInquiry: vi.fn(async () => ({ status: 'withdrawn' as const })),
