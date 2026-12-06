@@ -2,8 +2,8 @@ import { DaemonWaitCommands } from './waitCommands.js';
 import { startEpicWatcher } from './epicWatcher.js';
 import { WatchGoalReader } from './watchers/goalReader.js';
 import { getErrorMessage } from '../../shared/utils/error.js';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { resolveGlobalConfigDirectory } from '../../infra/config/testConfigDirGuard.js';
 import { fileURLToPath } from 'node:url';
 import type { DaemonBus, DaemonResources, TurnRunner } from '../../core/daemon/ports.js';
 import { registerDaemonOwner, removeDaemonOwner, type DaemonOwner } from '../../infra/daemon/owner.js';
@@ -301,7 +301,7 @@ export async function startDaemon(options: {
 }
 
 export async function runDaemon(resident = false): Promise<void> {
-  const directory = await resolveDaemonConfigDirectory(process.env.TAKT_CONFIG_DIR || join(homedir(), '.takt'));
+  const directory = await resolveDaemonConfigDirectory(resolveGlobalConfigDirectory(process.env.TAKT_CONFIG_DIR));
   const io = { signal: new AbortController().signal, timeoutMs: 5000 };
   const identity = await readProcessOwner(process.pid, io);
   if (identity === undefined) throw new Error('Cannot identify daemon process');

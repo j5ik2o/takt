@@ -6,24 +6,34 @@
  * providers. The shared setup therefore isolates HOME before any test module loads,
  * refuses to start while HOME or TAKT_CONFIG_DIR still resolves to the real
  * directory, and rejects fs writes, renames, and deletions that reach it.
+ *
+ * CommonJS so that scripts/test-child-isolation.cjs can preload it into child
+ * processes without a TypeScript loader.
  */
-import fs from 'node:fs';
-import { syncBuiltinESMExports } from 'node:module';
-import { homedir, tmpdir, userInfo } from 'node:os';
-import { dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
-import { fileURLToPath } from 'node:url';
+const fs = require('node:fs');
+const { syncBuiltinESMExports } = require('node:module');
+const { homedir, tmpdir, userInfo } = require('node:os');
+const { dirname, isAbsolute, join, parse, relative, resolve, sep } = require('node:path');
+const { fileURLToPath } = require('node:url');
 
-const protectedDirectories = new Set<string>();
-let installed = false;
+// One state per process: a setup file and a preload may load this module as two instances.
+const state = globalThis[Symbol.for('takt.realUserHomeGuard')] ??= {
+  protectedDirectories: new Set(),
+  installed: false,
+  RealUserHomeAccessError: class RealUserHomeAccessError extends Error {},
+};
+const { protectedDirectories, RealUserHomeAccessError } = state;
 
 const realpathNative = fs.realpathSync.native;
 const readlinkOriginal = fs.readlinkSync;
 
 /** The OS gives up on a symlink chain at about this depth (ELOOP). */
 const MAX_SYMLINK_HOPS = 40;
+/** Path separators of this platform: a backslash is part of a file name on POSIX. */
+const SEPARATORS = sep === '\\' ? /[\\/]+/ : /\/+/;
 
 /** The target of `path` when it is a symlink, even a dangling one. */
-function readSymlinkTarget(path: string): string | undefined {
+function readSymlinkTarget(path) {
   try {
     return readlinkOriginal(path, 'utf-8');
   } catch {
@@ -36,7 +46,7 @@ function readSymlinkTarget(path: string): string | undefined {
  * before applying the next `..`. A dangling symlink is followed to its target,
  * because a write through it creates that target. A missing tail is kept as written.
  */
-export function resolveThroughExistingPrefix(path: string, hops = 0): string {
+function resolveThroughExistingPrefix(path, hops = 0) {
   const absolute = isAbsolute(path) ? path : `${process.cwd()}${sep}${path}`;
   try {
     // The OS resolves an existing path component by component already.
@@ -46,7 +56,7 @@ export function resolveThroughExistingPrefix(path: string, hops = 0): string {
   }
   const { root } = parse(absolute);
   let current = root;
-  for (const segment of absolute.slice(root.length).split(/[\\/]+/)) {
+  for (const segment of absolute.slice(root.length).split(SEPARATORS)) {
     if (segment === '' || segment === '.') continue;
     if (segment === '..') {
       current = dirname(current);
@@ -65,14 +75,14 @@ export function resolveThroughExistingPrefix(path: string, hops = 0): string {
   return current;
 }
 
-export function isWithinOrEqual(root: string, candidate: string): boolean {
+function isWithinOrEqual(root, candidate) {
   const rel = relative(root, candidate);
   return rel === '' || (!rel.startsWith(`..${sep}`) && rel !== '..' && !isAbsolute(rel));
 }
 
 /** The real `~/.takt`, from the account database so a redirected HOME cannot hide it. */
-export function detectRealUserTaktDirectories(initialHome: string | undefined): string[] {
-  const homes = new Set<string>();
+function detectRealUserTaktDirectories(initialHome) {
+  const homes = new Set();
   try {
     homes.add(userInfo().homedir);
   } catch {
@@ -83,7 +93,7 @@ export function detectRealUserTaktDirectories(initialHome: string | undefined): 
 }
 
 /** True when `path` is the protected directory, inside it, or one of its ancestors. */
-export function touchesProtectedDirectory(path: string, directories: Iterable<string> = protectedDirectories): boolean {
+function touchesProtectedDirectory(path, directories = protectedDirectories) {
   const candidates = [resolve(path), resolveThroughExistingPrefix(path)];
   for (const directory of directories) {
     for (const candidate of candidates) {
@@ -93,17 +103,15 @@ export function touchesProtectedDirectory(path: string, directories: Iterable<st
   return false;
 }
 
-export function protectDirectory(directory: string): void {
+function protectDirectory(directory) {
   protectedDirectories.add(resolveThroughExistingPrefix(directory));
 }
 
-export function unprotectDirectory(directory: string): void {
+function unprotectDirectory(directory) {
   protectedDirectories.delete(resolveThroughExistingPrefix(directory));
 }
 
-export class RealUserHomeAccessError extends Error {}
-
-function refuse(operation: string, path: string): never {
+function refuse(operation, path) {
   throw new RealUserHomeAccessError(
     `Refusing ${operation} on "${path}": it reaches the real user TAKT directory. `
     + 'Tests must run with HOME and TAKT_CONFIG_DIR pointing at a temporary directory.',
@@ -114,7 +122,7 @@ function refuse(operation: string, path: string): never {
  * Directory-level checks only apply to deletions and renames: removing an ancestor
  * removes the protected directory too. Writes are refused only inside it.
  */
-function assertAllowed(operation: string, path: unknown, ancestorMatters: boolean): void {
+function assertAllowed(operation, path, ancestorMatters) {
   if (typeof path !== 'string' && !(path instanceof URL) && !Buffer.isBuffer(path)) return;
   const text = path instanceof URL ? (path.protocol === 'file:' ? fileURLToPath(path) : '') : String(path);
   if (text === '') return;
@@ -128,15 +136,13 @@ function assertAllowed(operation: string, path: unknown, ancestorMatters: boolea
   }
 }
 
-function isWriteFlag(flags: unknown): boolean {
+function isWriteFlag(flags) {
   if (flags === undefined || flags === null) return false;
   if (typeof flags === 'number') return (flags & (fs.constants.O_WRONLY | fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_TRUNC | fs.constants.O_APPEND)) !== 0;
   return typeof flags === 'string' && /[wa+]/.test(flags);
 }
 
-type Rule = { readonly destructive: readonly number[]; readonly write: readonly number[]; readonly openFlags?: number };
-
-const RULES: Record<string, Rule> = {
+const RULES = {
   rm: { destructive: [0], write: [] },
   rmdir: { destructive: [0], write: [] },
   unlink: { destructive: [0], write: [] },
@@ -159,8 +165,8 @@ const RULES: Record<string, Rule> = {
   open: { destructive: [], write: [], openFlags: 1 },
 };
 
-function guard<T extends (...args: never[]) => unknown>(name: string, rule: Rule, original: T, async = false): T {
-  const wrapped = function (this: unknown, ...args: unknown[]): unknown {
+function guard(name, rule, original, async = false) {
+  return function (...args) {
     try {
       for (const index of rule.destructive) assertAllowed(name, args[index], true);
       for (const index of rule.write) assertAllowed(name, args[index], false);
@@ -171,25 +177,24 @@ function guard<T extends (...args: never[]) => unknown>(name: string, rule: Rule
     }
     return Reflect.apply(original, this, args);
   };
-  return wrapped as unknown as T;
 }
 
-/** Patch node:fs (callback, sync, and promises APIs) once per worker. */
-export function installRealUserHomeFsGuard(): void {
-  if (installed) return;
-  installed = true;
-  const target = fs as unknown as Record<string, unknown>;
-  const promises = fs.promises as unknown as Record<string, unknown>;
+/** Patch node:fs (callback, sync, and promises APIs) once per process or worker thread. */
+function installRealUserHomeFsGuard() {
+  if (state.installed) return;
+  state.installed = true;
+  const target = fs;
+  const promises = fs.promises;
   for (const [name, rule] of Object.entries(RULES)) {
     for (const key of [name, `${name}Sync`]) {
       const original = target[key];
-      if (typeof original === 'function') target[key] = guard(key, rule, original as (...args: never[]) => unknown);
+      if (typeof original === 'function') target[key] = guard(key, rule, original);
     }
     const original = promises[name];
-    if (typeof original === 'function') promises[name] = guard(`promises.${name}`, rule, original as (...args: never[]) => unknown, true);
+    if (typeof original === 'function') promises[name] = guard(`promises.${name}`, rule, original, true);
   }
   const createWriteStream = fs.createWriteStream;
-  target.createWriteStream = function (this: unknown, ...args: unknown[]): unknown {
+  target.createWriteStream = function (...args) {
     assertAllowed('createWriteStream', args[0], false);
     return Reflect.apply(createWriteStream, this, args);
   };
@@ -197,7 +202,7 @@ export function installRealUserHomeFsGuard(): void {
 }
 
 /** True when `path` resolves to the protected directory or somewhere inside it. */
-function isInsideProtectedDirectory(path: string): boolean {
+function isInsideProtectedDirectory(path) {
   const candidates = [resolve(path), resolveThroughExistingPrefix(path)];
   return [...protectedDirectories].some((directory) => candidates.some((candidate) => isWithinOrEqual(directory, candidate)));
 }
@@ -206,13 +211,13 @@ function isInsideProtectedDirectory(path: string): boolean {
  * Refuse to run while a home-like variable would make `<home>/.takt` the real
  * directory, or a config/temp directory lies inside it.
  */
-export function assertIsolatedUserDirectories(env: NodeJS.ProcessEnv = process.env): void {
-  const homes: Array<[string, string | undefined]> = [
+function assertIsolatedUserDirectories(env = process.env) {
+  const homes = [
     ['HOME', env.HOME],
     ['USERPROFILE', env.USERPROFILE],
     ['os.homedir()', homedir()],
   ];
-  const directories: Array<[string, string | undefined]> = [
+  const directories = [
     ['TAKT_CONFIG_DIR', env.TAKT_CONFIG_DIR],
     ['XDG_CONFIG_HOME', env.XDG_CONFIG_HOME],
     ['TMPDIR', env.TMPDIR],
@@ -232,3 +237,15 @@ export function assertIsolatedUserDirectories(env: NodeJS.ProcessEnv = process.e
     throw new RealUserHomeAccessError('Refusing to run tests: TAKT_CONFIG_DIR is not set to an isolated directory.');
   }
 }
+
+module.exports = {
+  RealUserHomeAccessError,
+  assertIsolatedUserDirectories,
+  detectRealUserTaktDirectories,
+  installRealUserHomeFsGuard,
+  isWithinOrEqual,
+  protectDirectory,
+  resolveThroughExistingPrefix,
+  touchesProtectedDirectory,
+  unprotectDirectory,
+};

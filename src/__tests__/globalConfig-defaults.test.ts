@@ -45,6 +45,8 @@ let taktEnvSnapshot: TaktEnvSnapshot;
 describe('loadGlobalConfig', () => {
   beforeEach(() => {
     taktEnvSnapshot = clearTaktEnv();
+    // A test process must name its config directory; this is the default one below the mocked home.
+    process.env.TAKT_CONFIG_DIR = join(testHomeDir, '.takt');
     invalidateGlobalConfigCache();
     mkdirSync(testHomeDir, { recursive: true });
   });

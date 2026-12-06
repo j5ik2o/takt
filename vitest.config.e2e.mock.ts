@@ -10,7 +10,7 @@ installNotificationSilence();
 export default defineConfig({
   test: {
     ...e2eBaseTestConfig,
-    setupFiles: ['scripts/test-notification-silence.cjs'],
+    setupFiles: ['scripts/test-child-isolation.cjs', 'scripts/test-notification-silence.cjs'],
     include: mockE2eSpecs,
   },
 });

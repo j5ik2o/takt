@@ -3,8 +3,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const osState = vi.hoisted(() => ({ homeDir: undefined as string | undefined }));
-
 const {
   mockCleanupImmediateSigintExit,
   mockErrorLog,
@@ -22,14 +20,6 @@ const {
   mockRunAllTasks: vi.fn().mockResolvedValue(undefined),
   mockStartUpdateCheckWorker: vi.fn(),
 }));
-
-vi.mock('node:os', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('node:os')>();
-  return {
-    ...actual,
-    homedir: () => osState.homeDir ?? actual.homedir(),
-  };
-});
 
 vi.mock('../app/cli/updateCheck.js', () => ({
   startUpdateCheckWorker: () => mockStartUpdateCheckWorker(),
@@ -71,7 +61,6 @@ describe('CLI entrypoint lazy loading', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.resetModules();
-    osState.homeDir = undefined;
     originalConfigDir = process.env.TAKT_CONFIG_DIR;
     temporaryRootDir = undefined;
     process.exitCode = undefined;
@@ -88,7 +77,6 @@ describe('CLI entrypoint lazy loading', () => {
     if (temporaryRootDir !== undefined) {
       rmSync(temporaryRootDir, { recursive: true, force: true });
     }
-    osState.homeDir = undefined;
     process.argv = [...originalArgv];
     process.exitCode = originalExitCode;
     vi.restoreAllMocks();
@@ -101,20 +89,6 @@ describe('CLI entrypoint lazy loading', () => {
     process.chdir(projectDir);
     temporaryRootDir = projectDir;
     return { projectDir, projectConfigDir, initialEntries: readdirSync(projectDir) };
-  }
-
-  function useDefaultHomeConfigDirectories(): {
-    homeDir: string;
-    projectConfigDir: string;
-    initialEntries: string[];
-  } {
-    const homeDir = mkdtempSync(join(tmpdir(), 'takt-cli-default-home-collision-'));
-    const projectConfigDir = join(homeDir, '.takt');
-    delete process.env.TAKT_CONFIG_DIR;
-    osState.homeDir = homeDir;
-    process.chdir(homeDir);
-    temporaryRootDir = homeDir;
-    return { homeDir, projectConfigDir, initialEntries: readdirSync(homeDir) };
   }
 
   function useSymlinkCollidingConfigDirectories(): {
@@ -207,22 +181,6 @@ describe('CLI entrypoint lazy loading', () => {
     expect(errorMessage).toMatch(/global.*project|project.*global/i);
     expect(errorMessage).toMatch(/TAKT_CONFIG_DIR.*different directory/i);
     expect(readdirSync(projectDir)).toEqual(initialEntries);
-    expect(process.exit).toHaveBeenCalledWith(1);
-  });
-
-  it('should fail before initialization when the default home config directory collides', async () => {
-    const { homeDir, projectConfigDir, initialEntries } = useDefaultHomeConfigDirectories();
-
-    await executeCli(['task description']);
-
-    expect(mockStartUpdateCheckWorker).not.toHaveBeenCalled();
-    expect(mockInitializeCliExecutionContext).not.toHaveBeenCalled();
-    expect(mockExecuteDefaultAction).not.toHaveBeenCalled();
-    expect(mockErrorLog).toHaveBeenCalledWith(expect.stringContaining(projectConfigDir));
-    const errorMessage = mockErrorLog.mock.calls[0]?.[0];
-    expect(errorMessage).toMatch(/global.*project|project.*global/i);
-    expect(errorMessage).toMatch(/TAKT_CONFIG_DIR.*different directory/i);
-    expect(readdirSync(homeDir)).toEqual(initialEntries);
     expect(process.exit).toHaveBeenCalledWith(1);
   });
 

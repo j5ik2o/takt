@@ -11,9 +11,14 @@ import {
 import { scaledMs } from './scripts/test-time-factor.mjs';
 import { isolateUserDirectoriesForTestRun } from './scripts/test-user-isolation.mjs';
 
+const require = createRequire(import.meta.url);
+const { installChildIsolation } = require('./scripts/test-child-isolation.cjs') as typeof import('./scripts/test-child-isolation.cjs');
+
 // Runs in the parent Vitest process before any worker exists, so threads,
-// forks, and their child processes all inherit the temporary user directories.
+// forks, and their child processes all inherit the temporary user directories
+// and the guard that keeps them out of the real TAKT directories.
 isolateUserDirectoriesForTestRun();
+installChildIsolation();
 
 export const srcTestInclude = [
   'src/__tests__/**/*.test.ts',
@@ -62,7 +67,6 @@ export const unitTestExcludes = [...itTestGlobs, ...itSerialTestGlobs];
 // TEST_TIME_FACTOR stretches every limit here on a loaded or slow machine.
 const testTimeout = scaledMs(120_000);
 
-const require = createRequire(import.meta.url);
 const { installNotificationSilence } = require('./scripts/test-notification-silence.cjs') as typeof import('./scripts/test-notification-silence.cjs');
 installNotificationSilence();
 
@@ -85,7 +89,7 @@ export const commonSrcTestConfig = {
   environment: 'node',
   globals: false,
   reporters: ['dot'],
-  setupFiles: ['scripts/test-notification-silence.cjs', 'src/__tests__/test-setup.ts'],
+  setupFiles: ['scripts/test-child-isolation.cjs', 'scripts/test-notification-silence.cjs', 'src/__tests__/test-setup.ts'],
   testTimeout,
   // Vitest's default, spelled out so that TEST_TIME_FACTOR reaches it.
   hookTimeout: scaledMs(10_000),

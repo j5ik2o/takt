@@ -9,22 +9,11 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   getConfigDirCollision,
-  getGlobalConfigDir,
   getProjectConfigDir,
 } from '../infra/config/paths.js';
-
-const osState = vi.hoisted(() => ({ homeDir: '' }));
-
-vi.mock('node:os', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('node:os')>();
-  return {
-    ...actual,
-    homedir: () => osState.homeDir,
-  };
-});
 
 describe('configuration directory collision detection', () => {
   let testRoot: string;
@@ -42,21 +31,7 @@ describe('configuration directory collision detection', () => {
     } else {
       process.env.TAKT_CONFIG_DIR = originalConfigDir;
     }
-    osState.homeDir = '';
     rmSync(testRoot, { recursive: true, force: true });
-  });
-
-  it('detects the default global and project directories when neither exists', () => {
-    const projectDir = join(testRoot, 'home');
-    mkdirSync(projectDir);
-    osState.homeDir = projectDir;
-
-    const projectConfigDir = getProjectConfigDir(projectDir);
-
-    expect(getGlobalConfigDir()).toBe(projectConfigDir);
-    expect(existsSync(projectConfigDir)).toBe(false);
-    expect(getConfigDirCollision(projectDir)).toBe(resolve(projectConfigDir));
-    expect(readdirSync(projectDir)).toEqual([]);
   });
 
   it('normalizes missing paths before comparing them', () => {
