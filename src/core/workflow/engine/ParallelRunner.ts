@@ -751,6 +751,7 @@ export class ParallelRunner {
     };
 
     const passedBeforeReportGates = new Set<string>();
+    const startedInVisit = new Set<string>();
     const subStepStartedAtByName = new Map<string, number>();
     const subStepInstructionByName = new Map<string, string>();
     const dynamicFacetIdentityPath = this.deps.getCurrentWorkflowStack?.() ?? [];
@@ -863,8 +864,9 @@ export class ParallelRunner {
               reviewerOperationOrigin(subStep.name),
             ),
             undefined,
-            { gateFailure },
+            { gateFailure, rerun: startedInVisit.has(subStep.name) },
           );
+          startedInVisit.add(subStep.name);
           const phase1Instruction = [subInstruction.text, resolveLiveInterventionPrompt(
             liveIntervention, liveDelivery, this.deps.engineOptions.language,
           )]

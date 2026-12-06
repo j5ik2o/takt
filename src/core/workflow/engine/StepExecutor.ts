@@ -1555,11 +1555,12 @@ export class StepExecutor {
     maxSteps: number | 'infinite',
     fallbackContext?: FallbackContext,
     transaction?: InstructionBuildTransaction,
-    parallelRetry?: { readonly gateFailure?: AgentResponse },
+    parallelRetry?: { readonly gateFailure?: AgentResponse; readonly rerun?: boolean },
   ): PreparedStepInstruction {
-    // A fallback retry never reads the failed output it is retrying, including a parallel sibling's (#379).
+    // A retry never reads a failed output as its previous response: a fallback retry, or a parallel
+    // sub-step rerun within the same parallel run, whose own or sibling's failure may be the latest output (#379).
     const priorOutput = getPreviousOutput(state);
-    const suppressPreviousResponse = (state.pendingFallback !== undefined || fallbackContext !== undefined)
+    const suppressPreviousResponse = (state.pendingFallback !== undefined || fallbackContext !== undefined || parallelRetry?.rerun === true)
       && (priorOutput?.status === 'error' || priorOutput?.status === 'rate_limited');
     const includePreviousResponse = !suppressPreviousResponse;
     if (includePreviousResponse) {
