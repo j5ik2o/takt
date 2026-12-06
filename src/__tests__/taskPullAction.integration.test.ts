@@ -1,0 +1,191 @@
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { throwawayGitEnv } from './helpers/throwaway-git-env.js';
+
+const uiSuccess = vi.fn();
+const uiError = vi.fn();
+vi.mock('../shared/ui/index.js', () => ({
+  success: (...args: unknown[]) => uiSuccess(...args),
+  error: (...args: unknown[]) => uiError(...args),
+  info: vi.fn(),
+  warn: vi.fn(),
+}));
+
+import { pullFromRemote } from '../features/tasks/list/taskPullAction.js';
+import type { TaskListItem } from '../infra/task/index.js';
+
+const BRANCH = 'task/pull-test';
+const CLONE_ONLY_BRANCH = 'feature/only-on-clone-origin';
+
+interface CloneRemoteState {
+  readonly remoteConfig: string;
+  readonly remoteRefs: string;
+  readonly trackingReflog: string;
+}
+
+function runGit(cwd: string, args: readonly string[]): string {
+  return execFileSync('git', [...args], { cwd, env: throwawayGitEnv(), encoding: 'utf-8', stdio: 'pipe' }).trim();
+}
+
+function readGit(cwd: string, args: readonly string[]): string {
+  const result = spawnSync('git', [...args], { cwd, env: throwawayGitEnv(), encoding: 'utf-8' });
+  return result.status === 0 ? result.stdout.trim() : '';
+}
+
+function commitFile(cwd: string, filename: string, content: string, message: string): string {
+  writeFileSync(join(cwd, filename), content, 'utf-8');
+  runGit(cwd, ['add', filename]);
+  runGit(cwd, ['commit', '-m', message]);
+  return runGit(cwd, ['rev-parse', 'HEAD']);
+}
+
+function readCloneRemoteState(cwd: string): CloneRemoteState {
+  return {
+    remoteConfig: readGit(cwd, ['config', '--local', '--get-regexp', '^remote\\.']),
+    remoteRefs: readGit(cwd, ['for-each-ref', 'refs/remotes']),
+    trackingReflog: readGit(cwd, ['reflog', 'show', '--format=%H %gs', `refs/remotes/origin/${CLONE_ONLY_BRANCH}`]),
+  };
+}
+
+function makeTask(projectDir: string, worktreePath: string, branch = BRANCH): TaskListItem {
+  return {
+    kind: 'completed',
+    name: 'pull-test',
+    branch,
+    createdAt: '2026-01-01T00:00:00Z',
+    filePath: join(projectDir, '.takt', 'tasks.yaml'),
+    content: 'Pull from remote with real git',
+    worktreePath,
+  };
+}
+
+interface Fixture {
+  readonly root: string;
+  readonly projectOrigin: string;
+  readonly seed: string;
+  readonly projectDir: string;
+  readonly worktreePath: string;
+  readonly cloneOnlyCommit: string;
+  readonly initialBranchCommit: string;
+}
+
+/**
+ * A project whose origin is `project-origin.git`, and a task clone on BRANCH whose own
+ * origin is `clone-origin.git`. CLONE_ONLY_BRANCH exists only on the clone's origin, so its
+ * commit is reachable in the clone only through refs/remotes/origin/*.
+ */
+function setupFixture(): Fixture {
+  const root = mkdtempSync(join(tmpdir(), 'takt-296-'));
+  const projectOrigin = join(root, 'project-origin.git');
+  const cloneOrigin = join(root, 'clone-origin.git');
+  const seed = join(root, 'seed');
+  const projectDir = join(root, 'project');
+  const worktreePath = join(root, 'clone');
+
+  runGit(root, ['init', '--bare', projectOrigin]);
+  runGit(root, ['init', '--bare', cloneOrigin]);
+  runGit(root, ['init', seed]);
+  runGit(seed, ['config', 'user.name', 'Test User']);
+  runGit(seed, ['config', 'user.email', 'test@example.invalid']);
+  commitFile(seed, 'base.txt', 'base\n', 'initial commit');
+  runGit(seed, ['branch', '-M', 'main']);
+
+  runGit(seed, ['checkout', '-b', CLONE_ONLY_BRANCH]);
+  const cloneOnlyCommit = commitFile(seed, 'clone-only.txt', 'clone only\n', 'commit only on clone origin');
+  runGit(seed, ['push', cloneOrigin, CLONE_ONLY_BRANCH]);
+
+  runGit(seed, ['checkout', 'main']);
+  runGit(seed, ['checkout', '-b', BRANCH]);
+  const initialBranchCommit = commitFile(seed, 'work.txt', 'v1\n', 'branch v1');
+  runGit(seed, ['push', projectOrigin, 'main', BRANCH]);
+  runGit(seed, ['push', cloneOrigin, 'main', BRANCH]);
+
+  runGit(root, ['clone', '--branch', 'main', projectOrigin, projectDir]);
+  runGit(root, ['clone', '--branch', BRANCH, cloneOrigin, worktreePath]);
+  runGit(worktreePath, ['config', 'user.name', 'Test User']);
+  runGit(worktreePath, ['config', 'user.email', 'test@example.invalid']);
+  const trackingRef = `refs/remotes/origin/${CLONE_ONLY_BRANCH}`;
+  runGit(worktreePath, ['update-ref', '-d', trackingRef]);
+  runGit(worktreePath, ['update-ref', '--create-reflog', '-m', 'fixture tracking entry', trackingRef, cloneOnlyCommit]);
+  expect(readCloneRemoteState(worktreePath).trackingReflog).toContain('fixture tracking entry');
+
+  return { root, projectOrigin, seed, projectDir, worktreePath, cloneOnlyCommit, initialBranchCommit };
+}
+
+function advanceProjectOrigin(fixture: Fixture, filename: string, content: string): string {
+  runGit(fixture.seed, ['checkout', '-B', BRANCH, `refs/heads/${BRANCH}`]);
+  const commit = commitFile(fixture.seed, filename, content, `advance ${filename}`);
+  runGit(fixture.seed, ['push', fixture.projectOrigin, `refs/heads/${BRANCH}:refs/heads/${BRANCH}`]);
+  return commit;
+}
+
+describe('pullFromRemote with real git (#296)', () => {
+  const roots: string[] = [];
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  afterEach(() => {
+    for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  });
+
+  function fixture(): Fixture {
+    const created = setupFixture();
+    roots.push(created.root);
+    return created;
+  }
+
+  it('fast-forwards from the project origin and keeps the clone origin and its tracking refs', () => {
+    const f = fixture();
+    const before = readCloneRemoteState(f.worktreePath);
+    const latest = advanceProjectOrigin(f, 'work.txt', 'v2\n');
+
+    const result = pullFromRemote(f.projectDir, makeTask(f.projectDir, f.worktreePath));
+
+    expect(readCloneRemoteState(f.worktreePath)).toEqual(before);
+    expect(readGit(f.worktreePath, ['rev-parse', `refs/remotes/origin/${CLONE_ONLY_BRANCH}`])).toBe(f.cloneOnlyCommit);
+    expect(result).toBe(true);
+    expect(runGit(f.worktreePath, ['rev-parse', 'HEAD'])).toBe(latest);
+    expect(runGit(f.projectDir, ['rev-parse', `refs/heads/${BRANCH}`])).toBe(latest);
+  });
+
+  it('keeps the clone origin and its tracking refs when the branch has diverged', () => {
+    const f = fixture();
+    advanceProjectOrigin(f, 'remote.txt', 'remote\n');
+    const localCommit = commitFile(f.worktreePath, 'local.txt', 'local\n', 'local diverge');
+    const before = readCloneRemoteState(f.worktreePath);
+
+    const result = pullFromRemote(f.projectDir, makeTask(f.projectDir, f.worktreePath));
+
+    expect(readCloneRemoteState(f.worktreePath)).toEqual(before);
+    expect(result).toBe(false);
+    expect(runGit(f.worktreePath, ['rev-parse', 'HEAD'])).toBe(localCommit);
+  });
+
+  it('keeps the clone origin and its tracking refs when the fetch fails', () => {
+    const f = fixture();
+    const before = readCloneRemoteState(f.worktreePath);
+
+    const result = pullFromRemote(f.projectDir, makeTask(f.projectDir, f.worktreePath, 'task/missing-on-project-origin'));
+
+    expect(readCloneRemoteState(f.worktreePath)).toEqual(before);
+    expect(result).toBe(false);
+    expect(runGit(f.worktreePath, ['rev-parse', 'HEAD'])).toBe(f.initialBranchCommit);
+  });
+
+  it('fast-forwards a clone without an origin and leaves it without remotes', () => {
+    const f = fixture();
+    runGit(f.worktreePath, ['remote', 'remove', 'origin']);
+    const latest = advanceProjectOrigin(f, 'work.txt', 'v2\n');
+
+    const result = pullFromRemote(f.projectDir, makeTask(f.projectDir, f.worktreePath));
+
+    expect(result).toBe(true);
+    expect(runGit(f.worktreePath, ['rev-parse', 'HEAD'])).toBe(latest);
+    expect(readCloneRemoteState(f.worktreePath)).toEqual({ remoteConfig: '', remoteRefs: '', trackingReflog: '' });
+  });
+});

@@ -1020,6 +1020,7 @@
     "src/__tests__/taskGit-auth.integration.test.ts",
     "src/__tests__/taskInstructionActions.test.ts",
     "src/__tests__/taskListSerializer.test.ts",
+    "src/__tests__/taskPullAction.integration.test.ts",
     "src/__tests__/taskPullAction.test.ts",
     "src/__tests__/taskPullRequestActions.test.ts",
     "src/__tests__/taskResultHandler.test.ts",
