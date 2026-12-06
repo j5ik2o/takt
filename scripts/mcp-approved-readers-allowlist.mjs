@@ -322,6 +322,7 @@ export const MCP_APPROVED_READER_ALLOWLIST = [
   { caller: "src/infra/goals/standalone-inquiries.ts", callee: "node:fs/promises", symbol: "realpath" },
   { caller: "src/infra/goals/store.ts", callee: "node:fs", symbol: "readdirSync" },
   { caller: "src/infra/goals/store.ts", callee: "node:fs/promises", symbol: "opendir" },
+  { caller: "src/infra/locks/registry.ts", callee: "node:fs/promises", symbol: "readdir" },
   { caller: "src/infra/managed-providers/generation.ts", callee: "node:fs/promises", symbol: "readFile" },
   { caller: "src/infra/managed-providers/generation.ts", callee: "node:fs/promises", symbol: "realpath" },
   { caller: "src/infra/managed-providers/package.ts", callee: "node:fs/promises", symbol: "readFile" },

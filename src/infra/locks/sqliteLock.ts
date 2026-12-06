@@ -125,8 +125,13 @@ export function tryLockDatabase(sqlite: SqliteModule, root: LockRoot, key: LockK
       release();
       throw new LockStorageUnavailableError(`Lock database was replaced after it was issued: ${path}`);
     }
+    // Read the registry again through its path, not the connection opened before: a registry recreated by a
+    // recovery while this attempt ran has a new generation, and the old connection would still see the old one.
     let current: string | undefined;
-    try { current = registryGeneration(registry, root); } catch (error) {
+    try {
+      const fresh = openRegistry(sqlite, root, registryBusyTimeoutMs);
+      try { current = registryGeneration(fresh, root); } finally { fresh.close(); }
+    } catch (error) {
       release();
       if (sqliteErrorCode(error) === SQLITE_BUSY || sqliteErrorCode((error as { cause?: unknown }).cause) === SQLITE_BUSY) return { kind: 'busy', generation };
       throw error;

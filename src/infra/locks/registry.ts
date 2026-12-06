@@ -1,5 +1,6 @@
 import { randomInt, randomUUID } from 'node:crypto';
-import { mkdir, open } from 'node:fs/promises';
+import { mkdir, open, readdir } from 'node:fs/promises';
+import { join } from 'node:path';
 import { resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { conversationId } from '../conversations/identity.js';
@@ -127,10 +128,57 @@ export async function issueLockKeys(root: LockRoot, keys: readonly LockKey[], at
 const SCHEMA = `CREATE TABLE meta (name TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
 CREATE TABLE keys (name TEXT PRIMARY KEY, token INTEGER NOT NULL, issued_at TEXT NOT NULL, attachment TEXT) STRICT;`;
 
+const generationName = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+async function directoryEntries(directory: string): Promise<string[]> {
+  try { return await readdir(directory); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
+}
+
+/** Every key database of every generation this root has ever had. */
+async function existingKeyDatabases(root: LockRoot): Promise<string[]> {
+  const storage = lockStorageDirectory(root);
+  const generations = (await directoryEntries(storage)).filter((name) => generationName.test(name));
+  const files = await Promise.all(generations.map(async (generation) =>
+    (await directoryEntries(join(storage, generation))).filter((name) => name.endsWith('.db')).map((name) => join(storage, generation, name))));
+  return files.flat();
+}
+
+/**
+ * Takes every existing key database at once, without waiting, and keeps them until `action` has published the new
+ * generation. A database another process still holds means the root is in use, and the recovery is refused.
+ */
+async function withEveryOldKeyHeld<T>(sqlite: SqliteModule, root: LockRoot, action: () => Promise<T>): Promise<T> {
+  const held: DatabaseSync[] = [];
+  try {
+    for (const path of await existingKeyDatabases(root)) {
+      const db = openExistingDatabase(sqlite, path, 0);
+      try { db.exec('BEGIN IMMEDIATE'); } catch (error) {
+        db.close();
+        throw new LockStorageUnavailableError(`A lock of the old generation is still held, so a TAKT process still uses ${root.directory}`, { cause: error });
+      }
+      held.push(db);
+    }
+    return await action();
+  } finally {
+    for (const db of held.reverse()) {
+      db.exec('ROLLBACK');
+      db.close();
+    }
+  }
+}
+
 /** Creates the registry of a never-used root and publishes its first generation in one transaction. */
 async function createRegistry(root: LockRoot): Promise<'initialized' | 'reused'> {
   await mkdir(lockStorageDirectory(root), { recursive: true, mode: 0o700 });
   const sqlite = await loadSqlite();
+  if ((await existingKeyDatabases(root)).length > 0 && !await isPublished(sqlite, root)) {
+    // Key databases without a published registry: this root was used and lost its registry. Only a recovery,
+    // run while every TAKT process is stopped, may create a registry here again.
+    throw new LockStorageUnavailableError(`The lock registry of ${root.directory} is missing although its lock databases exist`);
+  }
   if (!await createEmptyFile(registryDatabasePath(root))) {
     await waitUntil(() => {
       try { const registry = openRegistry(sqlite, root); try { registryGeneration(registry, root); return true; } finally { registry.close(); } }
@@ -150,6 +198,16 @@ async function createRegistry(root: LockRoot): Promise<'initialized' | 'reused'>
   return 'initialized';
 }
 
+async function isPublished(sqlite: SqliteModule, root: LockRoot): Promise<boolean> {
+  try {
+    const registry = openRegistry(sqlite, root);
+    try { registryGeneration(registry, root); return true; } finally { registry.close(); }
+  } catch (error) {
+    if (error instanceof LockStorageUnavailableError) return false;
+    throw error;
+  }
+}
+
 export type LockRootInitialization = 'initialized' | 'reused';
 
 /**
@@ -166,14 +224,15 @@ export async function initializeLockRoot(side: LockRootSide, directory: string, 
 }
 
 /**
- * Replaces a root's generation while every TAKT process is stopped, after a key database was lost.
+ * Replaces a root's generation while every TAKT process is stopped, after a key database or the registry was lost.
+ * It refuses while any key database of an old generation is still held, and holds all of them until it has published.
  * Every key the registry held, and every base key, gets a new database under a new generation directory with its
  * old attachment; no path of the old generation is reused, and a request that read the old generation is refused.
  */
 export async function recoverLockRoot(side: LockRootSide, directory: string, baseKeys: readonly LockKey[]): Promise<void> {
   const root = rootOf(side, directory);
-  await serialized(root, async () => {
-    const sqlite = await loadSqlite();
+  const sqlite = await loadSqlite();
+  await serialized(root, async () => withEveryOldKeyHeld(sqlite, root, async () => {
     const generation = randomUUID();
     await mkdir(generationDirectory(root, generation), { recursive: true, mode: 0o700 });
     if (await createEmptyFile(registryDatabasePath(root))) {
@@ -194,7 +253,7 @@ export async function recoverLockRoot(side: LockRootSide, directory: string, bas
     await issueNamesInRoot(root, [...previous, ...baseKeys
       .map((key) => ({ name: lockKeyName(key), attachment: null }))
       .filter(({ name }) => !previous.some((entry) => entry.name === name))]);
-  });
+  }));
 }
 
 /** The configuration-side keys of one repository manager: lifecycle (2b), assignment (3) and goal reference (4). */
