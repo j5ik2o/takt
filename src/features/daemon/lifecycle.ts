@@ -59,7 +59,8 @@ export async function ensureDaemon(options?: { retainConnection: true }): Promis
   };
   const directory = await resolveDaemonConfigDirectory(getGlobalConfigDir());
   const cliPath = daemonEntryPath();
-  const args = [cliPath];
+  // The daemon caps the startup log its fd 1 and fd 2 point at (#220).
+  const args = [cliPath, '--startup-log'];
   const owner = await readDaemonOwner(directory);
   if (owner !== undefined && await isDaemonOwnerRunning(owner, io())) {
     if (await isCurrentInstallation(owner, cliPath)) {
