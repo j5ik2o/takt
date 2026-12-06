@@ -126,8 +126,8 @@ describe('test user directory isolation', () => {
   });
 
   it('removes the isolated root when the process that created it exits', () => {
-    const env: NodeJS.ProcessEnv = { ...process.env };
-    delete env[ISOLATION_ROOT_ENV];
+    // '' rather than absent: the child-isolation hook re-adds an absent marker from this worker.
+    const env: NodeJS.ProcessEnv = { ...process.env, [ISOLATION_ROOT_ENV]: '' };
     const root = execFileSync(process.execPath, [
       '--input-type=module',
       '-e',
@@ -170,7 +170,7 @@ describe('test user directory isolation', () => {
         '--input-type=module',
         '-e',
         `import { isolateUserDirectoriesForTestRun } from ${JSON.stringify(isolationScript)}; isolateUserDirectoriesForTestRun();`,
-      ], { encoding: 'utf-8', env: { PATH: process.env.PATH, TMPDIR: tmp, TMP: tmp, TEMP: tmp, ...extra } });
+      ], { encoding: 'utf-8', env: { PATH: process.env.PATH, TMPDIR: tmp, TMP: tmp, TEMP: tmp, [ISOLATION_ROOT_ENV]: '', ...extra } });
 
       expect(result.status, `${tmp} ${JSON.stringify(extra)}`).not.toBe(0);
       expect(result.stderr).toContain('Refusing to isolate test user directories');

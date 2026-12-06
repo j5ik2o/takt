@@ -4,13 +4,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, beforeEach, vi } from 'vitest';
 import { clearTaktEnv, restoreTaktEnv, type TaktEnvSnapshot } from './helpers/taktEnv.js';
-import {
-  assertIsolatedUserDirectories,
-  detectRealUserTaktDirectories,
-  installRealUserHomeFsGuard,
-  protectDirectory,
-} from './helpers/realUserHomeGuard.js';
-import { ORIGINAL_HOME_ENV, ORIGINAL_TAKT_CONFIG_DIR_ENV } from '../../scripts/test-user-isolation.mjs';
+import { assertIsolatedUserDirectories } from '../../scripts/real-user-home-guard.cjs';
 import { testTimeFactor, withScaledWaitFor } from '../../scripts/test-time-factor.mjs';
 
 globalThis.console.Console = Console;
@@ -28,14 +22,9 @@ const TEST_TMPDIR = realpathSync(tmpdir());
 process.env.TMPDIR = TEST_TMPDIR;
 
 // vitest.config.shared.ts moved HOME, XDG_*, TMPDIR, and TAKT_CONFIG_DIR to a
-// temporary root before any worker started. Refuse to run if that did not
-// happen, and reject fs writes and deletions that still reach the real ~/.takt.
-for (const directory of detectRealUserTaktDirectories(process.env[ORIGINAL_HOME_ENV])) protectDirectory(directory);
-// A config dir the developer exported is real too. The runner refused to start
-// if the temporary directory was inside it, so protecting it never blocks test writes.
-const originalConfigDir = process.env[ORIGINAL_TAKT_CONFIG_DIR_ENV];
-if (originalConfigDir) protectDirectory(originalConfigDir);
-installRealUserHomeFsGuard();
+// temporary root before any worker started, and the scripts/test-child-isolation.cjs
+// setup file already rejects fs writes and deletions that reach the real ~/.takt.
+// Refuse to run if the move did not happen.
 assertIsolatedUserDirectories();
 
 if (shouldForceNoTty) {

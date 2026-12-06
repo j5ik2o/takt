@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createSharedCloneAbortable } from '../../infra/task/clone.js';
 import { resolveConfigValue } from '../../infra/config/index.js';
+import { assertTestConfigDirectory, isTestProcess } from '../../infra/config/testConfigDirGuard.js';
 import { resolveCentralWorktree } from '../../infra/task/centralWorktree.js';
 import { enterCentralExecution } from '../../shared/utils/child-process-env.js';
 import {
@@ -63,6 +64,7 @@ export function readCentralWorkerInput(argv: readonly string[] = process.argv): 
     ownerToken: requireEnvironment(CENTRAL_OWNER_TOKEN_ENV),
   };
   if (input.globalConfigDirectory === undefined || input.globalConfigDirectory.length === 0) throw new Error('TAKT_CONFIG_DIR is missing');
+  if (isTestProcess(process.env)) assertTestConfigDirectory(input.globalConfigDirectory);
   delete process.env.TAKT_CONFIG_DIR;
   return { ...input, globalConfigDirectory: input.globalConfigDirectory };
 }

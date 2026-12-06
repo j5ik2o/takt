@@ -256,6 +256,7 @@ function executeHeavyItFixture(
     mkdirSync(testDir, { recursive: true });
     mkdirSync(callerTestDir, { recursive: true });
     mkdirSync(join(root, 'scripts'));
+    writeFileSync(join(root, 'scripts/test-child-isolation.cjs'), '');
     writeFileSync(join(root, 'scripts/test-notification-silence.cjs'), '');
     writeFileSync(join(testDir, 'test-setup.ts'), '');
     writeFileSync(join(testDir, 'it-heavy-guard-target.test.ts'), 'test("requested", () => expect(1).toBe(1));');

@@ -285,6 +285,7 @@ export const fileSystemIntegrationTestFiles = Object.freeze([
   'src/__tests__/codex-interactive-session-recovery.integration.test.ts',
   'src/__tests__/codex-model-context-windows.test.ts',
   'src/__tests__/codex-skill-config.test.ts',
+  'src/__tests__/config-dir-test-guard.test.ts',
   'src/__tests__/config-parse-error-message.test.ts',
   'src/__tests__/config-path-collision.test.ts',
   'src/__tests__/context-window.test.ts',

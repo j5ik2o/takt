@@ -54,11 +54,15 @@ function existingRealTaktDirectories(env) {
   return candidates.filter((directory) => directory && existsSync(directory)).map((directory) => realpathSync.native(directory));
 }
 
+function isInside(directory, candidate) {
+  const rel = relative(directory, candidate);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
 /** Refuse before the first write when the inherited temporary directory lies inside a real TAKT directory. */
 function assertTemporaryDirectoryOutsideRealTakt(temporaryDirectory, env) {
   for (const directory of existingRealTaktDirectories(env)) {
-    const rel = relative(directory, temporaryDirectory);
-    if (rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))) {
+    if (isInside(directory, temporaryDirectory)) {
       throw new Error(
         `Refusing to isolate test user directories: the temporary directory "${temporaryDirectory}" lies inside `
         + `the TAKT directory "${directory}". Point TMPDIR outside it.`,
@@ -67,31 +71,27 @@ function assertTemporaryDirectoryOutsideRealTakt(temporaryDirectory, env) {
   }
 }
 
-export function isolateUserDirectoriesForTestRun(env = process.env) {
+/**
+ * Create the run's temporary root once, record the original HOME and
+ * TAKT_CONFIG_DIR, and point `directoriesFor(root)` at it. A nested config load
+ * reuses the existing root.
+ */
+function isolateTestRun(env, directoriesFor) {
   const existing = env[ISOLATION_ROOT_ENV];
-  if (existing && existsSync(existing)) return existing;
+  // A marker alone is not enough: a child spawned with an environment of its own
+  // inherits the marker but not the directories it names.
+  if (existing && existsSync(existing)
+    && Object.keys(directoriesFor(existing)).every((key) => env[key] && isInside(existing, env[key]))) return existing;
   // native: the OS spelling, so another case of the same name on a case-insensitive filesystem compares equal.
   const temporaryDirectory = realpathSync.native(tmpdir());
   assertTemporaryDirectoryOutsideRealTakt(temporaryDirectory, env);
   // Keep the prefix short: macOS limits Unix socket paths under TMPDIR to 104 bytes.
-  const root = realpathSync.native(mkdtempSync(join(temporaryDirectory, 'tt-')));
-  const home = join(root, 'h');
-  const directories = {
-    HOME: home,
-    USERPROFILE: home,
-    XDG_CONFIG_HOME: join(root, 'x', 'config'),
-    XDG_DATA_HOME: join(root, 'x', 'data'),
-    XDG_CACHE_HOME: join(root, 'x', 'cache'),
-    XDG_STATE_HOME: join(root, 'x', 'state'),
-    TMPDIR: join(root, 't'),
-    TMP: join(root, 't'),
-    TEMP: join(root, 't'),
-    TAKT_CONFIG_DIR: join(home, '.takt'),
-  };
+  // Already canonical: mkdtemp only appends a name to the resolved temporary directory.
+  const root = mkdtempSync(join(temporaryDirectory, 'tt-'));
   if (env[ORIGINAL_HOME_ENV] === undefined) env[ORIGINAL_HOME_ENV] = env.HOME ?? '';
   if (env[ORIGINAL_TAKT_CONFIG_DIR_ENV] === undefined) env[ORIGINAL_TAKT_CONFIG_DIR_ENV] = env.TAKT_CONFIG_DIR ?? '';
   if (env[ORIGINAL_HOME_ENV]) preserveToolLocations(env[ORIGINAL_HOME_ENV], env);
-  for (const [key, value] of Object.entries(directories)) {
+  for (const [key, value] of Object.entries(directoriesFor(root))) {
     mkdirSync(value, { recursive: true });
     env[key] = value;
   }
@@ -106,4 +106,31 @@ export function isolateUserDirectoriesForTestRun(env = process.env) {
     }
   });
   return root;
+}
+
+export function isolateUserDirectoriesForTestRun(env = process.env) {
+  return isolateTestRun(env, (root) => {
+    const home = join(root, 'h');
+    return {
+      HOME: home,
+      USERPROFILE: home,
+      XDG_CONFIG_HOME: join(root, 'x', 'config'),
+      XDG_DATA_HOME: join(root, 'x', 'data'),
+      XDG_CACHE_HOME: join(root, 'x', 'cache'),
+      XDG_STATE_HOME: join(root, 'x', 'state'),
+      TMPDIR: join(root, 't'),
+      TMP: join(root, 't'),
+      TEMP: join(root, 't'),
+      TAKT_CONFIG_DIR: join(home, '.takt'),
+    };
+  });
+}
+
+/**
+ * For runs that read provider credentials from the real HOME (E2E, eval):
+ * keep HOME, move only TAKT_CONFIG_DIR to a temporary root, and mark the run.
+ * The TAKT config gate and the child fs guard then refuse `<HOME>/.takt`.
+ */
+export function isolateTaktConfigForAuthenticatedTestRun(env = process.env) {
+  return isolateTestRun(env, (root) => ({ TAKT_CONFIG_DIR: join(root, '.takt') }));
 }

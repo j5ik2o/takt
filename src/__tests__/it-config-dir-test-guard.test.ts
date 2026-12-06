@@ -7,12 +7,13 @@
  * back to it, so the HOME-missing refusal is covered by the pure resolver test
  * in config-dir-test-guard.test.ts instead.
  */
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, execSync, fork, spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
+import { Worker } from 'node:worker_threads';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -70,6 +71,7 @@ describe('TAKT config directory in test processes', () => {
   let sentinelTakt: string;
   let allowedTakt: string;
   let before: Snapshot;
+  let allowedBefore: Snapshot;
   const timeline: Array<{ readonly event: string; readonly at: string }> = [];
 
   beforeEach(() => {
@@ -88,17 +90,30 @@ describe('TAKT config directory in test processes', () => {
     mkdirSync(allowedTakt, { recursive: true });
     timeline.length = 0;
     before = snapshotTree(sentinelHome);
-    timeline.push({ event: 'sentinel recorded', at: new Date().toISOString() });
+    allowedBefore = snapshotTree(allowedTakt);
+    timeline.push({ event: 'sentinel and allowed area recorded', at: new Date().toISOString() });
   });
 
   afterEach(() => {
     rmSync(root, { recursive: true, force: true });
   });
 
-  /** Compared before cleanup, so an exit-time removal cannot make the sentinel look untouched. */
-  function expectSentinelUnchanged(): void {
-    timeline.push({ event: 'sentinel compared', at: new Date().toISOString() });
-    expect(snapshotTree(sentinelHome), JSON.stringify(timeline)).toEqual(before);
+  /**
+   * Compare both areas before cleanup, so an exit-time removal cannot make them look
+   * untouched, and print the record so a passing run keeps it too.
+   */
+  function expectSentinelUnchanged(options: { readonly allowedWrites?: boolean } = {}): void {
+    const sentinel = snapshotTree(sentinelHome);
+    const allowed = snapshotTree(allowedTakt);
+    timeline.push({ event: 'sentinel and allowed area compared', at: new Date().toISOString() });
+    console.info(`[config-dir-guard] ${JSON.stringify({
+      test: expect.getState().currentTestName,
+      sentinel: { realpath: sentinel.realpath, entries: sentinel.entries.length },
+      allowed: { realpath: allowed.realpath, added: allowed.entries.length - allowedBefore.entries.length },
+      timeline,
+    })}`);
+    expect(sentinel, JSON.stringify(timeline)).toEqual(before);
+    if (options.allowedWrites !== true) expect(allowed, JSON.stringify(timeline)).toEqual(allowedBefore);
   }
 
   /**
@@ -212,7 +227,7 @@ describe('TAKT config directory in test processes', () => {
       expect(allowed).toContain('config.yaml');
       expect(allowed.filter((path) => /^projects[\\/][^\\/]+\.json$/.test(path))).toHaveLength(1);
       expect(allowed.filter((path) => /^workspaces[\\/][^\\/]+[\\/]workspace\.json$/.test(path))).toHaveLength(1);
-      expectSentinelUnchanged();
+      expectSentinelUnchanged({ allowedWrites: true });
     }, 120_000);
   });
 
@@ -286,7 +301,7 @@ describe('TAKT config directory in test processes', () => {
       const result = await connectMcp({ TAKT_CONFIG_DIR: allowedTakt });
 
       expect(result.connected, result.stderr).toBe(true);
-      expectSentinelUnchanged();
+      expectSentinelUnchanged({ allowedWrites: true });
     }, 60_000);
   });
 
@@ -318,6 +333,66 @@ describe('TAKT config directory in test processes', () => {
 
       expect(outcome.code, outcome.output).toBe(0);
       expect(readFileSync(target, 'utf-8')).toBe('overwritten\n');
+      expectSentinelUnchanged({ allowedWrites: true });
+    }, 30_000);
+  });
+
+  describe('child started with a replaced environment that has no marker', () => {
+    /** A child as a test might start one: PATH and a HOME only, no marker, no TAKT_CONFIG_DIR. */
+    const replacedEnv = (): NodeJS.ProcessEnv => ({ PATH: process.env.PATH, HOME: sentinelHome, USERPROFILE: sentinelHome });
+
+    function writeResolver(): string {
+      const script = join(root, 'resolve.mts');
+      writeFileSync(script, `import { getGlobalConfigDir } from ${JSON.stringify(join(repositoryRoot, 'src', 'infra', 'config', 'paths.ts'))};\n`
+        + 'process.stdout.write(getGlobalConfigDir());\n');
+      return script;
+    }
+
+    function syncOutcome(run: () => string): { code: number; output: string } {
+      try {
+        return { code: 0, output: run() };
+      } catch (error) {
+        const failed = error as { status?: number; stdout?: string; stderr?: string };
+        return { code: failed.status ?? -1, output: `${failed.stdout ?? ''}${failed.stderr ?? ''}` };
+      }
+    }
+
+    it.each(['spawn', 'spawnSync', 'execFileSync', 'execSync', 'fork'] as const)(
+      '%s carries the marker, so the child refuses to fall back to HOME/.takt',
+      async (method) => {
+        const script = writeResolver();
+        const args = ['--import', tsxLoader, script];
+        const options = { cwd: root, env: replacedEnv(), encoding: 'utf-8' as const, timeout: 30_000 };
+        const outcome = method === 'spawn'
+          ? await runChild(spawn(process.execPath, args, { cwd: root, env: replacedEnv(), stdio: ['ignore', 'pipe', 'pipe'] }), 30_000)
+          : method === 'fork'
+            ? await runChild(fork(script, [], { cwd: root, env: replacedEnv(), execArgv: ['--import', tsxLoader], silent: true }), 30_000)
+            : method === 'spawnSync'
+              ? (({ status, stdout, stderr }) => ({ code: status, output: `${stdout}${stderr}` }))(spawnSync(process.execPath, args, options))
+              : syncOutcome(() => method === 'execFileSync'
+                ? execFileSync(process.execPath, args, { ...options, stdio: 'pipe' })
+                : execSync([process.execPath, ...args].map((arg) => JSON.stringify(arg)).join(' '), { ...options, stdio: 'pipe' }));
+        timeline.push({ event: `${method} child ended ${outcome.code}`, at: new Date().toISOString() });
+
+        expect(outcome.code, outcome.output).not.toBe(0);
+        expect(outcome.output).toContain(MISSING);
+        expectSentinelUnchanged();
+      },
+      60_000,
+    );
+
+    it('a worker thread refuses a direct write into the protected directory', async () => {
+      const target = join(sentinelTakt, 'config.yaml');
+      const worker = new Worker(`require('node:fs').writeFileSync(${JSON.stringify(target)}, 'overwritten\\n')`, {
+        eval: true, env: { ...process.env, TEST_USER_ISOLATION_ORIGINAL_HOME: sentinelHome },
+      });
+      const error = await new Promise<unknown>((resolve) => {
+        worker.once('error', resolve);
+        worker.once('exit', () => resolve(undefined));
+      });
+      timeline.push({ event: 'worker ended', at: new Date().toISOString() });
+
+      expect(String(error)).toContain('it reaches the real user TAKT directory');
       expectSentinelUnchanged();
     }, 30_000);
   });
@@ -353,6 +428,20 @@ describe('TAKT config directory in test processes', () => {
 
       expect(outcome.code, outcome.output).toBe(0);
       expect(readdirSync(expected(home, cwd))).toContain('workers.json');
+      expectSentinelUnchanged({ allowedWrites: expected(home, cwd) === allowedTakt });
+    }, 90_000);
+
+    it('the CLI refuses to start in HOME when TAKT_CONFIG_DIR is unset, because HOME/.takt is also the project directory', async () => {
+      const { home } = prepare();
+      const outcome = await runChild(spawn(process.execPath, ['--import', tsxLoader, join(repositoryRoot, 'src', 'app', 'cli', 'index.ts'),
+        '--no-update-notifier', 'task description'], {
+        cwd: home, env: normalEnv(home, {}), stdio: ['ignore', 'pipe', 'pipe'],
+      }), 60_000);
+
+      expect(outcome.code, outcome.output).toBe(1);
+      expect(outcome.output).toContain(join(home, '.takt'));
+      expect(outcome.output).toMatch(/TAKT_CONFIG_DIR.*different directory/i);
+      expect(readdirSync(home)).toEqual([]);
       expectSentinelUnchanged();
     }, 90_000);
 

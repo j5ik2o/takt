@@ -5,7 +5,6 @@
  * For initialization with language selection, use initialization.ts.
  */
 
-import { homedir } from 'node:os';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { existsSync, mkdirSync, realpathSync } from 'node:fs';
 import type { Language } from '../../core/models/index.js';
@@ -14,6 +13,7 @@ import { getLanguageResourcesDir, getResourcesDir } from '../resources/index.js'
 
 import type { FacetKind } from '#faceted-prompting';
 import { REPERTOIRE_DIR_NAME } from './constants.js';
+import { resolveGlobalConfigDirectory } from './testConfigDirGuard.js';
 import {
   getProjectConfigDir as resolveProjectConfigDir,
   getProjectConfigPath as resolveProjectConfigPath,
@@ -39,10 +39,9 @@ export function withGlobalConfigDirOverride<T>(configDir: string, action: () => 
   }
 }
 
-/** Get takt global config directory (~/.takt or TAKT_CONFIG_DIR) */
+/** Get takt global config directory (~/.takt or TAKT_CONFIG_DIR); a test process must name a temporary one. */
 export function getGlobalConfigDir(): string {
-  if (globalConfigDirOverride !== undefined) return globalConfigDirOverride;
-  return process.env.TAKT_CONFIG_DIR || join(homedir(), '.takt');
+  return resolveGlobalConfigDirectory(globalConfigDirOverride ?? process.env.TAKT_CONFIG_DIR);
 }
 
 /** Get takt global personas directory (~/.takt/personas) */

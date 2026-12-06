@@ -10,6 +10,8 @@
 
 daemon 支持全局 `config.yaml` 和项目 `.takt/config.yaml` 指向普通文件的符号链接，包括由 home-manager 或 GNU Stow 管理的配置。目标必须是大小不超过 256 KiB 的普通文件。断开的链接和无效目标会导致错误；配置文件本身不存在时使用默认值。此支持仅限配置文件，不适用于 daemon 的其他私有文件。
 
+在测试进程中（由 Vitest 启动并设置了 `VITEST` 的进程），TAKT 不会回退到 `~/.takt`。请将 `TAKT_CONFIG_DIR` 设置为临时目录；未设置、为空，或指向真实的 `~/.takt` 时，TAKT 会在写入任何内容之前停止。
+
 ```yaml
 # ~/.takt/config.yaml
 language: en                  # UI 语言：'en' 或 'ja'

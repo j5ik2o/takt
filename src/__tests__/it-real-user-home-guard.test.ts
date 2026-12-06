@@ -23,10 +23,13 @@ import {
   protectDirectory,
   touchesProtectedDirectory,
   unprotectDirectory,
-} from './helpers/realUserHomeGuard.js';
+} from '../../scripts/real-user-home-guard.cjs';
 import {
   ISOLATION_ROOT_ENV, ORIGINAL_HOME_ENV, ORIGINAL_TAKT_CONFIG_DIR_ENV, isolateUserDirectoriesForTestRun,
 } from '../../scripts/test-user-isolation.mjs';
+
+// Another spelling of the temporary directory names the same directory.
+const caseInsensitiveFileSystem = tmpdir() !== tmpdir().toUpperCase() && existsSync(tmpdir().toUpperCase());
 
 describe('real user home guard', () => {
   let workspace: string;
@@ -179,23 +182,56 @@ describe('real user home guard', () => {
     expectFakeRealTaktIntact();
   });
 
-  it('refuses to create the isolated root when the temporary directory lies inside a real TAKT directory', () => {
+  /**
+   * Run the isolation in a child with TMPDIR at `tmp`. The child lists `tmp` itself,
+   * before its exit-time cleanup could remove a root it created.
+   */
+  function isolateInChild(tmp: string, extra: NodeJS.ProcessEnv): { status: number | null; stderr: string; listing: string[] } {
     const script = pathToFileURL(join(process.cwd(), 'scripts', 'test-user-isolation.mjs')).href;
+    // '' rather than absent: the child-isolation hook re-adds an absent marker from this worker.
+    const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, HOME: join(workspace, 'other-home'), TMPDIR: tmp, TMP: tmp, TEMP: tmp,
+      [ISOLATION_ROOT_ENV]: '', ...extra };
+    const result = spawnSync(process.execPath, [
+      '--input-type=module',
+      '-e',
+      `import { readdirSync } from 'node:fs'; import { isolateUserDirectoriesForTestRun } from ${JSON.stringify(script)};`
+        + 'let refused = false;'
+        + 'try { isolateUserDirectoriesForTestRun(); } catch (error) { process.stderr.write(error.message); refused = true; }'
+        + `process.stdout.write(JSON.stringify(readdirSync(${JSON.stringify(tmp)})));`
+        + 'process.exitCode = refused ? 3 : 0;',
+    ], { encoding: 'utf-8', env });
+    return { status: result.status, stderr: result.stderr, listing: JSON.parse(result.stdout || 'null') as string[] };
+  }
+
+  function expectRefusedBeforeFirstWrite(tmp: string, extra: NodeJS.ProcessEnv): void {
+    const label = `${tmp} ${JSON.stringify(extra)}`;
+    const result = isolateInChild(tmp, extra);
+    expect(result.status, `${label} ${result.stderr}`).toBe(3);
+    expect(result.stderr).toContain('Refusing to isolate test user directories');
+    expect(result.listing, label).toEqual([]);
+  }
+
+  function prepareTmpInsideRealTakt(): { tmpInsideRealTakt: string; linkToRealTakt: string } {
     const tmpInsideRealTakt = join(fakeRealTakt, 'tmp');
     const linkToRealTakt = join(workspace, 'tmp-link');
     unprotectDirectory(fakeRealTakt);
     mkdirSync(tmpInsideRealTakt);
     symlinkSync(tmpInsideRealTakt, linkToRealTakt, 'dir');
     protectDirectory(fakeRealTakt);
-    const run = (tmp: string, extra: NodeJS.ProcessEnv): ReturnType<typeof spawnSync> => {
-      const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, HOME: join(workspace, 'other-home'), TMPDIR: tmp, TMP: tmp, TEMP: tmp, ...extra };
-      return spawnSync(process.execPath, [
-        '--input-type=module',
-        '-e',
-        `import { isolateUserDirectoriesForTestRun } from ${JSON.stringify(script)}; isolateUserDirectoriesForTestRun();`,
-      ], { encoding: 'utf-8', env });
-    };
+    return { tmpInsideRealTakt, linkToRealTakt };
+  }
 
+  it('creates the isolated root inside an ordinary temporary directory, as the control for the refusals below', () => {
+    const tmp = join(workspace, 'ordinary-tmp');
+    mkdirSync(tmp);
+    const result = isolateInChild(tmp, { HOME: fakeRealHome });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.listing).toHaveLength(1);
+    expect(result.listing[0]).toMatch(/^tt-/);
+  });
+
+  it('refuses to create the isolated root when the temporary directory lies inside a real TAKT directory', () => {
+    const { tmpInsideRealTakt, linkToRealTakt } = prepareTmpInsideRealTakt();
     const linkedHome = join(workspace, 'linked-home');
     mkdirSync(linkedHome);
     symlinkSync(fakeRealTakt, join(linkedHome, '.takt'), 'dir');
@@ -206,21 +242,21 @@ describe('real user home guard', () => {
       // The TAKT directory itself is a symlink.
       [tmpInsideRealTakt, { HOME: linkedHome }],
     ];
-    const misspelledTmp = join(fakeRealHome, '.TAKT', 'tmp');
-    if (existsSync(misspelledTmp)) {
-      // Case-insensitive filesystem: another spelling names the same directory.
-      cases.push([misspelledTmp, { HOME: fakeRealHome }]);
-      cases.push([tmpInsideRealTakt, { TAKT_CONFIG_DIR: join(fakeRealHome, '.TAKT') }]);
-    }
 
-    for (const [tmp, extra] of cases) {
-      const result = run(tmp, extra);
-      expect(result.status, `${tmp} ${JSON.stringify(extra)}`).not.toBe(0);
-      expect(String(result.stderr)).toContain('Refusing to isolate test user directories');
-    }
-
+    for (const [tmp, extra] of cases) expectRefusedBeforeFirstWrite(tmp, extra);
     expectFakeRealTaktIntact();
   });
+
+  // Reported as skipped on a case-sensitive filesystem (Linux CI) instead of passing silently.
+  it.skipIf(!caseInsensitiveFileSystem)(
+    'refuses another spelling of the real TAKT directory on a case-insensitive filesystem',
+    () => {
+      const { tmpInsideRealTakt } = prepareTmpInsideRealTakt();
+      expectRefusedBeforeFirstWrite(join(fakeRealHome, '.TAKT', 'tmp'), { HOME: fakeRealHome });
+      expectRefusedBeforeFirstWrite(tmpInsideRealTakt, { TAKT_CONFIG_DIR: join(fakeRealHome, '.TAKT') });
+      expectFakeRealTaktIntact();
+    },
+  );
 
   it('hands child processes the isolated HOME, XDG, TMPDIR, and TAKT config dir from before the workers started', () => {
     const output = execFileSync(process.execPath, [
@@ -239,8 +275,8 @@ describe('real user home guard', () => {
 
   it('removes the isolated root when the process that created it exits', () => {
     const script = pathToFileURL(join(process.cwd(), 'scripts', 'test-user-isolation.mjs')).href;
-    const env: NodeJS.ProcessEnv = { ...process.env };
-    delete env[ISOLATION_ROOT_ENV];
+    // '' rather than absent: the child-isolation hook re-adds an absent marker from this worker.
+    const env: NodeJS.ProcessEnv = { ...process.env, [ISOLATION_ROOT_ENV]: '' };
     const root = execFileSync(process.execPath, [
       '--input-type=module',
       '-e',
