@@ -225,6 +225,7 @@
     "src/__tests__/daemon-wait-command.integration.test.ts",
     "src/__tests__/daemon-watch-goal-reader.test.ts",
     "src/__tests__/daemon-watch-goals.integration.test.ts",
+    "src/__tests__/daemon-bounded-stdio.integration.test.ts",
     "src/__tests__/daemon-watchers.test.ts",
     "src/__tests__/deepseek-harness-client.test.ts",
     "src/__tests__/deepseek-harness-config.test.ts",
