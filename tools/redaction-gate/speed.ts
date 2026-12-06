@@ -75,8 +75,8 @@ const record = (row: Row) => {
 };
 const note = (l: number) => (loads.push(l), l);
 const onlyAt = process.argv.indexOf('--only');
-/** `--only <prefix>`: measure the shapes whose name starts with it. */
-const wanted = (name: string) => onlyAt < 0 || name.startsWith(process.argv[onlyAt + 1]!);
+/** `--only <prefix>`: measure the shapes whose name starts with it (spaces and commas in names written as `_`). */
+const wanted = (name: string) => onlyAt < 0 || name.replace(/[ ,]/g, '_').startsWith(process.argv[onlyAt + 1]!);
 
 async function gate(base: Impl, cand: Impl, reps: number): Promise<void> {
   for (const [name, head, line] of [...SHAPES, OPEN_233]) {
