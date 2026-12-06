@@ -145,6 +145,13 @@ describe('CLI errors carry the running takt version', () => {
     expect(result.stderr.trimEnd().split('\n').at(-1)!.endsWith(` ${note}`), result.stderr).toBe(true);
   });
 
+  it('ends the unconfirmed locks init refusal on stderr with the running version', () => {
+    const result = runCli('locks', 'init');
+
+    expect(result.status, result.stderr).toBe(1);
+    expect(lineContaining(result.stderr, 'pass --confirm-stopped').endsWith(` ${note}`), result.stderr).toBe(true);
+  });
+
   it('ends the invalid facet type error on stderr with the running version', () => {
     const result = runCli('eject', 'no-such-type', 'name');
 

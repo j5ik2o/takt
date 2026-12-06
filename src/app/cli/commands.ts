@@ -414,7 +414,7 @@ program.command('locks').description('Manage the SQLite lock storage')
   .option('--recover', 'Replace the lock storage after a lock database was lost')
   .action(async (repository: string | undefined, opts: { confirmStopped?: boolean; recover?: boolean }) => {
     if (opts.confirmStopped !== true) {
-      process.stderr.write('takt locks init changes shared lock storage. Stop every TAKT process for this repository and configuration, then pass --confirm-stopped.\n');
+      process.stderr.write(`${withTaktVersion('takt locks init changes shared lock storage. Stop every TAKT process for this repository and configuration, then pass --confirm-stopped.')}\n`);
       process.exitCode = 1;
       return;
     }
