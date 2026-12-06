@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { DirectorRegistrationDecisionSchema, type ApprovedDirectorGoal, type DirectorRegistrationContext,
   type DirectorRegistrationDecision, type DirectorRegistrationProgress } from '../../core/daemon/goalRegistration.js';
 import { FileEventStore } from '../../infra/daemon/eventStore.js';
-import { registerReservedGoal } from '../../infra/goals/service.js';
+import { commitGoalRegistrationUnderLifecycleLock, prepareGoalRegistration, type PreparedGoalRegistration } from '../../infra/goals/registrationBoundary.js';
 import { validateGoalBranchReferences } from '../../infra/goals/git.js';
 import { createEpic, addEpicMember } from '../../infra/epics/service.js';
 import { conversationId } from '../../infra/conversations/identity.js';
@@ -45,14 +45,37 @@ export async function registerDirectorGoal(configDirectory: string, owner: Manag
   return events.withDirectorRegistrationLock(context.operationId, signal, async () => {
     const proposal = await requireProposal(events, context, signal);
     if (conversationId(owner) !== proposal.managerId) throw new Error('Director proposal belongs to another manager');
-    const repositoryDirectories = decision.kind === 'epic' ? decision.members.map((member) => member.repositoryDirectory)
-      : [proposal.repositoryDirectory];
-    const managers = [proposal.managerId, ...repositoryDirectories.map((repositoryDirectory) => conversationId({ kind: 'repository', repositoryDirectory }))];
+    const members = decision.kind === 'return' ? []
+      : decision.kind === 'goal'
+        ? [{ repositoryDirectory: proposal.repositoryDirectory, acceptanceCriteriaIndices: proposal.summary.acceptanceCriteria.map((_, index) => index) }]
+        : decision.members;
+    // A saved outcome is returned as it is, so a repeated call prepares nothing.
+    const resuming = await events.readDirectorRegistration(context.operationId, signal) !== undefined;
+    const prepared: { readonly goal: DirectorRegistrationProgress['goals'][number]; readonly registration: PreparedGoalRegistration }[] = [];
+    if (!resuming) {
+      const assignment = await resolveCurrentManagerAssignment(owner, configDirectory);
+      validateDirectorRegistrationDecision(proposal, assignment, decision);
+      for (const member of members) {
+        await resolveAssignedProjectRoot(member.repositoryDirectory, assignment);
+        validateGoalBranchReferences(member.repositoryDirectory, proposal.summary.startBranch, proposal.summary.integrationBranch);
+      }
+    }
+    // The proposal, its owner and (for a new registration) the assignment matched.
+    authorize();
+    if (!resuming) {
+      // Formal verification and Git fetch run before any lifecycle lock; the commit checks the refs and the assignment again.
+      for (const member of members) {
+        const goal = { ...member, id: randomUUID() };
+        prepared.push({ goal, registration: await prepareGoalRegistration('reserved', {
+          ...goalContent(proposal, goal.acceptanceCriteriaIndices), cwd: goal.repositoryDirectory, id: goal.id,
+          creationOrigin: 'director', directorProposal: { conversationId: proposal.directorConversationId, revision: proposal.revision },
+        }, signal) });
+      }
+    }
+    const managers = [proposal.managerId, ...members.map(({ repositoryDirectory }) => conversationId({ kind: 'repository', repositoryDirectory }))];
     return withManagerLifecycleLocks(configDirectory, managers, signal, async () => {
       const previous = await events.readDirectorRegistration(context.operationId, signal);
       if (previous !== undefined) {
-        // The proposal and its owner matched; the saved outcome was checked against the assignment when it was made.
-        authorize();
         if (previous.state === 'running') {
           const recovered = await reconcileRegistration(configDirectory, context, previous);
           await events.saveDirectorRegistration(context.operationId, recovered);
@@ -66,20 +89,11 @@ export async function registerDirectorGoal(configDirectory: string, owner: Manag
         const assignment = await resolveCurrentManagerAssignment(owner, configDirectory);
         validateDirectorRegistrationDecision(proposal, assignment, decision);
         if (decision.kind === 'return') {
-          authorize();
           progress = { ...progress, state: 'returned' };
           await events.saveDirectorRegistration(context.operationId, progress);
           return progress;
         }
-        const members = decision.kind === 'goal'
-          ? [{ repositoryDirectory: proposal.repositoryDirectory, acceptanceCriteriaIndices: proposal.summary.acceptanceCriteria.map((_, index) => index) }]
-          : decision.members;
-        for (const member of members) {
-          await resolveAssignedProjectRoot(member.repositoryDirectory, assignment);
-          validateGoalBranchReferences(member.repositoryDirectory, proposal.summary.startBranch, proposal.summary.integrationBranch);
-        }
-        authorize();
-        progress.goals = members.map((member) => ({ ...member, id: randomUUID() }));
+        progress.goals = prepared.map(({ goal }) => goal);
         await events.saveDirectorRegistration(context.operationId, progress);
         if (decision.kind === 'epic') {
           if (assignment.kind !== 'workspace') throw new Error('Workspace required');
@@ -93,13 +107,12 @@ export async function registerDirectorGoal(configDirectory: string, owner: Manag
           progress = { ...progress, epicId: epic.id };
           await events.saveDirectorRegistration(context.operationId, progress);
         }
-        for (const goal of progress.goals) {
+        for (const { goal, registration } of prepared) {
           progress = { ...progress, operation: 'goal' };
           await events.saveDirectorRegistration(context.operationId, progress);
-          await registerReservedGoal({
-            ...goalContent(proposal, goal.acceptanceCriteriaIndices), cwd: goal.repositoryDirectory, id: goal.id,
-            creationOrigin: 'director', directorProposal: { conversationId: proposal.directorConversationId, revision: proposal.revision },
-          }, signal);
+          // The outer lock already holds L_mgr of this repository; the commit takes only its assignment lock.
+          await commitGoalRegistrationUnderLifecycleLock(registration,
+            { kind: 'director_registration', configDirectory, expectedManagerId: proposal.managerId }, signal);
           progress = { ...progress, createdGoalIds: [...progress.createdGoalIds, goal.id] };
           await events.saveDirectorRegistration(context.operationId, progress);
           if (progress.epicId !== undefined && assignment.kind === 'workspace') {

@@ -21,7 +21,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { ConversationIpcClient } from '../features/manager/conversationIpcClient.js';
 import { ConversationTransferReceiver } from '../features/manager/conversationTransferReceiver.js';
 import * as frames from '../features/daemon/conversationFrames.js';
-import * as goalService from '../infra/goals/service.js';
+import * as goalRegistrationBoundary from '../infra/goals/registrationBoundary.js';
 import * as goalGit from '../infra/goals/git.js';
 import * as goalGitCommand from '../infra/goals/git-command.js';
 import * as formalVerification from '../infra/formal-spec/formalSpecVerifier.js';
@@ -134,10 +134,12 @@ function enableRegistrationVerification() {
   invalidateResolvedConfigCache(repository);
   vi.spyOn(goalGit, 'validateGoalBranchReferences').mockImplementation(() => {});
   vi.spyOn(goalGit, 'prepareGoalBranch').mockResolvedValue({
-    branch: goalRecord().branch, startBranch: 'main', integrationBranch: 'main', commit: 'a'.repeat(40),
+    branch: goalRecord().branch, startBranch: 'main', startRef: 'refs/heads/main', startCommit: 'a'.repeat(40),
+    integrationBranch: 'main', commit: 'a'.repeat(40),
   });
   vi.spyOn(goalGit, 'createGoalBranch').mockImplementation(() => {});
   vi.spyOn(goalGitCommand, 'runGoalGit').mockResolvedValue({ output: Buffer.alloc(0), truncated: false, code: 0 });
+  vi.spyOn(goalGitCommand, 'goalGitText').mockResolvedValue('a'.repeat(40));
   return vi.spyOn(formalVerification, 'runFormalSpecVerification').mockResolvedValue({
     verdict: 'passed', verificationStarted: true, quint: { status: 'passed' }, alloy: { status: 'passed' },
   });
@@ -1959,7 +1961,7 @@ it('continues ordinary TUI consultation without saving or displaying an unsolici
   const summary = { objective: 'Unsolicited proposal', outOfScope: [], acceptanceCriteria: ['done'], constraints: [] };
   const generate = vi.fn(async (_input: ManagerTurnInput) => ({ message: 'Use /make-goal', summary, sessionId: 'session', assignment }));
   doubles.resolve.mockResolvedValue({ provider: 'mock', model: null, language: 'en', contextKey: 'test', executor: { execute: generate } });
-  const registration = vi.spyOn(goalService, 'registerReservedGoal');
+  const registration = vi.spyOn(goalRegistrationBoundary, 'registerGoalAtBoundary');
   await client.connect(); await complete();
   const app = render(createElement(ManagerView, { cwd: repository, lang: 'en', client, assignment, initialDiagnostics: [], onExit() {} }));
   await waitFor(() => expect(app.lastFrame()).toContain('CSV出力'));
@@ -1986,7 +1988,7 @@ it('regenerates with /make-goal on the same screen and registers the new proposa
   const summary = { objective: 'Replacement JSON export', outOfScope: ['CSV'], acceptanceCriteria: ['JSON exists'], constraints: [] };
   const generate = vi.fn(async (_input: ManagerTurnInput) => ({ message: 'Replacement ready', summary, sessionId: 'session', assignment }));
   doubles.resolve.mockResolvedValue({ provider: 'mock', model: null, language: 'en', contextKey: 'test', executor: { execute: generate } });
-  const registration = vi.spyOn(goalService, 'registerReservedGoal');
+  const registration = vi.spyOn(goalRegistrationBoundary, 'registerGoalAtBoundary');
   await client.connect(); await complete();
   const app = render(createElement(ManagerView, { cwd: repository, lang: 'en', client, assignment, initialDiagnostics: [], onExit() {} }));
   await waitFor(() => expect(app.lastFrame()).toContain('CSV出力'));
@@ -2018,7 +2020,7 @@ it('regenerates with /make-goal on the same screen and registers the new proposa
   expect(humanTurnText(generate.mock.calls[0]![0].prompt)).toBe(getLabel('manager.goSummaryRequest', 'en'));
   expect(registration).not.toHaveBeenCalled();
   expect((await new GoalStore(repository).list()).goals).toEqual([]);
-  registration.mockImplementation(async ({ id, objective, outOfScope, acceptanceCriteria, constraints }) => {
+  registration.mockImplementation(async ({ input: { id, objective, outOfScope, acceptanceCriteria, constraints } }) => {
     const goal = { ...goalRecord(), id, objective, outOfScope, acceptanceCriteria, constraints }; saveGoal(goal); return goal;
   });
   app.stdin.write('\x1b[A');
@@ -2043,7 +2045,7 @@ it.each(['response', 'transfer'] as const)('approves the displayed proposal once
     if (phase === 'transfer') { const held = heldRead(read, entered, released); request?.enqueueSnapshot?.(held); return held; }
     entered.release(); await released.promise; request?.enqueueSnapshot?.(read); return read;
   });
-  const registration = vi.spyOn(goalService, 'registerReservedGoal').mockImplementation(async ({ id, objective, outOfScope, acceptanceCriteria, constraints }) => {
+  const registration = vi.spyOn(goalRegistrationBoundary, 'registerGoalAtBoundary').mockImplementation(async ({ input: { id, objective, outOfScope, acceptanceCriteria, constraints } }) => {
     const goal = { ...goalRecord(), id, objective, outOfScope, acceptanceCriteria, constraints }; saveGoal(goal); return goal;
   });
   const app = render(createElement(ManagerView, { cwd: repository, lang: 'en', client, assignment, initialDiagnostics: [], onExit() {} }));
@@ -2188,7 +2190,7 @@ it.each([
   doubles.resolve.mockResolvedValue({ provider: 'mock', model: null, language: 'en', contextKey: 'test', executor: {
     execute: async () => ({ message: 'updated', summary: pending.summary, sessionId: 'session', assignment }),
   } });
-  const registration = vi.spyOn(goalService, 'registerReservedGoal').mockImplementation(async ({ id }) => {
+  const registration = vi.spyOn(goalRegistrationBoundary, 'registerGoalAtBoundary').mockImplementation(async ({ input: { id } }) => {
     const goal = { ...goalRecord(), ...pending.summary, id }; saveGoal(goal); return goal;
   });
   const trace: Array<{ kind: string; transferId?: string; requestId?: string }> = [];

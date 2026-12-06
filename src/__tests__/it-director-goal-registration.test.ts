@@ -13,12 +13,14 @@ import { DaemonRouting } from '../features/daemon/routing.js';
 import { ConversationStateStore } from '../infra/daemon/conversationStateStore.js';
 import { DaemonNotifications } from '../infra/daemon/notifications.js';
 import { FileEventStore } from '../infra/daemon/eventStore.js';
-import { createWorkspace } from '../infra/config/global/workspaceRegistry.js';
+import { createWorkspace, removeWorkspaceRepository } from '../infra/config/global/workspaceRegistry.js';
 import { getGlobalConfigDir } from '../infra/config/paths.js';
 import { GoalStore } from '../infra/goals/store.js';
 import { EpicStore } from '../infra/epics/store.js';
 import { StandaloneInquiryStore } from '../infra/goals/standalone-inquiries.js';
-import * as goalService from '../infra/goals/service.js';
+import * as boundary from '../infra/goals/registrationBoundary.js';
+import * as lifecycleLocks from '../infra/conversations/managerLifecycleLock.js';
+import { registerReservedGoal } from '../infra/goals/registrationService.js';
 import * as epicService from '../infra/epics/service.js';
 import * as notifications from '../features/manager/notifications.js';
 import * as autoRun from '../features/manager/autoRun.js';
@@ -381,10 +383,71 @@ it.each(['goal', 'epic'] as const)('preserves completed %s identities after recr
     .toEqual(progress.epicId === undefined ? [] : [progress.epicId]);
 });
 
+it('prepares every member before the lifecycle locks and commits each goal without taking a lifecycle lock again', async () => {
+  const f = await fixture();
+  const order: string[] = [];
+  const lockOnce = lifecycleLocks.withManagerLifecycleLock;
+  const originalPrepare = boundary.prepareGoalRegistration;
+  vi.spyOn(boundary, 'prepareGoalRegistration').mockImplementation(async (mode, input, signal) => {
+    // A held repository lifecycle lock would make this wait for its 5-second timeout and fail.
+    await lockOnce(f.directory, conversationId({ kind: 'repository', repositoryDirectory: input.cwd }), signal, async () => {});
+    order.push('prepare');
+    return originalPrepare(mode, input, signal);
+  });
+  const originalCommit = boundary.commitGoalRegistrationUnderLifecycleLock;
+  vi.spyOn(boundary, 'commitGoalRegistrationUnderLifecycleLock').mockImplementation(async (prepared, context, signal) => {
+    order.push('commit');
+    return originalCommit(prepared, context, signal);
+  });
+  const lifecycle = vi.spyOn(lifecycleLocks, 'withManagerLifecycleLock');
+  const startedAt = Date.now();
+
+  expect((await f.register(f.epicDecision)).isError).not.toBe(true);
+
+  expect(Date.now() - startedAt).toBeLessThan(5_000);
+  expect(order).toEqual(['prepare', 'prepare', 'commit', 'commit']);
+  expect(lifecycle).not.toHaveBeenCalled();
+  expect(await f.progress()).toMatchObject({ state: 'completed', createdGoalIds: expect.any(Array) });
+});
+
+it('refuses a goal whose start branch moved after preparation and records the registration as failed', async () => {
+  const f = await fixture();
+  const originalPrepare = boundary.prepareGoalRegistration;
+  vi.spyOn(boundary, 'prepareGoalRegistration').mockImplementation(async (mode, input, signal) => {
+    const prepared = await originalPrepare(mode, input, signal);
+    execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-m', 'moved'],
+      { cwd: input.cwd, stdio: 'pipe' });
+    return prepared;
+  });
+
+  expect((await f.register({ kind: 'goal' })).isError).toBe(true);
+
+  expect(await f.progress()).toMatchObject({ state: 'failed', createdGoalIds: [], error: expect.stringContaining('moved') });
+  expect((await new GoalStore(f.repositories[0]!).list()).goals).toEqual([]);
+  expect(execFileSync('git', ['branch', '--list'], { cwd: f.repositories[0]!, encoding: 'utf8' }).trim()).toBe('* main');
+});
+
+it('refuses a goal whose repository moved to another workspace while it was prepared (#251)', async () => {
+  const f = await fixture();
+  const originalPrepare = boundary.prepareGoalRegistration;
+  vi.spyOn(boundary, 'prepareGoalRegistration').mockImplementation(async (mode, input, signal) => {
+    const prepared = await originalPrepare(mode, input, signal);
+    await removeWorkspaceRepository(f.directory, f.workspace.id, input.cwd);
+    await createWorkspace({ globalConfigDirectory: f.directory, name: 'Elsewhere', repositoryDirectories: [input.cwd] });
+    return prepared;
+  });
+
+  expect((await f.register({ kind: 'goal' })).isError).toBe(true);
+
+  expect(await f.progress()).toMatchObject({ state: 'failed', createdGoalIds: [] });
+  expect((await new GoalStore(f.repositories[0]!).list()).goals).toEqual([]);
+  expect(execFileSync('git', ['branch', '--list'], { cwd: f.repositories[0]!, encoding: 'utf8' }).trim()).toBe('* main');
+});
+
 it('retains partial registration results and stops after an operation fails', async () => {
   const f = await fixture();
-  const original = goalService.registerReservedGoal;
-  const register = vi.spyOn(goalService, 'registerReservedGoal').mockImplementationOnce(original)
+  const original = boundary.commitGoalRegistrationUnderLifecycleLock;
+  const register = vi.spyOn(boundary, 'commitGoalRegistrationUnderLifecycleLock').mockImplementationOnce(original)
     .mockRejectedValueOnce(new Error('second repository unavailable'));
   expect((await f.register(f.epicDecision)).isError).toBe(true);
   const progress = (await f.progress())!;
@@ -408,12 +471,14 @@ it.each(['goal', 'epic'] as const)('reconciles started %s creation from durable 
   delete interrupted.epicId;
   await f.events.saveDirectorRegistration(f.context.operationId, interrupted);
   await f.restartManager();
-  const createGoal = vi.spyOn(goalService, 'registerReservedGoal');
+  const prepareGoal = vi.spyOn(boundary, 'prepareGoalRegistration');
+  const createGoal = vi.spyOn(boundary, 'commitGoalRegistrationUnderLifecycleLock');
   const createEpic = vi.spyOn(epicService, 'createEpic');
   expect((await f.register(decision)).isError).not.toBe(true);
   const recovered = (await f.progress())!;
   expect(recovered).toMatchObject({ state: 'failed', createdGoalIds: completed.createdGoalIds });
   expect(recovered.epicId).toEqual(completed.epicId);
+  expect(prepareGoal).not.toHaveBeenCalled();
   expect(createGoal).not.toHaveBeenCalled();
   expect(createEpic).not.toHaveBeenCalled();
   await f.settle();
@@ -423,10 +488,10 @@ it.each(['goal', 'epic'] as const)('reconciles started %s creation from durable 
 
 it.each(['goal', 'epic'] as const)('recovers an existing %s identity after losing its creation response without creating again', async (kind) => {
   const f = await fixture();
-  const originalGoal = goalService.registerReservedGoal;
+  const originalGoal = boundary.commitGoalRegistrationUnderLifecycleLock;
   const originalEpic = epicService.createEpic;
   const create = kind === 'goal'
-    ? vi.spyOn(goalService, 'registerReservedGoal').mockImplementationOnce(async (...args) => { await originalGoal(...args); throw new Error('creation response lost'); })
+    ? vi.spyOn(boundary, 'commitGoalRegistrationUnderLifecycleLock').mockImplementationOnce(async (...args) => { await originalGoal(...args); throw new Error('creation response lost'); })
     : vi.spyOn(epicService, 'createEpic').mockImplementationOnce(async (...args) => { await originalEpic(...args); throw new Error('creation response lost'); });
   const decision = kind === 'goal' ? { kind: 'goal' as const } : f.epicDecision;
   expect((await f.register(decision)).isError).toBe(true);
@@ -446,14 +511,16 @@ it('rejects a conflicting reserved goal identity without overwrite or replacemen
   const f = await fixture();
   const id = '11111111-1111-4111-8111-111111111111';
   const cwd = f.repositories[0]!;
-  await goalService.registerReservedGoal({ ...f.context.proposal.summary, creationOrigin: 'manager', objective: '既存作業', id, cwd });
+  await registerReservedGoal({ ...f.context.proposal.summary, creationOrigin: 'manager', objective: '既存作業', id, cwd });
   const path = join(cwd, '.takt', 'goals', id, 'goal.json');
   const original = readFileSync(path);
   await f.events.saveDirectorRegistration(f.context.operationId, { state: 'running', decision: { kind: 'goal' },
     goals: [{ id, repositoryDirectory: cwd, acceptanceCriteriaIndices: [0, 1] }], createdGoalIds: [] });
-  const register = vi.spyOn(goalService, 'registerReservedGoal');
+  const prepare = vi.spyOn(boundary, 'prepareGoalRegistration');
+  const register = vi.spyOn(boundary, 'commitGoalRegistrationUnderLifecycleLock');
   const result = await f.register({ kind: 'goal' });
   expect(JSON.parse(firstTextContent(result.content))).toMatchObject({ state: 'failed', createdGoalIds: [] });
+  expect(prepare).not.toHaveBeenCalled();
   expect(register).not.toHaveBeenCalled();
   expect(readFileSync(path)).toEqual(original);
   expect((await new GoalStore(cwd).list()).goals.map((goal) => goal.id)).toEqual([id]);
@@ -461,9 +528,9 @@ it('rejects a conflicting reserved goal identity without overwrite or replacemen
 
 it('records unreadable artifacts as a failure without treating them as absent or creating replacements', async () => {
   const f = await fixture();
-  const originalGoal = goalService.registerReservedGoal;
+  const originalGoal = boundary.commitGoalRegistrationUnderLifecycleLock;
   let path = '';
-  const create = vi.spyOn(goalService, 'registerReservedGoal').mockImplementationOnce(async (...args) => {
+  const create = vi.spyOn(boundary, 'commitGoalRegistrationUnderLifecycleLock').mockImplementationOnce(async (...args) => {
     const goal = await originalGoal(...args);
     path = join(f.repositories[0]!, '.takt', 'goals', goal.id, 'goal.json');
     writeFileSync(path, '{broken');

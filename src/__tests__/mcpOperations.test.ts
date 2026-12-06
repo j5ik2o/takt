@@ -15,7 +15,6 @@ import { goalId, goalInput, goalRecord } from './helpers/goal-fixtures.js';
 import { goalSummary, goalWriteSummary } from '../features/mcp/goalResponse.js';
 import { MCP_RESPONSE_MAX_BYTES, responseBytes } from '../features/mcp/response.js';
 import type { Goal, GoalCreateInput } from '../infra/goals/schema.js';
-import * as lifecycle from '../infra/conversations/managerLifecycleLock.js';
 
 vi.mock('node:fs/promises', async (original) => ({
   ...await original<typeof import('node:fs/promises')>(),
@@ -40,10 +39,10 @@ vi.mock('../infra/goals/store.js', () => ({
   },
 }));
 
-const goalServiceDoubles = vi.hoisted(() => ({ createGoal: vi.fn() }));
-vi.mock('../infra/goals/service.js', async (original) => ({
-  ...await original<typeof import('../infra/goals/service.js')>(),
-  createGoal: goalServiceDoubles.createGoal,
+const goalRegistrationDoubles = vi.hoisted(() => ({ registerGoalAtBoundary: vi.fn() }));
+vi.mock('../infra/goals/registrationBoundary.js', async (original) => ({
+  ...await original<typeof import('../infra/goals/registrationBoundary.js')>(),
+  registerGoalAtBoundary: goalRegistrationDoubles.registerGoalAtBoundary,
 }));
 
 function invalidGoalErrors(count: number) {
@@ -990,9 +989,6 @@ describe('MCP create goal operation', () => {
     vi.spyOn(repositoryDirectory, 'resolveGitRepositoryDirectory').mockResolvedValue(input.cwd);
     vi.spyOn(fsPromises, 'realpath').mockResolvedValue(input.cwd);
     vi.spyOn(fsPromises, 'mkdir').mockResolvedValue(undefined);
-    vi.spyOn(lifecycle, 'withManagerLifecycleLock').mockImplementation(async (_directory, _id, signal, action) => {
-      signal.throwIfAborted(); return action();
-    });
   });
 
   afterEach(() => { vi.restoreAllMocks(); });
@@ -1000,33 +996,43 @@ describe('MCP create goal operation', () => {
   it('returns the saved goal summary and forwards the input and signal to the service', async () => {
     const controller = new AbortController();
     const goal = goalRecord();
-    goalServiceDoubles.createGoal.mockResolvedValue(goal);
+    goalRegistrationDoubles.registerGoalAtBoundary.mockResolvedValue(goal);
 
     const result = await createTaktGoal(input, {}, controller.signal);
 
     expect(result.isError).toBeUndefined();
     expect(JSON.parse(firstTextContent(result.content))).toEqual({ goal: goalWriteSummary(goal) });
-    expect(goalServiceDoubles.createGoal).toHaveBeenCalledWith(input, controller.signal);
+    expect(goalRegistrationDoubles.registerGoalAtBoundary).toHaveBeenCalledWith({
+      mode: 'create',
+      input,
+      commit: { kind: 'direct_mcp', configDirectory: expect.any(String) },
+      signal: controller.signal,
+    });
   });
 
   it('forwards the checked Git root when cwd resolves to the root through a symlink and parent segment', async () => {
     const controller = new AbortController();
-    goalServiceDoubles.createGoal.mockResolvedValue(goalRecord());
+    goalRegistrationDoubles.registerGoalAtBoundary.mockResolvedValue(goalRecord());
 
     const result = await createTaktGoal({ ...input, cwd: '/repo/sub/link/..' }, {}, controller.signal);
 
     expect(result.isError).toBeUndefined();
-    expect(goalServiceDoubles.createGoal).toHaveBeenCalledWith(input, controller.signal);
+    expect(goalRegistrationDoubles.registerGoalAtBoundary).toHaveBeenCalledWith({
+      mode: 'create',
+      input,
+      commit: { kind: 'direct_mcp', configDirectory: expect.any(String) },
+      signal: controller.signal,
+    });
   });
 
   it('rejects a subdirectory without calling the creation service', async () => {
     vi.mocked(fsPromises.realpath).mockResolvedValue('/repo/sub');
-    goalServiceDoubles.createGoal.mockResolvedValue(goalRecord());
+    goalRegistrationDoubles.registerGoalAtBoundary.mockResolvedValue(goalRecord());
 
     const result = await createTaktGoal({ ...input, cwd: '/repo/sub' }, {}, new AbortController().signal);
 
     expect(result.isError).toBe(true);
-    expect(goalServiceDoubles.createGoal).not.toHaveBeenCalled();
+    expect(goalRegistrationDoubles.registerGoalAtBoundary).not.toHaveBeenCalled();
   });
 
   it('rejects a non-Git directory without calling the creation service', async () => {
@@ -1035,11 +1041,11 @@ describe('MCP create goal operation', () => {
     const result = await createTaktGoal(input, {}, new AbortController().signal);
 
     expect(result.isError).toBe(true);
-    expect(goalServiceDoubles.createGoal).not.toHaveBeenCalled();
+    expect(goalRegistrationDoubles.registerGoalAtBoundary).not.toHaveBeenCalled();
   });
 
   it('converts service failures to sanitized MCP errors', async () => {
-    goalServiceDoubles.createGoal.mockRejectedValue(
+    goalRegistrationDoubles.registerGoalAtBoundary.mockRejectedValue(
       new Error("EACCES: permission denied, open '/Users/reviewer/secret/.takt/goals/goal.json'"),
     );
 

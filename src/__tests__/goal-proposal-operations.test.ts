@@ -550,7 +550,7 @@ it('waits beyond the recovery deadline after confirming the same approval is run
 
 it('returns a goal verified and recorded once when registration takes 121 seconds', async () => {
   vi.useFakeTimers();
-  const { createGoal } = await import('../infra/goals/service.js');
+  const { createGoal } = await import('../infra/goals/registrationService.js');
   const { GoalStore } = await import('../infra/goals/store.js');
   const { GoalSchema } = await import('../infra/goals/schema.js');
   const git = await import('../infra/goals/git.js');
@@ -603,7 +603,7 @@ it('returns a goal verified and recorded once when registration takes 121 second
 
 it.each(['complete', 'incomplete after open', 'incomplete before open'] as const)(
   'settles approval from a %s snapshot after registration completes while disconnected', async (transfer) => {
-    const { createGoal } = await import('../infra/goals/service.js');
+    const { createGoal } = await import('../infra/goals/registrationService.js');
     const { GoalStore } = await import('../infra/goals/store.js');
     const { GoalSchema } = await import('../infra/goals/schema.js');
     const git = await import('../infra/goals/git.js');

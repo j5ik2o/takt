@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { getGlobalConfigDir } from '../infra/config/paths.js';
-import { registerReservedGoal } from '../infra/goals/service.js';
+import { registerReservedGoal } from '../infra/goals/registrationService.js';
 import { readManagerEvents, saveManagerEvent } from '../infra/goals/events.js';
 import { goalRecord, goalInput } from './helpers/goal-fixtures.js';
 import { GoalStore } from '../infra/goals/store.js';
@@ -429,7 +429,7 @@ it.each(['forward', 'omit'] as const)(
       expect(register).toHaveBeenCalledExactlyOnceWith(f.directory,
         { kind: 'repository', repositoryDirectory: repository, repositoryDirectories: [repository] },
         context === 'forward' ? { operationId: event.operationId, proposal: event.event.registration } : undefined,
-        { kind: 'goal' }, expect.any(AbortSignal));
+        { kind: 'goal' }, expect.any(AbortSignal), expect.any(Function));
       expect(f.toolResults).toHaveLength(1);
       const progress = await f.daemon().events.readDirectorRegistration(event.operationId, new AbortController().signal);
       const goals = (await new GoalStore(repository).list()).goals;
