@@ -13,7 +13,7 @@ import { prepareSharedServerPoolForForcedShutdown } from '../../infra/opencode/s
 import { withdrawDirectorManagerInquiry } from '../director/withdrawInquiry.js';
 import { assertDirectorGoalQuestionRouteInstruction, changeDirectorGoalQuestionRoute } from '../director/goalQuestions.js';
 import { ManagerLifecycleError } from '../../core/daemon/managerLifecycleFailure.js';
-import { assertDirectorManagerHumanMessage } from '../../core/daemon/directorAuthorization.js';
+import { assertDirectorFireManagerHumanMessage, assertDirectorManagerHumanMessage } from '../../core/daemon/directorAuthorization.js';
 
 export async function createTurnBusiness(configDirectory: string, assignment: ConversationAssignment): Promise<TurnBusiness> {
   if (assignment.kind !== 'daemon') {
@@ -33,6 +33,10 @@ export async function createTurnBusiness(configDirectory: string, assignment: Co
     authorizeAddManager() {
       if (current === undefined || current.input.state.assignment.kind !== 'daemon') throw new Error('Director turn required');
       assertDirectorManagerHumanMessage(current.input.event.event);
+    },
+    authorizeFireManager() {
+      if (current === undefined || current.input.state.assignment.kind !== 'daemon') throw new Error('Director turn required');
+      assertDirectorFireManagerHumanMessage(current.input.event.event);
     },
     async addManager(repositoryDirectories, signal) {
       const turn = current;

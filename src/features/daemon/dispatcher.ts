@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { isDirectorDelegation, type ManagerDelegationRef, type ManagerResultEvent } from '../../core/daemon/managerResult.js';
-import { assertDirectorManagerHumanMessage, isDirectorHumanInstruction } from '../../core/daemon/directorAuthorization.js';
+import { assertDirectorFireManagerHumanMessage, assertDirectorManagerHumanMessage, isDirectorHumanInstruction } from '../../core/daemon/directorAuthorization.js';
 import { getErrorMessage } from '../../shared/utils/error.js';
 import type { AcceptedEvent, Admission, ControlEvent, ControlReceipt, EventInput } from '../../core/daemon/events.js';
 import type { ConversationSnapshot, RuntimeMessage, TurnIdentity, TurnOutcome, TurnResult } from '../../core/daemon/messages.js';
@@ -495,9 +495,12 @@ export class DaemonDispatcher implements DaemonIngress, DaemonBus {
         return;
       }
     }
-    if (request.kind === 'fire_director_manager' && (event.kind !== 'human_command' || event.command.kind !== 'message')) {
-      response.resolve({ kind: 'error', code: 'forbidden', message: 'Manager changes require a human message turn' });
-      return;
+    if (request.kind === 'fire_director_manager') {
+      try { assertDirectorFireManagerHumanMessage(event); }
+      catch (error) {
+        response.resolve({ kind: 'error', code: 'forbidden', message: getErrorMessage(error) });
+        return;
+      }
     }
     if (event.kind === 'manager_result' && request.kind === 'accept_director_message' && request.origin === 'human') {
       response.resolve({ kind: 'error', code: 'forbidden', message: 'A manager result does not authorize a human instruction' });

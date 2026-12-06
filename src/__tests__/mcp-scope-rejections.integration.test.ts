@@ -138,7 +138,7 @@ async function callDirector(name: string, input: Record<string, unknown>, turnAc
   const tellManager = vi.fn(async () => ({ managerId }));
   const unused = async (): Promise<never> => { throw new Error(`Unexpected director action for ${name}`); };
   const actions: DirectorStateActions = {
-    setQuestionRoute: unused, authorizeAddManager: () => {}, addManager: unused, fireManager: unused, tellManager,
+    setQuestionRoute: unused, authorizeAddManager: () => {}, authorizeFireManager: () => {}, addManager: unused, fireManager: unused, tellManager,
     withdrawManagerInquiry: unused, notifyHuman: unused,
   };
   const connection = await startLocalMcpConnection((_request, _connection, resources) => createObservedDirectorServer(

@@ -148,7 +148,7 @@ const ENTRY_KINDS: Record<string, () => Promise<Entry>> = {
 async function listDirectorToolNames(): Promise<string[]> {
   const unused = async (): Promise<never> => { throw new Error('tools/list must not call director actions'); };
   const server = createDirectorMcpServer(getGlobalConfigDir(), {
-    setQuestionRoute: unused, authorizeAddManager: () => {}, addManager: unused, fireManager: unused,
+    setQuestionRoute: unused, authorizeAddManager: () => {}, authorizeFireManager: () => {}, addManager: unused, fireManager: unused,
     tellManager: unused, withdrawManagerInquiry: unused, notifyHuman: unused,
   }, new AbortController().signal, { bind: () => ({ run: (_id, action) => action(new AbortController().signal) }) });
   const connection = await connectInMemory(server);

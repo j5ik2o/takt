@@ -46,6 +46,7 @@ export interface DirectorStateActions {
   /** 任意。経路の変更が今の人の指示によることを、承認の発行前に確かめる。持つ受理側だけが実装する。 */
   verifyQuestionRouteInstruction?(origin: DirectorMessageOrigin): void;
   authorizeAddManager(): void;
+  authorizeFireManager(): void;
   addManager(canonicalRepositoryDirectories: readonly string[], signal: AbortSignal): Promise<{ managerId: string }>;
   fireManager(managerId: string, signal: AbortSignal): Promise<{ managerId: string }>;
   tellManager(managerId: string, text: string, origin: DirectorMessageOrigin, cwd?: string): Promise<Record<string, unknown>>;
@@ -137,8 +138,10 @@ export function createDirectorMcpServer(configDirectory: string, actions: Direct
   registerGuarded('takt_fire_manager', { description: 'Remove a manager from the director list only on a human request. Refuse when any assigned goal is unfinished. Preserve repositories, goals, branches, and conversations.',
     inputSchema: z.object({ managerId }).strict() },
   async (value: { managerId: string }, active, _requestId, issuer) => {
-    // 指定 manager が daemon の担当に含まれることを確かめてから発行する（担当外はここで拒む）。
+    // 人のメッセージのターンであることと、指定 manager が daemon の担当に含まれることを確かめてから発行する。
+    actions.authorizeFireManager();
     await resolveDirectorManager(configDirectory, value.managerId);
+    active.throwIfAborted();
     issuer.issueForTool();
     try { return jsonResult(await actions.fireManager(value.managerId, active)); }
     catch (error) {
