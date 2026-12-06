@@ -16,6 +16,23 @@ import { DirectorManagerStateStore } from '../../infra/director/managerState.js'
 import { addDirectorManager, fireDirectorManager } from '../director/managerLifecycle.js';
 import { getErrorMessage } from '../../shared/utils/error.js';
 import { sanitizeSensitiveText } from '../../shared/utils/sensitiveText.js';
+import { createLogger } from '../../shared/utils/debug.js';
+import { ManagerLifecycleError } from '../../core/daemon/managerLifecycleFailure.js';
+import { randomUUID } from 'node:crypto';
+import { FileLockReleaseError } from '../../infra/daemon/fileLocks.js';
+import { FileLockBusyError } from '../../infra/daemon/lock.js';
+
+const log = createLogger('daemon');
+
+type LifecycleFailureRole = 'acquisition' | 'action' | 'release';
+
+function lifecycleFailureCauses(error: unknown, releasing = false): Array<{ role: LifecycleFailureRole; message: string }> {
+  if (error instanceof AggregateError) {
+    return error.errors.flatMap((inner: unknown) => lifecycleFailureCauses(inner, releasing || error instanceof FileLockReleaseError));
+  }
+  const role: LifecycleFailureRole = releasing ? 'release' : error instanceof FileLockBusyError ? 'acquisition' : 'action';
+  return [{ role, message: sanitizeSensitiveText(getErrorMessage(error)) }];
+}
 
 export function createDaemonStateRequests(options: {
   conversations: DaemonConversations;
@@ -107,6 +124,15 @@ export function createDaemonStateRequests(options: {
           }
           return { kind: 'director_manager_fired', ...await fireDirectorManager(conversations.routing, request.managerId, signal) };
         } catch (error) {
+          if (error instanceof ManagerLifecycleError) {
+            const correlationId = randomUUID();
+            // Log before honoring cancellation so a release failure is never lost.
+            log.error('Manager lifecycle lock failure', { correlationId, managerId: request.kind === 'fire_director_manager' ? request.managerId : undefined,
+              codes: error.codes, saved: error.saved, causes: lifecycleFailureCauses(error.cause) });
+            signal.throwIfAborted();
+            return { kind: 'error', code: 'forbidden', message: error.message,
+              lifecycle: { codes: [...error.codes], saved: error.saved, correlationId } };
+          }
           signal.throwIfAborted();
           return { kind: 'error', code: 'forbidden', message: sanitizeSensitiveText(getErrorMessage(error)) };
         }

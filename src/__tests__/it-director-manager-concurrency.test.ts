@@ -389,3 +389,18 @@ it('cancels approval while waiting for the lifecycle lock and leaves it availabl
   expect(await fireDirectorManager(new DaemonRouting(config), id, signal())).toEqual({ managerId: id });
   expect(await managerApproval(config, identity, repository, signal(), () => {}).run()).toMatchObject({ kind: 'completed', result: { kind: 'goal_registered' } });
 });
+
+it.each([false, true])('returns busy without firing when another holder keeps the lifecycle lock past the deadline (workspace: %s)', async (workspace) => {
+  const identity = await assignment(workspace); const id = conversationId(identity);
+  const held = conversationId({ kind: 'repository', repositoryDirectory: realpathSync(repository) });
+  const entered = deferred<void>(); const release = deferred<void>();
+  const holder = withManagerLifecycleLock(config, held, signal(), async () => { entered.resolve(); await release.promise; });
+  cleanups.push(async () => { release.resolve(); await holder; });
+  await entered.promise;
+  const error = await fireDirectorManager(new DaemonRouting(config), id, signal()).catch((value: unknown) => value);
+  expect(error).toMatchObject({ codes: ['MANAGER_LIFECYCLE_BUSY'], saved: false });
+  expect(await new DirectorManagerStateStore(config).isFired(id)).toBe(false);
+  release.resolve(); await holder;
+  await expect(fireDirectorManager(new DaemonRouting(config), id, signal())).resolves.toEqual({ managerId: id });
+  expect(await new DirectorManagerStateStore(config).isFired(id)).toBe(true);
+}, 20_000);

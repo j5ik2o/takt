@@ -148,6 +148,37 @@ describe('FileAsyncLock acquisition-only deadline', () => {
 });
 
 describe('FileAsyncLock contention', () => {
+  it.each(['external', 'local'] as const)('reports a deadline spent waiting for a %s holder as busy when asked and keeps its lock', async (holder) => {
+    const owner = Buffer.from(JSON.stringify({ pid: 1234, startTime: 'other owner' }));
+    const release = deferred<void>();
+    let held: Promise<unknown> | undefined;
+    if (holder === 'external') {
+      files.set(path, owner);
+      vi.mocked(observeProcess).mockResolvedValue({ kind: 'alive', owner: { pid: 1234, startTime: 'other owner' } });
+    } else {
+      const entered = deferred<void>();
+      held = new FileAsyncLock().exclusive(path, async () => { entered.resolve(); await release.promise; }, options());
+      await entered.promise;
+    }
+    const waiting = new FileAsyncLock().acquire(path, { ...options(), timeoutMs: 100, busyOnDeadline: true });
+    const rejected = expect(waiting).rejects.toSatisfy((error) => error instanceof FileLockBusyError && (error.cause as Error).name === 'TimeoutError');
+    await vi.advanceTimersByTimeAsync(100);
+    await rejected;
+    expect(files.has(path)).toBe(true);
+    release.resolve(); await held;
+  });
+
+  it('keeps a caller cancellation during a busy-on-deadline wait as the cancellation', async () => {
+    files.set(path, Buffer.from(JSON.stringify({ pid: 1234, startTime: 'other owner' })));
+    vi.mocked(observeProcess).mockResolvedValue({ kind: 'alive', owner: { pid: 1234, startTime: 'other owner' } });
+    const abort = new AbortController();
+    const waiting = new FileAsyncLock().acquire(path, { signal: abort.signal, timeoutMs: 5000, busyOnDeadline: true });
+    const rejected = expect(waiting).rejects.toMatchObject({ name: 'AbortError' });
+    await vi.advanceTimersByTimeAsync(50);
+    abort.abort();
+    await rejected;
+  });
+
   it('attempts exclusive creation once and leaves an externally held lock intact in no-wait mode', async () => {
     const owner = Buffer.from(JSON.stringify({ pid: 1234, startTime: 'other owner' }));
     files.set(path, owner);

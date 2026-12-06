@@ -3,6 +3,7 @@ import { basename } from 'node:path';
 import { conversationId } from '../infra/conversations/identity.js';
 import { withManagerLifecycleLock, withManagerLifecycleLocks } from '../infra/conversations/managerLifecycleLock.js';
 import { deferred } from './helpers/daemon-turn.js';
+import { FileLockReleaseError } from '../infra/daemon/fileLocks.js';
 
 const doubles = vi.hoisted(() => ({ acquire: vi.fn() }));
 vi.mock('../infra/daemon/lock.js', () => ({ FileAsyncLock: class { acquire = doubles.acquire; } }));
@@ -58,14 +59,17 @@ it('attempts every release and propagates action and cleanup failures together',
   const releases = [vi.fn(async () => {}), vi.fn(async () => { throw cleanup; }), vi.fn(async () => {})];
   for (const release of releases) doubles.acquire.mockResolvedValueOnce(release);
   const result = withManagerLifecycleLocks('/config', ids, signal(), async () => { throw operation; });
-  await expect(result).rejects.toMatchObject({ errors: [operation, cleanup] });
+  await expect(result).rejects.toMatchObject({ errors: [operation, expect.any(FileLockReleaseError)] });
+  await expect(result).rejects.toMatchObject({ errors: [operation, { errors: [cleanup] }] });
   for (const release of releases) expect(release).toHaveBeenCalledOnce();
 });
 
 it('propagates a release failure after a successful action', async () => {
   const failure = new Error('release failed');
   doubles.acquire.mockResolvedValue(async () => { throw failure; });
-  await expect(withManagerLifecycleLock('/config', ids[0]!, signal(), async () => 'done')).rejects.toBe(failure);
+  const result = withManagerLifecycleLock('/config', ids[0]!, signal(), async () => 'done');
+  await expect(result).rejects.toBeInstanceOf(FileLockReleaseError);
+  await expect(result).rejects.toMatchObject({ errors: [failure] });
 });
 
 it('does not apply the acquisition timeout to the protected operation', async () => {

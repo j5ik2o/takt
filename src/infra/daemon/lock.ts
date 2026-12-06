@@ -99,10 +99,12 @@ async function recover(path: string, selfStartTime: string | undefined, options:
 
 export interface FileLockContentionOptions {
   failIfLocked?: true;
+  /** Report a deadline that ran out while another holder kept the lock as FileLockBusyError instead of the timeout. */
+  busyOnDeadline?: true;
 }
 
 export class FileLockBusyError extends Error {
-  constructor() { super('File lock is held'); }
+  constructor(options?: ErrorOptions) { super('File lock is held', options); }
 }
 
 export class FileAsyncLock implements AsyncLock {
@@ -143,8 +145,10 @@ export class FileAsyncLock implements AsyncLock {
     const absolute = resolve(path);
     let content: Buffer | undefined;
     let releaseLocal: (() => void) | undefined;
+    let waitingForHolder = localQueues.has(absolute);
     try {
       releaseLocal = await acquireLocal(absolute, scope.signal, options.failIfLocked);
+      waitingForHolder = false;
       scope.signal.throwIfAborted();
       await ensurePrivateDirectory(dirname(absolute));
       scope.signal.throwIfAborted();
@@ -166,9 +170,11 @@ export class FileAsyncLock implements AsyncLock {
             if (failures.length === 1) throw failures[0];
             throw new AggregateError(failures, 'Lock acquisition and cleanup failed');
           }
+          waitingForHolder = false;
           break;
         }
         if (options.failIfLocked === true) throw new FileLockBusyError();
+        waitingForHolder = true;
         if (Date.now() >= nextRecovery) {
           await recover(absolute, owner?.startTime, { signal: scope.signal, timeoutMs: options.timeoutMs });
           nextRecovery = Date.now() + RECOVERY_INTERVAL_MS;
@@ -194,6 +200,11 @@ export class FileAsyncLock implements AsyncLock {
         throw error;
       }
       return release;
+    } catch (error) {
+      if (options.busyOnDeadline === true && waitingForHolder && error === scope.signal.reason && error instanceof DOMException && error.name === 'TimeoutError') {
+        throw new FileLockBusyError({ cause: error });
+      }
+      throw error;
     } finally { releaseLocal?.(); scope.close(); }
   }
 }

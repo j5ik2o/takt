@@ -8,8 +8,13 @@ import { conversationId } from '../infra/conversations/identity.js';
 import type { DaemonIngress } from '../core/daemon/ports.js';
 import { conversationRecord, directorConversationRecord } from './helpers/conversation-fixtures.js';
 import { deferred, turnStart } from './helpers/daemon-turn.js';
+import { ManagerLifecycleError } from '../core/daemon/managerLifecycleFailure.js';
+import { FileLockReleaseError } from '../infra/daemon/fileLocks.js';
+import { FileLockBusyError } from '../infra/daemon/lock.js';
 
-const doubles = vi.hoisted(() => ({ add: vi.fn(), fire: vi.fn(), isFired: vi.fn() }));
+const doubles = vi.hoisted(() => ({ add: vi.fn(), fire: vi.fn(), isFired: vi.fn(), logError: vi.fn() }));
+vi.mock('../shared/utils/debug.js', async (original) => ({ ...await original<typeof import('../shared/utils/debug.js')>(),
+  createLogger: () => ({ trace: vi.fn(), debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: doubles.logError, enter: vi.fn(), exit: vi.fn() }) }));
 vi.mock('../features/director/managerLifecycle.js', () => ({ addDirectorManager: doubles.add, fireDirectorManager: doubles.fire }));
 vi.mock('../infra/director/managerState.js', () => ({ DirectorManagerStateStore: class { isFired = doubles.isFired; } }));
 beforeEach(() => { vi.resetAllMocks(); doubles.isFired.mockResolvedValue(false); });
@@ -73,6 +78,32 @@ it('preserves the lifecycle refusal reason and allows a later operation after fa
     .resolves.toMatchObject({ kind: 'error', message: 'unfinished goal' });
   await expect(f.owner.handle(f.turn, { kind: 'get_delivery', conversationId: f.managerId }, f.signal))
     .resolves.toMatchObject({ kind: 'delivery', conversationId: f.managerId });
+});
+
+it('returns both lifecycle codes with one correlation ID and logs each cause under it', async () => {
+  const f = fixture();
+  const cause = new AggregateError([new FileLockBusyError(), new FileLockReleaseError([new Error('release failed: /config/conversations/manager-locks/x.lock')])], 'File lock operation and cleanup failed');
+  doubles.fire.mockRejectedValueOnce(new ManagerLifecycleError(['MANAGER_LIFECYCLE_BUSY', 'MANAGER_LIFECYCLE_CLEANUP_FAILED'], false, undefined, { cause }));
+  const reply = await f.owner.handle(f.turn, { kind: 'fire_director_manager', managerId: f.managerId }, f.signal);
+  expect(reply).toMatchObject({ kind: 'error', code: 'forbidden',
+    lifecycle: { codes: ['MANAGER_LIFECYCLE_BUSY', 'MANAGER_LIFECYCLE_CLEANUP_FAILED'], saved: false, correlationId: expect.any(String) } });
+  if (reply.kind !== 'error' || reply.lifecycle === undefined) throw new Error('Expected lifecycle failure');
+  expect(reply.message).not.toContain('/config');
+  expect(doubles.logError).toHaveBeenCalledExactlyOnceWith('Manager lifecycle lock failure', expect.objectContaining({
+    correlationId: reply.lifecycle.correlationId, managerId: f.managerId,
+    causes: [{ role: 'acquisition', message: 'File lock is held' }, { role: 'release', message: expect.stringContaining('release failed') }] }));
+});
+
+it('logs a lifecycle release failure even when the request was cancelled', async () => {
+  const f = fixture();
+  const controller = new AbortController();
+  doubles.fire.mockImplementationOnce(async () => {
+    controller.abort(new Error('cancelled'));
+    throw new ManagerLifecycleError(['MANAGER_LIFECYCLE_CLEANUP_FAILED'], true, undefined, { cause: new FileLockReleaseError([new Error('release failed')]) });
+  });
+  await expect(f.owner.handle(f.turn, { kind: 'fire_director_manager', managerId: f.managerId }, controller.signal)).rejects.toThrow('cancelled');
+  expect(doubles.logError).toHaveBeenCalledExactlyOnceWith('Manager lifecycle lock failure', expect.objectContaining({ saved: true,
+    causes: [{ role: 'release', message: 'release failed' }] }));
 });
 
 it('rechecks cancellation when a queued lifecycle request starts', async () => {
