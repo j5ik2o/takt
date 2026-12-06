@@ -316,6 +316,27 @@ it('uses the normal handoff for a reserved director approval and leaves it unres
   expect(doubles.register).not.toHaveBeenCalled();
 });
 
+it('reports a director reservation left before the handoff design as needing recovery when its handoff is refused', async () => {
+  const f = fixture();
+  const directorConversationId = conversationId({ kind: 'daemon' });
+  const { managerId, repositoryDirectory, ...summary } = directorSummary();
+  const revision = 4;
+  f.input.state.assignment = { kind: 'daemon' };
+  f.input.turn.conversationId = directorConversationId;
+  f.input.event.conversationId = directorConversationId;
+  f.input.state.revision = revision;
+  f.input.state.pending = { revision, managerId, repositoryDirectory, summary };
+  f.input.state.approval = { state: 'reserved', revision, goalId: randomUUID(), managerId, repositoryDirectory };
+  f.input.event.event = directorApproval(revision);
+  f.request.mockRejectedValue(new Error('Stale or unresolved director proposal'));
+
+  const outcome = await f.service.execute(f.input, f.io);
+
+  expect(outcome).toMatchObject({ kind: 'completed', result: { kind: 'error', code: 'registration_recovery' } });
+  expect(outcome.change).toBeUndefined();
+  expect(doubles.register).not.toHaveBeenCalled();
+});
+
 it('rejects a registered director approval without a pending proposal even when requirePending is omitted', async () => {
   const f = fixture();
   const directorConversationId = conversationId({ kind: 'daemon' });

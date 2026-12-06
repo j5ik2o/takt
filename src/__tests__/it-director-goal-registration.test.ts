@@ -70,8 +70,10 @@ async function fixture() {
   await events.markStarted(event.eventId, turn);
   const scope = new TurnToolScope();
   let active: DirectorRegistrationContext | undefined;
+  const approvals: Array<{ requestId: string; tool: string; kind: string; purpose: string }> = [];
   async function connect() {
     const server = createTaktMcpServer({}, { toolSet: 'manager', allowedProjectRoot: repositories[0]!, managerAssignment: owner,
+      observeApproval: ({ requestId, tool, kind, purpose }) => { approvals.push({ requestId, tool, kind, purpose }); },
       turnScope: scope, conversationTurn: () => scope.operationId === undefined ? undefined
         : { patrol: false, ...(active === undefined ? {} : { directorRegistration: active }) } });
     const client = new Client({ name: 'director-registration-test', version: '1.0.0' });
@@ -88,7 +90,7 @@ async function fixture() {
     try { return await action(connection.client); }
     finally { await scope.end(); active = undefined; }
   }
-  return { directory, repositories, workspace, owner, context, events, event, toolTurn,
+  return { directory, repositories, workspace, owner, context, events, event, toolTurn, approvals,
     async restartManager() {
       await scope.end();
       await connection.client.close();
@@ -114,6 +116,18 @@ async function fixture() {
     })) },
   };
 }
+
+it('passes registration through the approval gate: a call without an approved proposal is refused without an approval', async () => {
+  const f = await fixture();
+  const refused = await f.register({ kind: 'goal' }, false);
+  expect(refused.isError).toBe(true);
+  expect(f.approvals).toEqual([]);
+  expect((await new GoalStore(f.repositories[0]!).list()).goals).toEqual([]);
+
+  const registered = await f.register({ kind: 'goal' });
+  expect(registered.isError).not.toBe(true);
+  expect(f.approvals).toEqual([{ requestId: expect.any(String), tool: DIRECTOR_REGISTRATION_TOOL, kind: 'project', purpose: 'mutate' }]);
+});
 
 it('manager registers one goal with the approved content and director provenance', async () => {
   const f = await fixture();
