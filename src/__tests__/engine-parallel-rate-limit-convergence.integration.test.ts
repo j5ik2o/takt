@@ -319,4 +319,36 @@ describe('parallel rate limit fallback convergence (#379)', () => {
       .map((entry) => readFileSync(join(entry.parentPath, entry.name), 'utf8'));
     expect([...new Set(reports)].sort()).toEqual([`# ${X} report by codex`, `# ${Y} report by claude`]);
   });
+
+  it('gives a sibling rerun after an ordinary error no failed response of this visit as its previous response', async () => {
+    const prompts: Array<{ step: string; provider: string; instruction: string }> = [];
+    const runs = { [Y]: 0 };
+    vi.mocked(runAgent).mockImplementation(async (persona, instruction, options) => {
+      options.onPromptResolved?.({ systemPrompt: typeof persona === 'string' ? persona : '', userInstruction: instruction });
+      const step = options.workflowMeta?.currentStep ?? '(unknown)';
+      const provider = providerOf(options);
+      prompts.push({ step, provider, instruction });
+      const base = { persona: step, timestamp: new Date() };
+      if (step === X && provider === 'claude') {
+        return { ...base, status: 'rate_limited', content: 'X-LIMITED-RESPONSE', errorKind: 'rate_limit', rateLimitInfo: { ...RATE_LIMIT_INFO, provider } };
+      }
+      if (step === Y && runs[Y]++ < 2) return { ...base, status: 'error', content: 'Y-FAILED-RESPONSE', error: 'socket hang up' };
+      return { ...base, status: 'done', content: `${step} work by ${provider}` };
+    });
+    engine = new WorkflowEngine(reviewersConfig(), tmpDir, 'task', engineOptions(tmpDir, [CODEX]));
+
+    const state = await engine.run();
+
+    expect(state.status).toBe('completed');
+    expect(prompts.map(({ step, provider }) => `${step}:${provider}`)).toEqual([
+      `${X}:claude`,
+      `${Y}:claude`,
+      `${Y}:claude`,
+      `${X}:codex`,
+      `${Y}:claude`,
+    ]);
+    const reruns = prompts.slice(3);
+    expect(reruns.filter(({ instruction }) => instruction.includes('X-LIMITED-RESPONSE') || instruction.includes('Y-FAILED-RESPONSE')))
+      .toEqual([]);
+  });
 });
