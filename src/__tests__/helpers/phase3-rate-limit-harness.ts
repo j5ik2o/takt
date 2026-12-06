@@ -122,7 +122,6 @@ export function drive(responder: Responder): Call[] {
     };
     const previous = [...calls];
     calls.push(call);
-    if (process.env.P3_DEBUG) console.error("CALL", JSON.stringify({ ...call, instruction: undefined, persona: typeof persona === "string" ? persona : undefined }));
     return toResponse(call, responder(call, previous));
   });
   return calls;
