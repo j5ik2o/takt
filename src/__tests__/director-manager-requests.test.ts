@@ -9,8 +9,7 @@ import type { DaemonIngress } from '../core/daemon/ports.js';
 import { conversationRecord, directorConversationRecord } from './helpers/conversation-fixtures.js';
 import { deferred, turnStart } from './helpers/daemon-turn.js';
 import { ManagerLifecycleError } from '../core/daemon/managerLifecycleFailure.js';
-import { FileLockReleaseError } from '../infra/daemon/fileLocks.js';
-import { FileLockBusyError } from '../infra/daemon/lock.js';
+import { FileLockBusyError, FileLockReleaseError } from '../infra/daemon/lock.js';
 
 const doubles = vi.hoisted(() => ({ add: vi.fn(), fire: vi.fn(), isFired: vi.fn(), report: vi.fn() }));
 vi.mock('../infra/daemon/diagnostics.js', () => ({ reportDaemonMessage: doubles.report }));

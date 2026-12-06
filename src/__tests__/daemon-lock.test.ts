@@ -27,6 +27,7 @@ const files = new Map<string, Buffer>();
 const options = (): IoOptions => ({ signal: new AbortController().signal, timeoutMs: 5000 });
 let FileAsyncLock: typeof import('../infra/daemon/lock.js').FileAsyncLock;
 let FileLockBusyError: typeof import('../infra/daemon/lock.js').FileLockBusyError;
+let FileLockReleaseError: typeof import('../infra/daemon/lock.js').FileLockReleaseError;
 
 beforeEach(async () => {
   vi.useFakeTimers();
@@ -45,7 +46,7 @@ beforeEach(async () => {
       writeFile: async (content: Buffer) => { files.set(key, content); },
     } as unknown as Awaited<ReturnType<typeof open>>;
   });
-  ({ FileAsyncLock, FileLockBusyError } = await import('../infra/daemon/lock.js'));
+  ({ FileAsyncLock, FileLockBusyError, FileLockReleaseError } = await import('../infra/daemon/lock.js'));
 });
 
 afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
@@ -166,6 +167,33 @@ describe('FileAsyncLock contention', () => {
     await rejected;
     expect(files.has(path)).toBe(true);
     release.resolve(); await held;
+  });
+
+  it('reports a deadline right after recovering a dead holder as the timeout, not busy', async () => {
+    files.set(path, Buffer.from(JSON.stringify({ pid: 1234, startTime: 'dead owner' })));
+    vi.mocked(observeProcess).mockResolvedValue({ kind: 'dead' });
+    const waiting = new FileAsyncLock().acquire(path, { ...options(), timeoutMs: 10, busyOnDeadline: true });
+    const rejected = expect(waiting).rejects.toSatisfy((error) => !(error instanceof FileLockBusyError) && (error as Error).name === 'TimeoutError');
+    await vi.advanceTimersByTimeAsync(10);
+    await rejected;
+    expect(files.has(path)).toBe(false);
+  });
+
+  it('marks a release that fails after a cancellation following acquisition as a release failure', async () => {
+    const written = deferred<void>(); const finish = deferred<void>();
+    vi.mocked(open).mockResolvedValueOnce({
+      chmod: async () => {}, close: async () => {},
+      writeFile: async (content: Buffer) => { files.set(path, content); written.resolve(); await finish.promise; },
+    } as unknown as Awaited<ReturnType<typeof open>>);
+    const removal = Object.assign(new Error('unlink failed'), { code: 'EIO' });
+    vi.mocked(unlink).mockRejectedValueOnce(removal);
+    const waiting = new FileAsyncLock().acquire(path, { ...options(), timeoutMs: 100 });
+    const rejected = expect(waiting).rejects.toSatisfy((error) => error instanceof AggregateError
+      && (error.errors[0] as Error).name === 'TimeoutError' && error.errors[1] instanceof FileLockReleaseError
+      && (error.errors[1] as AggregateError).errors[0] === removal);
+    await written.promise;
+    await vi.advanceTimersByTimeAsync(100);
+    finish.resolve(); await rejected;
   });
 
   it('keeps a caller cancellation during a busy-on-deadline wait as the cancellation', async () => {

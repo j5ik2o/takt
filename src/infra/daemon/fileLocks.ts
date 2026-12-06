@@ -1,9 +1,4 @@
-import { FileAsyncLock, type FileLockContentionOptions } from './lock.js';
-
-/** Every lock that failed to release after it was acquired, kept apart from acquisition and action errors. */
-export class FileLockReleaseError extends AggregateError {
-  constructor(failures: readonly unknown[]) { super(failures, 'File lock cleanup failed'); }
-}
+import { FileAsyncLock, FileLockReleaseError, type FileLockContentionOptions } from './lock.js';
 
 export async function acquireFileLocks(paths: readonly string[], signal: AbortSignal, options?: FileLockContentionOptions): Promise<() => Promise<void>> {
   const releases: Array<() => Promise<void>> = [];

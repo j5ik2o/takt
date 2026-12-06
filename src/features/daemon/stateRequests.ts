@@ -19,8 +19,7 @@ import { sanitizeSensitiveText } from '../../shared/utils/sensitiveText.js';
 import { reportDaemonMessage } from '../../infra/daemon/diagnostics.js';
 import { ManagerLifecycleError } from '../../core/daemon/managerLifecycleFailure.js';
 import { randomUUID } from 'node:crypto';
-import { FileLockReleaseError } from '../../infra/daemon/fileLocks.js';
-import { FileLockBusyError } from '../../infra/daemon/lock.js';
+import { FileLockBusyError, FileLockReleaseError } from '../../infra/daemon/lock.js';
 
 type LifecycleFailureRole = 'acquisition' | 'action' | 'release';
 

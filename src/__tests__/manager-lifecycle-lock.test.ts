@@ -3,10 +3,10 @@ import { basename } from 'node:path';
 import { conversationId } from '../infra/conversations/identity.js';
 import { withManagerLifecycleLock, withManagerLifecycleLocks } from '../infra/conversations/managerLifecycleLock.js';
 import { deferred } from './helpers/daemon-turn.js';
-import { FileLockReleaseError } from '../infra/daemon/fileLocks.js';
 
 const doubles = vi.hoisted(() => ({ acquire: vi.fn() }));
-vi.mock('../infra/daemon/lock.js', () => ({ FileAsyncLock: class { acquire = doubles.acquire; } }));
+vi.mock('../infra/daemon/lock.js', async (original) => ({ ...await original<typeof import('../infra/daemon/lock.js')>(), FileAsyncLock: class { acquire = doubles.acquire; } }));
+const { FileLockReleaseError } = await import('../infra/daemon/lock.js');
 vi.mock('node:fs/promises', () => ({ realpath: async () => '/config' }));
 const ids = ['/a', '/b', '/c'].map((repositoryDirectory) => conversationId({ kind: 'repository', repositoryDirectory })).sort();
 const signal = () => new AbortController().signal;

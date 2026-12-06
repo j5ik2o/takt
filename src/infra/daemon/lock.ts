@@ -74,33 +74,39 @@ async function removeUnchanged(path: string, content: Buffer): Promise<boolean> 
   return true;
 }
 
-async function recover(path: string, selfStartTime: string | undefined, options: IoOptions): Promise<void> {
+/** True only when this call removed the dead holder's file. */
+async function recover(path: string, selfStartTime: string | undefined, options: IoOptions): Promise<boolean> {
   const content = await readPrivateFile(path, 16 * 1024);
-  if (content === undefined) return;
+  if (content === undefined) return false;
   let owner: unknown;
   try { owner = JSON.parse(content.toString('utf8')) as unknown; } catch { owner = undefined; }
   if (owner !== null && typeof owner === 'object' && 'pid' in owner && Number.isSafeInteger(owner.pid) && (owner.pid as number) > 0) {
     const value = owner as { pid: number; startTime?: string; processIdentity?: { startTime: string } };
     const startTime = value.startTime ?? value.processIdentity?.startTime;
     if (typeof startTime === 'string') {
-      if (value.pid === process.pid && startTime === selfStartTime) return;
+      if (value.pid === process.pid && startTime === selfStartTime) return false;
       const observed = await observeProcess({ pid: value.pid, startTime }, options);
-      if (observed.kind !== 'dead') return;
+      if (observed.kind !== 'dead') return false;
     } else {
-      try { process.kill(value.pid, 0); return; } catch (error) { if (!hasCode(error, 'ESRCH')) return; }
+      try { process.kill(value.pid, 0); return false; } catch (error) { if (!hasCode(error, 'ESRCH')) return false; }
     }
   } else {
     const metadata = await stat(path).catch((error: unknown) => { if (hasCode(error, 'ENOENT')) return undefined; throw error; });
-    if (metadata === undefined || Date.now() - metadata.mtimeMs <= STALE_MS) return;
+    if (metadata === undefined || Date.now() - metadata.mtimeMs <= STALE_MS) return false;
   }
   // ローカルの協調ロック。再確認と削除の間の競合は許容する。
-  try { await removeUnchanged(path, content); } catch (error) { if (!hasCode(error, 'ENOENT')) throw error; }
+  try { return await removeUnchanged(path, content); } catch (error) { if (!hasCode(error, 'ENOENT')) throw error; return false; }
 }
 
 export interface FileLockContentionOptions {
   failIfLocked?: true;
   /** Report a deadline that ran out while another holder kept the lock as FileLockBusyError instead of the timeout. */
   busyOnDeadline?: true;
+}
+
+/** Every lock that failed to release after it was acquired, kept apart from acquisition and action errors. */
+export class FileLockReleaseError extends AggregateError {
+  constructor(failures: readonly unknown[]) { super(failures, 'File lock cleanup failed'); }
 }
 
 export class FileLockBusyError extends Error {
@@ -176,7 +182,7 @@ export class FileAsyncLock implements AsyncLock {
         if (options.failIfLocked === true) throw new FileLockBusyError();
         waitingForHolder = true;
         if (Date.now() >= nextRecovery) {
-          await recover(absolute, owner?.startTime, { signal: scope.signal, timeoutMs: options.timeoutMs });
+          if (await recover(absolute, owner?.startTime, { signal: scope.signal, timeoutMs: options.timeoutMs })) waitingForHolder = false;
           nextRecovery = Date.now() + RECOVERY_INTERVAL_MS;
         }
         try { await delay(RETRY_MS, undefined, { signal: scope.signal }); } catch (error) {
@@ -195,7 +201,7 @@ export class FileAsyncLock implements AsyncLock {
       try { scope.signal.throwIfAborted(); }
       catch (error) {
         try { await release(); } catch (cleanupError) {
-          throw new AggregateError([error, cleanupError], 'Lock acquisition and cleanup failed');
+          throw new AggregateError([error, new FileLockReleaseError([cleanupError])], 'Lock acquisition and cleanup failed');
         }
         throw error;
       }

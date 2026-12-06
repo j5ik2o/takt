@@ -13,8 +13,7 @@ import type { DaemonConversations } from '../daemon/conversationState.js';
 import { routeAssignment, type DaemonRouting } from '../daemon/routing.js';
 import { resolveManagerRepositories } from './managerRepositories.js';
 import { MAX_WATCH_ENTRIES } from '../daemon/watchers/files.js';
-import { FileLockReleaseError } from '../../infra/daemon/fileLocks.js';
-import { FileLockBusyError } from '../../infra/daemon/lock.js';
+import { FileLockBusyError, FileLockReleaseError } from '../../infra/daemon/lock.js';
 import { ManagerLifecycleError, type ManagerLifecycleErrorCode } from '../../core/daemon/managerLifecycleFailure.js';
 
 export async function addDirectorManager(conversations: Pick<DaemonConversations, 'routing' | 'ensure'>,

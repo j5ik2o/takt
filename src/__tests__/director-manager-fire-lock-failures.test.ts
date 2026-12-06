@@ -18,7 +18,7 @@ vi.mock('../infra/director/managerGoals.js', () => ({ readDirectorManagerGoals: 
 } }));
 vi.mock('../infra/director/managerState.js', () => ({ DirectorManagerStateStore: class { setFired = doubles.setFired; isFired = doubles.isFired; } }));
 
-const { FileLockBusyError } = await import('../infra/daemon/lock.js');
+const { FileLockBusyError, FileLockReleaseError } = await import('../infra/daemon/lock.js');
 const workspace = { kind: 'workspace' as const, workspaceId: '550e8400-e29b-41d4-a716-446655440000' };
 const workspaceId = conversationId(workspace);
 const memberIds = ['/a', '/b'].map((repositoryDirectory) => conversationId({ kind: 'repository', repositoryDirectory }));
@@ -72,6 +72,13 @@ it('reports a release failure after the fired flag was saved as cleanup only and
   expect(error).toMatchObject({ codes: ['MANAGER_LIFECYCLE_CLEANUP_FAILED'], saved: true });
   expect((error as Error).message).toContain('The manager was already fired.');
   expect(doubles.setFired).toHaveBeenCalledExactlyOnceWith(workspaceId, true, expect.any(AbortSignal));
+});
+
+it('classifies a release failure inside acquisition after a cancellation as cleanup', async () => {
+  doubles.acquire.mockRejectedValueOnce(new AggregateError([new DOMException('I/O deadline exceeded', 'TimeoutError'),
+    new FileLockReleaseError([new Error('unlink failed')])], 'Lock acquisition and cleanup failed'));
+  const error = await fireDirectorManager(routing(), workspaceId, signal()).catch((value: unknown) => value);
+  expect(error).toMatchObject({ codes: ['MANAGER_LIFECYCLE_CLEANUP_FAILED'], saved: false });
 });
 
 it('keeps an ordinary refusal unclassified', async () => {
