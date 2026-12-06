@@ -115,7 +115,7 @@ describe('Issue #289 goal registration boundary contract', () => {
       stdio: 'pipe',
     }).trim();
 
-    const prepared = await prepareGoalBranch(repo, goalRecord().id, 'main', 'main') as Record<string, unknown>;
+    const prepared = await prepareGoalBranch(repo, goalRecord().id, 'main', 'main');
     expect(prepared).toMatchObject({
       startBranch: 'main',
       startRef: 'refs/heads/main',
