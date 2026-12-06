@@ -7,8 +7,12 @@ import { pathToFileURL } from 'node:url';
 import { WORK } from './work.js';
 
 export type Range = { readonly start: number; readonly end: number };
-/** What one write or flush committed: the text it took off the pending tail, and what it hid there. */
-export type Commit = { readonly text: string; readonly ranges: readonly Range[] };
+/**
+ * What one write or flush committed: the text it took off the pending tail, and what it hid there.
+ * `joinsPrevious`: the previous commit ended hidden and this one starts hidden, so the stream prints one marker for
+ * both and drops the leading one here (the prototype's stream does; the current stream never does).
+ */
+export type Commit = { readonly text: string; readonly ranges: readonly Range[]; readonly joinsPrevious?: boolean };
 /** A preview: the pending text, what the preview hid in it, and the string it returned (the tail of the masking). */
 export type Preview = { readonly out: string; readonly text: string; readonly ranges: readonly Range[] };
 
@@ -61,6 +65,14 @@ function capture<T>(kind: Emitted['kind'], run: () => T): { value: T; emitted: E
 }
 
 export class RigError extends Error {}
+
+/** The string a stream prints for `c`. */
+export function printCommit(impl: Pick<Impl, 'mask'>, c: Commit): string {
+  const out = impl.mask(c.text, c.ranges);
+  if (!c.joinsPrevious) return out;
+  if (!out.startsWith('[REDACTED]')) throw new RigError('a joined commit does not start with a marker');
+  return out.slice('[REDACTED]'.length);
+}
 
 interface TreeModules {
   text: {
@@ -133,6 +145,58 @@ function bufferStream(m: TreeModules): GateStream {
   };
 }
 
+type Emit = { kind: 'emit'; text: string; ranges: Range[]; strip: boolean };
+
+/**
+ * A stream that prints each piece it commits itself (the prototype's `emit`), instrumented to push
+ * `{ kind: 'emit', text, ranges, strip }` per piece and `{ kind: 'preview', text, ranges }` per preview.
+ * The pieces of one write become one commit; the printed string must equal what the stream returned.
+ */
+export function emittingStream(redactor: PublicRedactor, mask: (text: string, ranges: readonly Range[]) => string): GateStream {
+  let pending = '';
+  const commit = (run: () => string): Commit => {
+    const outer = G.__REDACTION_GATE_EMIT;
+    const records: (Emitted | Emit)[] = [];
+    G.__REDACTION_GATE_EMIT = records as Emitted[];
+    let out: string;
+    try {
+      out = run();
+    } finally {
+      G.__REDACTION_GATE_EMIT = outer;
+    }
+    const emits = records.filter((r): r is Emit => r.kind === 'emit' && r.text !== '');
+    let text = '';
+    const ranges: Range[] = [];
+    for (const e of emits) {
+      for (const r of e.ranges) ranges.push({ start: text.length + r.start, end: text.length + r.end });
+      text += e.text;
+    }
+    const c: Commit = { text, ranges, joinsPrevious: emits[0]?.strip ?? false };
+    if (!pending.startsWith(text)) throw new RigError('a commit is not the head of the pending text');
+    if (printCommit({ mask }, c) !== out) throw new RigError('the emitted pieces do not compose what the stream printed');
+    pending = pending.slice(text.length);
+    return c;
+  };
+  return {
+    write: (text, source, sub) => {
+      pending += text;
+      return commit(() => redactor.write(text, source, sub));
+    },
+    flush: (source, sub) => commit(() => redactor.flush(source, sub)),
+    preview: (source) => {
+      const { value: out, emitted } = capture('preview', () => redactor.preview(source));
+      if (emitted === undefined) {
+        if (out === '') return { out, text: pending, ranges: [] };
+        if (pending !== '' && out === '[REDACTED]') return { out, text: pending, ranges: [{ start: 0, end: pending.length }] };
+        throw new RigError('a preview printed text without a range record');
+      }
+      if (emitted.text !== pending) throw new RigError('the preview read other text than the pending tail');
+      if (previewTail(mask(emitted.text, emitted.ranges)) !== out) throw new RigError('the preview output is not the tail of its masking');
+      return { out, text: emitted.text, ranges: emitted.ranges };
+    },
+  };
+}
+
 function treeImpl(name: string, m: TreeModules): Impl {
   return {
     name,
@@ -161,7 +225,8 @@ function treeImpl(name: string, m: TreeModules): Impl {
   };
 }
 
-export async function loadImpl(name: 'base' | 'candidate'): Promise<Impl> {
+/** A tree prepare.ts built under .work/impl: base, candidate, or a --tree name. */
+export async function loadImpl(name: string): Promise<Impl> {
   return treeImpl(name, await loadTree(join(WORK, 'impl', name)));
 }
 

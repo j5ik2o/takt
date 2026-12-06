@@ -8,7 +8,7 @@
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { setDisplayContext, type DisplayRedactor } from './display-hooks.js';
-import { RigError, type GateStream, type Impl, type Range } from './impl.js';
+import { RigError, printCommit, type Commit, type GateStream, type Impl, type Range } from './impl.js';
 import { count, maskWithPositions, occurrences, positionWindows, windows } from './leak.js';
 import { WORK } from './work.js';
 
@@ -129,11 +129,13 @@ function redactor(impl: Impl, d: DisplayModules, tagging: Tagging | undefined): 
   const stream: GateStream = impl.stream();
   let written = '';
   let committed = 0;
-  const commit = (c: { text: string; ranges: readonly Range[] }): string => {
+  const commit = (c: Commit): string => {
     const offset = committed;
     committed += c.text.length;
-    if (tagging === undefined) return impl.mask(c.text, c.ranges);
-    return tagging.mask(impl, c.text, offset, c.ranges, 'commit');
+    const real = printCommit(impl, c);
+    if (tagging === undefined) return real;
+    const tagged = tagging.mask(impl, c.text, offset, c.ranges, 'commit');
+    return c.joinsPrevious ? tagged.slice('[REDACTED]'.length) : tagged;
   };
   return {
     sensitiveValues: d.boundedValues(),

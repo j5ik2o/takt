@@ -1,11 +1,12 @@
 // The leak gate of design 8.1: base (e626fcce3) against a candidate, input by input, on every dimension.
-//   tsx gate.ts --candidate candidate|base|maskAll|mutant:<name> [--set gate|execution] [--group <g>] [--shard i/n]
+//   tsx gate.ts --candidate candidate|base|maskAll|mutant:<name>|module:<path> [--set gate|execution] [--group <g>] [--shard i/n]
 //               [--dims oneshot,stream,stdout,exec] [--limit n]
 // Writes .work/results/<candidate>-<set>-<group>-<shard>.json. A rig error (an adapter that does not compose the public
 // output, a tag that cannot be placed, a divergent display) stops the run.
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { loadavg } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { GROUPS, dedupe, group, type GroupName, type UCase } from './inputs/index.js';
 import { executionCases } from './inputs/execution.js';
 import { MUTANTS, maskAll, mutant, type MutantName } from './lib/controls.js';
@@ -26,6 +27,8 @@ export async function candidateImpl(name: string, base: Impl): Promise<Impl> {
   if (name === 'candidate') return loadImpl('candidate');
   if (name === 'maskAll') return maskAll(base);
   if (name.startsWith('mutant:') && MUTANTS.includes(name.slice(7) as MutantName)) return mutant(base, name.slice(7) as MutantName);
+  // An implementation outside the repository: a module whose default export builds an Impl (see README).
+  if (name.startsWith('module:')) return ((await import(pathToFileURL(resolve(name.slice(7))).href)) as { default: (base: Impl) => Promise<Impl> }).default(base);
   throw new Error(`unknown candidate ${name}`);
 }
 
@@ -133,7 +136,7 @@ export async function main(): Promise<void> {
   };
   const dir = join(WORK, 'results');
   mkdirSync(dir, { recursive: true });
-  const file = join(dir, `${candidateName.replace(':', '-')}-${set}-${only ?? 'all'}-${si}of${sn}.json`);
+  const file = join(dir, `${(arg('tag') ?? candidateName).replace(/[^\w.-]+/g, '-')}-${set}-${only ?? 'all'}-${si}of${sn}.json`);
   writeFileSync(file, JSON.stringify(result, null, 1));
   console.log(JSON.stringify({ file, processed: result.processed, ms: result.ms, load: result.load }));
 }

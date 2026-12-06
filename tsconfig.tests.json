@@ -822,6 +822,7 @@
     "src/__tests__/rate-limit-detection.test.ts",
     "src/__tests__/rate-limit-retry.test.ts",
     "src/__tests__/recursiveRemovalLint.test.ts",
+    "src/__tests__/redaction-gate.test.ts",
     "src/__tests__/releaseVerificationWiring.test.ts",
     "src/__tests__/report-inheritance.test.ts",
     "src/__tests__/report-inputs.test.ts",
@@ -1114,6 +1115,9 @@
     "src/core/daemon/messages.ts",
     "src/core/daemon/ports.ts",
     "src/core/daemon/processProtocol.ts",
+    "tools/redaction-gate/*.ts",
+    "tools/redaction-gate/inputs/*.ts",
+    "tools/redaction-gate/lib/*.ts",
     "vitest.config.inline-utterance-eval.ts",
     "vitest.config.tell-eval.ts"
   ],

@@ -1,6 +1,6 @@
 // The dimensions of design 8.1 for one input. Each returns the dimension keys on which the candidate shows more of a
 // declared secret than base (gates), or the keys it records (dimension 11).
-import { RigError, type Commit, type GateStream, type Impl, type Preview } from './impl.js';
+import { RigError, printCommit, type Commit, type GateStream, type Impl, type Preview } from './impl.js';
 import { hiddenMask, maskWithPositions, occurrences, secretPositionsShown, showsMore } from './leak.js';
 import { MAX_SCREEN_WRITES, modesFor, type Mode } from './modes.js';
 
@@ -35,7 +35,7 @@ export function trace(impl: Impl, make: () => GateStream, writes: readonly strin
   for (const w of writes) {
     const c = s.write(w, SOURCE);
     commits.push(c);
-    out += impl.mask(c.text, c.ranges);
+    out += printCommit(impl, c);
     if (preview) {
       const p = s.preview(SOURCE);
       previews.push(p);
@@ -44,7 +44,7 @@ export function trace(impl: Impl, make: () => GateStream, writes: readonly strin
   }
   const f = s.flush(SOURCE);
   commits.push(f);
-  out += impl.mask(f.text, f.ranges);
+  out += printCommit(impl, f);
   return { commits, previews, out, screens };
 }
 
@@ -67,7 +67,7 @@ export function streamDims(base: Impl, cand: Impl, c: Input): { gates: string[];
     if (b.previews.some((p, i) => showsMore(c.secrets, p.out, k.previews[i]!.out))) records.add(`11.preview.${mode}`);
     if (b.screens.some((s, i) => showsMore(c.secrets, s, k.screens[i]!))) gates.add(`12.screen.${mode}`);
     const sameCommits = k0.commits.length === k.commits.length &&
-      k0.commits.every((x, i) => x.text === k.commits[i]!.text && cand.mask(x.text, x.ranges) === cand.mask(k.commits[i]!.text, k.commits[i]!.ranges));
+      k0.commits.every((x, i) => x.text === k.commits[i]!.text && printCommit(cand, x) === printCommit(cand, k.commits[i]!));
     if (!sameCommits) gates.add(`13.previewChangesCommit.${mode}`);
     if (!previewCoversFlush(cand, writes, k.previews)) gates.add(`13.previewCoversFlush.${mode}`);
   }

@@ -1,7 +1,8 @@
 // Builds the trees the gate runs on, under tools/redaction-gate/.work (not committed):
 //   impl/base       `git archive` of e626fcce3 (the frozen "before")
 //   impl/candidate  a copy of the working tree's src/shared (or `git archive` of --candidate-rev)
-//   display         a copy of the working tree's src/shared whose ToolActivityDisplay runs the implementation under test
+//   impl/<name>     `git archive` of each --tree name=rev
+//   display        a copy of the working tree's src/shared whose ToolActivityDisplay runs the implementation under test
 // Each tree gets the hooks of design 8.1 (what each preview and known-value masking hid, by range), inserted at exact
 // anchors. A missing anchor stops the script: the gate never runs on a tree it could not instrument.
 import { execFileSync } from 'node:child_process';
@@ -85,7 +86,7 @@ function instrumentDisplay(tree: string): void {
   );
 }
 
-export function prepare(options: { candidateRev?: string } = {}): void {
+export function prepare(options: { candidateRev?: string; trees?: Record<string, string> } = {}): void {
   rmSync(WORK, { recursive: true, force: true });
   const base = join(WORK, 'impl/base');
   archive(BASE_REV, base);
@@ -94,6 +95,11 @@ export function prepare(options: { candidateRev?: string } = {}): void {
   if (options.candidateRev === undefined) copyWorktree(candidate);
   else archive(options.candidateRev, candidate);
   instrumentRedaction(candidate);
+  // Extra trees, for example the candidate without one optimisation for `speed.ts pair` (design 8.3, 5.3-4).
+  for (const [name, rev] of Object.entries(options.trees ?? {})) {
+    archive(rev, join(WORK, 'impl', name));
+    instrumentRedaction(join(WORK, 'impl', name));
+  }
   const display = join(WORK, 'display');
   copyWorktree(display);
   instrumentDisplay(display);
@@ -102,7 +108,14 @@ export function prepare(options: { candidateRev?: string } = {}): void {
 
 if (resolve(process.argv[1] ?? '') === fileURLToPath(import.meta.url)) {
   const at = process.argv.indexOf('--candidate-rev');
-  prepare({ candidateRev: at >= 0 ? process.argv[at + 1] : undefined });
+  const trees: Record<string, string> = {};
+  process.argv.forEach((a, i) => {
+    if (a !== '--tree') return;
+    const [name, rev] = (process.argv[i + 1] ?? '').split('=');
+    if (!name || !rev || name === 'base' || name === 'candidate') throw new Error('--tree takes name=rev (not base or candidate)');
+    trees[name] = rev;
+  });
+  prepare({ candidateRev: at >= 0 ? process.argv[at + 1] : undefined, trees });
   if (!existsSync(join(WORK, 'prepared.json'))) throw new Error('prepare did not finish');
   console.log(`prepared ${WORK}`);
 }
