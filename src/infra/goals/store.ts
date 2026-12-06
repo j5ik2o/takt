@@ -11,6 +11,8 @@ import {
 } from '../../shared/utils/private-file.js';
 import { assertSafePath, lstatOrUndefined, inspectPrivateArtifactPath, assertAncestorIdentities, hasMatchingIdentity } from '../../shared/utils/private-path-identity.js';
 import { withGoalRecordLock } from './goal-lock.js';
+import { sqliteLocksEnabled } from '../../shared/utils/sqlite-lock-activation.js';
+import { issueGoalLockKey } from '../locks/registry.js';
 import { GoalIdSchema, GoalSchema, type Goal } from './schema.js';
 import { withGoalExecutionLock } from './execution-lock.js';
 
@@ -44,10 +46,16 @@ export class GoalStore {
   async create(input: Goal): Promise<Goal> {
     const goal = GoalSchema.parse(input);
     const filePath = this.filePath(goal.id);
-    this.assertAbsent(goal.id);
-    ensurePrivateDirectory(dirname(filePath));
-    writePrivateFile(filePath, JSON.stringify(goal));
-    return goal;
+    const publish = (): Goal => {
+      this.assertAbsent(goal.id);
+      ensurePrivateDirectory(dirname(filePath));
+      writePrivateFile(filePath, JSON.stringify(goal));
+      return goal;
+    };
+    if (!sqliteLocksEnabled()) return publish();
+    // A new goal is published under the same goal and execution locks as an update, after its key is issued.
+    await issueGoalLockKey(this.cwd, goal.id);
+    return withGoalRecordLock(this.cwd, goal.id, () => withGoalExecutionLock(this.cwd, publish));
   }
 
   assertAbsent(id: string): void {
