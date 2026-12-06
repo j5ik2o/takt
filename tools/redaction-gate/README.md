@@ -13,12 +13,14 @@ tsx tools/redaction-gate/prepare.ts                      # .work/ に e626 の�
 tsx tools/redaction-gate/selfcheck.ts                    # 台の自己検査（生成器と対照）
 tsx tools/redaction-gate/gate.ts --candidate candidate --shard 0/10   # 漏れの次元（10 分割の 1 つ目）
 tsx tools/redaction-gate/aggregate.ts candidate          # 分割の結果を次元ごとに足す
-tsx tools/redaction-gate/speed.ts gate|edge|source|pair  # 速さ（8.3）
+tsx tools/redaction-gate/speed.ts gate|recheck|edge|source|pair  # 速さ（8.3）
 tsx tools/redaction-gate/over.ts                         # 伏せすぎの記録（8.4）
 tsx tools/redaction-gate/residual.ts                     # 残る形の記録（#266・#267・40 入力・#290）
 ```
 
 `prepare.ts` は、e626fcce3 を `git archive` で取り出し、作業ツリーの `src/shared` を写します。浅い clone では e626fcce3 が無いので、先に履歴を取ってください。どちらの木にも、preview と既知の値の伏せが何を伏せたかを範囲で返すフックを、決まった位置に差し込みます。差し込む位置が見つからなければ止まります。`.work/` はコミットしません。
+
+`--sample 20:0` は、入力の通し番号（`casesOf` の並び）を 20 で割った余りが 0 のものだけを流します。乱数を使わないので、同じ規則で同じ入力を選び直せます。結果のファイルにも規則を書きます。
 
 `--candidate` には、`candidate`（作業ツリー）、`base`（e626 自身。自己検査）、`maskAll`、`mutant:<名前>`、`module:<パス>` を渡せます。`module:` は、リポジトリの外の実装を、`Impl` を返す関数を default export するモジュールとして読みます。
 
