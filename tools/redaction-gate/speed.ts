@@ -4,9 +4,9 @@
 //   tsx speed.ts source [--rounds 3]        "the source of going past 2.0": small writes, PEM inside jsonLog
 //   tsx speed.ts pair --pair a,b            5.3-4's seven shapes: two trees that differ only in the optimisation,
 //                                           output equal write by write, time ≤ 1.2 ×
-// Every number carries the 1-minute load average. The run stops when it reaches 20 before or during a measurement, and
-// drops the row it was measuring; rows already measured stay in .work/results/speed-<kind>.ndjson. `--only <shape>`
-// measures one shape, so a long run can go in short pieces. Trees are names under .work/impl (base, candidate, or ones
+// Every number carries the 1-minute load average. The run stops when it reaches 20 before, after or during a measurement
+// (checked every 1,024 writes), and drops the row it was measuring; rows already measured stay in
+// .work/results/speed-<kind>.ndjson. `--only <shape>` measures one shape, so a long run can go in short pieces. Trees are names under .work/impl (base, candidate, or ones
 // prepare.ts --tree added).
 import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { loadavg } from 'node:os';
@@ -45,9 +45,10 @@ function timeOnce(impl: Impl, writes: readonly string[], preview: boolean): numb
   note(load());
   const r: PublicRedactor = impl.publicRedactor();
   const t0 = performance.now();
-  for (const w of writes) {
-    r.write(w, SOURCE);
+  for (let i = 0; i < writes.length; i++) {
+    r.write(writes[i]!, SOURCE);
     if (preview) r.preview(SOURCE);
+    if ((i & 1023) === 1023) load();
   }
   r.flush(SOURCE);
   const ms = performance.now() - t0;

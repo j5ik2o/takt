@@ -18,6 +18,7 @@ import { compareRun, displayRuns, loadDisplay, writtenPositions, type DisplayMod
 import { dimensionOf } from './lib/keys.js';
 import { WORK } from './lib/work.js';
 
+const MAX_LOAD = 20;
 const arg = (name: string, fallback?: string): string | undefined => {
   const at = process.argv.indexOf(`--${name}`);
   return at >= 0 ? process.argv[at + 1] : fallback;
@@ -110,6 +111,8 @@ export async function main(): Promise<void> {
     if (l.length < 20) l.push(c.id);
   };
   for (const c of cases) {
+    // Shared machine: at load average 20 the shard stops and keeps nothing; rerun it later.
+    if (loadavg()[0]! >= MAX_LOAD) throw new Error(`load average ${loadavg()[0]!.toFixed(1)} >= ${MAX_LOAD}: shard ${si}/${sn} stopped`);
     const keys = new Set<string>(['inputs']);
     if (set === 'gate') {
       if (candidateName === 'base' || candidateName === 'candidate') {
