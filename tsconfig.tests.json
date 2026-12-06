@@ -926,6 +926,7 @@
     "src/__tests__/slashCommandRegistry.test.ts",
     "src/__tests__/sleep.test.ts",
     "src/__tests__/spawnCwd.test.ts",
+    "src/__tests__/sqlite-lock-storage.test.ts",
     "src/__tests__/standalone-inquiries.integration.test.ts",
     "src/__tests__/standalone-inquiries.test.ts",
     "src/__tests__/standalone-inquiry-scope.test.ts",
