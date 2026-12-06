@@ -1,0 +1,244 @@
+/**
+ * #379: parallel reviewers that hit a rate limit on the same provider each move through their own
+ * fallback candidates within one parallel visit, keep a sibling's success, and stop with
+ * `rate_limited` once a limited reviewer has no candidate left. The engine runs for real; only
+ * `runAgent` answers, by reviewer and effective provider/model rather than by call order.
+ * Design: issue379 design r2, "RED と受入条件". Model: specs/quint/parallel-rate-limit-fallback/.
+ */
+import { existsSync, rmSync } from 'node:fs';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { WorkflowConfig } from '../core/models/index.js';
+import type { ProviderType } from '../core/workflow/types.js';
+import { WorkflowEngine } from '../core/workflow/index.js';
+import { buildScopedStepIterationIdentity } from '../core/workflow/step-iteration-identity.js';
+import { cleanupWorkflowEngine, createTestTmpDir, makeStep } from './engine-test-helpers.js';
+import { makeRule } from './test-helpers.js';
+import {
+  type Call,
+  type Reply,
+  done,
+  drive,
+  engineOptions,
+  limit,
+  observe,
+  select,
+} from './helpers/phase3-rate-limit-harness.js';
+
+vi.mock('../agents/runner.js', () => ({
+  runAgent: vi.fn(),
+}));
+
+const X = 'arch-review';
+const Y = 'security-review';
+const CODEX = { provider: 'codex' as const, model: 'gpt-5' };
+/** The harness fires the run's abort signal here; a converging run never gets this far. */
+const HARNESS_ABORT_AT = 12;
+const HARNESS_FAIL_AT = 20;
+
+function reviewersConfig(options: { judged?: boolean } = {}): WorkflowConfig {
+  const childRules = options.judged === true
+    ? [makeRule('approved', 'COMPLETE'), makeRule('needs_fix', 'COMPLETE')]
+    : [makeRule('done', 'COMPLETE')];
+  return {
+    name: 'parallel-rate-limit-convergence',
+    description: 'two reviewers on the same provider',
+    maxSteps: 10,
+    initialStep: 'reviewers',
+    steps: [
+      makeStep('reviewers', {
+        concurrency: 1,
+        parallel: [makeStep(X, { rules: childRules }), makeStep(Y, { rules: childRules })],
+        rules: [makeRule(options.judged === true ? 'all("approved")' : 'all("done")', 'COMPLETE')],
+      }),
+    ],
+  };
+}
+
+type Answer = (call: Call, previous: readonly Call[]) => Reply;
+
+interface Run {
+  readonly calls: readonly string[];
+  readonly status: string;
+  readonly aborts: ReadonlyArray<{ kind: string }>;
+  readonly rateLimitedSteps: readonly string[];
+  readonly resumeStep: string | undefined;
+  readonly harnessAborted: boolean;
+  readonly engine: WorkflowEngine;
+}
+
+const label = (call: Call): string => `${call.step}:${call.provider}${call.model === undefined ? '' : `/${call.model}`}`;
+
+describe('parallel rate limit fallback convergence (#379)', () => {
+  let tmpDir: string;
+  let engine: WorkflowEngine | undefined;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    tmpDir = createTestTmpDir();
+  });
+
+  afterEach(() => {
+    if (engine !== undefined) {
+      cleanupWorkflowEngine(engine);
+      engine = undefined;
+    }
+    if (existsSync(tmpDir)) rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  async function run(
+    answer: Answer,
+    switchChain: Array<{ provider: ProviderType; model?: string }> | undefined,
+    config: WorkflowConfig = reviewersConfig(),
+  ): Promise<Run> {
+    const harness = new AbortController();
+    let harnessAborted = false;
+    const calls = drive((call, previous) => {
+      const count = previous.length + 1;
+      if (count >= HARNESS_FAIL_AT) throw new Error(`harness: call ${count} after the abort at ${HARNESS_ABORT_AT}`);
+      if (count === HARNESS_ABORT_AT) {
+        harnessAborted = true;
+        harness.abort();
+      }
+      return answer(call, previous);
+    });
+    engine = new WorkflowEngine(config, tmpDir, 'task', {
+      ...engineOptions(tmpDir, switchChain),
+      abortSignal: harness.signal,
+    });
+    const observed = observe(engine);
+    const state = await engine.run();
+    return {
+      calls: calls.filter((call) => call.phase === 1).map(label),
+      status: state.status,
+      aborts: observed.aborts,
+      rateLimitedSteps: observed.rateLimitedSteps,
+      resumeStep: engine.getResumePoint()?.stack[0]?.step,
+      harnessAborted,
+      engine,
+    };
+  }
+
+  /** Claude limits both reviewers; Codex answers X and limits Y. */
+  const codexHelpsOnlyX: Answer = (call) => {
+    if (call.provider === 'codex' && call.step === X) return done('X on codex');
+    return limit;
+  };
+
+  it('stops after each limited reviewer used its one candidate, keeping the sibling success', async () => {
+    const result = await run(codexHelpsOnlyX, [CODEX]);
+
+    expect(result.harnessAborted).toBe(false);
+    expect(result.calls).toEqual([
+      `${X}:claude/opus`,
+      `${Y}:claude/opus`,
+      `${X}:codex/gpt-5`,
+      `${Y}:codex/gpt-5`,
+    ]);
+    expect(result.status).toBe('aborted');
+    expect(result.aborts).toEqual([expect.objectContaining({ kind: 'rate_limited' })]);
+    expect(result.rateLimitedSteps).toEqual(['reviewers']);
+    expect(result.resumeStep).toBe('reviewers');
+  });
+
+  it('runs both reviewers on their fallback at once and aggregates when both succeed there', async () => {
+    const result = await run((call) => call.provider === 'codex' ? done(`${call.step} on codex`) : limit, [CODEX]);
+
+    expect(result.harnessAborted).toBe(false);
+    expect(result.calls).toEqual([
+      `${X}:claude/opus`,
+      `${Y}:claude/opus`,
+      `${X}:codex/gpt-5`,
+      `${Y}:codex/gpt-5`,
+    ]);
+    expect(result.status).toBe('completed');
+    expect(result.rateLimitedSteps).toEqual([]);
+    const state = result.engine.getState();
+    expect(state.iteration).toBe(1);
+    expect(state.stepIterations.get('reviewers')).toBe(1);
+    expect(state.stepIterations.get(buildScopedStepIterationIdentity(X, ['reviewers']))).toBe(1);
+    expect(state.stepIterations.get(buildScopedStepIterationIdentity(Y, ['reviewers']))).toBe(1);
+  });
+
+  it('does not call a sibling that already succeeded again', async () => {
+    const result = await run(
+      (call) => call.step === X && call.provider === 'claude' ? limit : done(`${call.step} work`),
+      [CODEX],
+    );
+
+    expect(result.calls).toEqual([`${X}:claude/opus`, `${Y}:claude/opus`, `${X}:codex/gpt-5`]);
+    expect(result.status).toBe('completed');
+    expect(result.rateLimitedSteps).toEqual([]);
+  });
+
+  it('stops at the first round when no fallback provider is configured', async () => {
+    const result = await run(() => limit, undefined);
+
+    expect(result.calls).toEqual([`${X}:claude/opus`, `${Y}:claude/opus`]);
+    expect(result.aborts).toEqual([expect.objectContaining({ kind: 'rate_limited' })]);
+    expect(result.rateLimitedSteps).toEqual(['reviewers']);
+    expect(result.resumeStep).toBe('reviewers');
+  });
+
+  // Phase 1 already retries a provider error once on a fresh session, so each failed run of Y is two calls.
+  it('reruns a sibling that ended in an ordinary error on its own provider in a reserving round', async () => {
+    const result = await run((call, previous) => {
+      if (call.step === X) return call.provider === 'claude' ? limit : done('X on codex');
+      return previous.filter((p) => p.step === Y).length >= 2 ? done('Y retried') : { kind: 'provider_error' };
+    }, [CODEX]);
+
+    expect(result.calls).toEqual([
+      `${X}:claude/opus`,
+      `${Y}:claude/opus`,
+      `${Y}:claude/opus`,
+      `${X}:codex/gpt-5`,
+      `${Y}:claude/opus`,
+    ]);
+    expect(result.status).toBe('completed');
+  });
+
+  it('makes no further call once a limited reviewer runs out, even with a failing sibling', async () => {
+    const result = await run((call) => call.step === X ? limit : { kind: 'provider_error' }, [CODEX]);
+
+    expect(result.calls).toEqual([
+      `${X}:claude/opus`,
+      `${Y}:claude/opus`,
+      `${Y}:claude/opus`,
+      `${X}:codex/gpt-5`,
+      `${Y}:claude/opus`,
+      `${Y}:claude/opus`,
+    ]);
+    expect(result.aborts).toEqual([expect.objectContaining({ kind: 'rate_limited' })]);
+    expect(result.rateLimitedSteps).toEqual(['reviewers']);
+  });
+
+  it('tries another model of the same provider once per reviewer when the limit covers the account', async () => {
+    const result = await run(
+      (call) => call.provider === 'codex' && call.step === X ? done('X on codex') : limit,
+      [{ provider: 'claude', model: 'sonnet' }, CODEX],
+    );
+
+    expect(result.harnessAborted).toBe(false);
+    expect(result.calls).toEqual([
+      `${X}:claude/opus`,
+      `${Y}:claude/opus`,
+      `${X}:claude/sonnet`,
+      `${Y}:claude/sonnet`,
+      `${X}:codex/gpt-5`,
+      `${Y}:codex/gpt-5`,
+    ]);
+    expect(result.aborts).toEqual([expect.objectContaining({ kind: 'rate_limited' })]);
+    expect(result.rateLimitedSteps).toEqual(['reviewers']);
+  });
+
+  it('stops on a Phase 3 limit in a retry round without reserving another candidate', async () => {
+    const result = await run((call) => {
+      if (call.phase === 3) return call.step === X && call.provider === 'codex' ? limit : select(1);
+      return call.step === X && call.provider === 'claude' ? limit : done(`${call.step} work`);
+    }, [CODEX, { provider: 'opencode', model: 'opencode/big-pickle' }], reviewersConfig({ judged: true }));
+
+    expect(result.calls).toEqual([`${X}:claude/opus`, `${Y}:claude/opus`, `${X}:codex/gpt-5`]);
+    expect(result.aborts).toEqual([expect.objectContaining({ kind: 'rate_limited' })]);
+    expect(result.rateLimitedSteps).toEqual(['reviewers']);
+    expect(result.resumeStep).toBe('reviewers');
+  });
+});
