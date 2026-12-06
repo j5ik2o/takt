@@ -173,7 +173,7 @@ it('returns the approved proposal without creating inquiries or registration art
 
 it('rejects inquiry, Epic and workspace operations after returning within the same turn and permits the next ordinary turn', async () => {
   const f = await fixture();
-  const notify = vi.spyOn(notifications, 'sendSavedStandaloneQuestionNotification');
+  const notify = vi.spyOn(notifications, 'resolveStandaloneQuestionNotification');
   const launch = vi.spyOn(autoRun, 'ensureManagerRun');
   const decision = { kind: 'return' as const, reason: '担当リポジトリの追加が必要です' };
   const question = { name: 'takt_ask_standalone_question', arguments: { cwd: f.repositories[0]!, body: '担当リポジトリを追加しますか' } };
@@ -225,7 +225,7 @@ it.each((['takt_ask_standalone_question', 'takt_create_epic'] as const).flatMap(
         return action();
       });
     });
-    const notify = vi.spyOn(notifications, 'sendSavedStandaloneQuestionNotification');
+    const notify = vi.spyOn(notifications, 'resolveStandaloneQuestionNotification');
     const launch = vi.spyOn(autoRun, 'ensureManagerRun');
     const request = { name, arguments: name === 'takt_ask_standalone_question'
       ? { cwd: f.repositories[0]!, body: '担当リポジトリを追加しますか' }
@@ -303,7 +303,7 @@ it('rejects a read queued before a return is saved after the registration lock i
     await release.promise;
   });
   const lock = vi.spyOn(FileEventStore.prototype, 'withDirectorRegistrationLock');
-  const notify = vi.spyOn(notifications, 'sendSavedStandaloneQuestionNotification');
+  const notify = vi.spyOn(notifications, 'resolveStandaloneQuestionNotification');
   await f.toolTurn(async (client) => {
     const registering = client.callTool({ name: DIRECTOR_REGISTRATION_TOOL,
       arguments: { decision: { kind: 'return', reason: '担当外の変更が必要です' } } });

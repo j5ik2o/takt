@@ -1246,13 +1246,14 @@ it.each(['result save failure', 'caller cancellation'])('completes approval with
   await f.run(command, controller);
   const reservation = f.state().approval;
   expect(reservation).toMatchObject({ state: 'reserved', revision: pending.revision });
+  if (reservation === undefined || reservation.state === 'handed_off') throw new Error('Missing goal reservation');
   f.restore();
-  const goal = { ...goalRecord(), id: reservation!.goalId };
+  const goal = { ...goalRecord(), id: reservation.goalId };
   doubles.register.mockResolvedValueOnce(goal);
   const outcome = await f.run(command);
   expect(outcome).toMatchObject({ kind: 'completed', result: { kind: 'goal_registered', goal } });
   expect(f.state()).toMatchObject({ approval: { ...reservation, state: 'registered' }, pending: null });
-  expect(doubles.register.mock.calls[1]![0]).toMatchObject({ id: reservation!.goalId });
+  expect(doubles.register.mock.calls[1]![0]).toMatchObject({ id: reservation.goalId });
 });
 
 it('keeps the reservation and reports reconciliation failure when registration artifacts cannot be checked', async () => {

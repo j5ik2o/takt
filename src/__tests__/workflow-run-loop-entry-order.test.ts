@@ -128,6 +128,7 @@ function makeHarness(params: HarnessOptions): { deps: LoopDeps; counters: Counte
     persistPreviousResponseSnapshot: () => {},
     prepareInstruction: () => ({ text: 'instruction', injectedReports: [], reviewScope: { kind: 'not_a_git_repository' as const } }),
     getMachineCheckRetryEntry: () => undefined,
+    setMachineCheckRetryEntry: () => undefined,
     buildPhase1Instruction: (_step, instruction) => instruction,
     prepareNormalStepExecution: async () => undefined,
     resolveStepProviderModel: () => ({ provider: undefined, model: undefined }),
