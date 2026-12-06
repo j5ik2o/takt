@@ -410,9 +410,6 @@ export const fileSystemIntegrationTestFiles = Object.freeze([
   'src/__tests__/session-reader.test.ts',
   'src/__tests__/sessionStore.test.ts',
   'src/__tests__/shared-takt-backup.test.ts',
-  'src/__tests__/sqlite-lock-director-registration.test.ts',
-  'src/__tests__/sqlite-lock-off.test.ts',
-  'src/__tests__/sqlite-lock-storage.test.ts',
   'src/__tests__/standalone-inquiries.integration.test.ts',
   'src/__tests__/statusLine.test.ts',
   'src/__tests__/system-pr-status.test.ts',
@@ -613,6 +610,10 @@ export const heavyParallelIntegrationTestFiles = Object.freeze([
   'src/__tests__/it-manager-tui.test.ts',
   'src/__tests__/it-workflow-maker-retry-availability.test.ts',
   'src/__tests__/tui-conversation-view.test.tsx',
+  // SQLite lock storage with real Git repositories, and a child process for the activation check.
+  'src/__tests__/sqlite-lock-director-registration.test.ts',
+  'src/__tests__/sqlite-lock-off.test.ts',
+  'src/__tests__/sqlite-lock-storage.test.ts',
 ]);
 
 export const parallelIntegrationTestFiles = Object.freeze([

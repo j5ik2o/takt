@@ -7,6 +7,7 @@ import { withGoalRecordLock } from '../../infra/goals/goal-lock.js';
 import { TaskStore } from '../../infra/task/store.js';
 import { withSqliteLocks } from '../../infra/locks/acquireAsync.js';
 import { reserveRepositoryLockKeys } from '../../infra/locks/registry.js';
+import { FileLockBusyError } from '../../infra/daemon/lock.js';
 import { useLockImplementationInThisProcess, type LockRaceRoots } from './lock-roots.js';
 
 const [scenario, roleArgument, directoryArgument, serializedRoots] = process.argv.slice(2);
@@ -55,6 +56,18 @@ try {
   const run = scenarios[scenario];
   if (run === undefined) throw new Error(`Unknown lock-race scenario: ${scenario}`);
   writeFileSync(marker('ready'), '');
+  // LOCK_RACE_PROBE names a key to try once before the real entry, so the parent sees the contention, not a delay.
+  const probe = process.env.LOCK_RACE_PROBE;
+  if (probe === 'tasks' || probe === 'goal-execution') {
+    try {
+      const release = await withSqliteLocks(roots.repository, [{ kind: probe }], async () => 'free',
+        { signal: new AbortController().signal, timeoutMs: 1000, failIfLocked: true });
+      writeFileSync(marker(release === 'free' ? 'uncontended' : 'contended'), '');
+    } catch (error) {
+      if (!(error instanceof FileLockBusyError)) throw error;
+      writeFileSync(marker('contended'), '');
+    }
+  }
   await run();
   writeFileSync(marker('done'), '');
 } catch (error) {

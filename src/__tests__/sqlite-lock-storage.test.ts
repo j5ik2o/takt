@@ -318,3 +318,21 @@ describe('a lost registry', () => {
     await newHolder();
   });
 });
+
+describe('interrupted preparation', () => {
+  it('finishes a registry left empty by an initialization that stopped before its commit', async () => {
+    mkdirSync(join(repository, '.takt', 'locks-v3'), { recursive: true });
+    writeFileSync(registryDatabasePath(repositoryRoot()), '');
+    expect(await initializeLockRoot('repository', repository, [{ kind: 'tasks' }])).toBe('initialized');
+    await expect(withSqliteLocks(repository, [{ kind: 'tasks' }], async () => 'held', { signal: signal(), timeoutMs: 100 })).resolves.toBe('held');
+    expect(await initializeLockRoot('repository', repository, [{ kind: 'tasks' }])).toBe('reused');
+    expect(readdirSync(join(registryDatabasePath(repositoryRoot()), '..')).filter((name) => /^[0-9a-f-]{36}$/.test(name))).toHaveLength(1);
+  });
+
+  it('recovers a root whose registry was left empty', async () => {
+    mkdirSync(join(repository, '.takt', 'locks-v3'), { recursive: true });
+    writeFileSync(registryDatabasePath(repositoryRoot()), '');
+    await recoverLockRoot('repository', repository, [{ kind: 'tasks' }]);
+    await expect(withSqliteLocks(repository, [{ kind: 'tasks' }], async () => 'held', { signal: signal(), timeoutMs: 100 })).resolves.toBe('held');
+  });
+});

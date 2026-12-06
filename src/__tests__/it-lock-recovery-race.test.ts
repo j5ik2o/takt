@@ -114,7 +114,9 @@ it.each([
   writeFileSync(r.marker('B', 'go'), '');
   await Promise.all([early.exited, late.exited]);
 
-  expect({ first, concurrent, committedWhileOwnerHeld }).toEqual({ first: expect.stringMatching(/^[AB]$/), concurrent: false, committedWhileOwnerHeld: false });
+  const overlapMarked = existsSync(r.marker('A', 'overlap')) || existsSync(r.marker('B', 'overlap'));
+  expect({ first, concurrent, committedWhileOwnerHeld, overlapMarked })
+    .toEqual({ first: expect.stringMatching(/^[AB]$/), concurrent: false, committedWhileOwnerHeld: false, overlapMarked: false });
   expect({ A: r.failure('A'), B: r.failure('B') }).toEqual({ A: undefined, B: undefined });
   expect(r.ledger().sort()).toEqual(['A', 'B']);
 }, 90_000);

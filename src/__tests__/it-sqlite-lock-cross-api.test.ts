@@ -58,23 +58,25 @@ async function fixture(options: { readonly reserveRepository?: boolean } = {}) {
 }
 
 it.each([
-  ['file-lock-direct-create-tasks', 'async-tasks'],
-  ['async-tasks', 'file-lock-direct-create-tasks'],
-  ['private-file-sync-goal-execution', 'async-goal-execution'],
-  ['async-goal-execution', 'private-file-sync-goal-execution'],
-])('lets %s finish its write and release before %s enters', async (first, second) => {
+  ['file-lock-direct-create-tasks', 'async-tasks', 'tasks'],
+  ['async-tasks', 'file-lock-direct-create-tasks', 'tasks'],
+  ['private-file-sync-goal-execution', 'async-goal-execution', 'goal-execution'],
+  ['async-goal-execution', 'private-file-sync-goal-execution', 'goal-execution'],
+])('lets %s finish its write and release before %s enters', async (first, second, key) => {
   const f = await fixture();
   const holder = f.start(first, 'A');
   expect(await until(() => existsSync(f.marker('A', 'in')) || f.failure('A') !== undefined, START_TIMEOUT_MS)).toBe(true);
-  const waiter = f.start(second, 'B');
-  expect(await until(() => existsSync(f.marker('B', 'ready')), START_TIMEOUT_MS)).toBe(true);
+  const waiter = f.start(second, 'B', { LOCK_RACE_PROBE: key });
+  expect(await until(() => ['contended', 'uncontended'].some((name) => existsSync(f.marker('B', name))), START_TIMEOUT_MS)).toBe(true);
+  expect(existsSync(f.marker('B', 'contended')), 'B found the key held by A').toBe(true);
   await until(() => existsSync(f.marker('B', 'in')), HOLD_MS);
   const enteredWhileHeld = existsSync(f.marker('B', 'in'));
   writeFileSync(f.marker('A', 'go'), '');
   writeFileSync(f.marker('B', 'go'), '');
   await Promise.all([holder.exited, waiter.exited]);
-  expect({ enteredWhileHeld, A: f.failure('A'), B: f.failure('B'), ledger: f.ledger() })
-    .toEqual({ enteredWhileHeld: false, A: undefined, B: undefined, ledger: ['A', 'B'] });
+  const overlapMarked = existsSync(f.marker('A', 'overlap')) || existsSync(f.marker('B', 'overlap'));
+  expect({ enteredWhileHeld, overlapMarked, A: f.failure('A'), B: f.failure('B'), ledger: f.ledger() })
+    .toEqual({ enteredWhileHeld: false, overlapMarked: false, A: undefined, B: undefined, ledger: ['A', 'B'] });
 }, 90_000);
 
 it('refuses an immediate attempt while the key is held, and the refused process writes nothing', async () => {
