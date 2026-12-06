@@ -715,4 +715,43 @@ describe('Issue #289 goal registration boundary regressions', () => {
       },
     });
   });
+
+  it('refuses reverifyRegistration with registration_recovery when the saved goal has no confirmed registration receipt', async () => {
+    const existingGoalId = goalRecord().id;
+    const branchName = `takt/20261201T0000-goal-${existingGoalId.slice(0, 8)}`;
+    git(repository, 'branch', branchName, 'main');
+    await new GoalStore(repository).create({
+      ...goalRecord(),
+      branch: branchName,
+      startBranch: 'main',
+      integrationBranch: 'main',
+      specifications: { quint: 'module spec {}' },
+      registrationVerification: { status: 'pending' },
+    });
+
+    const outcome = await runApprovalTurn({
+      assignment: { kind: 'repository', repositoryDirectory: repository },
+      repositoryDirectory: repository,
+      summary: {
+        specifications: { quint: 'module spec {}' },
+        startBranch: 'main',
+        integrationBranch: 'main',
+      },
+      approval: {
+        state: 'reserved',
+        revision: 1,
+        goalId: existingGoalId,
+        repositoryDirectory: repository,
+      },
+      reverifyRegistration: true,
+    }).run();
+
+    expect(outcome).toMatchObject({
+      kind: 'completed',
+      result: { kind: 'error', code: 'registration_recovery' },
+    });
+    expect(doubles.runFormalSpecVerification).not.toHaveBeenCalled();
+    expect(new GoalStore(repository).find(existingGoalId)?.registrationVerification).toEqual({ status: 'pending' });
+    expect(readManagerEvents(repository)).toEqual([]);
+  });
 });
