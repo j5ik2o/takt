@@ -14,6 +14,7 @@ import { info } from '../../../shared/ui/index.js';
 import { getLabel } from '../../../shared/i18n/index.js';
 import { resolveConfigValue } from '../../../infra/config/index.js';
 import { sanitizeTerminalText } from '../../../shared/utils/index.js';
+import { withTaktVersion } from '../../../shared/utils/taktVersionNote.js';
 import { selectTasksForDeletion, type DeletableTaskStatus } from './taskDeleteSelection.js';
 import { executeTaskDeletion } from './taskDeleteExecution.js';
 import { retireClone } from '../../../infra/task/clone.js';
@@ -66,7 +67,7 @@ async function deleteFilteredTasks(tasks: TaskListItem[], options: ListNonIntera
       branch: options.branch,
     });
   } catch {
-    info(getLabel('taskDeletion.filtersRequired', language));
+    info(withTaktVersion(getLabel('taskDeletion.filtersRequired', language)));
     process.exit(1);
   }
 
@@ -109,7 +110,7 @@ async function deleteFilteredTasks(tasks: TaskListItem[], options: ListNonIntera
         }
       }
     } else {
-      info(getLabel('taskDeletion.failed', language, { name }));
+      info(withTaktVersion(getLabel('taskDeletion.failed', language, { name })));
     }
   }
   if (printedKeptClone) {
@@ -149,23 +150,23 @@ export async function listTasksNonInteractive(
 
   // Completed-task branch-targeted action (--branch)
   if (!nonInteractive.branch) {
-    info('Missing --branch for non-interactive action.');
+    info(withTaktVersion('Missing --branch for non-interactive action.'));
     process.exit(1);
   }
 
   if (!isValidAction(nonInteractive.action)) {
-    info('Invalid --action. Use one of: diff, sync, try, merge, delete.');
+    info(withTaktVersion('Invalid --action. Use one of: diff, sync, try, merge, delete.'));
     process.exit(1);
   }
 
   const task = tasks.find((entry) => entry.kind === 'completed' && entry.branch === nonInteractive.branch);
   if (!task) {
-    info(`Branch not found: ${nonInteractive.branch}`);
+    info(withTaktVersion(`Branch not found: ${nonInteractive.branch}`));
     process.exit(1);
   }
 
   if (task.data?.merge_task === true) {
-    info('PR merge tasks support only --action delete.');
+    info(withTaktVersion('PR merge tasks support only --action delete.'));
     process.exit(1);
   }
 
