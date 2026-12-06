@@ -1,4 +1,2 @@
-// Compatibility surface for legacy recovery callers and existing tests.
-// Production goal registration goes through registrationBoundary.ts, which
-// owns preparation and commit and is the only public registration gateway.
-export * from './registrationService.js';
+// Goal registration goes through registrationBoundary.ts. This module exposes only the reservation helpers.
+export { GoalRegistrationRecoveryError, hasGoalRegistrationArtifacts } from './registrationService.js';

@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createGoal } from '../infra/goals/service.js';
+import { createGoal } from '../infra/goals/registrationService.js';
 import { GoalStore } from '../infra/goals/store.js';
 import { goalId, goalInput } from './helpers/goal-fixtures.js';
 

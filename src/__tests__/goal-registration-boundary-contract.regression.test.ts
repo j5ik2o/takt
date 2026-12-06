@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
@@ -34,20 +34,14 @@ function listImports(sourceFile: ts.SourceFile): Array<{ specifier: string; name
   return imports;
 }
 
-function listExportedFunctionNames(sourceFile: ts.SourceFile): string[] {
-  const exported: string[] = [];
-  for (const statement of sourceFile.statements) {
-    const hasExport = (ts.canHaveModifiers(statement) ? ts.getModifiers(statement) : undefined)?.some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword) ?? false;
-    if (hasExport && ts.isFunctionDeclaration(statement) && statement.name !== undefined) {
-      exported.push(statement.name.text);
-    }
-    if (ts.isExportDeclaration(statement) && statement.exportClause !== undefined && ts.isNamedExports(statement.exportClause)) {
-      for (const element of statement.exportClause.elements) {
-        exported.push(element.name.text);
-      }
-    }
-  }
-  return exported;
+const legacyRegistrationFunctions = ['createGoal', 'registerReservedGoal', 'reverifyReservedGoal'];
+
+function listProductionSources(directory: string): string[] {
+  return readdirSync(join(repoRoot, directory), { withFileTypes: true }).flatMap((entry) => {
+    const relativePath = `${directory}/${entry.name}`;
+    if (entry.isDirectory()) return entry.name === '__tests__' ? [] : listProductionSources(relativePath);
+    return entry.name.endsWith('.ts') && !entry.name.endsWith('.d.ts') ? [relativePath] : [];
+  });
 }
 
 describe('Issue #289 goal registration boundary contract', () => {
@@ -92,13 +86,19 @@ describe('Issue #289 goal registration boundary contract', () => {
     expect(serviceImport?.names ?? []).not.toContain('createGoal');
   });
 
-  it('does not publicly export createGoal, registerReservedGoal, or reverifyReservedGoal from src/infra/goals/service.ts', () => {
-    const source = readSource('src/infra/goals/service.ts');
-    const exported = listExportedFunctionNames(source);
+  it('does not publicly export createGoal, registerReservedGoal, or reverifyReservedGoal from src/infra/goals/service.ts', async () => {
+    const serviceModule = await import('../infra/goals/service.js') as Record<string, unknown>;
 
-    expect(exported).not.toContain('createGoal');
-    expect(exported).not.toContain('registerReservedGoal');
-    expect(exported).not.toContain('reverifyReservedGoal');
+    for (const name of legacyRegistrationFunctions) expect(serviceModule).not.toHaveProperty(name);
+  });
+
+  it('keeps the legacy registration functions out of every production import', () => {
+    const offenders = listProductionSources('src')
+      .filter((path) => path !== 'src/infra/goals/registrationService.ts')
+      .flatMap((path) => listImports(readSource(path))
+        .flatMap(({ names }) => names.filter((name) => legacyRegistrationFunctions.includes(name)).map((name) => `${path}: ${name}`)));
+
+    expect(offenders).toEqual([]);
   });
 
   it('returns startRef, startCommit, integrationRef, and integrationCommit from prepareGoalBranch for commit-time ref freshness checks', async () => {
