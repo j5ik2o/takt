@@ -19,10 +19,12 @@ export interface SqliteLockSyncOptions {
 function acquire(root: LockRoot, key: LockKey, options: SqliteLockSyncOptions): HeldDatabaseLock {
   const sqlite = loadSqlite();
   const deadline = Date.now() + options.timeoutMs;
+  let requestedGeneration: string | undefined;
   while (true) {
     if (isHeldInThisProcess(root, key)) throw options.timeoutError();
-    const attempt = tryLockDatabase(sqlite, root, key);
+    const attempt = tryLockDatabase(sqlite, root, key, { requestedGeneration });
     if (attempt.kind === 'held') return attempt.lock;
+    requestedGeneration ??= attempt.generation;
     if (Date.now() >= deadline) throw options.timeoutError();
     Atomics.wait(waitBuffer, 0, 0, Math.min(RETRY_MS, Math.max(1, deadline - Date.now())));
   }

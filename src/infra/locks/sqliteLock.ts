@@ -54,7 +54,9 @@ export function openRegistry(sqlite: SqliteModule, root: LockRoot, busyTimeoutMs
   }
 }
 
-export type LockAttempt = { readonly kind: 'held'; readonly lock: HeldDatabaseLock } | { readonly kind: 'busy' };
+export type LockAttempt =
+  | { readonly kind: 'held'; readonly lock: HeldDatabaseLock; readonly generation: string }
+  | { readonly kind: 'busy'; readonly generation?: string };
 
 export interface HeldDatabaseLock {
   readonly path: string;
@@ -72,9 +74,15 @@ export function retainedLockConnections(): ReadonlyArray<{ readonly path: string
 /**
  * One `BEGIN IMMEDIATE` attempt on the registered database of `key`; never waits inside SQLite.
  * The registry is read before and after the attempt, so a key taken in a replaced generation is refused.
+ * `requestedGeneration` is the generation the request saw on its first attempt; a request that outlived a
+ * recovery is refused instead of continuing in the new generation.
  * With a zero `registryBusyTimeoutMs`, a registry that is being written counts as a busy attempt.
  */
-export function tryLockDatabase(sqlite: SqliteModule, root: LockRoot, key: LockKey, registryBusyTimeoutMs = REGISTRY_BUSY_TIMEOUT_MS): LockAttempt {
+export function tryLockDatabase(sqlite: SqliteModule, root: LockRoot, key: LockKey, options: {
+  readonly registryBusyTimeoutMs?: number;
+  readonly requestedGeneration?: string;
+} = {}): LockAttempt {
+  const registryBusyTimeoutMs = options.registryBusyTimeoutMs ?? REGISTRY_BUSY_TIMEOUT_MS;
   const name = lockKeyName(key);
   const registry = openRegistry(sqlite, root, registryBusyTimeoutMs);
   try {
@@ -84,8 +92,13 @@ export function tryLockDatabase(sqlite: SqliteModule, root: LockRoot, key: LockK
       generation = registryGeneration(registry, root);
       row = registry.prepare('SELECT token FROM keys WHERE name = ?').get(name) as { token?: unknown } | undefined;
     } catch (error) {
-      if (sqliteErrorCode(error) === SQLITE_BUSY || sqliteErrorCode((error as { cause?: unknown }).cause) === SQLITE_BUSY) return { kind: 'busy' };
+      if (sqliteErrorCode(error) === SQLITE_BUSY || sqliteErrorCode((error as { cause?: unknown }).cause) === SQLITE_BUSY) {
+        return options.requestedGeneration === undefined ? { kind: 'busy' } : { kind: 'busy', generation: options.requestedGeneration };
+      }
       throw error;
+    }
+    if (options.requestedGeneration !== undefined && generation !== options.requestedGeneration) {
+      throw new LockStorageUnavailableError(`Lock storage was recovered into a new generation while this request waited: ${root.directory}`);
     }
     if (typeof row?.token !== 'number') throw new LockStorageUnavailableError(`Lock key ${name} was never issued in ${root.directory}`);
     const path = keyDatabasePath(root, generation, name);
@@ -94,7 +107,7 @@ export function tryLockDatabase(sqlite: SqliteModule, root: LockRoot, key: LockK
       db.exec('BEGIN IMMEDIATE');
     } catch (error) {
       db.close();
-      if (sqliteErrorCode(error) === SQLITE_BUSY) return { kind: 'busy' };
+      if (sqliteErrorCode(error) === SQLITE_BUSY) return { kind: 'busy', generation };
       throw error;
     }
     const acquiredAt = new Date().toISOString();
@@ -115,14 +128,14 @@ export function tryLockDatabase(sqlite: SqliteModule, root: LockRoot, key: LockK
     let current: string | undefined;
     try { current = registryGeneration(registry, root); } catch (error) {
       release();
-      if (sqliteErrorCode(error) === SQLITE_BUSY || sqliteErrorCode((error as { cause?: unknown }).cause) === SQLITE_BUSY) return { kind: 'busy' };
+      if (sqliteErrorCode(error) === SQLITE_BUSY || sqliteErrorCode((error as { cause?: unknown }).cause) === SQLITE_BUSY) return { kind: 'busy', generation };
       throw error;
     }
     if (current !== generation) {
       release();
       throw new LockStorageUnavailableError(`Lock storage generation changed while acquiring: ${root.directory}`);
     }
-    return { kind: 'held', lock: { path, release } };
+    return { kind: 'held', lock: { path, release }, generation };
   } finally { registry.close(); }
 }
 

@@ -22,11 +22,13 @@ export interface SqliteLockAsyncOptions {
 async function acquireOne(root: LockRoot, key: LockKey, options: SqliteLockAsyncOptions): Promise<HeldDatabaseLock> {
   const sqlite = await (sqliteModule ??= import('node:sqlite'));
   const deadline = Date.now() + options.timeoutMs;
+  let requestedGeneration: string | undefined;
   while (true) {
     options.signal.throwIfAborted();
     // The daemon's event loop never waits inside SQLite: a busy registry or key is retried after a timer.
-    const attempt = tryLockDatabase(sqlite, root, key, 0);
+    const attempt = tryLockDatabase(sqlite, root, key, { registryBusyTimeoutMs: 0, requestedGeneration });
     if (attempt.kind === 'held') return attempt.lock;
+    requestedGeneration ??= attempt.generation;
     if (options.failIfLocked === true) throw new FileLockBusyError();
     if (Date.now() >= deadline) {
       const timeout = options.deadlineError?.() ?? new DOMException('I/O deadline exceeded', 'TimeoutError');

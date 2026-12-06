@@ -59,12 +59,19 @@ async function waitUntil(check: () => boolean, failure: () => Error): Promise<vo
   }
 }
 
+interface IssuedName { readonly name: string; readonly attachment: string | null }
+
 async function issueInRoot(root: LockRoot, keys: readonly LockKey[], attachment: string | undefined): Promise<void> {
   for (const key of keys) {
     if (lockKeySide(key) !== root.side) throw new Error(`Lock key ${key.kind} does not belong to the ${root.side} root`);
   }
+  await issueNamesInRoot(root, keys.map((key) => ({ name: lockKeyName(key), attachment: attachment ?? null })));
+}
+
+async function issueNamesInRoot(root: LockRoot, entries: readonly IssuedName[]): Promise<void> {
+  const attachments = new Map(entries.map(({ name, attachment }) => [name, attachment]));
   const sqlite = await loadSqlite();
-  const names = [...new Set(keys.map(lockKeyName))];
+  const names = [...attachments.keys()];
   const read = (): { generation: string; registered: Set<string> } => {
     const registry = openRegistry(sqlite, root);
     try {
@@ -92,7 +99,7 @@ async function issueInRoot(root: LockRoot, keys: readonly LockKey[], attachment:
           throw new LockStorageUnavailableError(`Lock storage generation changed while issuing keys: ${root.directory}`);
         }
         const insert = registry.prepare('INSERT INTO keys (name, token, issued_at, attachment) VALUES (?, ?, ?, ?)');
-        for (const { name, token } of created) insert.run(name, token, new Date().toISOString(), attachment ?? null);
+        for (const { name, token } of created) insert.run(name, token, new Date().toISOString(), attachments.get(name) ?? null);
       });
     } finally { registry.close(); }
   }
@@ -159,8 +166,8 @@ export async function initializeLockRoot(side: LockRootSide, directory: string, 
 
 /**
  * Replaces a root's generation while every TAKT process is stopped, after a key database was lost.
- * Every key gets a new database under a new generation directory; no path of the old generation is reused,
- * and a request that read the old generation is refused when it checks the registry again.
+ * Every key the registry held, and every base key, gets a new database under a new generation directory with its
+ * old attachment; no path of the old generation is reused, and a request that read the old generation is refused.
  */
 export async function recoverLockRoot(side: LockRootSide, directory: string, baseKeys: readonly LockKey[]): Promise<void> {
   const root = rootOf(side, directory);
@@ -172,15 +179,20 @@ export async function recoverLockRoot(side: LockRootSide, directory: string, bas
       const registry = openExistingDatabase(sqlite, registryDatabasePath(root), REGISTRY_BUSY_TIMEOUT_MS);
       try { inTransaction(registry, () => registry.exec(SCHEMA)); } finally { registry.close(); }
     }
+    let previous: IssuedName[] = [];
     const registry = openExistingDatabase(sqlite, registryDatabasePath(root), REGISTRY_BUSY_TIMEOUT_MS);
     try {
       inTransaction(registry, () => {
+        previous = (registry.prepare('SELECT name, attachment FROM keys').all() as Array<{ name: string; attachment: string | null }>)
+          .map(({ name, attachment }) => ({ name, attachment }));
         registry.exec('DELETE FROM keys');
         registry.prepare('INSERT INTO meta (name, value) VALUES (?, ?), (?, ?) ON CONFLICT (name) DO UPDATE SET value = excluded.value')
           .run('generation', generation, 'side', root.side);
       });
     } finally { registry.close(); }
-    await issueInRoot(root, baseKeys, undefined);
+    await issueNamesInRoot(root, [...previous, ...baseKeys
+      .map((key) => ({ name: lockKeyName(key), attachment: null }))
+      .filter(({ name }) => !previous.some((entry) => entry.name === name))]);
   });
 }
 
