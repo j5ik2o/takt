@@ -411,6 +411,7 @@ export const fileSystemIntegrationTestFiles = Object.freeze([
   'src/__tests__/sessionStore.test.ts',
   'src/__tests__/shared-takt-backup.test.ts',
   'src/__tests__/sqlite-lock-director-registration.test.ts',
+  'src/__tests__/sqlite-lock-off.test.ts',
   'src/__tests__/sqlite-lock-storage.test.ts',
   'src/__tests__/standalone-inquiries.integration.test.ts',
   'src/__tests__/statusLine.test.ts',

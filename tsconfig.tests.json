@@ -928,6 +928,7 @@
     "src/__tests__/sleep.test.ts",
     "src/__tests__/spawnCwd.test.ts",
     "src/__tests__/sqlite-lock-director-registration.test.ts",
+    "src/__tests__/sqlite-lock-off.test.ts",
     "src/__tests__/sqlite-lock-storage.test.ts",
     "src/__tests__/standalone-inquiries.integration.test.ts",
     "src/__tests__/standalone-inquiries.test.ts",
