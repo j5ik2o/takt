@@ -517,6 +517,7 @@ export function createWorkflowEngineServices(params: WorkflowEngineSetupParams):
     machineCheckAttempts: params.sharedRuntime.machineCheckAttempts,
     machineCheckEvidence: params.sharedRuntime.machineCheckEvidence ??= [],
     getRunPaths: params.getRunPaths,
+    getReportDir: () => params.runPaths.reportsAbs,
     dynamicParallelSelector,
     getWorkflowName: () => params.config.name,
     getTask: () => params.task,

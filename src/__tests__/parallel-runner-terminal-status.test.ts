@@ -220,6 +220,7 @@ function makeRunner(options: {
       projectCwd: projectDir,
     },
     getCwd: () => projectDir,
+    getReportDir: () => join(projectDir, '.takt/runs/test/reports'),
     dynamicParallelSelector: {
       selectParticipants: vi.fn(),
     } as unknown as ParallelRunnerDeps['dynamicParallelSelector'],
@@ -1190,6 +1191,57 @@ describe('ParallelRunner terminal sub-step statuses', () => {
     expect(state.previousResponseSourcePath).toBe('.takt/runs/test/context/previous_responses/reviewers.1.snapshot.md');
   });
 
+  it('内部の provider 切り替えだけでは明示的 error 再試行を数え直さない', async () => {
+    const { runner, deps } = makeRunner();
+    deps.engineOptions.rateLimitFallback = { switchChain: [{ provider: 'codex', model: 'gpt-5' }] };
+    const step = makeErrorAwareParallelStep();
+    vi.mocked(mockRuleEvaluation).mockImplementation((evaluatedStep) => {
+      if (evaluatedStep.name === 'reviewers') return { index: 0, method: 'phase3_tag' };
+      if (evaluatedStep.name === 'security-review') return { index: 0, method: 'phase3_tag' };
+      return undefined;
+    });
+    const explicitError = makeAgentResponse({
+      persona: 'ai-antipattern-review-2nd',
+      status: 'error',
+      content: '',
+      error: 'Part timeout after 100ms',
+      failureCategory: 'part_timeout',
+    });
+    const approved = makeAgentResponse({
+      persona: 'security-review',
+      content: '[SECURITY-REVIEW:1] approved',
+    });
+    const runExplicitError = async () => {
+      queueAgentResponse(explicitError);
+      queueAgentResponse(approved);
+      queueAgentResponse(explicitError);
+      return runner.runParallelStep(step, makeState(), 'test task', 5, vi.fn());
+    };
+
+    expect((await runExplicitError()).response.status).toBe('done');
+    queueAgentResponse(makeAgentResponse({
+      persona: 'ai-antipattern-review-2nd',
+      status: 'rate_limited',
+      content: '',
+      error: 'Rate limit exceeded.',
+      errorKind: 'rate_limit',
+    }));
+    queueAgentResponse(approved);
+    queueAgentResponse(explicitError);
+    queueAgentResponse(explicitError);
+    expect((await runner.runParallelStep(step, makeState(), 'test task', 5, vi.fn())).response.status).toBe('done');
+    expect(executeAgent).toHaveBeenCalledTimes(7);
+    for (let attempt = 2; attempt < MAX_EXPLICIT_PARALLEL_ERROR_RETRIES; attempt++) {
+      expect((await runExplicitError()).response.status).toBe('done');
+    }
+
+    const exceeded = await runExplicitError();
+    expect(exceeded.response.status).toBe('error');
+    expect(exceeded.workflowCallFailure?.reason).toContain(
+      `explicit error retry limit (${MAX_EXPLICIT_PARALLEL_ERROR_RETRIES})`,
+    );
+  });
+
   it('returns parent rate_limited with sub-step diagnostics and rate limit metadata', async () => {
     const { runner } = makeRunner();
     const step = makeParallelStep();
@@ -1216,6 +1268,10 @@ describe('ParallelRunner terminal sub-step statuses', () => {
     const result = await runner.runParallelStep(step, state, 'test task', 5, vi.fn());
 
     expect(result.response.status).toBe('rate_limited');
+    expect(result.terminalAbort).toEqual({
+      kind: 'rate_limited',
+      reason: expect.stringContaining('"ai-antipattern-review-2nd" of step "reviewers" hit a rate limit'),
+    });
     expect(result.response.persona).toBe('reviewers');
     expect(result.response.errorKind).toBe('rate_limit');
     expect(result.response.rateLimitInfo).toBe(rateLimitInfo);

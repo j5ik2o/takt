@@ -11,9 +11,11 @@ import type {
   AgentWorkflowStep,
   WorkflowState,
   AgentResponse,
+  FallbackContext,
   WorkflowMaxSteps,
   WorkflowResumePointEntry,
 } from '../../models/types.js';
+import type { RateLimitFallbackProvider } from '../../models/workflow-types.js';
 import { isDynamicParallelSubSteps } from '../../models/types.js';
 import { executeAgent } from '../../../agents/agent-usecases.js';
 import { getWorkflowResumeFrameKind, isWorkflowCallStep } from '../step-kind.js';
@@ -80,10 +82,12 @@ import {
   runPhase1WithEmptyRecovery,
 } from './phase1-empty-recovery.js';
 import {
+  createFallbackContext,
   fallbackContextForOperation,
   reviewerOperationOrigin,
   runtimeForOperation,
 } from './fallback-operation.js';
+import { decideRateLimitRound, type ReviewerRoundResult } from './parallel-rate-limit-round.js';
 import type { DynamicParallelSelectorCoordinator } from '../dynamic-parallel/selector-coordinator.js';
 import { validateProviderModelRequirements } from '../provider-model-requirements.js';
 import { formatCompletionRetryDiagnostic } from '../completion-retry.js';
@@ -118,6 +122,14 @@ type ParallelSubStepResult = {
 };
 
 type ParallelTerminalStatus = 'error' | 'blocked' | 'rate_limited';
+
+/** A reviewer's rate limit fallback within one parallel visit. */
+type ReviewerFallback = {
+  /** Every provider/model the reviewer ran on or reserved, the configured one first. */
+  readonly tried: readonly RateLimitFallbackProvider[];
+  /** The candidate the reviewer runs on from now on. */
+  readonly fallback: FallbackContext;
+};
 
 type ParallelProgressNotesRequest = {
   readonly identityInstruction: string;
@@ -235,6 +247,51 @@ function isAgentParallelSubStep(step: WorkflowStep): step is AgentWorkflowStep {
   return !isWorkflowCallStep(step) && step.kind !== 'system';
 }
 
+const FAILURES_BEFORE_RATE_LIMIT: ReadonlySet<string> = new Set([
+  AGENT_FAILURE_CATEGORIES.PROVIDER_STREAM_PARSE_ERROR,
+  AGENT_FAILURE_CATEGORIES.SESSION_CONTINUATION_UNSUPPORTED,
+  AGENT_FAILURE_CATEGORIES.CREDENTIAL_BINDING_CHANGED,
+]);
+
+/** A child result the parent handles before any rate limit fallback, as it ends the visit first. */
+function outranksRateLimitFallback(result: PromiseSettledResult<ParallelSubStepResult>): boolean {
+  if (result.status === 'fulfilled') {
+    const { response } = result.value;
+    return response.status !== 'done'
+      && response.failureCategory !== undefined
+      && FAILURES_BEFORE_RATE_LIMIT.has(response.failureCategory);
+  }
+  const reason: unknown = result.reason;
+  return reason instanceof JudgmentRateLimitError
+    || reason instanceof RuleDetectionExhaustedError
+    || reason instanceof WorkflowCallAbortedError
+    || getWorkflowCallChildExecutionState(reason)?.originalError instanceof RuleDetectionExhaustedError
+    || ((isProviderStreamParseError(reason) || isAgentFailureError(reason))
+      && FAILURES_BEFORE_RATE_LIMIT.has(reason.failureCategory));
+}
+
+function toProviderModel(providerInfo: StepProviderInfo, stepName: string): RateLimitFallbackProvider {
+  if (providerInfo.provider === undefined) {
+    throw new Error(`Parallel sub-step "${stepName}" has no resolved provider for rate limit fallback`);
+  }
+  return {
+    provider: providerInfo.provider,
+    ...(providerInfo.model === undefined ? {} : { model: providerInfo.model }),
+  };
+}
+
+function toReviewerRoundResult(result: ParallelSubStepResult, current: StepProviderInfo): ReviewerRoundResult {
+  const { subStep, response, qualityGateFailure, terminalOperation, providerInfo } = result;
+  if (response.status === 'rate_limited') {
+    return {
+      name: subStep.name,
+      outcome: 'rate_limited',
+      effective: toProviderModel(terminalOperation?.providerInfo ?? providerInfo ?? current, subStep.name),
+    };
+  }
+  return { name: subStep.name, outcome: response.status === 'done' && qualityGateFailure !== true ? 'done' : 'failed' };
+}
+
 async function runWithExecutionDeadline<T>(
   context: WorkflowStepExecutionDeadlineContext | undefined,
   deadline: WorkflowStepInactivityDeadline | undefined,
@@ -288,6 +345,7 @@ export interface ParallelRunnerDeps {
   readonly machineCheckAttempts?: import('../machine-checks/attempts.js').MachineCheckAttemptTracker;
   readonly machineCheckEvidence?: import('../../models/machine-check-types.js').MachineCheckEvidence[];
   readonly getRunPaths?: () => import('../run/run-paths.js').RunPaths;
+  readonly getReportDir: () => string;
   readonly dynamicParallelSelector: DynamicParallelSelectorCoordinator;
   readonly getWorkflowName: () => string;
   readonly getTask: () => string;
@@ -380,6 +438,8 @@ export class ParallelRunner {
     const attemptState = captureParallelAttemptState(state);
     // Progress notes identity and the active retry request outlive rolled-back parallel attempts.
     const progressNotesRequests = new Map<string, ParallelProgressNotesRequest>();
+    // Like progress notes, a reviewer's used candidates survive a live intervention restart (#379).
+    const reviewerFallbacks = new Map<string, ReviewerFallback>();
     const lastOutput = state.lastOutput;
     const previousFailures = state.currentStep === step.name && lastOutput?.persona === step.name
       ? lastOutput.parallelBeforeReportGateFailures
@@ -420,6 +480,7 @@ export class ParallelRunner {
           updatePersonaSession,
           invalidatedSessions,
           progressNotesRequests,
+          reviewerFallbacks,
           pendingGateFailures,
           runtime,
           activeStepIteration,
@@ -472,6 +533,7 @@ export class ParallelRunner {
     updatePersonaSession: (persona: string, sessionId: string | undefined) => void,
     invalidatedSessions: Map<string, string>,
     progressNotesRequests: Map<string, ParallelProgressNotesRequest>,
+    reviewerFallbacks: Map<string, ReviewerFallback>,
     pendingGateFailures: Map<string, AgentResponse>,
     runtime?: RuntimeStepResolution,
     activeStepIteration?: number,
@@ -691,15 +753,32 @@ export class ParallelRunner {
       });
       return [subStep.name, providerInfo];
     }));
+    // A reviewer on a reserved fallback runs on that candidate alone, ahead of auto routing.
+    const reviewerRuntime = (subStep: WorkflowStep): RuntimeStepResolution | undefined => {
+      const routedProviderInfo = routedProviderInfoByStep.get(subStep.name);
+      const routedRuntime = routedProviderInfo === undefined ? runtime : { ...runtime, providerInfo: routedProviderInfo };
+      const fallback = reviewerFallbacks.get(subStep.name)?.fallback;
+      return runtimeForOperation(
+        fallback === undefined ? routedRuntime : { ...routedRuntime, fallback },
+        reviewerOperationOrigin(subStep.name),
+        routedRuntime?.providerInfo,
+      );
+    };
+    const reviewerProviderInfo = (subStep: WorkflowStep): StepProviderInfo => {
+      const providerInfo = reviewerFallbacks.has(subStep.name)
+        ? this.deps.optionsBuilder.resolveStepProviderModel(subStep, reviewerRuntime(subStep))
+        : providerInfoByStep.get(subStep.name);
+      if (providerInfo === undefined) {
+        throw new Error(`Provider preflight result is missing for parallel sub-step "${subStep.name}"`);
+      }
+      return providerInfo;
+    };
 
     const runWithSubStepDeadline = async <T>(subStep: WorkflowStep, operation: () => Promise<T>): Promise<T> => {
       if (executionDeadlineContext === undefined || !isAgentParallelSubStep(subStep)) {
         return operation();
       }
-      const providerInfo = providerInfoByStep.get(subStep.name);
-      if (providerInfo === undefined) {
-        throw new Error(`Provider preflight result is missing for parallel sub-step "${subStep.name}"`);
-      }
+      const providerInfo = reviewerProviderInfo(subStep);
       // Preparation and execution each hold their own semaphore slot. The wait between them has no active provider.
       const key = `parallel:${subStep.name}`;
       const deadline = executionDeadlineContext.begin(key, providerInfo);
@@ -711,6 +790,7 @@ export class ParallelRunner {
     };
 
     const passedBeforeReportGates = new Set<string>();
+    const startedInVisit = new Set<string>();
     const subStepStartedAtByName = new Map<string, number>();
     const subStepInstructionByName = new Map<string, string>();
     const dynamicFacetIdentityPath = this.deps.getCurrentWorkflowStack?.() ?? [];
@@ -759,8 +839,7 @@ export class ParallelRunner {
 
     // Run all sub-steps concurrently only after every dynamic facet selector succeeds.
     // When semaphore is set, at most `concurrency` sub-steps execute simultaneously.
-    const settled = await Promise.allSettled(
-      subSteps.map(async (subStep, index) => {
+    const runSubStep = async (subStep: WorkflowStep, index: number): Promise<ParallelSubStepResult> => {
         if (semaphore) {
           await semaphore.acquire();
         }
@@ -768,6 +847,7 @@ export class ParallelRunner {
         let completed = false;
         try {
           throwIfAbortRequested();
+          passedBeforeReportGates.delete(subStep.name);
           reportExecution = this.deps.beginReportExecution?.(subStep, step.name);
           restartIfLiveInterventionPending();
           const startedAt = Date.now();
@@ -805,17 +885,7 @@ export class ParallelRunner {
             throw new Error(`Unsupported parallel sub-step kind for "${subStep.name}"`);
           }
 
-          const routedRuntime = routedProviderInfoByStep.has(subStep.name)
-            ? {
-                ...runtime,
-                providerInfo: routedProviderInfoByStep.get(subStep.name)!,
-              }
-            : runtime;
-          const subRuntime = runtimeForOperation(
-            routedRuntime,
-            reviewerOperationOrigin(subStep.name),
-            routedRuntime?.providerInfo,
-          );
+          const subRuntime = reviewerRuntime(subStep);
           const preparedSubStep = preparedAgentSubSteps.get(subStep.name);
           if (preparedSubStep === undefined) {
             throw new Error(`Prepared parallel sub-step is missing for "${subStep.name}"`);
@@ -844,9 +914,10 @@ export class ParallelRunner {
               reviewerOperationOrigin(subStep.name),
             ),
             undefined,
-            { gateFailure },
+            { gateFailure, rerun: startedInVisit.has(subStep.name) },
             machineCheckEntry,
           );
+          startedInVisit.add(subStep.name);
           const phase1Instruction = [subInstruction.text, resolveLiveInterventionPrompt(
             liveIntervention, liveDelivery, this.deps.engineOptions.language,
           )]
@@ -858,10 +929,7 @@ export class ParallelRunner {
             : undefined;
           subStepInstructionByName.set(subStep.name, phase1Instruction);
           const parentIteration = state.iteration;
-          const subPm = providerInfoByStep.get(subStep.name);
-          if (subPm === undefined) {
-            throw new Error(`Provider preflight result is missing for parallel sub-step "${subStep.name}"`);
-          }
+          const subPm = reviewerProviderInfo(subStep);
           const subRuleCtx = {
             state,
             interactive: this.deps.getInteractive(),
@@ -1512,41 +1580,16 @@ export class ParallelRunner {
             semaphore.release();
           }
         }
-      }),
-    );
-
-    parallelLogger?.flush();
-
-    const hasTerminalMachineCheckAbort = settled.some((result) => (
-      result.status === 'fulfilled'
-        ? result.value.response.machineCheckAbort === true
-        : result.reason instanceof WorkflowCallAbortedError && result.reason.failure.kind === 'machine_check'
-    ));
-    if (!hasTerminalMachineCheckAbort
-      && (restartRequested || hasPendingOutsideDelivery(liveIntervention, liveDelivery))) {
-      if (liveIntervention === undefined) {
-        throw new Error('Live intervention restart requested without a live intervention channel');
-      }
-      await liveDeliveryCommitter?.settle();
-      const restartDelivery = await liveIntervention.prepareDelivery({
-        language: this.deps.engineOptions.language,
-        mode: 'next_step',
-        step: step.name,
-        phase: 1,
-        target: 'parallel_restart',
-      });
-      throw new LiveInterventionParallelRestart(
-        restartDelivery,
-        workflowCallResumeStack === undefined ? undefined : stepIteration,
-      );
-    }
+    };
 
     // Map settled results: fulfilled → as-is, rejected → error AgentResponse
-    const subResults: ParallelSubStepResult[] = settled.map((result, index) => {
+    const toSubResult = (
+      result: PromiseSettledResult<ParallelSubStepResult>,
+      failedStep: WorkflowStep,
+    ): ParallelSubStepResult => {
       if (result.status === 'fulfilled') {
         return result.value;
       }
-      const failedStep = subSteps[index]!;
       const errorMsg = getErrorMessage(result.reason);
       const workflowCallFailure = result.reason instanceof WorkflowCallAbortedError
         ? result.reason.failure
@@ -1596,13 +1639,102 @@ export class ParallelRunner {
             ? { workflowCallExecutionRejected: true }
             : {}),
       };
-    });
-    this.mergeWorkflowCallSubStepEffects(step, subResults, state, updatePersonaSessionForAttempt);
-    this.recordSubStepRoutingResults(step, subResults);
-    this.emitSubStepRoutingDecisionEvents(subResults, state.iteration);
+    };
 
-    // A child's Phase 3 rate limit stops the parent, ahead of a sibling's rule mismatch and of the
-    // Phase 1 fallback, which cannot converge for children sharing one provider (#379).
+    // A rate limited reviewer reruns on its next candidate within this visit, keeping a sibling's
+    // success, so reviewers sharing one provider cannot trade one fallback back and forth (#379).
+    const latestResults = new Map<string, PromiseSettledResult<ParallelSubStepResult>>();
+    const latestSubResults = new Map<string, ParallelSubStepResult>();
+    let roundSubSteps = subSteps;
+    let settled: PromiseSettledResult<ParallelSubStepResult>[];
+    let exhausted: { readonly reviewer: string; readonly tried: string } | undefined;
+    while (true) {
+      const roundSettled = await Promise.allSettled(
+        roundSubSteps.map((subStep) => runSubStep(subStep, subSteps.indexOf(subStep))),
+      );
+      roundSubSteps.forEach((subStep, index) => latestResults.set(subStep.name, roundSettled[index]!));
+      settled = subSteps.map((subStep) => latestResults.get(subStep.name)!);
+
+      parallelLogger?.flush();
+
+      const hasTerminalMachineCheckAbort = settled.some((result) => (
+        result.status === 'fulfilled'
+          ? result.value.response.machineCheckAbort === true
+          : result.reason instanceof WorkflowCallAbortedError && result.reason.failure.kind === 'machine_check'
+      ));
+      if (!hasTerminalMachineCheckAbort
+        && (restartRequested || hasPendingOutsideDelivery(liveIntervention, liveDelivery))) {
+        if (liveIntervention === undefined) {
+          throw new Error('Live intervention restart requested without a live intervention channel');
+        }
+        await liveDeliveryCommitter?.settle();
+        const restartDelivery = await liveIntervention.prepareDelivery({
+          language: this.deps.engineOptions.language,
+          mode: 'next_step',
+          step: step.name,
+          phase: 1,
+          target: 'parallel_restart',
+        });
+        throw new LiveInterventionParallelRestart(
+          restartDelivery,
+          workflowCallResumeStack === undefined ? undefined : stepIteration,
+        );
+      }
+
+      const roundResults = roundSubSteps.map((subStep, index) => toSubResult(roundSettled[index]!, subStep));
+      for (const result of roundResults) latestSubResults.set(result.subStep.name, result);
+      this.recordSubStepRoutingResults(step, roundResults);
+      this.emitSubStepRoutingDecisionEvents(roundResults, state.iteration);
+
+      if (settled.some(outranksRateLimitFallback)) {
+        break;
+      }
+      const agentResults = subSteps.filter(isAgentParallelSubStep).map((subStep) => (
+        toReviewerRoundResult(latestSubResults.get(subStep.name)!, reviewerProviderInfo(subStep))
+      ));
+      const decision = decideRateLimitRound(
+        agentResults,
+        new Map([...reviewerFallbacks].map(([name, reviewer]) => [name, reviewer.tried])),
+        this.deps.engineOptions.rateLimitFallback?.switchChain,
+      );
+      if (decision.kind === 'exhausted') {
+        exhausted = {
+          reviewer: decision.reviewer,
+          tried: decision.tried.map((entry) => entry.model === undefined ? entry.provider : `${entry.provider}/${entry.model}`).join(', '),
+        };
+        log.warn('Parallel sub-step hit a rate limit with no fallback provider left', { step: step.name, subStep: exhausted.reviewer, tried: exhausted.tried });
+      }
+      if (decision.kind !== 'retry') {
+        break;
+      }
+      this.resolveAbortSignal()?.throwIfAborted();
+      for (const [name, { previous, next, tried }] of decision.fallbacks) {
+        log.info('Parallel sub-step hit a rate limit; rerunning it on the next fallback provider', {
+          step: step.name,
+          subStep: name,
+          previous,
+          next,
+        });
+        reviewerFallbacks.set(name, {
+          tried,
+          fallback: createFallbackContext({
+            stepName: step.name,
+            reportDir: this.deps.getReportDir(),
+            originalIteration: state.iteration,
+            origin: reviewerOperationOrigin(name),
+            previous,
+            next,
+          }),
+        });
+      }
+      roundSubSteps = subSteps.filter((subStep) => decision.rerun.includes(subStep.name));
+    }
+
+    const subResults = subSteps.map((subStep) => latestSubResults.get(subStep.name)!);
+    this.mergeWorkflowCallSubStepEffects(step, subResults, state, updatePersonaSessionForAttempt);
+
+    // A child's Phase 3 rate limit stops the parent, ahead of a sibling's rule mismatch and of any
+    // Phase 1/2 fallback (#378).
     const rateLimitedChild = settled.find(
       (result): result is PromiseRejectedResult => result.status === 'rejected'
         && result.reason instanceof JudgmentRateLimitError,
@@ -1657,7 +1789,8 @@ export class ParallelRunner {
     const continuationFailureResult = terminalResults.find(
       (result) => isSessionResumeFailureCategory(result.response.failureCategory),
     );
-    const rateLimitedResult = terminalResults.find((r) => r.response.status === 'rate_limited');
+    const rateLimitedResult = terminalResults.find((r) => r.subStep.name === exhausted?.reviewer)
+      ?? terminalResults.find((r) => r.response.status === 'rate_limited');
     if (
       parseFailureResult !== undefined
       || continuationFailureResult !== undefined
@@ -1684,13 +1817,19 @@ export class ParallelRunner {
       });
     }
     if (rateLimitedResult) {
-      return this.createTerminalParentResult({
-        ...terminalParentContext,
-        terminalResults,
-        status: 'rate_limited',
-        providerInfo: rateLimitedResult.providerInfo ?? parentPm,
-        primaryFailure: rateLimitedResult,
-      });
+      return {
+        ...this.createTerminalParentResult({
+          ...terminalParentContext,
+          terminalResults,
+          status: 'rate_limited',
+          providerInfo: rateLimitedResult.providerInfo ?? parentPm,
+          primaryFailure: rateLimitedResult,
+        }),
+        terminalAbort: {
+          kind: 'rate_limited',
+          reason: `Parallel sub-step "${rateLimitedResult.subStep.name}" of step "${step.name}" hit a rate limit and has no fallback provider left (tried: ${exhausted?.tried ?? 'none'})`,
+        },
+      };
     }
 
     const errorResults = terminalResults.filter((r) => r.response.status === 'error');

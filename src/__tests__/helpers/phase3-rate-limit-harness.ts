@@ -20,6 +20,7 @@ export interface Call {
   readonly phase: 1 | 2 | 3;
   readonly method?: Method;
   readonly provider: Provider;
+  readonly model: string | undefined;
   readonly instruction: string;
   readonly schemaKeys: readonly string[];
 }
@@ -31,6 +32,7 @@ export type Reply =
   | { readonly kind: 'select'; readonly candidate: number }
   | { readonly kind: 'mismatch' }
   | { readonly kind: 'provider_error' }
+  | { readonly kind: 'blocked' }
   | { readonly kind: 'structured'; readonly output: Record<string, unknown> };
 
 export type Responder = (call: Call, previousCalls: readonly Call[]) => Reply;
@@ -94,6 +96,8 @@ export function toResponse(call: Call, reply: Reply): AgentResponse {
       };
     case 'provider_error':
       return { ...base, status: 'error', content: '', error: 'socket hang up' };
+    case 'blocked':
+      return { ...base, status: 'blocked', content: 'needs a decision from the user' };
     case 'structured':
       return { ...base, status: 'done', content: JSON.stringify(reply.output), structuredOutput: reply.output };
     case 'select':
@@ -122,6 +126,7 @@ export function drive(responder: Responder): Call[] {
       phase: options.executionPhase ?? 1,
       ...(method === undefined ? {} : { method }),
       provider: providerOf(options),
+      model: options.resolvedExecution?.model ?? options.resolvedModel,
       instruction,
       schemaKeys: Object.keys((options.outputSchema?.properties ?? {}) as Record<string, unknown>),
     };
