@@ -400,4 +400,32 @@ describe('span-to-ndjson mapper', () => {
       timestamp: '2026-05-14T16:46:50.000Z',
     });
   });
+
+  it('keeps the rate limit kind and the provider of a judge stage refused by the provider', () => {
+    expect(mapSpanEndToNdjson({
+      name: 'judge_stage.implement.2.phase3_tag',
+      endTime: [1_778_777_210, 0],
+      attributes: {
+        'takt.step.name': 'implement',
+        'takt.step.iteration': 1,
+        'takt.phase.execution_id': 'implement:3:1',
+        'takt.judge.stage': 2,
+        'takt.judge.method': 'phase3_tag',
+        'takt.judge.status': 'error',
+        'takt.judge.failure_kind': 'rate_limited',
+        'takt.provider.name': 'claude-sdk',
+        'takt.model.name': 'opus',
+        'takt.judge.instruction': 'Judge it',
+        'takt.judge.response': 'rate limited',
+      },
+    })).toMatchObject({
+      type: 'phase_judge_stage',
+      stage: 2,
+      method: 'phase3_tag',
+      status: 'error',
+      failureKind: 'rate_limited',
+      provider: 'claude-sdk',
+      model: 'opus',
+    });
+  });
 });

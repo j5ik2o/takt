@@ -13,12 +13,14 @@ tsx tools/redaction-gate/prepare.ts                      # .work/ に e626 の�
 tsx tools/redaction-gate/selfcheck.ts                    # 台の自己検査（生成器と対照）
 tsx tools/redaction-gate/gate.ts --candidate candidate --shard 0/10   # 漏れの次元（10 分割の 1 つ目）
 tsx tools/redaction-gate/aggregate.ts candidate          # 分割の結果を次元ごとに足す
-tsx tools/redaction-gate/speed.ts gate|edge|source|pair  # 速さ（8.3）
+tsx tools/redaction-gate/speed.ts gate|recheck|edge|source|pair  # 速さ（8.3）
 tsx tools/redaction-gate/over.ts                         # 伏せすぎの記録（8.4）
 tsx tools/redaction-gate/residual.ts                     # 残る形の記録（#266・#267・40 入力・#290）
 ```
 
 `prepare.ts` は、e626fcce3 を `git archive` で取り出し、作業ツリーの `src/shared` を写します。浅い clone では e626fcce3 が無いので、先に履歴を取ってください。どちらの木にも、preview と既知の値の伏せが何を伏せたかを範囲で返すフックを、決まった位置に差し込みます。差し込む位置が見つからなければ止まります。`.work/` はコミットしません。
+
+`--sample 20:0` は、入力の通し番号（`casesOf` の並び）を 20 で割った余りが 0 のものだけを流します。乱数を使わないので、同じ規則で同じ入力を選び直せます。結果のファイルにも規則を書きます。
 
 `--candidate` には、`candidate`（作業ツリー）、`base`（e626 自身。自己検査）、`maskAll`、`mutant:<名前>`、`module:<パス>` を渡せます。`module:` は、リポジトリの外の実装を、`Impl` を返す関数を default export するモジュールとして読みます。
 
@@ -54,4 +56,4 @@ CI の単体試験 `src/__tests__/redaction-gate.test.ts` は、e626 の木を�
 
 ## 速さの測り方
 
-`speed.ts` は公開の redactor の時間を測り、1分の load average を数ごとに残します。load average が 20 以上の回の数は門の数として扱いません。50 を超えている間は待ちます。縁の行（`edge`・`source`・`pair`）は、比べる2つを交互に5回流して最短を取る組を3回繰り返します。
+`speed.ts` は公開の redactor の時間を測り、1分の load average を数ごとに残します。測定の前と後と、測定の間（write 1,024 回ごと）に load average を見て、20 以上なら止まり、測っていた行を捨てます（設計 8.3 は 20 未満で測る前提）。測り終えた行は `.work/results/speed-<種類>.ndjson` に1行ずつ残るので、`--only <形の名前の頭>`（空白とコンマは `_` と書く）で形ごとに区切って流せます。縁の行（`edge`・`source`・`pair`）は、比べる2つを交互に5回流して最短を取る組を3回繰り返します。`gate.ts` も入力ごとに load average を見て、20 以上ならその分割を捨てて止まります。共有のマシンで流すときは、並列は漏れの門も含めて2本までにし、長い測定を裏で流しっぱなしにせず、分割や形ごとに区切って流してください。

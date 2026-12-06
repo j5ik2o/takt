@@ -269,6 +269,9 @@ export function buildPhaseJudgeStageRecord(
     stage: entry.stage,
     method: entry.method,
     status: entry.status,
+    ...(entry.failureKind === undefined ? {} : { failureKind: entry.failureKind }),
+    ...(entry.provider === undefined ? {} : { provider: entry.provider }),
+    ...(entry.model === undefined ? {} : { model: entry.model }),
     ...serializeWorkflowStack(workflowStack),
     ...parallelMetadataFields(
       step.name,

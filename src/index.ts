@@ -67,3 +67,5 @@ export {
   decomposeTask,
 } from './agents/agent-usecases.js';
 export type { JudgeStatusResult } from './agents/agent-usecases.js';
+export { JudgmentRateLimitError } from './core/workflow/evaluation/JudgmentRateLimitError.js';
+export type { JudgmentMethod, JudgmentRateLimitSource } from './core/workflow/evaluation/JudgmentRateLimitError.js';

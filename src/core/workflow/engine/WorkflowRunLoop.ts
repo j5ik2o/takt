@@ -1,4 +1,3 @@
-import { resolveProviderAlias } from '../../../shared/types/provider.js';
 import type { PreparedStepInstruction } from '../instruction/prepared-instruction.js';
 import { createLogger, getErrorMessage } from '../../../shared/utils/index.js';
 import { RATE_LIMIT_ERROR_MESSAGE } from '../../models/response.js';
@@ -39,12 +38,16 @@ import {
 } from '../observability/workflowMetrics.js';
 import type { QualityGateRunResult } from '../quality-gates/types.js';
 import { RuleDetectionExhaustedError } from '../evaluation/RuleDetectionExhaustedError.js';
+import { JudgmentRateLimitError } from '../evaluation/JudgmentRateLimitError.js';
 import { WorkflowCallAbortedError } from './WorkflowCallAbortedError.js';
 import type { PreparedNormalStepExecution } from './StepExecutor.js';
 import type { WorkflowCallExecutionToken } from './WorkflowCallRunner.js';
 import { requireWorkflowResumeStackSnapshot } from '../run/resume-point.js';
 import { createRunFailure } from '../run/run-failure.js';
 import {
+  fallbackContextForOperation,
+  pickNextFallbackProvider,
+  sameFallbackProvider,
   reviewerOperationOrigin,
   sameFallbackOperationOrigin,
 } from './fallback-operation.js';
@@ -339,33 +342,6 @@ function recordNormalRoutingResult(
   });
 }
 
-function sameFallbackProvider(
-  candidate: RateLimitFallbackProvider,
-  current: { provider?: StepProviderInfo['provider']; model?: StepProviderInfo['model'] },
-): boolean {
-  if (resolveProviderAlias(candidate.provider) !== resolveProviderAlias(current.provider)) {
-    return false;
-  }
-  if (candidate.model === undefined) {
-    return true;
-  }
-  return candidate.model === current.model;
-}
-
-function pickNextFallbackProvider(
-  switchChain: readonly RateLimitFallbackProvider[] | undefined,
-  current: StepProviderInfo,
-  attempted: readonly RateLimitFallbackProvider[],
-): RateLimitFallbackProvider | undefined {
-  if (!switchChain || switchChain.length === 0) {
-    return undefined;
-  }
-  return switchChain.find((candidate) => (
-    !sameFallbackProvider(candidate, current)
-    && !attempted.some((tried) => sameFallbackProvider(candidate, tried))
-  ));
-}
-
 function toFallbackProvider(providerInfo: StepProviderInfo): RateLimitFallbackProvider {
   if (!providerInfo.provider) {
     throw new Error('Resolved provider is required for rate limit fallback');
@@ -528,6 +504,11 @@ function abortWorkflowRuntimeError(deps: WorkflowRunLoopDeps, error: unknown): W
       clearLastOutput: true,
       failure: error.failure,
     });
+  }
+  if (error instanceof JudgmentRateLimitError) {
+    const step = deps.getStep(deps.state.currentStep);
+    deps.emit('step:rate_limited', step, error.response, error.response.rateLimitInfo);
+    return abortWorkflow(deps, 'rate_limited', error.message, { clearLastOutput: true });
   }
   if (error instanceof RuleDetectionExhaustedError) {
     const reason = 'rule_no_match';
@@ -724,6 +705,19 @@ function validateUserInputRuntime(
   return undefined;
 }
 
+/**
+ * Whether a Phase 3 limit started this fallback chain. It stays set while later attempts hit a
+ * limit in any phase, so each retry's Phase 3 still reads only the reports that retry wrote.
+ */
+function judgmentLimitInChain(
+  result: StepRunResult,
+  attemptRuntime: RuntimeStepResolution | undefined,
+  origin: FallbackOperationOrigin,
+): boolean {
+  return result.judgmentRateLimited === true
+    || fallbackContextForOperation(attemptRuntime, origin)?.judgmentRateLimited === true;
+}
+
 function prepareRateLimitFallback(
   deps: WorkflowRunLoopDeps,
   step: WorkflowStep,
@@ -732,6 +726,7 @@ function prepareRateLimitFallback(
   origin: FallbackOperationOrigin,
   activeIteration: number,
   consumedStepIterations: readonly string[],
+  judgmentRateLimited: boolean,
 ): { queued: true } | { queued: false; abort: WorkflowAbortResult } {
   deps.emit('step:rate_limited', step, response, response.rateLimitInfo);
   const previousAttempts = deps.state.rateLimitFallbackState !== undefined
@@ -756,14 +751,10 @@ function prepareRateLimitFallback(
     origin,
     attempts: [...currentAttempts, fallback],
   };
-  deps.state.pendingFallback = buildFallbackContext(
-    deps,
-    step,
-    currentProvider,
-    fallback,
-    activeIteration,
-    origin,
-  );
+  deps.state.pendingFallback = {
+    ...buildFallbackContext(deps, step, currentProvider, fallback, activeIteration, origin),
+    ...(judgmentRateLimited ? { judgmentRateLimited: true as const } : {}),
+  };
   deps.state.iteration--;
   for (const stepName of new Set(consumedStepIterations)) {
     decrementStepIteration(deps.state, stepName);
@@ -1109,6 +1100,7 @@ async function runWorkflowToCompletionCore(deps: WorkflowRunLoopDeps): Promise<W
           terminalOperation.origin,
           activeIteration,
           consumedStepIterations,
+          judgmentLimitInChain(result, stepRuntime, terminalOperation.origin),
         );
         if (!fallbackResult.queued) {
           abort = fallbackResult.abort;
@@ -1277,6 +1269,7 @@ export async function runSingleWorkflowIteration(deps: WorkflowRunLoopDeps): Pro
     if (
       !workflowInterruptRequested(deps)
       && !(error instanceof RuleDetectionExhaustedError)
+      && !(error instanceof JudgmentRateLimitError)
       && !(error instanceof WorkflowCallAbortedError)
     ) {
       throw error;
@@ -1503,6 +1496,7 @@ async function runSingleWorkflowIterationCore(deps: WorkflowRunLoopDeps): Promis
       terminalOperation.origin,
       activeIteration,
       consumedStepIterations,
+      judgmentLimitInChain(result, stepRuntime, terminalOperation.origin),
     );
     if (fallbackResult.queued) {
       return { response, nextStep: step.name, isComplete: false, loopDetected: loopCheck.isLoop };

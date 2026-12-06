@@ -119,6 +119,11 @@ export interface JudgeStageEntry {
   stage: 1 | 2 | 3;
   method: 'structured_output' | 'phase3_tag' | 'ai_judge';
   status: 'done' | 'error' | 'skipped';
+  /** Set when the provider refused the call with a rate limit, so no judgment answer exists. */
+  failureKind?: 'rate_limited';
+  /** Effective provider and model of the call, recorded with `failureKind`. */
+  provider?: string;
+  model?: string;
   instruction: string;
   response: string;
   providerUsage?: ProviderUsageSnapshot;
@@ -183,6 +188,8 @@ export interface StepRunResult {
     readonly providerInfo: StepProviderInfo;
   };
   consumedStepIterations?: readonly string[];
+  /** The step's own Phase 3 hit the rate limit after Phase 1 and Phase 2 completed. */
+  judgmentRateLimited?: true;
   qualityGateFailure?: {
     response: AgentResponse;
     stepIteration: number;

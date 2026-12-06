@@ -19,6 +19,7 @@ import { getWorkflowResumeFrameKind, isWorkflowCallStep } from '../step-kind.js'
 import { ParallelLogger } from './parallel-logger.js';
 import { runReportPhase, ReportPhaseGenerationError } from '../phase-runner.js';
 import { RuleDetectionExhaustedError } from '../evaluation/RuleDetectionExhaustedError.js';
+import { JudgmentRateLimitError } from '../evaluation/JudgmentRateLimitError.js';
 import { WorkflowCallAbortedError } from './WorkflowCallAbortedError.js';
 import { incrementStepIteration } from './state-manager.js';
 import { createLogger, getErrorMessage } from '../../../shared/utils/index.js';
@@ -1492,6 +1493,16 @@ export class ParallelRunner {
     this.mergeWorkflowCallSubStepEffects(step, subResults, state, updatePersonaSessionForAttempt);
     this.recordSubStepRoutingResults(step, subResults);
     this.emitSubStepRoutingDecisionEvents(subResults, state.iteration);
+
+    // A child's Phase 3 rate limit stops the parent, ahead of a sibling's rule mismatch and of the
+    // Phase 1 fallback, which cannot converge for children sharing one provider (#379).
+    const rateLimitedChild = settled.find(
+      (result): result is PromiseRejectedResult => result.status === 'rejected'
+        && result.reason instanceof JudgmentRateLimitError,
+    );
+    if (rateLimitedChild) {
+      throw rateLimitedChild.reason;
+    }
 
     const unhandledChildFailure = settled.find(
       (result): result is PromiseRejectedResult => result.status === 'rejected'
