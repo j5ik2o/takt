@@ -325,14 +325,16 @@ describe('MCP task cleanup', () => {
     expect(store.read().tasks.map((task) => task.name).sort()).toEqual(remoteNames);
   });
 
-  it('continues past a failed task whose name alone exceeds the response budget', async () => {
+  it('continues past failed tasks whose names alone exceed the response budget', async () => {
     const store = new TaskStore(project);
-    const longName = `a-${'x'.repeat(70_000)}`;
-    const localNames = ['b-local', 'c-local'];
-    store.update(() => ({ tasks: [remoteTask(longName), ...localNames.map((name) => stoppedTask(name))] }));
+    const longNames = ['a', 'b'].map((prefix) => `${prefix}-${'x'.repeat(70_000)}`);
+    const localNames = ['c-local', 'd-local'];
+    store.update(() => ({ tasks: [...longNames.map(remoteTask), ...localNames.map((name) => stoppedTask(name))] }));
 
     const pages = await sweep({ statuses: ['completed'], confirm: true });
 
+    // 先に試す長い名前の記録の後ろには、必ずもう1件の長い名前の記録が残る。
+    expect(pages.some(({ page }) => page.truncated === true && page.nextCursor !== undefined)).toBe(true);
     for (const { page } of pages) {
       if (page.nextCursor !== undefined) expect(Buffer.byteLength(page.nextCursor)).toBeLessThanOrEqual(64);
     }
@@ -341,7 +343,7 @@ describe('MCP task cleanup', () => {
     expect(last).not.toHaveProperty('error');
     expect(pages.flatMap(({ page }) => page.results ?? []).filter((entry) => entry.success).map((entry) => entry.name).sort())
       .toEqual(localNames);
-    expect(store.read().tasks.map((task) => task.name)).toEqual([longName]);
+    expect(store.read().tasks.map((task) => task.name).sort()).toEqual(longNames);
   });
 
   it('pages the preview, keeps its cursor out of deletion, and ends with an empty page', async () => {
@@ -396,11 +398,13 @@ describe('MCP task cleanup', () => {
     const store = new TaskStore(project);
     const names = Array.from({ length: 96 }, (_, i) => `t-${String(i).padStart(3, '0')}-${'n'.repeat(800)}`);
     store.update(() => ({ tasks: names.map((name) => stoppedTask(name)) }));
-    const first = JSON.parse(firstTextContent((await callCleanup({ statuses: ['completed'], confirm: false })).content)) as CleanupPage;
+    const remove = vi.spyOn(deletion, 'deleteTaskResources').mockReturnValue(false);
+    const first = JSON.parse(firstTextContent((await callCleanup({ statuses: ['completed'], confirm })).content)) as CleanupPage;
     expect(typeof first.nextCursor).toBe('string');
-    const remove = vi.spyOn(deletion, 'deleteTaskResources');
+    remove.mockClear();
 
     for (const input of [
+      { statuses: ['completed'], cursor: first.nextCursor, confirm: !confirm },
       { statuses: ['completed'], cursor: '' },
       { statuses: ['completed'], cursor: 'not!valid!cursor' },
       { statuses: ['completed'], cursor: 'a'.repeat(65) },
@@ -408,7 +412,7 @@ describe('MCP task cleanup', () => {
       { statuses: ['failed'], cursor: first.nextCursor },
       { statuses: ['completed'], branch: 'feature/shared', cursor: first.nextCursor },
     ]) {
-      const reply = await callCleanup({ ...input, confirm });
+      const reply = await callCleanup({ confirm, ...input });
       expect(reply.isError, JSON.stringify(input)).toBe(true);
     }
     expect(remove).not.toHaveBeenCalled();
