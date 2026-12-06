@@ -133,7 +133,7 @@ it('starts detached and confirms its own owner record before returning', async (
   });
   doubles.delay.mockImplementation(async () => { recorded = true; });
   await ensureDaemon();
-  expect(doubles.spawn).toHaveBeenCalledWith(process.execPath, [daemonEntryPath()], {
+  expect(doubles.spawn).toHaveBeenCalledWith(process.execPath, [daemonEntryPath(), '--startup-log'], {
     cwd: process.env.TAKT_CONFIG_DIR,
     detached: true, shell: false, stdio: ['ignore', 42, 42],
     env: expect.objectContaining({ TAKT_CONFIG_DIR: process.env.TAKT_CONFIG_DIR }),
