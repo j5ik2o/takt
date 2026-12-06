@@ -1544,7 +1544,7 @@ export class ParallelRunner {
     const latestSubResults = new Map<string, ParallelSubStepResult>();
     let roundSubSteps = subSteps;
     let settled: PromiseSettledResult<ParallelSubStepResult>[];
-    let exhaustedSubStep: string | undefined;
+    let exhausted: { readonly reviewer: string; readonly tried: string } | undefined;
     while (true) {
       const roundSettled = await Promise.allSettled(
         roundSubSteps.map((subStep) => runSubStep(subStep, subSteps.indexOf(subStep))),
@@ -1589,11 +1589,16 @@ export class ParallelRunner {
         this.deps.engineOptions.rateLimitFallback?.switchChain,
       );
       if (decision.kind === 'exhausted') {
-        exhaustedSubStep = decision.reviewer;
+        exhausted = {
+          reviewer: decision.reviewer,
+          tried: decision.tried.map((entry) => entry.model === undefined ? entry.provider : `${entry.provider}/${entry.model}`).join(', '),
+        };
+        log.warn('Parallel sub-step hit a rate limit with no fallback provider left', { step: step.name, subStep: exhausted.reviewer, tried: exhausted.tried });
       }
       if (decision.kind !== 'retry') {
         break;
       }
+      this.resolveAbortSignal()?.throwIfAborted();
       for (const [name, { previous, next, tried }] of decision.fallbacks) {
         log.info('Parallel sub-step hit a rate limit; rerunning it on the next fallback provider', {
           step: step.name,
@@ -1659,7 +1664,7 @@ export class ParallelRunner {
         === AGENT_FAILURE_CATEGORIES.SESSION_CONTINUATION_UNSUPPORTED
         || result.response.failureCategory === AGENT_FAILURE_CATEGORIES.CREDENTIAL_BINDING_CHANGED,
     );
-    const rateLimitedResult = terminalResults.find((r) => r.subStep.name === exhaustedSubStep)
+    const rateLimitedResult = terminalResults.find((r) => r.subStep.name === exhausted?.reviewer)
       ?? terminalResults.find((r) => r.response.status === 'rate_limited');
     if (
       parseFailureResult !== undefined
@@ -1697,7 +1702,7 @@ export class ParallelRunner {
         }),
         terminalAbort: {
           kind: 'rate_limited',
-          reason: `Parallel sub-step "${rateLimitedResult.subStep.name}" of step "${step.name}" hit a rate limit and has no fallback provider left`,
+          reason: `Parallel sub-step "${rateLimitedResult.subStep.name}" of step "${step.name}" hit a rate limit and has no fallback provider left (tried: ${exhausted?.tried ?? 'none'})`,
         },
       };
     }

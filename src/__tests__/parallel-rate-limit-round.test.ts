@@ -57,12 +57,12 @@ describe('decideRateLimitRound (#379)', () => {
       [CODEX],
     );
 
-    expect(decision).toEqual({ kind: 'exhausted', reviewer: 'x' });
+    expect(decision).toEqual({ kind: 'exhausted', reviewer: 'x', tried: [OPUS, CODEX] });
   });
 
   it('stops at once without a chain', () => {
     expect(decideRateLimitRound([result('x', 'rate_limited')], new Map(), undefined))
-      .toEqual({ kind: 'exhausted', reviewer: 'x' });
+      .toEqual({ kind: 'exhausted', reviewer: 'x', tried: [OPUS] });
   });
 
   it('treats a provider alias and a model-less candidate as the provider already used', () => {

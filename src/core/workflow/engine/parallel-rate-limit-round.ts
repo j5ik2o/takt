@@ -8,7 +8,7 @@ export type ReviewerRoundResult =
 
 export type RateLimitRoundDecision =
   | { readonly kind: 'aggregate' }
-  | { readonly kind: 'exhausted'; readonly reviewer: string }
+  | { readonly kind: 'exhausted'; readonly reviewer: string; readonly tried: readonly RateLimitFallbackProvider[] }
   | {
       readonly kind: 'retry';
       /** Each limited reviewer's provider, its next candidate, and every candidate it has used so far. */
@@ -53,7 +53,7 @@ export function decideRateLimitRound(
     const tried = withTried(triedByReviewer.get(result.name) ?? [], result.effective);
     const next = pickNextFallbackProvider(switchChain, result.effective, tried);
     if (next === undefined) {
-      return { kind: 'exhausted', reviewer: result.name };
+      return { kind: 'exhausted', reviewer: result.name, tried };
     }
     fallbacks.set(result.name, { previous: result.effective, next, tried: [...tried, next] });
   }
