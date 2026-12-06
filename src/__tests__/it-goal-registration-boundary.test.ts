@@ -24,6 +24,7 @@ import { createTaktGoal } from '../features/mcp/goalOperations.js';
 import type { TurnIo } from '../features/daemonTurn/processRuntime.js';
 import { deferred, turnStart } from './helpers/daemon-turn.js';
 import { goalInput, goalRecord } from './helpers/goal-fixtures.js';
+import { firstTextContent } from './helpers/mcp-content.js';
 
 const doubles = vi.hoisted(() => ({
   runFormalSpecVerification: vi.fn<typeof import('../infra/formal-spec/formalSpecVerifier.js')['runFormalSpecVerification']>(),
@@ -513,6 +514,43 @@ describe('Issue #289 goal registration boundary regressions', () => {
     );
     expect(mcpResult.isError).toBe(true);
     expect(new GoalStore(repository).find(mcpGoalId)).toBeUndefined();
+    expect(listGoalBranches(repository)).toEqual([]);
+    expect(readManagerEvents(repository)).toEqual([]);
+  });
+
+  it('rejects commit when only the configured integration ref advances between preparation and commit', async () => {
+    git(repository, 'branch', 'release', 'main');
+    const startCommit = git(repository, 'rev-parse', 'refs/heads/main');
+    doubles.prepareGoalBranch.mockImplementation(async (...args) => {
+      const prepared = await doubles.actualPrepareGoalBranch!(...args);
+      const advanced = git(repository, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+        'commit-tree', 'refs/heads/release^{tree}', '-p', 'refs/heads/release', '-m', 'release-advance');
+      git(repository, 'update-ref', 'refs/heads/release', advanced);
+      return prepared;
+    });
+
+    const approvalTurn = runApprovalTurn({
+      assignment: { kind: 'repository', repositoryDirectory: repository },
+      repositoryDirectory: repository,
+      summary: { startBranch: 'main', integrationBranch: 'release' },
+    });
+    expect(await approvalTurn.run()).toMatchObject({
+      kind: 'completed',
+      result: { kind: 'error', code: 'operation_failed', message: expect.stringContaining('refs/heads/release') },
+    });
+    expect(approvalTurn.savedChanges.at(-1)).toMatchObject({ approval: null });
+
+    const mcpGoalId = randomUUID();
+    const mcpResult = await createTaktGoal(
+      { cwd: repository, id: mcpGoalId, ...goalInput(), startBranch: 'main', integrationBranch: 'release' },
+      { allowedProjectRoot: repository },
+      new AbortController().signal,
+    );
+    expect(mcpResult.isError).toBe(true);
+    expect(firstTextContent(mcpResult.content)).toContain('refs/heads/release');
+
+    expect(git(repository, 'rev-parse', 'refs/heads/main')).toBe(startCommit);
+    expect((await new GoalStore(repository).list()).goals).toEqual([]);
     expect(listGoalBranches(repository)).toEqual([]);
     expect(readManagerEvents(repository)).toEqual([]);
   });
