@@ -892,8 +892,9 @@ export class ParallelRunner {
           }
           const { executableSubStep, subIteration } = preparedSubStep;
           const gateFailure = pendingGateFailures.get(subStep.name);
+          // A rerun within this visit (a rate limit fallback, #379) continues the attempt series it started.
           const continueMachineChecks = liveDelivery?.context.target !== 'parallel_restart'
-            && (gateFailure !== undefined || machineCheckParentEntry?.continued === true);
+            && (gateFailure !== undefined || machineCheckParentEntry?.continued === true || startedInVisit.has(subStep.name));
           const machineCheckEntry = machineCheckParentEntry === undefined
             ? undefined
             : this.deps.machineCheckAttempts?.beginParallelSubStep(

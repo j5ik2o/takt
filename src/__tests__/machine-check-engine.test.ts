@@ -968,10 +968,13 @@ process.exit(count % 2 === 1 ? 7 : 0);
       expect(state.status, lastAbortReason).toBe('aborted');
     } else {
       const initial = await engine.runSingleIteration();
-      const rateLimited = await engine.runSingleIteration();
-      const exhausted = await engine.runSingleIteration();
       expect(initial.isComplete).toBe(false);
-      expect(rateLimited.isComplete).toBe(false);
+      if (execution === 'direct') {
+        const rateLimited = await engine.runSingleIteration();
+        expect(rateLimited.isComplete).toBe(false);
+      }
+      // A rate limited parallel child reruns on its next fallback within the same visit (#379), so the fallback adds no iteration.
+      const exhausted = await engine.runSingleIteration();
       expect(exhausted.isComplete).toBe(true);
       expect(exhausted.abort?.kind).toBe('machine_check');
       expect(engine.getState().status).toBe('aborted');
@@ -1083,15 +1086,7 @@ process.exit(count % 2 === 1 ? 7 : 0);
       const state = await engine.run();
       expect(state.status, lastAbortReason).toBe('aborted');
     } else {
-      const rateLimited = await engine.runSingleIteration();
-      expect(rateLimited.isComplete).toBe(false);
-      expect(rateLimited.response.status).toBe('rate_limited');
-      expect(rateLimited.response.parallelBeforeReportGateFailures).toEqual([
-        expect.objectContaining({
-          persona: 'edit',
-          machineCheckEvidence: expect.objectContaining({ status: 'FAIL', attempt: 1 }),
-        }),
-      ]);
+      // A rate limited parallel child reruns on its next fallback within the same visit (#379), so the fallback adds no iteration.
       const exhausted = await engine.runSingleIteration();
       expect(exhausted.isComplete).toBe(true);
       expect(exhausted.abort?.kind).toBe('machine_check');
@@ -1265,9 +1260,12 @@ process.exit(count % 2 === 1 ? 7 : 0);
       const state = await engine.run();
       expect(state.status, lastAbortReason).toBe('completed');
     } else {
-      const rateLimited = await engine.runSingleIteration();
-      expect(rateLimited.isComplete).toBe(false);
-      expect(rateLimited.response.status).toBe('rate_limited');
+      if (execution === 'direct') {
+        const rateLimited = await engine.runSingleIteration();
+        expect(rateLimited.isComplete).toBe(false);
+        expect(rateLimited.response.status).toBe('rate_limited');
+      }
+      // A rate limited parallel child reruns on its next fallback within the same visit (#379), so the fallback adds no iteration.
       const completed = await engine.runSingleIteration();
       expect(completed.isComplete).toBe(true);
       expect(completed.abort).toBeUndefined();
