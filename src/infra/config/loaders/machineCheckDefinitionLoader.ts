@@ -1,6 +1,6 @@
 import { readdirSync, readFileSync, statSync, type Stats } from 'node:fs';
 import { extname, join, relative } from 'node:path';
-import { parse as parseYaml } from 'yaml';
+import { parseYaml } from '../../../shared/utils/yaml.js';
 import type {
   MachineCheckDefinition,
   MachineCheckReference,
