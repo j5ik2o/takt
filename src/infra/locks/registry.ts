@@ -3,6 +3,7 @@ import { mkdir, open } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { conversationId } from '../conversations/identity.js';
+import { canonicalRepositoryLockId } from '../conversations/assignmentLock.js';
 import {
   generationDirectory, keyDatabasePath, lockKeyName, lockKeySide, lockStorageDirectory, registryDatabasePath,
   type LockKey, type LockRoot, type LockRootSide,
@@ -224,11 +225,13 @@ async function repositoryGeneration(canonicalRepository: string): Promise<string
 
 /**
  * Reserves 2b, 3 and 4 for a repository in the configuration root, as one set tied to the repository's generation.
- * Both roots must already be initialized; an existing reservation is reused.
+ * Both roots must already be initialized; an existing reservation is reused. The keys are named from the
+ * repository's real path, so every alias of it reserves the same set.
  */
-export async function reserveRepositoryLockKeys(configDirectory: string, canonicalRepository: string): Promise<void> {
-  const attachment = await repositoryGeneration(canonicalRepository);
-  await issueLockKeys(rootOf('config', configDirectory), repositoryManagerKeys(canonicalRepository), attachment);
+export async function reserveRepositoryLockKeys(configDirectory: string, repositoryDirectory: string): Promise<void> {
+  const { repository } = await canonicalRepositoryLockId(repositoryDirectory);
+  const attachment = await repositoryGeneration(repository);
+  await issueLockKeys(rootOf('config', configDirectory), repositoryManagerKeys(repository), attachment);
 }
 
 export async function issueWorkspaceLockKeys(configDirectory: string, workspaceId: string): Promise<void> {
