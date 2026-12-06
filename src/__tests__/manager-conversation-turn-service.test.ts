@@ -1246,7 +1246,7 @@ it.each(['result save failure', 'caller cancellation'])('completes approval with
   await f.run(command, controller);
   const reservation = f.state().approval;
   expect(reservation).toMatchObject({ state: 'reserved', revision: pending.revision });
-  if (reservation === undefined || reservation.state === 'handed_off') throw new Error('Missing goal reservation');
+  if (reservation == null || reservation.state === 'handed_off') throw new Error('Missing goal reservation');
   f.restore();
   const goal = { ...goalRecord(), id: reservation.goalId };
   doubles.register.mockResolvedValueOnce(goal);
