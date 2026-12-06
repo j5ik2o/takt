@@ -58,6 +58,32 @@ describe('生の reader に届く新しい依存を lint で拒む', () => {
     expect(outcome.reported.length).toBeGreaterThan(0);
   }, 60_000);
 
+  // 承認の発行の口と、テンプレートリテラルや fs.promises を経た読取り（#302）。どの規則で落ちたかまで確かめる。
+  const approvalSurface = 'outside the approval module and the registration adapters';
+  const fsRead = 'Do not read files directly with fs from MCP code.';
+  it.each([
+    ['名前空間の import を経た runApprovalRequest の参照', 'namespace-run-approval-request.ts', approvalSurface],
+    ['名前空間からの分割代入で取り出した runApprovalRequest', 'namespace-run-approval-destructure.ts', approvalSurface],
+    ['承認モジュールの動的 import', 'dynamic-import-approval.ts', approvalSurface],
+    ['runApprovalRequest の別名の再 export', 'reexport-approval-source.ts', approvalSurface],
+    ['承認モジュールの export *', 'reexport-star-approval-source.ts', approvalSurface],
+    ['承認モジュールの export * as', 'reexport-star-as-approval-source.ts', approvalSurface],
+    ['補間の無いテンプレートリテラルでの node:fs の動的 import', 'dynamic-import-fs-template.ts', fsRead],
+    ['補間の無いテンプレートリテラルでの台帳の動的 import', 'dynamic-import-ledger-template.ts', 'Do not dynamically import the raw ledger module.'],
+    ['テンプレートリテラルの計算キーでの fs の読取り', 'namespace-fs-template-key.ts', fsRead],
+    ['fs の名前空間の promises を経た読取り', 'fs-promises-member-read.ts', fsRead],
+    ['fs から名前付きで import した promises の読取り', 'fs-promises-named-read.ts', fsRead],
+  ])('%s を takt/mcp-approved-readers-only が診断する', async (_name, file, message) => {
+    const outcome = await applyRule(file);
+    expect(outcome).toMatchObject({ failure: undefined, linted: true, fatal: [] });
+    expect(outcome.reported).toEqual([expect.stringContaining(message)]);
+  }, 60_000);
+
+  it('承認モジュールの型だけの参照、照合の口、対象外のテンプレートリテラル、読取りでない fs.promises は診断しない', async () => {
+    expect(await applyRule('approval-types-and-unrelated-template.ts'))
+      .toEqual({ failure: undefined, linted: true, fatal: [], reported: [] });
+  }, 60_000);
+
   it('承認済みの reader だけを呼ぶ正例は診断しない', async () => {
     expect(await applyRule('approved-reader.ts')).toEqual({ failure: undefined, linted: true, fatal: [], reported: [] });
   }, 60_000);
