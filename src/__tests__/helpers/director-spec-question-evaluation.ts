@@ -109,6 +109,7 @@ try {
     const mutations: string[] = [];
     const actions: DirectorStateActions = {
       authorizeAddManager: () => { mutations.push('addManager'); rejectMutation(); },
+      authorizeFireManager: () => { mutations.push('fireManager'); rejectMutation(); },
       addManager: async () => rejectMutation(),
       fireManager: async () => { mutations.push('fireManager'); return rejectMutation(); },
       setQuestionRoute: async () => { mutations.push('setQuestionRoute'); return rejectMutation(); },

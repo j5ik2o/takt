@@ -29,7 +29,7 @@ vi.mock('../infra/conversations/assignmentLock.js', () => ({ acquireRepositoryAs
 beforeEach(() => { vi.resetAllMocks(); doubles.handlers.clear(); doubles.schemas.clear(); doubles.requests.clear();
   doubles.git.mockImplementation(async (path: string) => path); doubles.acquire.mockResolvedValue(vi.fn(async () => {})); });
 function fixture() {
-  const actions = { setQuestionRoute: vi.fn(async () => ({})), authorizeAddManager: vi.fn<() => void>(), tellManager: vi.fn(async () => ({ kind: 'accepted', operationId: 'operation', managerId: 'manager' })),
+  const actions = { setQuestionRoute: vi.fn(async () => ({})), authorizeAddManager: vi.fn<() => void>(), authorizeFireManager: vi.fn<() => void>(), tellManager: vi.fn(async () => ({ kind: 'accepted', operationId: 'operation', managerId: 'manager' })),
     addManager: vi.fn(async (_repositoryDirectories: readonly string[]) => ({ managerId: `manager-${'a'.repeat(64)}` })),
     fireManager: vi.fn(async (managerId: string) => ({ managerId })),
     withdrawManagerInquiry: vi.fn(async () => ({ status: 'withdrawn' as const })), notifyHuman: vi.fn(async (message: string) => ({ id: 'notice', message })) };
@@ -119,6 +119,16 @@ it('rejects a disallowed add before Git resolution', async () => {
   expect((await doubles.handlers.get('takt_add_manager')!({ repositoryDirectory: '/work/blog' })).isError).toBe(true);
   expect(doubles.git).not.toHaveBeenCalled(); expect(doubles.acquire).not.toHaveBeenCalled();
   expect(f.actions.addManager).not.toHaveBeenCalled();
+});
+
+it('rejects a disallowed fire before manager resolution', async () => {
+  const f = fixture();
+  f.actions.authorizeFireManager.mockImplementationOnce(() => { throw new Error('Manager changes require a human message turn'); });
+  const result = await doubles.handlers.get('takt_fire_manager')!({ managerId: `manager-${'b'.repeat(64)}` });
+  expect(result.isError).toBe(true);
+  expect(firstTextContent(result.content)).toContain('Manager changes require a human message turn');
+  expect(doubles.resolveManager).not.toHaveBeenCalled();
+  expect(f.actions.fireManager).not.toHaveBeenCalled();
 });
 
 it('passes the canonical lock path to the daemon', async () => {
