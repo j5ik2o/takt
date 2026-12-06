@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { mkdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { daemonEntryPath, ensureDaemon, runDaemonForeground, stopDaemon } from '../features/daemon/lifecycle.js';
@@ -42,6 +42,7 @@ beforeEach(() => {
   socket = { destroy: vi.fn() };
   doubles.ready.mockReset().mockResolvedValue(socket);
   doubles.open.mockResolvedValue({ fd: 42, close: doubles.close });
+  doubles.directory.mockReset().mockImplementation((path: string) => mkdir(path, { recursive: true }));
   doubles.delay.mockReset().mockResolvedValue(undefined);
   child = Object.assign(new EventEmitter(), { pid: owner.pid, exitCode: null, signalCode: null, unref: vi.fn() });
   doubles.spawn.mockReset().mockImplementation(() => {
@@ -133,7 +134,7 @@ it('starts detached and confirms its own owner record before returning', async (
   });
   doubles.delay.mockImplementation(async () => { recorded = true; });
   await ensureDaemon();
-  expect(doubles.spawn).toHaveBeenCalledWith(process.execPath, [daemonEntryPath()], {
+  expect(doubles.spawn).toHaveBeenCalledWith(process.execPath, [daemonEntryPath(), '--startup-log'], {
     cwd: process.env.TAKT_CONFIG_DIR,
     detached: true, shell: false, stdio: ['ignore', 42, 42],
     env: expect.objectContaining({ TAKT_CONFIG_DIR: process.env.TAKT_CONFIG_DIR }),
@@ -143,6 +144,29 @@ it('starts detached and confirms its own owner record before returning', async (
   expect(doubles.running).toHaveBeenCalledWith(owner, expect.objectContaining({ timeoutMs: 5000 }));
   expect(child.unref).toHaveBeenCalledOnce();
   expect(doubles.close).toHaveBeenCalledWith();
+});
+
+it('keeps the newest 20 startup logs and deletes the oldest when a new daemon starts (#220)', async () => {
+  const logs = join(process.env.TAKT_CONFIG_DIR!, 'logs');
+  await mkdir(logs, { recursive: true });
+  const old = Array.from({ length: 25 }, (_, index) => `daemon-start-old-${String(index).padStart(2, '0')}.log`);
+  for (const [index, name] of old.entries()) {
+    await writeFile(join(logs, name), 'x');
+    const at = new Date(Date.UTC(2026, 0, 1, 0, index));
+    await utimes(join(logs, name), at, at);
+  }
+  await writeFile(join(logs, 'other.log'), 'kept');
+  let created: string | undefined;
+  doubles.open.mockImplementation(async (path: string) => {
+    created = path;
+    await writeFile(path, '');
+    return { fd: 42, close: doubles.close };
+  });
+
+  await ensureDaemon();
+
+  const remaining = (await readdir(logs)).sort();
+  expect(remaining).toEqual([...old.slice(6), 'other.log', created!.slice(logs.length + 1)].sort());
 });
 
 it('waits for IPC readiness after its newly spawned daemon has published the owner', async () => {

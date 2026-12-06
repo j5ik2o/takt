@@ -25,8 +25,12 @@ function projectLocation(directory: string): string {
   return createHash('sha256').update(directory).digest('hex');
 }
 
+export function projectReadErrorLine(error: unknown): string {
+  return `Cannot read daemon project state: ${sanitizeSensitiveText(getErrorMessage(error))}\n`;
+}
+
 function reportProjectReadError(error: unknown): void {
-  process.stderr.write(`Cannot read daemon project state: ${sanitizeSensitiveText(getErrorMessage(error))}\n`);
+  process.stderr.write(projectReadErrorLine(error));
 }
 
 async function readProjectRegistration(projectsDirectory: string, name: string,
