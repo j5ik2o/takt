@@ -1,0 +1,164 @@
+name: TAKT Copilot stdin Windows validation
+on:
+  workflow_dispatch:
+  push:
+    branches: [review-check/copilot-stdin-windows]
+
+permissions:
+  contents: read
+
+jobs:
+  windows-copilot-stdin:
+    if: github.repository == 'j5ik2o/takt'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24.22.3
+      - name: Verify the candidate tree
+        shell: pwsh
+        run: |
+          $candidate = '57a6b0d98245ad322bad29b71633736e26490c6d'
+          $baseline = 'b3990700bc5ff51a4ba7e7f232b15407d8276cd6'
+          if ((git rev-parse 'HEAD^') -ne $candidate -or (git rev-parse "$candidate^") -ne $baseline) {
+            throw 'Unexpected candidate ancestry'
+          }
+          git diff --exit-code $candidate HEAD -- . ':(exclude).github/workflows/windows-review-copilot-stdin.yml'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm run build
+      - name: Write real Windows copilot.cmd probe script
+        shell: pwsh
+        run: |
+          $probeScript = @'
+          import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+          import { tmpdir } from 'node:os';
+          import { join } from 'node:path';
+          import { pathToFileURL } from 'node:url';
+
+          const mode = process.argv[2] ?? 'fixed';
+          const repoRoot = process.cwd();
+          const { callCopilot } = await import(pathToFileURL(join(repoRoot, 'dist/infra/copilot/client.js')).href);
+
+          const workDir = mkdtempSync(join(tmpdir(), 'takt-win-copilot-probe-'));
+          const binDir = join(workDir, 'bin');
+          const { mkdirSync } = await import('node:fs');
+          mkdirSync(binDir, { recursive: true });
+
+          const mockJs = join(binDir, 'mock-copilot.mjs');
+          writeFileSync(
+            mockJs,
+            `import { writeFileSync } from 'node:fs';
+          const chunks = [];
+          for await (const chunk of process.stdin) chunks.push(chunk);
+          const stdinText = Buffer.concat(chunks).toString('utf8');
+          const record = {
+            argv: process.argv.slice(2),
+            stdinLength: stdinText.length,
+            stdinText,
+          };
+          if (process.env.TAKT_PROBE_OUT) {
+            writeFileSync(process.env.TAKT_PROBE_OUT, JSON.stringify(record), 'utf8');
+          }
+          process.stdout.write(JSON.stringify({ type: 'assistant.message', data: { content: 'ok' } }) + '\\n');
+          process.stdout.write(JSON.stringify({ type: 'result', sessionId: 'win-probe-1', exitCode: 0 }) + '\\n');
+          `,
+            'utf8',
+          );
+
+          const cmdPath = join(binDir, 'copilot.cmd');
+          writeFileSync(
+            cmdPath,
+            '@echo off\r\nnode "%~dp0mock-copilot.mjs" %*\r\n',
+            'utf8',
+          );
+
+          const originalPath = process.env.PATH ?? process.env.Path ?? '';
+          const envPath = `${binDir};${originalPath}`;
+          process.env.PATH = envPath;
+          process.env.Path = envPath;
+
+          const cases = [
+            {
+              name: 'multiline LF+CRLF with systemPrompt',
+              prompt: 'first line\nsecond line\r\nthird line',
+              systemPrompt: 'system line 1\nsystem line 2',
+            },
+            {
+              name: 'quotes, backslashes, &, %PATH%, |',
+              prompt: 'say "hello \\"world\\"" & echo %PATH% | dir C:\\Users\\foo\\',
+            },
+            {
+              name: 'empty prompt',
+              prompt: '',
+            },
+            {
+              name: 'long multiline prompt (>8191 chars)',
+              prompt: `${'a'.repeat(50_000)}\n${'b'.repeat(50_000)}`,
+            },
+          ];
+
+          try {
+            if (mode === 'baseline') {
+              const c = cases[0];
+              const outFile = join(workDir, 'baseline.json');
+              const res = await callCopilot('coder', c.prompt, {
+                cwd: workDir,
+                systemPrompt: c.systemPrompt,
+                childProcessEnv: { TAKT_PROBE_OUT: outFile },
+              });
+              console.log('BASELINE_RESULT:', JSON.stringify({ case: c.name, status: res.status, error: res.error, content: res.content }));
+              if (res.status !== 'error') {
+                throw new Error(`Expected baseline to fail on multiline prompt via copilot.cmd, got status=${res.status}`);
+              }
+              process.exit(0);
+            }
+
+            for (let i = 0; i < cases.length; i++) {
+              const c = cases[i];
+              const expectedStdin = c.systemPrompt ? `${c.systemPrompt}\n\n${c.prompt}` : c.prompt;
+              const outFile = join(workDir, `case-${i}.json`);
+              const res = await callCopilot('coder', c.prompt, {
+                cwd: workDir,
+                ...(c.systemPrompt ? { systemPrompt: c.systemPrompt } : {}),
+                childProcessEnv: { TAKT_PROBE_OUT: outFile },
+              });
+              if (res.status !== 'done') {
+                throw new Error(`Case "${c.name}" failed: status=${res.status} error=${res.error ?? res.content}`);
+              }
+              const record = JSON.parse(readFileSync(outFile, 'utf8'));
+              const hasMinusP = record.argv.includes('-p') || record.argv.includes('--prompt');
+              const hasNewlineArg = record.argv.some((a) => /[\r\n]/.test(a));
+              const exactMatch = record.stdinText === expectedStdin;
+              console.log('FIXED_RESULT:', JSON.stringify({
+                case: c.name,
+                status: res.status,
+                hasMinusP,
+                hasNewlineArg,
+                expectedLength: expectedStdin.length,
+                receivedLength: record.stdinLength,
+                exactMatch,
+              }));
+              if (hasMinusP || hasNewlineArg || !exactMatch) {
+                throw new Error(`Case "${c.name}" assertion failed`);
+              }
+            }
+          } finally {
+            rmSync(workDir, { recursive: true, force: true });
+          }
+          '@
+          Set-Content -Path "$env:RUNNER_TEMP\probe-win-copilot.mjs" -Value $probeScript -Encoding UTF8
+      - name: Verify fixed candidate with real copilot.cmd on Windows (4 cases)
+        shell: pwsh
+        run: node "$env:RUNNER_TEMP\probe-win-copilot.mjs" fixed
+      - name: Verify unmodified upstream/main fails on multiline prompt via real copilot.cmd
+        shell: pwsh
+        run: |
+          git checkout b3990700bc5ff51a4ba7e7f232b15407d8276cd6
+          npm run build
+          node "$env:RUNNER_TEMP\probe-win-copilot.mjs" baseline
