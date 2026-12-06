@@ -8,11 +8,15 @@
  * run, `.takt` of the current HOME. A normal launch has neither marker and keeps
  * the usual TAKT_CONFIG_DIR / `~/.takt` resolution.
  */
-// Sync fs runs only in a test process (isTestProcess), once per resolution; a normal daemon or MCP launch never reaches it.
-// eslint-disable-next-line @typescript-eslint/no-restricted-imports, takt/mcp-approved-readers-only
-import { readlinkSync, realpathSync } from 'node:fs';
+// eslint-disable-next-line @typescript-eslint/no-restricted-imports, no-restricted-syntax -- see the require below.
+import { createRequire } from 'node:module';
 import { homedir, userInfo } from 'node:os';
 import { dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
+
+// Loaded through require so that a test mocking node:fs cannot steer the guard or see its calls.
+// Sync fs runs only in a test process (isTestProcess); a normal daemon or MCP launch never reaches it.
+// eslint-disable-next-line no-restricted-syntax -- test processes only, as above.
+const { readlinkSync, realpathSync } = createRequire(import.meta.url)('node:fs') as typeof import('node:fs');
 
 // Same names as scripts/test-user-isolation.mjs, which cannot be imported from src.
 const ISOLATION_ROOT_ENV = 'TEST_USER_ISOLATION_ROOT';
