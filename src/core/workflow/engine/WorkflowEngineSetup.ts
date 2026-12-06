@@ -688,6 +688,9 @@ export function createWorkflowEngineServices(params: WorkflowEngineSetupParams):
         workflowStack,
       );
     },
+    onRateLimited: (step, response) => {
+      params.emitEvent('step:rate_limited', step, response, response.rateLimitInfo);
+    },
     emitCollectedReports: () => {
       for (const {
         step,

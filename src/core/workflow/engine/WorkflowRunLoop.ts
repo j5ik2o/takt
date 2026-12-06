@@ -45,6 +45,7 @@ import type { WorkflowCallExecutionToken } from './WorkflowCallRunner.js';
 import { requireWorkflowResumeStackSnapshot } from '../run/resume-point.js';
 import { createRunFailure } from '../run/run-failure.js';
 import {
+  fallbackContextForOperation,
   pickNextFallbackProvider,
   sameFallbackProvider,
   reviewerOperationOrigin,
@@ -704,6 +705,19 @@ function validateUserInputRuntime(
   return undefined;
 }
 
+/**
+ * Whether a Phase 3 limit started this fallback chain. It stays set while later attempts hit a
+ * limit in any phase, so each retry's Phase 3 still reads only the reports that retry wrote.
+ */
+function judgmentLimitInChain(
+  result: StepRunResult,
+  attemptRuntime: RuntimeStepResolution | undefined,
+  origin: FallbackOperationOrigin,
+): boolean {
+  return result.judgmentRateLimited === true
+    || fallbackContextForOperation(attemptRuntime, origin)?.judgmentRateLimited === true;
+}
+
 function prepareRateLimitFallback(
   deps: WorkflowRunLoopDeps,
   step: WorkflowStep,
@@ -1086,7 +1100,7 @@ async function runWorkflowToCompletionCore(deps: WorkflowRunLoopDeps): Promise<W
           terminalOperation.origin,
           activeIteration,
           consumedStepIterations,
-          result.judgmentRateLimited === true,
+          judgmentLimitInChain(result, stepRuntime, terminalOperation.origin),
         );
         if (!fallbackResult.queued) {
           abort = fallbackResult.abort;
@@ -1482,7 +1496,7 @@ async function runSingleWorkflowIterationCore(deps: WorkflowRunLoopDeps): Promis
       terminalOperation.origin,
       activeIteration,
       consumedStepIterations,
-      result.judgmentRateLimited === true,
+      judgmentLimitInChain(result, stepRuntime, terminalOperation.origin),
     );
     if (fallbackResult.queued) {
       return { response, nextStep: step.name, isComplete: false, loopDetected: loopCheck.isLoop };

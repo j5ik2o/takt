@@ -205,13 +205,13 @@ function expectedOutcome(scenario: Scenario): Outcome {
   };
 }
 
-/** The resume point is the top-level step that was active, never a child or the synthetic judge. */
+/** `resumeStep` is the top-level step of the engine's resume point after the run. */
 function actualOutcome(
   scenario: Scenario,
   calls: readonly Call[],
   aborts: ReadonlyArray<{ kind: string }>,
   startedSteps: readonly string[],
-  topLevelSteps: ReadonlySet<string>,
+  resumeStep: string | undefined,
 ): Outcome {
   const judged = JUDGED_STEP[scenario.origin];
   const phase3 = calls.filter((call) => call.step === judged && call.phase === 3);
@@ -219,7 +219,7 @@ function actualOutcome(
   const abort = aborts[0];
   return {
     abortKind: abort === undefined ? 'none' : abort.kind === 'step_error' || abort.kind === 'runtime_error' ? 'error' : abort.kind,
-    savedStep: abort === undefined ? undefined : startedSteps.filter((name) => topLevelSteps.has(name)).at(-1),
+    savedStep: abort === undefined ? undefined : resumeStep,
     judgedProviders: scenario.phase === 1 ? [] : providers,
     judgmentCalls: scenario.phase === 1 ? [] : providers.map((provider) => phase3.filter((call) => call.provider === provider).length),
     forbiddenSwitches: scenario.origin === 'parallel' || scenario.origin === 'team'
@@ -295,8 +295,8 @@ describe('Phase 3 rate limit model-based test (#378)', () => {
       });
       const observed = observe(engine);
       await engine.run();
-      const topLevel = new Set(configOf(scenario.origin).steps.map((step) => step.name));
-      const actual = actualOutcome(scenario, calls, observed.aborts, observed.startedSteps, topLevel);
+      const resumeStep = engine.getResumePoint()?.stack[0]?.step;
+      const actual = actualOutcome(scenario, calls, observed.aborts, observed.startedSteps, resumeStep);
       const expected = expectedOutcome(scenario);
       if (JSON.stringify(actual) !== JSON.stringify(expected)) {
         mismatches.push(`trace ${scenario.trace} ${JSON.stringify(scenario)}\n  expected ${JSON.stringify(expected)}\n  actual   ${JSON.stringify(actual)}`);

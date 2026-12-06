@@ -24,7 +24,7 @@ import type { PreparedStepInstruction } from '../instruction/prepared-instructio
 import type { WorkflowCallExecutionToken } from './WorkflowCallRunner.js';
 import { determineRuleTransition, type WorkflowRuleTransition } from './transitions.js';
 import { RuleDetectionExhaustedError } from '../evaluation/RuleDetectionExhaustedError.js';
-import { JudgmentRateLimitError } from '../evaluation/JudgmentRateLimitError.js';
+import { StepJudgmentRateLimitError } from './StepJudgmentRateLimitError.js';
 import { reviewerOperationOrigin } from './fallback-operation.js';
 import {
   createWorkflowStepCompositeDeadline,
@@ -441,10 +441,10 @@ export class WorkflowEngineStepCoordinator {
             preparedExecution,
           );
         } catch (error) {
-          if (!(error instanceof JudgmentRateLimitError)) {
+          if (!(error instanceof StepJudgmentRateLimitError)) {
             throw error;
           }
-          result = this.judgmentRateLimitResult(step, error, prebuiltInstruction);
+          result = this.judgmentRateLimitResult(step, error);
         }
       }
 
@@ -486,20 +486,18 @@ export class WorkflowEngineStepCoordinator {
    * A normal step whose own Phase 3 hit a rate limit takes the same path as a rate limited Phase 1
    * or Phase 2: the run loop retries the step on an untried fallback provider, or stops.
    */
-  private judgmentRateLimitResult(
-    step: WorkflowStep,
-    error: JudgmentRateLimitError,
-    prebuiltInstruction: PreparedStepInstruction | undefined,
-  ): StepRunResult {
-    const response: AgentResponse = { ...error.response, persona: step.name, status: 'rate_limited', content: '' };
+  private judgmentRateLimitResult(step: WorkflowStep, error: StepJudgmentRateLimitError): StepRunResult {
+    const response = error.limitedResponse();
     this.deps.state.stepOutputs.set(step.name, response);
     this.deps.state.lastOutput = response;
-    const providerInfo = { provider: error.provider, model: error.model };
     return {
       response,
-      instruction: prebuiltInstruction?.text ?? '',
-      providerInfo,
-      terminalOperation: { origin: reviewerOperationOrigin(step.name), providerInfo },
+      instruction: error.attempt.instruction,
+      providerInfo: error.attempt.providerInfo,
+      terminalOperation: {
+        origin: reviewerOperationOrigin(step.name),
+        providerInfo: { provider: error.provider, model: error.model },
+      },
       judgmentRateLimited: true,
     };
   }

@@ -42,6 +42,9 @@ export const RATE_LIMIT_INFO = {
   rateLimitClass: 'Exhausted' as const,
 };
 
+export const PHASE1_USAGE = { usageMissing: false, inputTokens: 90, outputTokens: 10, totalTokens: 100 } as const;
+export const LIMIT_USAGE = { usageMissing: false, inputTokens: 3, outputTokens: 0, totalTokens: 3 } as const;
+
 export function providerOf(options: {
   resolvedExecution?: { provider?: ProviderType };
   resolvedProvider?: ProviderType;
@@ -69,6 +72,7 @@ export function toResponse(call: Call, reply: Reply): AgentResponse {
         ...base,
         status: 'done',
         content: reply.content,
+        ...(call.phase === 1 ? { providerUsage: PHASE1_USAGE } : {}),
         ...(call.schemaKeys.includes('content') ? { structuredOutput: { content: reply.content } } : {}),
       };
     case 'limit':
@@ -77,6 +81,7 @@ export function toResponse(call: Call, reply: Reply): AgentResponse {
         status: 'rate_limited',
         content: '',
         errorKind: 'rate_limit',
+        providerUsage: LIMIT_USAGE,
         rateLimitInfo: { ...RATE_LIMIT_INFO, provider: call.provider },
       };
     case 'limit_error_kind':
@@ -147,15 +152,26 @@ export interface Observed {
   phase3Completions: Array<{ step: string; status: string; error: string | undefined }>;
   judgeStages: Array<{ step: string } & JudgeStageEntry>;
   startedSteps: string[];
+  completions: Array<{ step: string; response: AgentResponse; instruction: string }>;
 }
 
 export function observe(engine: WorkflowEngine): Observed {
-  const observed: Observed = { aborts: [], rateLimitedSteps: [], phase3Completions: [], judgeStages: [], startedSteps: [] };
+  const observed: Observed = {
+    aborts: [],
+    rateLimitedSteps: [],
+    phase3Completions: [],
+    judgeStages: [],
+    startedSteps: [],
+    completions: [],
+  };
   engine.on('workflow:abort', (_state, reason, kind, failure) => {
     observed.aborts.push({ kind, reason, step: failure?.step });
   });
   engine.on('step:rate_limited', (step: WorkflowStep) => observed.rateLimitedSteps.push(step.name));
   engine.on('step:start', (step: WorkflowStep) => observed.startedSteps.push(step.name));
+  engine.on('step:complete', (step: WorkflowStep, response: AgentResponse, instruction: string) => {
+    observed.completions.push({ step: step.name, response, instruction });
+  });
   engine.on('phase:complete', (step: WorkflowStep, phase, _name, _content, status, error) => {
     if (phase === 3) observed.phase3Completions.push({ step: step.name, status, error });
   });

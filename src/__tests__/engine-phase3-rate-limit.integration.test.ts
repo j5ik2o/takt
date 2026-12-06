@@ -26,6 +26,7 @@ import {
   loopMonitorConfig,
   mismatch,
   observe,
+  PHASE1_USAGE,
   parallelConfig,
   select,
   stepResponder,
@@ -95,6 +96,10 @@ describe('Phase 3 rate limit (#378)', () => {
           expect.objectContaining({ step: 'review-adjudication', status: 'rate_limited' }),
         ]);
         expect(observed.phase3Completions[0]?.error).toContain('structured_output');
+        const completion = observed.completions.find((entry) => entry.step === 'review-adjudication');
+        expect(completion?.response.status).toBe('rate_limited');
+        expect(completion?.response.providerUsage).toEqual(PHASE1_USAGE);
+        expect(completion?.instruction).toBe(calls.find((call) => call.phase === 1)?.instruction);
       },
     );
 
@@ -194,6 +199,27 @@ describe('Phase 3 rate limit (#378)', () => {
       expect(retriedJudgment?.instruction).not.toContain('REPORT claude');
     });
 
+    it('(e) keeps judging only the reports of the retry when the next fallback provider hits a Phase 1 limit', async () => {
+      const calls = drive((call) => {
+        if (call.provider === 'codex') return limit;
+        if (call.phase === 1) return done(`P1 ${call.provider}`);
+        if (call.phase === 2) return call.provider === 'claude' ? done('REPORT claude') : { kind: 'provider_error' };
+        return call.provider === 'claude' ? limit : select(2);
+      });
+      const config = adjudicationConfig({ outputContracts: [{ name: 'review-resolution.md', format: 'markdown' }] });
+      engine = new WorkflowEngine(config, tmpDir, 'task', engineOptions(tmpDir, [
+        { provider: 'codex', model: 'gpt-5' },
+        { provider: 'opencode', model: 'opencode/big-pickle' },
+      ]));
+
+      const state = await engine.run();
+
+      expect(state.status).toBe('completed');
+      const retriedJudgment = calls.find((call) => call.phase === 3 && call.provider === 'opencode');
+      expect(retriedJudgment?.instruction).toContain('P1 opencode');
+      expect(retriedJudgment?.instruction).not.toContain('REPORT claude');
+    });
+
     it('(f) an ordinary provider error on every method stays rule_no_match without a rate limit notice', async () => {
       const calls = drive(stepResponder(() => ({ kind: 'provider_error' })));
       engine = new WorkflowEngine(adjudicationConfig(), tmpDir, 'task', engineOptions(tmpDir, CODEX_CHAIN));
@@ -252,13 +278,14 @@ describe('Phase 3 rate limit (#378)', () => {
     });
 
     it('(g3) a sibling without a valid candidate does not hide the limit', async () => {
-      drive(stepResponder((call) => call.step === 'arch-review' ? limit : mismatch));
+      drive(stepResponder((call) => call.step === 'security-review' ? limit : mismatch));
       engine = new WorkflowEngine(parallelConfig(), tmpDir, 'task', engineOptions(tmpDir, CODEX_CHAIN));
       const observed = observe(engine);
 
       await engine.run();
 
       expect(observed.aborts).toEqual([expect.objectContaining({ kind: 'rate_limited', step: 'reviewers' })]);
+      expect(observed.aborts[0]?.reason).toContain('security-review');
     });
 
     it('(g4) a Phase 3 limit wins over a sibling Phase 1 limit and reserves no fallback', async () => {
@@ -413,6 +440,8 @@ steps:
       expect(observed.startedSteps.filter((name) => name === judgeName)).toHaveLength(1);
       expect(observed.startedSteps.at(-1)).toBe(judgeName);
       expect(countOf(calls, (call) => call.step === judgeName && call.phase === 1)).toBe(1);
+      expect(observed.rateLimitedSteps).toHaveLength(1);
+      expect(observed.completions.filter((entry) => entry.step === judgeName)).toHaveLength(1);
     });
 
     it('(k) phase 3 with only the current provider in the chain has no untried candidate and stops', async () => {
@@ -454,6 +483,9 @@ steps:
         expect(calls.filter((call) => call.step === 'ai_review' && call.phase === 1).map((call) => call.provider))
           .toEqual(['claude', 'claude', 'codex']);
         expect(countOf(calls, (call) => call.step === judgeName && call.provider === 'codex')).toBe(0);
+        expect(observed.rateLimitedSteps).toEqual([judgeName, 'ai_review']);
+        expect(observed.completions.filter((entry) => entry.step === judgeName).map((entry) => entry.response.status))
+          .toEqual(['rate_limited']);
       },
     );
   });

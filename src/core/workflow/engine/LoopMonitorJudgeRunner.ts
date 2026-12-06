@@ -26,6 +26,7 @@ import {
 import { isRateLimitedResponse } from '../../models/response.js';
 import type { RateLimitFallbackProvider } from '../../models/workflow-types.js';
 import { JudgmentRateLimitError } from '../evaluation/JudgmentRateLimitError.js';
+import { StepJudgmentRateLimitError } from './StepJudgmentRateLimitError.js';
 import { pickNextFallbackProvider } from './fallback-operation.js';
 
 const log = createLogger('loop-monitor-judge-runner');
@@ -56,6 +57,8 @@ interface LoopMonitorJudgeRunnerDeps {
     workflowStack: WorkflowResumePointEntry[],
   ) => void;
   emitCollectedReports: () => void;
+  /** Notifies a rate limit the run continues past; a stop is notified by the run loop. */
+  onRateLimited: (step: WorkflowStep, response: AgentResponse) => void;
   resetCycleDetector: () => void;
   /** runtime.yaml internal_agents の解決済み seat。`loop-judge` seat だけを消費する。 */
   internalAgentSeats?: InternalAgentSeats;
@@ -110,6 +113,7 @@ export class LoopMonitorJudgeRunner {
         );
 
         let execution: Awaited<ReturnType<StepExecutor['runNormalStep']>>;
+        let judgmentLimit: StepJudgmentRateLimitError | undefined;
         try {
           execution = await this.deps.stepExecutor.runNormalStep(
             judgeStep,
@@ -121,10 +125,11 @@ export class LoopMonitorJudgeRunner {
             resolvedRuntime,
           );
         } catch (error) {
-          if (!(error instanceof JudgmentRateLimitError)) {
+          if (!(error instanceof StepJudgmentRateLimitError)) {
             throw error;
           }
-          return this.continueAfterRateLimit(error, monitor, providerInfo, fallbackNextStep);
+          judgmentLimit = error;
+          execution = { response: error.limitedResponse(), instruction: error.attempt.instruction };
         }
         const { response, instruction } = execution;
 
@@ -137,9 +142,11 @@ export class LoopMonitorJudgeRunner {
           stepEventWorkflowStack,
         );
 
-        if (isRateLimitedResponse(response)) {
+        if (judgmentLimit !== undefined || isRateLimitedResponse(response)) {
           return this.continueAfterRateLimit(
-            new JudgmentRateLimitError(judgeStep.name, { phase: 1 }, response, providerInfo.provider, providerInfo.model),
+            judgeStep,
+            judgmentLimit
+              ?? new JudgmentRateLimitError(judgeStep.name, { phase: 1 }, response, providerInfo.provider, providerInfo.model),
             monitor,
             providerInfo,
             fallbackNextStep,
@@ -178,6 +185,7 @@ export class LoopMonitorJudgeRunner {
    * Without one, the next step would hit the same limit, so the run stops as rate limited.
    */
   private continueAfterRateLimit(
+    judgeStep: WorkflowStep,
     error: JudgmentRateLimitError,
     monitor: LoopMonitorConfig,
     providerInfo: StepProviderInfo,
@@ -186,6 +194,7 @@ export class LoopMonitorJudgeRunner {
     if (pickNextFallbackProvider(this.deps.rateLimitSwitchChain, providerInfo, []) === undefined) {
       throw error;
     }
+    this.deps.onRateLimited(judgeStep, error.response);
     log.warn('Loop monitor judge hit a rate limit; continuing with the natural transition', {
       cycle: monitor.cycle,
       judge: error.stepName,

@@ -10,6 +10,7 @@ import { RuleDetectionExhaustedError } from './evaluation/RuleDetectionExhausted
 import { JudgmentRateLimitError } from './evaluation/JudgmentRateLimitError.js';
 import { formatMissingReportReference, resolveReportReferenceDetailed } from './instruction/report-reference.js';
 import { allowsOpenCodeDefaultModel } from './provider-model-requirements.js';
+import { USAGE_MISSING_REASONS } from '../logging/contracts.js';
 
 const log = createLogger('phase-runner');
 
@@ -220,7 +221,13 @@ export async function runStatusJudgmentPhase(
         status: 'done',
         content: `[${step.name.toUpperCase()}:${judgment.candidateIndex + 1}]`,
         matchedRuleMethod: judgment.method,
-      }),
+      }), (error) => error instanceof JudgmentRateLimitError
+        ? {
+            status: 'rate_limited',
+            error: error.message,
+            providerUsage: { usageMissing: true, reason: USAGE_MISSING_REASONS.NOT_AVAILABLE },
+          }
+        : undefined,
     );
     ctx.onPhaseComplete?.(step, 3, 'judge', result.label, 'done', undefined, phaseExecutionId, ctx.iteration);
     return { label: result.label, method: result.method };

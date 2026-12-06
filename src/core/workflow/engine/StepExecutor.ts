@@ -60,6 +60,8 @@ import {
   ReportPhaseGenerationError,
 } from '../phase-runner.js';
 import { RuleDetectionExhaustedError } from '../evaluation/RuleDetectionExhaustedError.js';
+import { JudgmentRateLimitError } from '../evaluation/JudgmentRateLimitError.js';
+import { StepJudgmentRateLimitError } from './StepJudgmentRateLimitError.js';
 import type {
   BasePhaseRunnerContext,
   StatusJudgmentPhaseContext,
@@ -2588,6 +2590,9 @@ export class StepExecutor {
           baseAgentOptions.sessionId,
           updatePersonaSession,
         );
+      }
+      if (error instanceof JudgmentRateLimitError && !(error instanceof StepJudgmentRateLimitError)) {
+        throw new StepJudgmentRateLimitError(error, { response, instruction: phase1Instruction, providerInfo });
       }
       throw error;
     }
