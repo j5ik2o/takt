@@ -104,7 +104,7 @@ export interface RegisterGoalAtBoundaryRequest {
 
 /**
  * Single production entry point: prepares outside every lifecycle lock, then
- * commits under the strict L_assign(repo) -> L_mgr(repo) order.
+ * commits under L_mgr(repo) -> L_assign(repo), the rank order of src/infra/locks/keys.ts.
  */
 export async function registerGoalAtBoundary(request: RegisterGoalAtBoundaryRequest): Promise<Goal> {
   const prepared = await prepareGoalRegistration(request.mode, request.input, request.signal);
@@ -217,7 +217,7 @@ function specificationsDigest(specifications: NonNullable<Goal['specifications']
   return createHash('sha256').update(JSON.stringify(specifications), 'utf8').digest('hex');
 }
 
-/** Phase two: commit under L_assign(repo) -> L_mgr(repo). */
+/** Phase two: commit under L_mgr(repo) -> L_assign(repo). */
 export async function commitGoalRegistration(
   preparedGoal: PreparedGoalRegistration,
   context: GoalRegistrationCommitContext,
@@ -226,8 +226,8 @@ export async function commitGoalRegistration(
   signal.throwIfAborted();
   const repositoryDirectory = preparedGoal.canonicalRepositoryDirectory;
   const repositoryManagerId = conversationId({ kind: 'repository', repositoryDirectory });
-  return withRepositoryAssignmentLocks(context.configDirectory, [repositoryDirectory], signal, () =>
-    withManagerLifecycleLock(context.configDirectory, repositoryManagerId, signal, async () => {
+  return withManagerLifecycleLock(context.configDirectory, repositoryManagerId, signal, () =>
+    withRepositoryAssignmentLocks(context.configDirectory, [repositoryDirectory], signal, async () => {
       await assertCurrentManager(preparedGoal, context, repositoryManagerId);
       if (preparedGoal.action === 'idempotent_existing') return commitExisting(preparedGoal);
       if (preparedGoal.action === 'reverify') return commitReverification(preparedGoal);
