@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
-import { resolveGitRepositoryDirectory } from '../task/repositoryDirectory.js';
 import { conversationId } from '../conversations/identity.js';
-import { withRepositoryAssignmentLocks } from '../conversations/assignmentLock.js';
+import { canonicalRepositoryLockId, withRepositoryAssignmentLocks } from '../conversations/assignmentLock.js';
 import { withManagerLifecycleLock } from '../conversations/managerLifecycleLock.js';
 import { findWorkspaceForRepository } from '../config/global/workspaceRegistry.js';
 import { registerProject } from '../config/global/projectRegistry.js';
@@ -122,13 +121,13 @@ export async function prepareGoalRegistration(
 ): Promise<PreparedGoalRegistration> {
   signal.throwIfAborted();
   const parsed = reservedGoalInputSchema.parse(input);
-  const canonicalRepositoryDirectory = await resolveGitRepositoryDirectory(parsed.cwd);
+  const { repository: canonicalRepositoryDirectory } = await canonicalRepositoryLockId(parsed.cwd);
   signal.throwIfAborted();
   const store = new GoalStore(canonicalRepositoryDirectory);
   const existing = store.find(parsed.id);
 
   if (mode === 'create') {
-    if (existing !== undefined) throw new GoalRegistrationRecoveryError('Goal already exists and cannot be created again');
+    if (existing !== undefined) throw new Error(`Goal already exists: ${parsed.id}`);
     return prepareCreation(parsed, canonicalRepositoryDirectory, signal);
   }
 
