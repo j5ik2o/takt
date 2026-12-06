@@ -880,7 +880,8 @@ steps:
     await waitForNewOutput(tui, projectHighlightOffset, '❯ Project workflows');
     const workflowSelectorOffset = tui.output().length;
     tui.write(ENTER);
-    await waitForNewOutput(tui, workflowSelectorOffset, 'Select a workflow:');
+    // Listing a source validates every workflow of every source, which takes over 10s on slow CI runners.
+    await waitForNewOutput(tui, workflowSelectorOffset, 'Select a workflow:', 60_000);
     await tui.waitForScreen(
       'the new workflow selector',
       (screen) => screen.includes('Select a workflow:')
@@ -918,7 +919,7 @@ steps:
     expect(existsSync(join(testRepo.path, '.takt', 'make'))).toBe(false);
     await submitLine(tui, '/cancel', 'TUI-MAKER-SECOND-BASE-REPLY');
     await expect(tui.waitForExit()).resolves.toBe(0);
-  }, 60_000);
+  }, 120_000);
 
   it('should render Workflow Maker runtime states in Japanese', async () => {
     updateIsolatedConfig(isolatedEnv.taktDir, { language: 'ja' });
