@@ -188,4 +188,16 @@ describe('pullFromRemote with real git (#296)', () => {
     expect(runGit(f.worktreePath, ['rev-parse', 'HEAD'])).toBe(latest);
     expect(readCloneRemoteState(f.worktreePath)).toEqual({ remoteConfig: '', remoteRefs: '', trackingReflog: '' });
   });
+
+  it('pulls the branch, not a tag of the same name on the project origin', () => {
+    const f = fixture();
+    runGit(f.seed, ['tag', BRANCH, 'main']);
+    runGit(f.seed, ['push', f.projectOrigin, `refs/tags/${BRANCH}`]);
+    const latest = advanceProjectOrigin(f, 'work.txt', 'v2\n');
+
+    const result = pullFromRemote(f.projectDir, makeTask(f.projectDir, f.worktreePath));
+
+    expect(result).toBe(true);
+    expect(runGit(f.worktreePath, ['rev-parse', 'HEAD'])).toBe(latest);
+  });
 });
