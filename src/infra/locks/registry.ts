@@ -1,0 +1,229 @@
+import { randomInt, randomUUID } from 'node:crypto';
+import { mkdir, open } from 'node:fs/promises';
+import { resolve } from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
+import { conversationId } from '../conversations/identity.js';
+import {
+  generationDirectory, keyDatabasePath, lockKeyName, lockKeySide, lockStorageDirectory, registryDatabasePath,
+  type LockKey, type LockRoot, type LockRootSide,
+} from './keys.js';
+import {
+  LockStorageUnavailableError, openExistingDatabase, openRegistry, registryGeneration, REGISTRY_BUSY_TIMEOUT_MS, type SqliteModule,
+} from './sqliteLock.js';
+
+const WINNER_WAIT_MS = 5000;
+const issuing = new Map<string, Promise<unknown>>();
+
+async function loadSqlite(): Promise<SqliteModule> {
+  return import('node:sqlite');
+}
+
+function rootOf(side: LockRootSide, directory: string): LockRoot {
+  return { side, directory: resolve(directory) };
+}
+
+/** Creates an empty file only when nothing is at `path`; returns false when something already is. */
+async function createEmptyFile(path: string): Promise<boolean> {
+  try { await (await open(path, 'wx', 0o600)).close(); return true; } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false;
+    throw error;
+  }
+}
+
+function inTransaction<T>(db: DatabaseSync, action: () => T): T {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const result = action();
+    db.exec('COMMIT');
+    return result;
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+/** Runs one registry change at a time per root in this process; SQLite waits for a busy registry on this thread. */
+async function serialized<T>(root: LockRoot, action: () => Promise<T>): Promise<T> {
+  const id = lockStorageDirectory(root);
+  const current = (issuing.get(id) ?? Promise.resolve()).catch(() => {}).then(action);
+  const settled = current.catch(() => {});
+  issuing.set(id, settled);
+  try { return await current; } finally { if (issuing.get(id) === settled) issuing.delete(id); }
+}
+
+async function waitUntil(check: () => boolean, failure: () => Error): Promise<void> {
+  const deadline = Date.now() + WINNER_WAIT_MS;
+  while (!check()) {
+    if (Date.now() >= deadline) throw failure();
+    await new Promise((resolveWait) => setTimeout(resolveWait, 20));
+  }
+}
+
+async function issueInRoot(root: LockRoot, keys: readonly LockKey[], attachment: string | undefined): Promise<void> {
+  for (const key of keys) {
+    if (lockKeySide(key) !== root.side) throw new Error(`Lock key ${key.kind} does not belong to the ${root.side} root`);
+  }
+  const sqlite = await loadSqlite();
+  const names = [...new Set(keys.map(lockKeyName))];
+  const read = (): { generation: string; registered: Set<string> } => {
+    const registry = openRegistry(sqlite, root);
+    try {
+      const query = registry.prepare('SELECT 1 FROM keys WHERE name = ?');
+      return { generation: registryGeneration(registry, root), registered: new Set(names.filter((name) => query.get(name) !== undefined)) };
+    } finally { registry.close(); }
+  };
+  const { generation, registered } = read();
+  // Each new key gets its own new file first; the registry transaction that follows stays synchronous.
+  const created: Array<{ name: string; token: number }> = [];
+  const contended: string[] = [];
+  for (const name of names.filter((value) => !registered.has(value))) {
+    const path = keyDatabasePath(root, generation, name);
+    if (!await createEmptyFile(path)) { contended.push(name); continue; }
+    const token = randomInt(1, 2 ** 31 - 1);
+    const db = openExistingDatabase(sqlite, path, 0);
+    try { db.exec(`PRAGMA user_version = ${token}`); } finally { db.close(); }
+    created.push({ name, token });
+  }
+  if (created.length > 0) {
+    const registry = openRegistry(sqlite, root);
+    try {
+      inTransaction(registry, () => {
+        if (registryGeneration(registry, root) !== generation) {
+          throw new LockStorageUnavailableError(`Lock storage generation changed while issuing keys: ${root.directory}`);
+        }
+        const insert = registry.prepare('INSERT INTO keys (name, token, issued_at, attachment) VALUES (?, ?, ?, ?)');
+        for (const { name, token } of created) insert.run(name, token, new Date().toISOString(), attachment ?? null);
+      });
+    } finally { registry.close(); }
+  }
+  // Another process created the same file first. It registers it in a moment, or it failed and left it unregistered.
+  if (contended.length > 0) {
+    let missing = contended;
+    await waitUntil(() => {
+      const now = read();
+      missing = contended.filter((name) => !now.registered.has(name));
+      return now.generation === generation && missing.length === 0;
+    }, () => new LockStorageUnavailableError(`Lock files exist without a registration: ${missing.join(', ')} in ${root.directory}`));
+  }
+}
+
+/**
+ * Issues `keys` in an initialized root. Each new key gets a new, empty database carrying an identity token, and
+ * one registry transaction records them. A key already issued is reused as it is. A missing database or an
+ * unregistered file is never recreated here, so a lost database stays refused until recovery.
+ */
+export async function issueLockKeys(root: LockRoot, keys: readonly LockKey[], attachment?: string): Promise<void> {
+  await serialized(root, () => issueInRoot(root, keys, attachment));
+}
+
+const SCHEMA = `CREATE TABLE meta (name TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+CREATE TABLE keys (name TEXT PRIMARY KEY, token INTEGER NOT NULL, issued_at TEXT NOT NULL, attachment TEXT) STRICT;`;
+
+/** Creates the registry of a never-used root and publishes its first generation in one transaction. */
+async function createRegistry(root: LockRoot): Promise<'initialized' | 'reused'> {
+  await mkdir(lockStorageDirectory(root), { recursive: true, mode: 0o700 });
+  const sqlite = await loadSqlite();
+  if (!await createEmptyFile(registryDatabasePath(root))) {
+    await waitUntil(() => {
+      try { const registry = openRegistry(sqlite, root); try { registryGeneration(registry, root); return true; } finally { registry.close(); } }
+      catch (error) { if (error instanceof LockStorageUnavailableError) return false; throw error; }
+    }, () => new LockStorageUnavailableError(`Lock storage registry exists but never published a generation: ${root.directory}`));
+    return 'reused';
+  }
+  const generation = randomUUID();
+  await mkdir(generationDirectory(root, generation), { mode: 0o700 });
+  const registry = openExistingDatabase(sqlite, registryDatabasePath(root), REGISTRY_BUSY_TIMEOUT_MS);
+  try {
+    inTransaction(registry, () => {
+      registry.exec(SCHEMA);
+      registry.prepare('INSERT INTO meta (name, value) VALUES (?, ?), (?, ?)').run('generation', generation, 'side', root.side);
+    });
+  } finally { registry.close(); }
+  return 'initialized';
+}
+
+export type LockRootInitialization = 'initialized' | 'reused';
+
+/**
+ * Initializes a root that was never used, or one whose existing data is being migrated while every TAKT process
+ * is stopped, and issues `baseKeys`. A root that already published a generation is reused as it is.
+ */
+export async function initializeLockRoot(side: LockRootSide, directory: string, baseKeys: readonly LockKey[]): Promise<LockRootInitialization> {
+  const root = rootOf(side, directory);
+  return serialized(root, async () => {
+    const outcome = await createRegistry(root);
+    await issueInRoot(root, baseKeys, undefined);
+    return outcome;
+  });
+}
+
+/**
+ * Replaces a root's generation while every TAKT process is stopped, after a key database was lost.
+ * Every key gets a new database under a new generation directory; no path of the old generation is reused,
+ * and a request that read the old generation is refused when it checks the registry again.
+ */
+export async function recoverLockRoot(side: LockRootSide, directory: string, baseKeys: readonly LockKey[]): Promise<void> {
+  const root = rootOf(side, directory);
+  await serialized(root, async () => {
+    const sqlite = await loadSqlite();
+    const generation = randomUUID();
+    await mkdir(generationDirectory(root, generation), { recursive: true, mode: 0o700 });
+    if (await createEmptyFile(registryDatabasePath(root))) {
+      const registry = openExistingDatabase(sqlite, registryDatabasePath(root), REGISTRY_BUSY_TIMEOUT_MS);
+      try { inTransaction(registry, () => registry.exec(SCHEMA)); } finally { registry.close(); }
+    }
+    const registry = openExistingDatabase(sqlite, registryDatabasePath(root), REGISTRY_BUSY_TIMEOUT_MS);
+    try {
+      inTransaction(registry, () => {
+        registry.exec('DELETE FROM keys');
+        registry.prepare('INSERT INTO meta (name, value) VALUES (?, ?), (?, ?) ON CONFLICT (name) DO UPDATE SET value = excluded.value')
+          .run('generation', generation, 'side', root.side);
+      });
+    } finally { registry.close(); }
+    await issueInRoot(root, baseKeys, undefined);
+  });
+}
+
+/** The configuration-side keys of one repository manager: lifecycle (2b), assignment (3) and goal reference (4). */
+export function repositoryManagerKeys(canonicalRepository: string): LockKey[] {
+  const repositoryManagerId = conversationId({ kind: 'repository', repositoryDirectory: canonicalRepository });
+  return [
+    { kind: 'manager-lifecycle', managerId: repositoryManagerId },
+    { kind: 'repository-assignment', repositoryManagerId },
+    { kind: 'goal-reference', repositoryManagerId },
+  ];
+}
+
+/** The keys of one workspace: its Epic key (1) and its manager lifecycle key (2a). */
+export function workspaceKeys(workspaceId: string): LockKey[] {
+  return [
+    { kind: 'workspace-epics', workspaceId },
+    { kind: 'manager-lifecycle', managerId: conversationId({ kind: 'workspace', workspaceId }) },
+  ];
+}
+
+/** The generation a repository root published, which a reservation in the configuration root is tied to. */
+async function repositoryGeneration(canonicalRepository: string): Promise<string> {
+  const sqlite = await loadSqlite();
+  const root = rootOf('repository', canonicalRepository);
+  const registry = openRegistry(sqlite, root);
+  try { return registryGeneration(registry, root); } finally { registry.close(); }
+}
+
+/**
+ * Reserves 2b, 3 and 4 for a repository in the configuration root, as one set tied to the repository's generation.
+ * Both roots must already be initialized; an existing reservation is reused.
+ */
+export async function reserveRepositoryLockKeys(configDirectory: string, canonicalRepository: string): Promise<void> {
+  const attachment = await repositoryGeneration(canonicalRepository);
+  await issueLockKeys(rootOf('config', configDirectory), repositoryManagerKeys(canonicalRepository), attachment);
+}
+
+export async function issueWorkspaceLockKeys(configDirectory: string, workspaceId: string): Promise<void> {
+  await issueLockKeys(rootOf('config', configDirectory), workspaceKeys(workspaceId));
+}
+
+/** Issues the goal key (5) for a goal ID in this repository, or reuses it when the ID was issued before. */
+export async function issueGoalLockKey(repositoryDirectory: string, goalId: string): Promise<void> {
+  await issueLockKeys(rootOf('repository', repositoryDirectory), [{ kind: 'goal', goalId }]);
+}
