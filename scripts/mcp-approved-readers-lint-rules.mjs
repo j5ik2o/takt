@@ -396,6 +396,13 @@ const mcpApprovedReadersOnly = {
       return memberBindingOf(objectNode.object)?.callee === 'node:fs' ? FS_PROMISES_BINDING : undefined;
     }
 
+    /** 宣言の後に再代入されない変数にだけ束縛を移す。再代入された変数の参照先は静的に決まらない。 */
+    function bindAlias(identifierNode, binding) {
+      const key = bindingKeyOf(identifierNode);
+      if (typeof key !== 'string' && key.references.some((reference) => reference.isWrite() && !reference.init)) return;
+      memberBindings.set(key, binding);
+    }
+
     function isApprovalIssuerCaller() {
       return APPROVAL_ISSUER_CALLERS.has(callerOf(context));
     }
@@ -595,13 +602,13 @@ const mcpApprovedReadersOnly = {
         const binding = memberBindingOf(node.init);
         if (binding === undefined) return;
         if (node.id.type === 'Identifier') {
-          memberBindings.set(bindingKeyOf(node.id), binding);
+          bindAlias(node.id, binding);
           return;
         }
         if (node.id.type !== 'ObjectPattern') return;
         for (const prop of node.id.properties) {
           if (prop.type === 'RestElement') {
-            if (prop.argument.type === 'Identifier') memberBindings.set(bindingKeyOf(prop.argument), binding);
+            if (prop.argument.type === 'Identifier') bindAlias(prop.argument, binding);
             continue;
           }
           const name = keyName(prop.key, prop.computed);
@@ -609,7 +616,7 @@ const mcpApprovedReadersOnly = {
           if (binding.readers.has(name) && !isAllowed(context, binding.callee, name)) {
             context.report({ node: prop, messageId: binding.messageId });
           } else if (name === 'promises' && binding.callee === 'node:fs' && prop.value.type === 'Identifier') {
-            memberBindings.set(bindingKeyOf(prop.value), FS_PROMISES_BINDING);
+            bindAlias(prop.value, FS_PROMISES_BINDING);
           }
         }
       },

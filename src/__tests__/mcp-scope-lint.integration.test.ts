@@ -75,6 +75,7 @@ describe('生の reader に届く新しい依存を lint で拒む', () => {
     ['fs の名前空間の promises を経た読取り', 'fs-promises-member-read.ts', fsRead],
     ['fs から名前付きで import した promises の読取り', 'fs-promises-named-read.ts', fsRead],
     ['fs の名前空間の promises の別名を経た読取り', 'fs-promises-alias-read.ts', fsRead],
+    ['fs の名前空間の promises の、再代入しない let の別名を経た読取り', 'fs-promises-let-alias-read.ts', fsRead],
     ['fs の名前空間から分割代入で取り出した読取りの関数', 'namespace-fs-destructure-read.ts', fsRead],
     ['fs の名前空間から分割代入で取り出した promises の読取り', 'namespace-fs-destructure-promises-read.ts', fsRead],
   ])('%s を takt/mcp-approved-readers-only が診断する', async (_name, file, message) => {
@@ -86,6 +87,7 @@ describe('生の reader に届く新しい依存を lint で拒む', () => {
   it.each([
     ['承認モジュールの型だけの参照、照合の関数、対象外のテンプレートリテラル、読取りでない fs.promises', 'approval-types-and-unrelated-template.ts'],
     ['fs の名前空間からの読取りでない関数の分割代入と別名', 'namespace-fs-destructure-safe.ts'],
+    ['別の実装へ再代入した後の fs.promises の別名の呼出し', 'fs-promises-reassigned-alias-safe.ts'],
   ])('%s は診断しない', async (_name, file) => {
     expect(await applyRule(file)).toEqual({ failure: undefined, linted: true, fatal: [], reported: [] });
   }, 60_000);
