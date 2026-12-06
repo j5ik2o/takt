@@ -112,11 +112,9 @@ it('does not finalize a split multibyte stderr character when the process exits'
     const error = await inspected;
     expect(error).toBeInstanceOf(Error);
     expect((error as Error).message).not.toContain('\uFFFD');
-    const finalDiagnostic = diagnostics.mock.calls
-      .map(([message]) => message)
-      .find((message) => message.includes('ファイルを書く'));
-    expect(finalDiagnostic).toBeDefined();
-    expect(finalDiagnostic).not.toContain('\uFFFD');
+    // The fork names one failed exit once on the daemon outlet; the stderr decoded through EOF reaches the caller.
+    expect((error as Error).message).toContain('worker failed: ファイルを書く');
+    expect(diagnostics.mock.calls.filter(([message]) => message.includes('exited (code=1'))).toHaveLength(1);
   } finally { restore(); }
 });
 
