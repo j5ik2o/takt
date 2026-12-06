@@ -218,3 +218,203 @@ it.each([
   expect(disposals.length).toBeGreaterThan(0);
   for (const dispose of disposals) expect(dispose).toHaveBeenCalledOnce();
 });
+
+it('shares a single in-flight preparation for concurrent resolves with the same context key', async () => {
+  const gate = deferred<void>();
+  const dispose = vi.fn().mockResolvedValue(undefined);
+  doubles.connect.mockImplementationOnce(async () => {
+    await gate.promise;
+    return { servers: {}, dispose };
+  });
+
+  const first = runtime.resolve(assignment, signal);
+  await vi.waitFor(() => expect(doubles.connect).toHaveBeenCalledOnce());
+  const second = runtime.resolve(assignment, signal);
+
+  gate.resolve();
+  const [resolvedFirst, resolvedSecond] = await Promise.all([first, second]);
+
+  expect(resolvedSecond).toBe(resolvedFirst);
+  expect(doubles.connect).toHaveBeenCalledOnce();
+  expect(doubles.preflight).toHaveBeenCalledOnce();
+  await runtime.close();
+  expect(dispose).toHaveBeenCalledOnce();
+});
+
+it('waits for an in-flight preparation and disposes it before creating a replacement for a different context key', async () => {
+  const firstGate = deferred<void>();
+  const disposeA = vi.fn().mockResolvedValue(undefined);
+  const disposeB = vi.fn().mockResolvedValue(undefined);
+  doubles.connect
+    .mockImplementationOnce(async () => {
+      await firstGate.promise;
+      return { servers: {}, dispose: disposeA };
+    })
+    .mockResolvedValueOnce({ servers: {}, dispose: disposeB });
+
+  const first = runtime.resolve(assignment, signal);
+  await vi.waitFor(() => expect(doubles.connect).toHaveBeenCalledOnce());
+
+  plan = { ...plan, ctx: { ...plan.ctx, model: 'model-B' } };
+  const second = runtime.resolve(assignment, signal);
+
+  expect(doubles.connect).toHaveBeenCalledOnce();
+  firstGate.resolve();
+  const [resolvedFirst, resolvedSecond] = await Promise.all([first, second]);
+
+  expect(resolvedFirst.model).toBe('model-A');
+  expect(resolvedSecond.model).toBe('model-B');
+  expect(doubles.connect).toHaveBeenCalledTimes(2);
+  expect(disposeA).toHaveBeenCalledOnce();
+  expect(disposeA.mock.invocationCallOrder[0]).toBeLessThan(doubles.connect.mock.invocationCallOrder[1]!);
+  expect(disposeB).not.toHaveBeenCalled();
+
+  await runtime.close();
+  expect(disposeA).toHaveBeenCalledOnce();
+  expect(disposeB).toHaveBeenCalledOnce();
+});
+
+it('serializes three or more concurrent resolves with distinct context keys without leaking MCP connections', async () => {
+  const gateA = deferred<void>();
+  const gateB = deferred<void>();
+  const disposeA = vi.fn().mockResolvedValue(undefined);
+  const disposeB = vi.fn().mockResolvedValue(undefined);
+  const disposeC = vi.fn().mockResolvedValue(undefined);
+  doubles.connect
+    .mockImplementationOnce(async () => {
+      await gateA.promise;
+      return { servers: {}, dispose: disposeA };
+    })
+    .mockImplementationOnce(async () => {
+      await gateB.promise;
+      return { servers: {}, dispose: disposeB };
+    })
+    .mockResolvedValueOnce({ servers: {}, dispose: disposeC });
+
+  const first = runtime.resolve(assignment, signal);
+  await vi.waitFor(() => expect(doubles.connect).toHaveBeenCalledOnce());
+
+  plan = { ...plan, ctx: { ...plan.ctx, model: 'model-B' } };
+  const second = runtime.resolve(assignment, signal);
+
+  plan = { ...plan, ctx: { ...plan.ctx, model: 'model-C' } };
+  const third = runtime.resolve(assignment, signal);
+
+  expect(doubles.connect).toHaveBeenCalledOnce();
+  gateA.resolve();
+  await vi.waitFor(() => expect(doubles.connect).toHaveBeenCalledTimes(2));
+  expect(disposeA).toHaveBeenCalledOnce();
+
+  gateB.resolve();
+  const [resolvedA, resolvedB, resolvedC] = await Promise.all([first, second, third]);
+
+  expect(resolvedA.model).toBe('model-A');
+  expect(resolvedB.model).toBe('model-B');
+  expect(resolvedC.model).toBe('model-C');
+  expect(doubles.connect).toHaveBeenCalledTimes(3);
+  expect(disposeA).toHaveBeenCalledOnce();
+  expect(disposeB).toHaveBeenCalledOnce();
+  expect(disposeC).not.toHaveBeenCalled();
+  expect(await runtime.resolve(assignment, signal)).toBe(resolvedC);
+  expect(doubles.connect).toHaveBeenCalledTimes(3);
+
+  await runtime.close();
+  expect(disposeC).toHaveBeenCalledOnce();
+});
+
+it('evicts failed shared connection preparation so a subsequent resolve succeeds', async () => {
+  const gate = deferred<void>();
+  doubles.connect.mockImplementationOnce(async () => {
+    await gate.promise;
+    throw new Error('connect failed');
+  });
+
+  const first = runtime.resolve(assignment, signal);
+  await vi.waitFor(() => expect(doubles.connect).toHaveBeenCalledOnce());
+  const second = runtime.resolve(assignment, signal);
+
+  gate.resolve();
+  await expect(first).rejects.toThrow('connect failed');
+  await expect(second).rejects.toThrow('connect failed');
+  expect(doubles.connect).toHaveBeenCalledOnce();
+  expect(doubles.dispose).not.toHaveBeenCalled();
+
+  const recovered = await runtime.resolve(assignment, signal);
+  expect(recovered.model).toBe('model-A');
+  expect(doubles.connect).toHaveBeenCalledTimes(2);
+});
+
+it('disposes MCP once and evicts failed shared preflight so a subsequent resolve succeeds', async () => {
+  const gate = deferred<void>();
+  const dispose = vi.fn().mockResolvedValue(undefined);
+  doubles.connect.mockResolvedValueOnce({ servers: {}, dispose });
+  doubles.preflight.mockImplementationOnce(async () => {
+    await gate.promise;
+    throw new Error('preflight boom');
+  });
+
+  const first = runtime.resolve(assignment, signal);
+  await vi.waitFor(() => expect(doubles.preflight).toHaveBeenCalledOnce());
+  const second = runtime.resolve(assignment, signal);
+
+  gate.resolve();
+  await expect(first).rejects.toThrow('preflight boom');
+  await expect(second).rejects.toThrow('preflight boom');
+  expect(doubles.connect).toHaveBeenCalledOnce();
+  expect(dispose).toHaveBeenCalledOnce();
+
+  const recovered = await runtime.resolve(assignment, signal);
+  expect(recovered.model).toBe('model-A');
+  expect(doubles.connect).toHaveBeenCalledTimes(2);
+});
+
+it.each(['connection', 'preflight'] as const)('rejects concurrent same-key resolves and disposes MCP once when closed during %s', async (stage) => {
+  const gate = deferred<void>();
+  const dispose = vi.fn().mockResolvedValue(undefined);
+  if (stage === 'connection') {
+    doubles.connect.mockImplementationOnce(async () => {
+      await gate.promise;
+      return { servers: {}, dispose };
+    });
+  } else {
+    doubles.connect.mockResolvedValueOnce({ servers: {}, dispose });
+    doubles.preflight.mockImplementationOnce(async () => {
+      await gate.promise;
+    });
+  }
+
+  const first = runtime.resolve(assignment, signal);
+  await vi.waitFor(() => expect(stage === 'connection' ? doubles.connect : doubles.preflight).toHaveBeenCalledOnce());
+  const second = runtime.resolve(assignment, signal);
+
+  await runtime.close();
+  gate.resolve();
+
+  await expect(first).rejects.toThrow('Conversation runtime is closed');
+  await expect(second).rejects.toThrow('Conversation runtime is closed');
+  expect(doubles.connect).toHaveBeenCalledOnce();
+  expect(dispose).toHaveBeenCalledOnce();
+});
+
+it('rejects queued different-key resolve without connecting when runtime closes while prior preparation is in flight', async () => {
+  const gate = deferred<void>();
+  const disposeA = vi.fn().mockResolvedValue(undefined);
+  doubles.connect.mockImplementationOnce(async () => {
+    await gate.promise;
+    return { servers: {}, dispose: disposeA };
+  });
+
+  const first = runtime.resolve(assignment, signal);
+  await vi.waitFor(() => expect(doubles.connect).toHaveBeenCalledOnce());
+
+  plan = { ...plan, ctx: { ...plan.ctx, model: 'model-B' } };
+  const second = runtime.resolve(assignment, signal);
+
+  await runtime.close();
+  gate.resolve();
+
+  await expect(first).rejects.toThrow('Conversation runtime is closed');
+  await expect(second).rejects.toThrow('Conversation runtime is closed');
+  expect(doubles.connect).toHaveBeenCalledOnce();
+  expect(disposeA).toHaveBeenCalledOnce();
+});
