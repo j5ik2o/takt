@@ -60,6 +60,8 @@ import {
   ReportPhaseGenerationError,
 } from '../phase-runner.js';
 import { RuleDetectionExhaustedError } from '../evaluation/RuleDetectionExhaustedError.js';
+import { JudgmentRateLimitError } from '../evaluation/JudgmentRateLimitError.js';
+import { StepJudgmentRateLimitError } from './StepJudgmentRateLimitError.js';
 import type {
   BasePhaseRunnerContext,
   StatusJudgmentPhaseContext,
@@ -1553,10 +1555,13 @@ export class StepExecutor {
     maxSteps: number | 'infinite',
     fallbackContext?: FallbackContext,
     transaction?: InstructionBuildTransaction,
-    parallelRetry?: { readonly gateFailure?: AgentResponse },
+    parallelRetry?: { readonly gateFailure?: AgentResponse; readonly rerun?: boolean },
   ): PreparedStepInstruction {
-    const suppressPreviousResponse = state.pendingFallback !== undefined
-      && (state.lastOutput?.status === 'error' || state.lastOutput?.status === 'rate_limited');
+    // A retry never reads a failed output as its previous response: a fallback retry, or a parallel
+    // sub-step rerun within the same parallel run, whose own or sibling's failure may be the latest output (#379).
+    const priorOutput = getPreviousOutput(state);
+    const suppressPreviousResponse = (state.pendingFallback !== undefined || fallbackContext !== undefined || parallelRetry?.rerun === true)
+      && (priorOutput?.status === 'error' || priorOutput?.status === 'rate_limited');
     const includePreviousResponse = !suppressPreviousResponse;
     if (includePreviousResponse) {
       this.ensurePreviousResponseSnapshot(state, step.name, stepIteration, transaction);
@@ -1748,8 +1753,8 @@ export class StepExecutor {
 
     // Phase 2: report output (no tools)
     // Report generation is only valid after a completed Phase 1 response.
+    const writtenReports = new Set<string>();
     if (nextResponse.status === 'done' && step.outputContracts && step.outputContracts.length > 0) {
-      const writtenReports = new Set<string>();
       let reportGenerationError: ReportPhaseGenerationError | undefined;
       try {
         const reportResult = await runReportPhase(
@@ -1811,22 +1816,27 @@ export class StepExecutor {
       this.finalizeReportGeneration(step, state, phaseCtx.reportDir, writtenReports, reportGenerationError, injectedReports);
     }
 
+    const retriesOwnJudgment = fallbackContextForOperation(runtime, reviewerOperationOrigin(step.name))
+      ?.judgmentRateLimited === true;
     return this.applyPostExecutionRules(
       step,
       state,
       nextResponse,
-      () => this.deps.optionsBuilder.buildPhaseRunnerContext(
-        step,
-        state,
-        nextResponse.content,
-        updatePersonaSession,
-        this.deps.onPhaseStart,
-        this.deps.onPhaseComplete,
-        this.deps.onJudgeStage,
-        state.iteration,
-        runtime,
-        recordPhaseProviderAttempt,
-      ),
+      () => ({
+        ...this.deps.optionsBuilder.buildPhaseRunnerContext(
+          step,
+          state,
+          nextResponse.content,
+          updatePersonaSession,
+          this.deps.onPhaseStart,
+          this.deps.onPhaseComplete,
+          this.deps.onJudgeStage,
+          state.iteration,
+          runtime,
+          recordPhaseProviderAttempt,
+        ),
+        ...(retriesOwnJudgment ? { judgmentReportNames: writtenReports } : {}),
+      }),
     );
   }
 
@@ -2583,6 +2593,9 @@ export class StepExecutor {
           baseAgentOptions.sessionId,
           updatePersonaSession,
         );
+      }
+      if (error instanceof JudgmentRateLimitError && !(error instanceof StepJudgmentRateLimitError)) {
+        throw new StepJudgmentRateLimitError(error, { response, instruction: phase1Instruction, providerInfo });
       }
       throw error;
     }

@@ -1,8 +1,9 @@
 // The rig's self-check, separate from what it measures about an implementation.
 //   1. Generators (design 8.2): distinct counts of each random generator, at least 95% of what it builds, and the same
 //      list twice from the same seed. The input total after deduplication per group (117,817).
-//   2. Controls (design 8.1): on the control inputs, base against itself is 0 on every gated dimension; `maskAll` is 0
-//      everywhere, execution secrets included; every mutant turns the dimensions of the entry point it breaks red.
+//   2. Controls (design 8.1): on the control inputs (12' on the first 60 of them), base against itself is 0 on every
+//      gated dimension; `maskAll` is 0 everywhere, execution secrets included; every mutant turns the dimensions of the
+//      entry point it breaks red.
 //   tsx selfcheck.ts [--controls-only | --generators-only]
 import { familyLottery, randomCases } from './inputs/cases-rw.js';
 import { families as familiesV3 } from './inputs/cases-v3.js';
@@ -43,18 +44,21 @@ function generators(): void {
 }
 
 const GATED = /^(1|2|3|4|5|6|7|8|9|10|12|12p|13)\./;
+const STDOUT_CONTROL_INPUTS = 60;
 
 async function controls(): Promise<void> {
   const base = await loadImpl('base');
   const d = await loadDisplay();
   const inputs = [...dedupe(group('fixed')).cases, ...dedupe(group('issues')).cases, ...dedupe(group('extra')).cases];
   const exec = executionCases();
+  // 12' runs the display several times per variant: the controls run it on the first inputs only.
+  const stdoutInputs = new Set(inputs.slice(0, STDOUT_CONTROL_INPUTS));
   const run = (cand: Impl, withStdout: boolean): Map<string, number> => {
     const hits = new Map<string, number>();
     const add = (k: string) => hits.set(k, (hits.get(k) ?? 0) + 1);
     for (const c of inputs) {
       const keys = new Set<string>([...oneShotDims(base, cand, c), ...streamDims(base, cand, c).gates]);
-      if (withStdout) {
+      if (withStdout && stdoutInputs.has(c)) {
         for (const [mode, writes] of modesFor(c.writes)) {
           if (writes.length > MAX_SCREEN_WRITES) continue;
           for (const r of displayRuns(writes.length, AB_MAX_WRITES)) if (compareRun(d, base, cand, writes, c.secrets, r).extra.length > 0) keys.add(`12p.${mode}`);
@@ -69,7 +73,7 @@ async function controls(): Promise<void> {
   const show = (h: Map<string, number>) => [...h].map(([k, n]) => `${k}=${n}`).sort().join(' ') || 'none';
 
   const self = run(base, true);
-  row(`base vs base, gated dimensions (${inputs.length} inputs)`, '0', String(gatedTotal(self)), gatedTotal(self) === 0);
+  row(`base vs base, gated dimensions (${inputs.length} inputs; 12' on the first ${STDOUT_CONTROL_INPUTS})`, '0', String(gatedTotal(self)), gatedTotal(self) === 0);
   const execBase = [...self].filter(([k]) => k.startsWith('14.')).reduce((s, [, n]) => s + n, 0);
   row(`base, dimension 14 (${exec.length} inputs): e626 has no execution secrets`, '> 0', show(new Map([...self].filter(([k]) => k.startsWith('14.')))), execBase > 0);
   const all = run(maskAll(base), true);

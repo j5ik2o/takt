@@ -1,8 +1,10 @@
 import { resolveProviderAlias } from '../../../shared/types/provider.js';
+import { RATE_LIMIT_ERROR_MESSAGE } from '../../models/response.js';
 import type {
   FallbackContext,
   FallbackOperationOrigin,
 } from '../../models/types.js';
+import type { RateLimitFallbackProvider } from '../../models/workflow-types.js';
 import type {
   RuntimeStepResolution,
   StepProviderInfo,
@@ -85,4 +87,55 @@ export function fallbackContextForOperation(
   return fallbackTargetsOperation(runtime?.fallback, origin)
     ? runtime.fallback
     : undefined;
+}
+
+type ProviderModel = { provider?: StepProviderInfo['provider']; model?: StepProviderInfo['model'] };
+
+export function sameFallbackProvider(
+  candidate: RateLimitFallbackProvider,
+  current: ProviderModel,
+): boolean {
+  if (resolveProviderAlias(candidate.provider) !== resolveProviderAlias(current.provider)) {
+    return false;
+  }
+  if (candidate.model === undefined) {
+    return true;
+  }
+  return candidate.model === current.model;
+}
+
+export function pickNextFallbackProvider(
+  switchChain: readonly RateLimitFallbackProvider[] | undefined,
+  current: ProviderModel,
+  attempted: readonly RateLimitFallbackProvider[],
+): RateLimitFallbackProvider | undefined {
+  if (!switchChain || switchChain.length === 0) {
+    return undefined;
+  }
+  return switchChain.find((candidate) => (
+    !sameFallbackProvider(candidate, current)
+    && !attempted.some((tried) => sameFallbackProvider(candidate, tried))
+  ));
+}
+
+export function createFallbackContext(options: {
+  stepName: string;
+  reportDir: string;
+  originalIteration: number;
+  origin: FallbackOperationOrigin;
+  previous: RateLimitFallbackProvider;
+  next: RateLimitFallbackProvider;
+}): FallbackContext {
+  return {
+    reason: 'rate_limited',
+    reasonDetail: RATE_LIMIT_ERROR_MESSAGE,
+    originalIteration: options.originalIteration,
+    previousProvider: options.previous.provider,
+    ...(options.previous.model !== undefined ? { previousModel: options.previous.model } : {}),
+    currentProvider: options.next.provider,
+    ...(options.next.model !== undefined ? { currentModel: options.next.model } : {}),
+    stepName: options.stepName,
+    reportDir: options.reportDir,
+    origin: options.origin,
+  };
 }

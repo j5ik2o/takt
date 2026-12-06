@@ -14,6 +14,16 @@ vi.mock('../core/workflow/observability/workflowSpans.js', async (importOriginal
 
 import { runStatusJudgmentPhase } from '../core/workflow/status-judgment-phase.js';
 import { RuleDetectionExhaustedError } from '../core/workflow/evaluation/RuleDetectionExhaustedError.js';
+import { JudgmentRateLimitError } from '../core/workflow/evaluation/JudgmentRateLimitError.js';
+import type { StructuredCaller } from '../agents/structured-caller/contracts.js';
+
+/** Phase 3 only calls `judgeStatus`; any other call fails the test. */
+function judgeOnlyCaller(judgeStatus: StructuredCaller['judgeStatus']): StructuredCaller {
+  const unexpected = () => {
+    throw new Error('Phase 3 called a structured caller method other than judgeStatus');
+  };
+  return { judgeStatus, evaluateCondition: unexpected, decomposeTask: unexpected, requestMoreParts: unexpected };
+}
 
 describe('runStatusJudgmentPhase', () => {
   beforeEach(() => {
@@ -39,11 +49,12 @@ describe('runStatusJudgmentPhase', () => {
 
     await expect(runStatusJudgmentPhase(step, {
       cwd: '/tmp/project',
+      workflowName: 'test-workflow',
       reportDir: '/tmp/project/.takt/reports',
       lastResponse: 'response body',
       iteration: 1,
       resolveStepProviderModel,
-      structuredCaller,
+      structuredCaller: judgeOnlyCaller(structuredCaller.judgeStatus),
     })).rejects.toThrow('Status judgment requires multiple semantic rules for step "review"');
 
     expect(resolveStepProviderModel).not.toHaveBeenCalled();
@@ -93,11 +104,12 @@ describe('runStatusJudgmentPhase', () => {
 
     const result = await runStatusJudgmentPhase(step, {
       cwd: '/tmp/project',
+      workflowName: 'test-workflow',
       reportDir: '/tmp/project/.takt/reports',
       lastResponse: 'response body',
       iteration: 4,
       resolveStepProviderModel: vi.fn().mockReturnValue({ provider: 'cursor', model: undefined }),
-      structuredCaller,
+      structuredCaller: judgeOnlyCaller(structuredCaller.judgeStatus),
       onPhaseStart,
       onPhaseComplete,
       onJudgeStage,
@@ -159,10 +171,11 @@ describe('runStatusJudgmentPhase', () => {
 
     const result = await runStatusJudgmentPhase(step, {
       cwd: '/tmp/project',
+      workflowName: 'test-workflow',
       reportDir: '/tmp/project/.takt/runs/run/reports',
       iteration: 1,
       resolveStepProviderModel: vi.fn().mockReturnValue({ provider: 'cursor', model: undefined }),
-      structuredCaller,
+      structuredCaller: judgeOnlyCaller(structuredCaller.judgeStatus),
     });
 
     expect(result.label).toBe('approved');
@@ -201,11 +214,12 @@ describe('runStatusJudgmentPhase', () => {
 
     const result = await runStatusJudgmentPhase(step, {
       cwd: '/tmp/project',
+      workflowName: 'test-workflow',
       reportDir: '/tmp/project/.takt/runs/run/reports',
       lastResponse,
       iteration: 1,
       resolveStepProviderModel: vi.fn().mockReturnValue({ provider: 'cursor', model: undefined }),
-      structuredCaller,
+      structuredCaller: judgeOnlyCaller(structuredCaller.judgeStatus),
     });
 
     expect(result.label).toBe('needs_fix');
@@ -236,12 +250,13 @@ describe('runStatusJudgmentPhase', () => {
 
     await runStatusJudgmentPhase(step, {
       cwd: '/tmp/project',
+      workflowName: 'test-workflow',
       reportDir: '/tmp/project/.takt/reports',
       lastResponse: 'response body',
       iteration: 4,
       abortSignal: abortController.signal,
       resolveStepProviderModel: vi.fn().mockReturnValue({ provider: 'cursor', model: undefined }),
-      structuredCaller,
+      structuredCaller: judgeOnlyCaller(structuredCaller.judgeStatus),
     });
 
     expect(structuredCaller.judgeStatus).toHaveBeenCalledWith(
@@ -276,12 +291,13 @@ describe('runStatusJudgmentPhase', () => {
     };
     const run = (interactive: boolean) => runStatusJudgmentPhase(step, {
       cwd: '/tmp/project',
+      workflowName: 'test-workflow',
       reportDir: '/tmp/project/.takt/reports',
       lastResponse: 'response body',
       iteration: 4,
       interactive,
       resolveStepProviderModel: vi.fn().mockReturnValue({ provider: 'cursor', model: undefined }),
-      structuredCaller,
+      structuredCaller: judgeOnlyCaller(structuredCaller.judgeStatus),
     });
 
     await run(false);
@@ -322,10 +338,11 @@ describe('runStatusJudgmentPhase', () => {
 
     await expect(runStatusJudgmentPhase(step, {
       cwd: '/tmp/project',
+      workflowName: 'test-workflow',
       reportDir: '/tmp/project/.takt/reports',
       lastResponse: 'response body',
       resolveStepProviderModel: vi.fn().mockReturnValue({ provider: 'cursor', model: undefined }),
-      structuredCaller,
+      structuredCaller: judgeOnlyCaller(structuredCaller.judgeStatus),
     })).rejects.toThrow('Status judgment requires iteration for step "review"');
   });
 
@@ -352,11 +369,12 @@ describe('runStatusJudgmentPhase', () => {
 
     await expect(runStatusJudgmentPhase(step, {
       cwd: '/tmp/project',
+      workflowName: 'test-workflow',
       reportDir: '/tmp/project/.takt/reports',
       lastResponse: 'response body',
       iteration: 4,
       resolveStepProviderModel,
-      structuredCaller,
+      structuredCaller: judgeOnlyCaller(structuredCaller.judgeStatus),
       onPhaseComplete,
     })).rejects.toThrow(providerError);
 
@@ -399,12 +417,13 @@ describe('runStatusJudgmentPhase', () => {
 
     await expect(runStatusJudgmentPhase(step, {
       cwd: '/tmp/project',
+      workflowName: 'test-workflow',
       reportDir: '/tmp/project/.takt/reports',
       lastResponse: 'response body',
       iteration: 4,
       observabilityEnabled: true,
       resolveStepProviderModel: vi.fn().mockReturnValue({ provider: 'cursor', model: undefined }),
-      structuredCaller,
+      structuredCaller: judgeOnlyCaller(structuredCaller.judgeStatus),
       onPhaseComplete,
     })).rejects.toBeInstanceOf(RuleDetectionExhaustedError);
 
@@ -419,6 +438,49 @@ describe('runStatusJudgmentPhase', () => {
       'review:4:3:1',
       4,
     );
+  });
+
+  it('should record a rate limited phase outcome when the judgment hits the provider rate limit', async () => {
+    const errorOutcomes: unknown[] = [];
+    mockRunWithPhaseSpan.mockImplementationOnce(async (_params, execute, _getOutcome, getErrorOutcome) => {
+      try {
+        return await execute();
+      } catch (error) {
+        errorOutcomes.push(getErrorOutcome?.(error));
+        throw error;
+      }
+    });
+    const limit = new JudgmentRateLimitError(
+      'review',
+      { phase: 3, method: 'structured_output' },
+      { persona: 'review', status: 'rate_limited', content: '', timestamp: new Date() },
+      'claude',
+      'opus',
+    );
+    const step: WorkflowStep = {
+      name: 'review',
+      persona: 'reviewer',
+      personaDisplayName: 'reviewer',
+      instruction: 'Review',
+      passPreviousResponse: true,
+      rules: [
+        normalizeRule({ condition: 'approved', next: 'COMPLETE' }),
+        normalizeRule({ condition: 'needs_fix', next: 'fix' }),
+      ],
+    };
+
+    await expect(runStatusJudgmentPhase(step, {
+      cwd: '/tmp/project',
+      workflowName: 'test-workflow',
+      reportDir: '/tmp/project/.takt/reports',
+      lastResponse: 'response body',
+      iteration: 4,
+      observabilityEnabled: true,
+      resolveStepProviderModel: vi.fn().mockReturnValue({ provider: 'claude', model: 'opus' }),
+      structuredCaller: judgeOnlyCaller(vi.fn().mockRejectedValue(limit)),
+    })).rejects.toBe(limit);
+
+    expect(errorOutcomes).toEqual([expect.objectContaining({ status: 'rate_limited' })]);
   });
 
   it('should reject missing prompt parts before recording a successful phase outcome', async () => {
@@ -440,12 +502,13 @@ describe('runStatusJudgmentPhase', () => {
 
     await expect(runStatusJudgmentPhase(step, {
       cwd: '/tmp/project',
+      workflowName: 'test-workflow',
       reportDir: '/tmp/project/.takt/reports',
       lastResponse: 'response body',
       iteration: 4,
       observabilityEnabled: true,
       resolveStepProviderModel: vi.fn().mockReturnValue({ provider: 'cursor', model: undefined }),
-      structuredCaller,
+      structuredCaller: judgeOnlyCaller(structuredCaller.judgeStatus),
       onPhaseComplete,
     })).rejects.toThrow('Missing prompt parts for phase start: review:3');
 

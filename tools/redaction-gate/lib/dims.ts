@@ -1,7 +1,7 @@
 // The dimensions of design 8.1 for one input. Each returns the dimension keys on which the candidate shows more of a
 // declared secret than base (gates), or the keys it records (dimension 11).
 import { RigError, printCommit, type Commit, type GateStream, type Impl, type Preview } from './impl.js';
-import { hiddenMask, maskWithPositions, occurrences, secretPositionsShown, showsMore } from './leak.js';
+import { hiddenMask, maskWithPositions, secretPositionsShown, showsMore } from './leak.js';
 import { MAX_SCREEN_WRITES, modesFor, type Mode } from './modes.js';
 
 const EMPTY: ReadonlySet<string> = new Set();
@@ -110,4 +110,3 @@ export function adapterFaithful(impl: Impl, c: Input): boolean {
   return out === t.out;
 }
 
-export { occurrences };

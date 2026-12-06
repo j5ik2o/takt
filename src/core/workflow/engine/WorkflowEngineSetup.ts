@@ -508,6 +508,7 @@ export function createWorkflowEngineServices(params: WorkflowEngineSetupParams):
     getAbortSignal: stepAbortSignalContext.getAbortSignal,
     runWithoutInactivityTimeout: stepAbortSignalContext.runWithoutInactivityTimeout,
     getCwd: params.getCwd,
+    getReportDir: () => params.runPaths.reportsAbs,
     dynamicParallelSelector,
     getWorkflowName: () => params.config.name,
     getTask: () => params.task,
@@ -645,6 +646,7 @@ export function createWorkflowEngineServices(params: WorkflowEngineSetupParams):
     getMaxSteps: params.getMaxSteps,
     language: params.options.language,
     internalAgentSeats: params.options.internalAgentSeats,
+    rateLimitSwitchChain: params.options.rateLimitFallback?.switchChain,
     updatePersonaSession: params.updatePersonaSession,
     resolveNextStepFromDone: params.resolveNextStepFromDone as never,
     onStepStart: (step, iteration, instruction, providerInfo, resumeStepName, stepIteration) => {
@@ -686,6 +688,9 @@ export function createWorkflowEngineServices(params: WorkflowEngineSetupParams):
         resumeStepName,
         workflowStack,
       );
+    },
+    onRateLimited: (step, response) => {
+      params.emitEvent('step:rate_limited', step, response, response.rateLimitInfo);
     },
     emitCollectedReports: () => {
       for (const {

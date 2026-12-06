@@ -7,8 +7,10 @@ import { buildPhaseExecutionId } from '../../shared/utils/phaseExecutionId.js';
 import { recordJudgeStageSpan, runWithPhaseSpan } from './observability/workflowSpans.js';
 import { semanticRuleCandidatesOf } from '../models/workflow-rule-condition.js';
 import { RuleDetectionExhaustedError } from './evaluation/RuleDetectionExhaustedError.js';
-import { resolveReportReferenceDetailed } from './instruction/report-reference.js';
+import { JudgmentRateLimitError } from './evaluation/JudgmentRateLimitError.js';
+import { formatMissingReportReference, resolveReportReferenceDetailed } from './instruction/report-reference.js';
 import { allowsOpenCodeDefaultModel } from './provider-model-requirements.js';
+import { USAGE_MISSING_REASONS } from '../logging/contracts.js';
 
 const log = createLogger('phase-runner');
 
@@ -30,11 +32,13 @@ function buildBaseContext(
   if (reportFiles.length > 0) {
     let availableReportCount = 0;
     const reports = reportFiles.map((fileName) => {
-      const resolvedReport = resolveReportReferenceDetailed(ctx.reportDir, fileName, {
-        stepName: step.name,
-        reportsRootDir: ctx.reportsRootDir,
-        resumeReportConsumerKey: ctx.resumeReportConsumerKey,
-      });
+      const resolvedReport = ctx.judgmentReportNames !== undefined && !ctx.judgmentReportNames.has(fileName)
+        ? { content: formatMissingReportReference(fileName), scope: 'missing' as const }
+        : resolveReportReferenceDetailed(ctx.reportDir, fileName, {
+          stepName: step.name,
+          reportsRootDir: ctx.reportsRootDir,
+          resumeReportConsumerKey: ctx.resumeReportConsumerKey,
+        });
       if (resolvedReport.scope !== 'missing') {
         availableReportCount += 1;
       }
@@ -176,7 +180,14 @@ export async function runStatusJudgmentPhase(
             emitPhaseStart(promptParts);
           }
         },
-        onJudgeStage: (entry) => {
+        onJudgeStage: (judgeEntry) => {
+          const entry = judgeEntry.failureKind === undefined
+            ? judgeEntry
+            : {
+                ...judgeEntry,
+                ...(resolvedStepProvider.provider === undefined ? {} : { provider: resolvedStepProvider.provider }),
+                ...(resolvedStepProvider.model === undefined ? {} : { model: resolvedStepProvider.model }),
+              };
           didRecordProviderAttempt = true;
           ctx.onProviderAttempt?.(
             resolvedStepProvider,
@@ -210,7 +221,13 @@ export async function runStatusJudgmentPhase(
         status: 'done',
         content: `[${step.name.toUpperCase()}:${judgment.candidateIndex + 1}]`,
         matchedRuleMethod: judgment.method,
-      }),
+      }), (error) => error instanceof JudgmentRateLimitError
+        ? {
+            status: 'rate_limited',
+            error: error.message,
+            providerUsage: { usageMissing: true, reason: USAGE_MISSING_REASONS.NOT_AVAILABLE },
+          }
+        : undefined,
     );
     ctx.onPhaseComplete?.(step, 3, 'judge', result.label, 'done', undefined, phaseExecutionId, ctx.iteration);
     return { label: result.label, method: result.method };
@@ -219,7 +236,16 @@ export async function runStatusJudgmentPhase(
       ctx.onProviderAttempt?.(stepProvider, false, undefined);
     }
     const errorMsg = error instanceof Error ? error.message : String(error);
-    ctx.onPhaseComplete?.(step, 3, 'judge', '', 'error', errorMsg, phaseExecutionId, ctx.iteration);
+    ctx.onPhaseComplete?.(
+      step,
+      3,
+      'judge',
+      '',
+      error instanceof JudgmentRateLimitError ? 'rate_limited' : 'error',
+      errorMsg,
+      phaseExecutionId,
+      ctx.iteration,
+    );
     throw error;
   }
 }

@@ -239,6 +239,13 @@ function mapJudgeStage(span: SpanSnapshot): NdjsonPhaseJudgeStage | undefined {
     stage,
     method,
     status,
+    ...(getString(span.attributes, 'takt.judge.failure_kind') === 'rate_limited'
+      ? {
+          failureKind: 'rate_limited' as const,
+          ...optionalString('provider', getString(span.attributes, 'takt.provider.name')),
+          ...optionalString('model', getString(span.attributes, 'takt.model.name')),
+        }
+      : {}),
     instruction,
     response,
     timestamp: getTimestamp(span.endTime),

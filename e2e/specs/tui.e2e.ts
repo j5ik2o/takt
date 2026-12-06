@@ -14,10 +14,10 @@ import {
 import { basename, isAbsolute, join, resolve, dirname, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parse as parseYaml } from 'yaml';
-import { createIsolatedEnv, updateIsolatedConfig, type IsolatedEnv } from '../helpers/isolated-env';
-import { createTestRepo, type TestRepo } from '../helpers/test-repo';
-import { formatTaktRunResult, runTakt } from '../helpers/takt-runner';
-import { startTaktPty, type TaktPtySession } from '../helpers/takt-pty-runner';
+import { createIsolatedEnv, updateIsolatedConfig, type IsolatedEnv } from '../helpers/isolated-env.js';
+import { createTestRepo, type TestRepo } from '../helpers/test-repo.js';
+import { formatTaktRunResult, runTakt } from '../helpers/takt-runner.js';
+import { startTaktPty, type TaktPtySession } from '../helpers/takt-pty-runner.js';
 import { REPORT_INTERNAL_NAMESPACE } from '../../src/core/models/reserved-report-names.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -240,6 +240,13 @@ describe('E2E: Ink TUI', () => {
     ));
   }
 
+  function findLastIndex(lines: readonly string[], predicate: (line: string, index: number) => boolean): number {
+    for (let index = lines.length - 1; index >= 0; index -= 1) {
+      if (predicate(lines[index]!, index)) return index;
+    }
+    return -1;
+  }
+
   /**
    * Match only inside the last live input frame, ending at its bottom border.
    * Conversation inputs start their window on the caret row, below the top
@@ -247,9 +254,9 @@ describe('E2E: Ink TUI', () => {
    */
   function hasCurrentPromptLine(screen: string, expected: string): boolean {
     const lines = screen.split('\n');
-    const promptBottom = lines.findLastIndex((line) => line.startsWith('╰'));
+    const promptBottom = findLastIndex(lines, (line) => line.startsWith('╰'));
     if (promptBottom < 0) return false;
-    const promptStart = lines.findLastIndex((line, index) => index < promptBottom && line.startsWith('│ ❯ '));
+    const promptStart = findLastIndex(lines, (line, index) => index < promptBottom && line.startsWith('│ ❯ '));
     if (promptStart < 0) return false;
     const promptLines = lines.slice(promptStart, promptBottom);
     return hasExactVisibleLine(promptLines.join('\n'), expected);
@@ -278,7 +285,7 @@ describe('E2E: Ink TUI', () => {
    */
   function hasBusyStatus(screen: string): boolean {
     const lines = screen.split('\n');
-    const promptBottom = lines.findLastIndex((line) => line.startsWith('╰'));
+    const promptBottom = findLastIndex(lines, (line) => line.startsWith('╰'));
     return promptBottom >= 0 && lines.slice(promptBottom + 1).some((line) => {
       const firstCharacter = line.trimStart().charAt(0);
       return firstCharacter !== '' && SPINNER_FRAMES.includes(firstCharacter);
@@ -873,7 +880,8 @@ steps:
     await waitForNewOutput(tui, projectHighlightOffset, '❯ Project workflows');
     const workflowSelectorOffset = tui.output().length;
     tui.write(ENTER);
-    await waitForNewOutput(tui, workflowSelectorOffset, 'Select a workflow:');
+    // Listing a source validates every workflow of every source, which takes over 10s on slow CI runners.
+    await waitForNewOutput(tui, workflowSelectorOffset, 'Select a workflow:', 60_000);
     await tui.waitForScreen(
       'the new workflow selector',
       (screen) => screen.includes('Select a workflow:')
@@ -911,7 +919,7 @@ steps:
     expect(existsSync(join(testRepo.path, '.takt', 'make'))).toBe(false);
     await submitLine(tui, '/cancel', 'TUI-MAKER-SECOND-BASE-REPLY');
     await expect(tui.waitForExit()).resolves.toBe(0);
-  }, 60_000);
+  }, 120_000);
 
   it('should render Workflow Maker runtime states in Japanese', async () => {
     updateIsolatedConfig(isolatedEnv.taktDir, { language: 'ja' });
@@ -1158,8 +1166,9 @@ steps:
     await expect(tui.waitForExit()).resolves.toBe(0);
   }, 120_000);
 
-  it.each(['missing', 'unreadable'] as const)(
+  it.for(['missing', 'unreadable'] as const)(
     'should route a %s Doctor report through needs_fix before returning to the Maker TUI',
+    { timeout: 120_000 },
     async (doctorState, context) => {
       const scenarioPath = join(testRepo.path, `workflow-maker-doctor-${doctorState}.json`);
       writeFileSync(scenarioPath, JSON.stringify([
@@ -1266,7 +1275,6 @@ steps:
       await submitLine(tui, '/cancel');
       await expect(tui.waitForExit()).resolves.toBe(0);
     },
-    120_000,
   );
 
   it('should offer every interactive mode and cancel out of the selector', async () => {
