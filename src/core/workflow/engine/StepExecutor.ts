@@ -1557,8 +1557,10 @@ export class StepExecutor {
     transaction?: InstructionBuildTransaction,
     parallelRetry?: { readonly gateFailure?: AgentResponse },
   ): PreparedStepInstruction {
-    const suppressPreviousResponse = state.pendingFallback !== undefined
-      && (state.lastOutput?.status === 'error' || state.lastOutput?.status === 'rate_limited');
+    // A fallback retry never reads the failed output it is retrying, including a parallel sibling's (#379).
+    const priorOutput = getPreviousOutput(state);
+    const suppressPreviousResponse = (state.pendingFallback !== undefined || fallbackContext !== undefined)
+      && (priorOutput?.status === 'error' || priorOutput?.status === 'rate_limited');
     const includePreviousResponse = !suppressPreviousResponse;
     if (includePreviousResponse) {
       this.ensurePreviousResponseSnapshot(state, step.name, stepIteration, transaction);

@@ -134,6 +134,15 @@
       "timeout_sec": 120,
       "full_max_steps": 12,
       "full_timeout_sec": 300
+    },
+    {
+      "spec": "specs/quint/parallel-rate-limit-fallback/parallelRateLimitFallback.qnt",
+      "main": "parallelRateLimitFallback",
+      "invariant": "correct",
+      "max_steps": 8,
+      "timeout_sec": 120,
+      "full_max_steps": 12,
+      "full_timeout_sec": 300
     }
   ]
 }

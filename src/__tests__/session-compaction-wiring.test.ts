@@ -155,6 +155,7 @@ function makeParallelDeps(
     } as unknown as ParallelRunnerDeps['stepExecutor'],
     engineOptions: { projectCwd: cwd },
     getCwd: () => cwd,
+    getReportDir: () => join(cwd, '.takt/runs/test-run/reports'),
     dynamicParallelSelector: {
       selectParticipants: vi.fn(),
     } as unknown as ParallelRunnerDeps['dynamicParallelSelector'],

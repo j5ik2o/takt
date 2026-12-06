@@ -770,6 +770,8 @@
     "src/__tests__/owned-process-tree.integration.test.ts",
     "src/__tests__/owned-process.test.ts",
     "src/__tests__/parallel-logger.test.ts",
+    "src/__tests__/parallel-rate-limit-fallback-mbt.integration.test.ts",
+    "src/__tests__/parallel-rate-limit-round.test.ts",
     "src/__tests__/parallel-runner-terminal-status.test.ts",
     "src/__tests__/pathText.test.ts",
     "src/__tests__/pending-goal-completion-resend.test.ts",
