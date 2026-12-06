@@ -291,6 +291,16 @@ describe('real user home guard', () => {
     expect(existsSync(root)).toBe(false);
   });
 
+  it('records a relative TAKT_CONFIG_DIR the run started with as an absolute path from the launch directory', () => {
+    const env: NodeJS.ProcessEnv = { HOME: fakeRealHome, PATH: process.env.PATH, TAKT_CONFIG_DIR: join('relative', '.takt') };
+    const root = isolateUserDirectoriesForTestRun(env);
+    try {
+      expect(env[ORIGINAL_TAKT_CONFIG_DIR_ENV]).toBe(join(process.cwd(), 'relative', '.takt'));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('moves every user directory of a runner environment under one temporary root and reuses it when nested', () => {
     const playwrightCache = process.platform === 'darwin'
       ? join(fakeRealHome, 'Library', 'Caches', 'ms-playwright')

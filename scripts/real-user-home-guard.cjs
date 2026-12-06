@@ -29,6 +29,8 @@ const readlinkOriginal = fs.readlinkSync;
 
 /** The OS gives up on a symlink chain at about this depth (ELOOP). */
 const MAX_SYMLINK_HOPS = 40;
+/** Path separators of this platform: a backslash is part of a file name on POSIX. */
+const SEPARATORS = sep === '\\' ? /[\\/]+/ : /\/+/;
 
 /** The target of `path` when it is a symlink, even a dangling one. */
 function readSymlinkTarget(path) {
@@ -54,7 +56,7 @@ function resolveThroughExistingPrefix(path, hops = 0) {
   }
   const { root } = parse(absolute);
   let current = root;
-  for (const segment of absolute.slice(root.length).split(/[\\/]+/)) {
+  for (const segment of absolute.slice(root.length).split(SEPARATORS)) {
     if (segment === '' || segment === '.') continue;
     if (segment === '..') {
       current = dirname(current);

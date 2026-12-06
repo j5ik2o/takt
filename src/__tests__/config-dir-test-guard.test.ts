@@ -1,7 +1,8 @@
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
 import { homedir, tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getGlobalConfigDir, withGlobalConfigDirOverride } from '../infra/config/paths.js';
 import { assertTestConfigDirectory, isTestProcess, resolveGlobalConfigDirectory } from '../infra/config/testConfigDirGuard.js';
 
 const MISSING = 'Refusing to use the TAKT config directory in a test process: TAKT_CONFIG_DIR is not set';
@@ -64,6 +65,19 @@ describe('assertTestConfigDirectory', () => {
     expect(() => assertTestConfigDirectory(join(alias, 'missing', 'tail'), env)).toThrow(PROTECTED);
   });
 
+  it('follows a symlink before applying the `..` after it', () => {
+    mkdirSync(join(outsideHome, '.takt', 'sub'));
+    symlinkSync(join(outsideHome, '.takt', 'sub'), join(root, 'link'), 'dir');
+    const env = { VITEST: 'true', HOME: outsideHome };
+    expect(() => assertTestConfigDirectory(join(root, 'link') + '/../new-config', env)).toThrow(PROTECTED);
+  });
+
+  it.skipIf(process.platform === 'win32')('keeps a backslash as part of a link name on POSIX', () => {
+    symlinkSync(join(outsideHome, '.takt'), join(root, 'alias\\name'), 'dir');
+    const env = { VITEST: 'true', HOME: outsideHome };
+    expect(() => assertTestConfigDirectory(join(root, 'alias\\name', 'new'), env)).toThrow(PROTECTED);
+  });
+
   it('allows the run\'s HOME and a fixture HOME below an isolated run, and any other temporary directory', () => {
     const env = { VITEST: 'true', HOME: join(isolationRoot, 'h'), TEST_USER_ISOLATION_ROOT: isolationRoot };
     expect(assertTestConfigDirectory(join(isolationRoot, 'h', '.takt'), env)).toBe(join(isolationRoot, 'h', '.takt'));
@@ -79,6 +93,16 @@ describe('resolveGlobalConfigDirectory', () => {
     expect(resolveGlobalConfigDirectory('relative/.takt', {})).toBe('relative/.takt');
     expect(resolveGlobalConfigDirectory(undefined, {})).toBe(join(homedir(), '.takt'));
     expect(resolveGlobalConfigDirectory('', {})).toBe(join(homedir(), '.takt'));
+  });
+
+  it('uses an explicit empty override as given outside a test process', () => {
+    vi.stubEnv('VITEST', '');
+    vi.stubEnv('TEST_USER_ISOLATION_ROOT', '');
+    try {
+      expect(withGlobalConfigDirOverride('', () => getGlobalConfigDir())).toBe('');
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('applies the test gate in a test process', () => {

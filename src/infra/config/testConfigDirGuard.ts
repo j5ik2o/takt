@@ -32,12 +32,17 @@ export function isTestProcess(env: NodeJS.ProcessEnv): boolean {
   return Boolean(env.VITEST) || Boolean(env[ISOLATION_ROOT_ENV]);
 }
 
+/** Path separators of this platform: a backslash is part of a file name on POSIX. */
+const SEPARATORS = sep === '\\' ? /[\\/]+/ : /\/+/;
+
 /**
  * Resolve a path the way a write through it would: follow every existing
- * component's symlink, including a dangling one, and keep a missing tail as written.
+ * component's symlink, including a dangling one, before applying the next `..`,
+ * and keep a missing tail as written.
  */
 function resolveForWrite(path: string, hops = 0): string {
-  const absolute = resolve(path);
+  // Not path.resolve(): it would apply `..` before the symlink in front of it is followed.
+  const absolute = isAbsolute(path) ? path : `${process.cwd()}${sep}${path}`;
   try {
     return realpathSync.native(absolute);
   } catch {
@@ -45,7 +50,7 @@ function resolveForWrite(path: string, hops = 0): string {
   }
   const { root } = parse(absolute);
   let current = root;
-  for (const segment of absolute.slice(root.length).split(/[\\/]+/)) {
+  for (const segment of absolute.slice(root.length).split(SEPARATORS)) {
     if (segment === '' || segment === '.') continue;
     if (segment === '..') {
       current = dirname(current);
@@ -61,7 +66,7 @@ function resolveForWrite(path: string, hops = 0): string {
       } catch {
         target = undefined;
       }
-      current = target === undefined ? next : resolveForWrite(isAbsolute(target) ? target : join(current, target), hops + 1);
+      current = target === undefined ? next : resolveForWrite(isAbsolute(target) ? target : `${current}${sep}${target}`, hops + 1);
     }
   }
   return current;

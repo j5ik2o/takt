@@ -27,7 +27,7 @@ daemon の mock E2E（`e2e/specs/daemon.e2e.ts`）は、専用入口からの起
 - `npm run test:e2e` は成否にかかわらず最後に1回 macOS 通知を出し、終了コードはテスト結果を維持する。
 - 各スペックで `provider` や `concurrency` を変更する場合は、`updateIsolatedConfig()` を使って差分のみ上書きする。
 - `~/.takt/config.yaml` はE2Eでは参照されないため、通常実行の設定には影響しない。
-- E2E の各 Vitest 設定は、読み込みの時点で `TAKT_CONFIG_DIR` だけを一時ディレクトリへ移す。認証情報を読むため HOME はそのまま使う。試験のプロセスとその子では、`TAKT_CONFIG_DIR` が未設定・空、または実際の `~/.takt`（その別名を含む）を指すと、TAKT が設定先の解決の時点で拒否する。Node の子プロセスには、実際の `~/.takt` への書き込みと削除を拒否するガードが入る。
+- E2E の各 Vitest 設定は、読み込みの時点で `TAKT_CONFIG_DIR` だけを一時ディレクトリへ移す。認証情報を読むため HOME はそのまま使う。試験のプロセスとその子では、`TAKT_CONFIG_DIR` が未設定・空、または実際の `~/.takt`（その別名を含む）を指すと、TAKT が設定先を解決する時点で拒否し、その設定先を使わない。Node の子プロセスには、実際の `~/.takt` への書き込みと削除を拒否するガードが入る。
 
 ## 実行コマンド
 - `npm run test:e2e:smoke`: 対象を絞った高速な mock E2E をローカルで実行する。Vitest設定のプロバイダーはデフォルトが `mock` のため、POSIXシェル・PowerShellのどちらでも環境変数を追加指定せずに実行できる。

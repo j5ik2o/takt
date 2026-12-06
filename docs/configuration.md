@@ -13,7 +13,7 @@ The daemon accepts symbolic links to regular files for both the global `config.y
 
 If the global configuration directory and the current project's `.takt/` point to the same place, TAKT exits with an error at startup. If they overlap in your home directory or through a symbolic link, set `TAKT_CONFIG_DIR` to a different directory.
 
-Inside a test process (one that Vitest started, with `VITEST` set), TAKT does not fall back to `~/.takt`. Set `TAKT_CONFIG_DIR` to a temporary directory; an unset or empty value, or one that reaches your real `~/.takt`, stops TAKT before it writes anything.
+Inside a test process (one that Vitest started, with `VITEST` set), TAKT does not fall back to `~/.takt`. Set `TAKT_CONFIG_DIR` to a temporary directory; TAKT refuses an unset or empty value, or one that reaches your real `~/.takt`, when it resolves the global configuration directory and before it uses that directory.
 
 ```yaml
 # ~/.takt/config.yaml

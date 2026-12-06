@@ -16,7 +16,7 @@
  */
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
-import { isAbsolute, join, relative, sep } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 /** Set on the isolated root so a nested config load reuses it. Not TAKT_-prefixed: tests clear those. */
 export const ISOLATION_ROOT_ENV = 'TEST_USER_ISOLATION_ROOT';
@@ -89,7 +89,8 @@ function isolateTestRun(env, directoriesFor) {
   // Already canonical: mkdtemp only appends a name to the resolved temporary directory.
   const root = mkdtempSync(join(temporaryDirectory, 'tt-'));
   if (env[ORIGINAL_HOME_ENV] === undefined) env[ORIGINAL_HOME_ENV] = env.HOME ?? '';
-  if (env[ORIGINAL_TAKT_CONFIG_DIR_ENV] === undefined) env[ORIGINAL_TAKT_CONFIG_DIR_ENV] = env.TAKT_CONFIG_DIR ?? '';
+  // Absolute from the launch directory: children that protect it run elsewhere.
+  if (env[ORIGINAL_TAKT_CONFIG_DIR_ENV] === undefined) env[ORIGINAL_TAKT_CONFIG_DIR_ENV] = env.TAKT_CONFIG_DIR ? resolve(env.TAKT_CONFIG_DIR) : '';
   if (env[ORIGINAL_HOME_ENV]) preserveToolLocations(env[ORIGINAL_HOME_ENV], env);
   for (const [key, value] of Object.entries(directoriesFor(root))) {
     mkdirSync(value, { recursive: true });
