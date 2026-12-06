@@ -17,7 +17,7 @@ interface InventoryEntry extends ExitSite {
   readonly diagnostic: string;
 }
 
-// Every explicit non-zero exit in src/. A new or moved exit fails this test until
+// Every explicit non-zero exit in the .ts, .tsx, and .mjs sources under src/. A new or moved exit fails this test until
 // its row says where the failure is printed with the running takt version, or
 // why the exit is not a user-facing failure.
 const inventory: readonly InventoryEntry[] = [
@@ -49,6 +49,12 @@ const inventory: readonly InventoryEntry[] = [
     diagnostic: 'INFO failure lines with the version; sync failures print their cause through shared/ui error()' },
   { file: 'src/features/web-ui/worker-entry.ts', enclosing: '<module>', syntax: 'exitCode', count: 1, diagnostic: 'Web UI worker child; follow-up fork scope' },
   { file: 'src/features/workflowMaker/command.ts', enclosing: 'runWorkflowMakerCommand', syntax: 'exitCode', count: 1, diagnostic: 'shared/ui error()' },
+  { file: 'src/infra/deepseek-harness/runtime-diagnostic-observer.mjs', enclosing: '<module>', syntax: 'exit', count: 1,
+    diagnostic: 'machine-facing DeepSeek runtime child' },
+  { file: 'src/infra/deepseek-harness/runtime-supervisor.mjs', enclosing: '<module>', syntax: 'exit', count: 6,
+    diagnostic: 'machine-facing DeepSeek runtime child' },
+  { file: 'src/infra/deepseek-harness/runtime-supervisor.mjs', enclosing: '<module>', syntax: 'exitCode', count: 2,
+    diagnostic: 'machine-facing DeepSeek runtime child' },
   { file: 'src/shared/prompt/confirm.ts', enclosing: 'promptTerminalLineWithCancel', syntax: 'exit', count: 1, diagnostic: 'SIGINT exit, not a failure' },
   { file: 'src/shared/prompt/select.ts', enclosing: 'processKey', syntax: 'exit', count: 1, diagnostic: 'Ctrl+C exit, not a failure' },
   { file: 'src/shared/utils/updateNotifierWorker.ts', enclosing: '<module>', syntax: 'exitCode', count: 1, diagnostic: 'machine-facing update-check child' },
@@ -102,7 +108,7 @@ function countSites(sites: readonly ExitSite[]): Map<string, number> {
 }
 
 function sourceFiles(): string[] {
-  return execFileSync('git', ['ls-files', 'src/*.ts', 'src/*.tsx'], { encoding: 'utf8' })
+  return execFileSync('git', ['ls-files', 'src/*.ts', 'src/*.tsx', 'src/*.mjs'], { encoding: 'utf8' })
     .split('\n')
     .filter((file) => file !== '' && !file.startsWith('src/__tests__/'));
 }
