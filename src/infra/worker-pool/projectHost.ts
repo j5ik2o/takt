@@ -61,11 +61,14 @@ export class BuiltinProjectHost implements WorkerProject {
     this.managed.child.once('close', () => this.finishStderr());
     this.exited = this.managed.waitForExit().then(async (exit) => {
       const describeExit = () => new Error(`Builtin worker process exited (code=${exit.code}, signal=${exit.signal}): ${this.stderr}`);
-      // recordFailure writes the line that names a failed exit through report(); reporting the same text
-      // again here would name one failed exit twice on the daemon outlet.
       if (exit.code !== 0 || this.closing === undefined) this.recordFailure(describeExit());
       try { await this.managed.terminate(); }
-      finally { this.end(describeExit()); }
+      finally {
+        // The line written at exit can stop inside a split character; this one carries the stderr decoded through EOF.
+        const failure = describeExit();
+        if (exit.code !== 0) this.report(failure);
+        this.end(failure);
+      }
     }, async (error: unknown) => {
       this.recordFailure(error);
       try { if (this.managed.child.pid !== undefined) await this.managed.terminate(); }
