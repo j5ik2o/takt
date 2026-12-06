@@ -24,6 +24,8 @@ import type { PreparedStepInstruction } from '../instruction/prepared-instructio
 import type { WorkflowCallExecutionToken } from './WorkflowCallRunner.js';
 import { determineRuleTransition, type WorkflowRuleTransition } from './transitions.js';
 import { RuleDetectionExhaustedError } from '../evaluation/RuleDetectionExhaustedError.js';
+import { JudgmentRateLimitError } from '../evaluation/JudgmentRateLimitError.js';
+import { reviewerOperationOrigin } from './fallback-operation.js';
 import {
   createWorkflowStepCompositeDeadline,
   createWorkflowStepDeadline,
@@ -427,16 +429,23 @@ export class WorkflowEngineStepCoordinator {
         }
         result = await this.deps.workflowCallRunner.run(step, workflowCallExecution, runtime);
       } else {
-        result = await this.deps.stepExecutor.runNormalStep(
-          step,
-          this.deps.state,
-          this.deps.task,
-          this.deps.getMaxSteps(),
-          updateSession,
-          prebuiltInstruction,
-          runtime,
-          preparedExecution,
-        );
+        try {
+          result = await this.deps.stepExecutor.runNormalStep(
+            step,
+            this.deps.state,
+            this.deps.task,
+            this.deps.getMaxSteps(),
+            updateSession,
+            prebuiltInstruction,
+            runtime,
+            preparedExecution,
+          );
+        } catch (error) {
+          if (!(error instanceof JudgmentRateLimitError)) {
+            throw error;
+          }
+          result = this.judgmentRateLimitResult(step, error, prebuiltInstruction);
+        }
       }
 
       const reports = this.deps.stepExecutor.drainReportFiles();
@@ -471,6 +480,28 @@ export class WorkflowEngineStepCoordinator {
       this.deps.persistResults?.();
       if (reportExecution !== undefined) this.deps.finishReportExecution?.(reportExecution, completed);
     }
+  }
+
+  /**
+   * A normal step whose own Phase 3 hit a rate limit takes the same path as a rate limited Phase 1
+   * or Phase 2: the run loop retries the step on an untried fallback provider, or stops.
+   */
+  private judgmentRateLimitResult(
+    step: WorkflowStep,
+    error: JudgmentRateLimitError,
+    prebuiltInstruction: PreparedStepInstruction | undefined,
+  ): StepRunResult {
+    const response: AgentResponse = { ...error.response, persona: step.name, status: 'rate_limited', content: '' };
+    this.deps.state.stepOutputs.set(step.name, response);
+    this.deps.state.lastOutput = response;
+    const providerInfo = { provider: error.provider, model: error.model };
+    return {
+      response,
+      instruction: prebuiltInstruction?.text ?? '',
+      providerInfo,
+      terminalOperation: { origin: reviewerOperationOrigin(step.name), providerInfo },
+      judgmentRateLimited: true,
+    };
   }
 
   resolveNextStepFromDone(step: WorkflowStep, response: AgentResponse): string {

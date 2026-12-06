@@ -3,6 +3,7 @@ import type {
   FallbackContext,
   FallbackOperationOrigin,
 } from '../../models/types.js';
+import type { RateLimitFallbackProvider } from '../../models/workflow-types.js';
 import type {
   RuntimeStepResolution,
   StepProviderInfo,
@@ -85,4 +86,31 @@ export function fallbackContextForOperation(
   return fallbackTargetsOperation(runtime?.fallback, origin)
     ? runtime.fallback
     : undefined;
+}
+
+export function sameFallbackProvider(
+  candidate: RateLimitFallbackProvider,
+  current: { provider?: StepProviderInfo['provider']; model?: StepProviderInfo['model'] },
+): boolean {
+  if (resolveProviderAlias(candidate.provider) !== resolveProviderAlias(current.provider)) {
+    return false;
+  }
+  if (candidate.model === undefined) {
+    return true;
+  }
+  return candidate.model === current.model;
+}
+
+export function pickNextFallbackProvider(
+  switchChain: readonly RateLimitFallbackProvider[] | undefined,
+  current: StepProviderInfo,
+  attempted: readonly RateLimitFallbackProvider[],
+): RateLimitFallbackProvider | undefined {
+  if (!switchChain || switchChain.length === 0) {
+    return undefined;
+  }
+  return switchChain.find((candidate) => (
+    !sameFallbackProvider(candidate, current)
+    && !attempted.some((tried) => sameFallbackProvider(candidate, tried))
+  ));
 }

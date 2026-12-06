@@ -23,6 +23,10 @@ import {
   createWorkflowStepDeadline,
   type WorkflowStepAbortSignalContext,
 } from './step-deadline.js';
+import { isRateLimitedResponse } from '../../models/response.js';
+import type { RateLimitFallbackProvider } from '../../models/workflow-types.js';
+import { JudgmentRateLimitError } from '../evaluation/JudgmentRateLimitError.js';
+import { pickNextFallbackProvider } from './fallback-operation.js';
 
 const log = createLogger('loop-monitor-judge-runner');
 
@@ -55,6 +59,7 @@ interface LoopMonitorJudgeRunnerDeps {
   resetCycleDetector: () => void;
   /** runtime.yaml internal_agents の解決済み seat。`loop-judge` seat だけを消費する。 */
   internalAgentSeats?: InternalAgentSeats;
+  rateLimitSwitchChain?: readonly RateLimitFallbackProvider[];
 }
 
 export class LoopMonitorJudgeRunner {
@@ -104,15 +109,24 @@ export class LoopMonitorJudgeRunner {
           stepIteration,
         );
 
-        const { response, instruction } = await this.deps.stepExecutor.runNormalStep(
-          judgeStep,
-          this.deps.state,
-          this.deps.task,
-          maxSteps,
-          this.deps.updatePersonaSession,
-          prebuiltInstruction,
-          resolvedRuntime,
-        );
+        let execution: Awaited<ReturnType<StepExecutor['runNormalStep']>>;
+        try {
+          execution = await this.deps.stepExecutor.runNormalStep(
+            judgeStep,
+            this.deps.state,
+            this.deps.task,
+            maxSteps,
+            this.deps.updatePersonaSession,
+            prebuiltInstruction,
+            resolvedRuntime,
+          );
+        } catch (error) {
+          if (!(error instanceof JudgmentRateLimitError)) {
+            throw error;
+          }
+          return this.continueAfterRateLimit(error, monitor, providerInfo, fallbackNextStep);
+        }
+        const { response, instruction } = execution;
 
         this.deps.emitCollectedReports();
         this.deps.onStepComplete(
@@ -123,6 +137,14 @@ export class LoopMonitorJudgeRunner {
           stepEventWorkflowStack,
         );
 
+        if (isRateLimitedResponse(response)) {
+          return this.continueAfterRateLimit(
+            new JudgmentRateLimitError(judgeStep.name, { phase: 1 }, response, providerInfo.provider, providerInfo.model),
+            monitor,
+            providerInfo,
+            fallbackNextStep,
+          );
+        }
         if (response.status !== 'done') {
           // 監視は衛生装置であり、判定役自身の障害（プロバイダエラー等）で
           // 走行本体を落とさない。介入しなかった場合の自然な遷移で続行する。
@@ -149,6 +171,31 @@ export class LoopMonitorJudgeRunner {
     } finally {
       deadline.dispose();
     }
+  }
+
+  /**
+   * With an untried fallback provider, skip the monitor: the next step falls back on its own limit.
+   * Without one, the next step would hit the same limit, so the run stops as rate limited.
+   */
+  private continueAfterRateLimit(
+    error: JudgmentRateLimitError,
+    monitor: LoopMonitorConfig,
+    providerInfo: StepProviderInfo,
+    fallbackNextStep: string,
+  ): string {
+    if (pickNextFallbackProvider(this.deps.rateLimitSwitchChain, providerInfo, []) === undefined) {
+      throw error;
+    }
+    log.warn('Loop monitor judge hit a rate limit; continuing with the natural transition', {
+      cycle: monitor.cycle,
+      judge: error.stepName,
+      phase: error.source.phase,
+      ...(error.source.phase === 3 ? { method: error.source.method } : {}),
+      provider: providerInfo.provider,
+      fallbackNextStep,
+    });
+    this.deps.resetCycleDetector();
+    return fallbackNextStep;
   }
 
   private createJudgeStep(

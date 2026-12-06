@@ -1748,8 +1748,8 @@ export class StepExecutor {
 
     // Phase 2: report output (no tools)
     // Report generation is only valid after a completed Phase 1 response.
+    const writtenReports = new Set<string>();
     if (nextResponse.status === 'done' && step.outputContracts && step.outputContracts.length > 0) {
-      const writtenReports = new Set<string>();
       let reportGenerationError: ReportPhaseGenerationError | undefined;
       try {
         const reportResult = await runReportPhase(
@@ -1811,22 +1811,27 @@ export class StepExecutor {
       this.finalizeReportGeneration(step, state, phaseCtx.reportDir, writtenReports, reportGenerationError, injectedReports);
     }
 
+    const retriesOwnJudgment = fallbackContextForOperation(runtime, reviewerOperationOrigin(step.name))
+      ?.judgmentRateLimited === true;
     return this.applyPostExecutionRules(
       step,
       state,
       nextResponse,
-      () => this.deps.optionsBuilder.buildPhaseRunnerContext(
-        step,
-        state,
-        nextResponse.content,
-        updatePersonaSession,
-        this.deps.onPhaseStart,
-        this.deps.onPhaseComplete,
-        this.deps.onJudgeStage,
-        state.iteration,
-        runtime,
-        recordPhaseProviderAttempt,
-      ),
+      () => ({
+        ...this.deps.optionsBuilder.buildPhaseRunnerContext(
+          step,
+          state,
+          nextResponse.content,
+          updatePersonaSession,
+          this.deps.onPhaseStart,
+          this.deps.onPhaseComplete,
+          this.deps.onJudgeStage,
+          state.iteration,
+          runtime,
+          recordPhaseProviderAttempt,
+        ),
+        ...(retriesOwnJudgment ? { judgmentReportNames: writtenReports } : {}),
+      }),
     );
   }
 

@@ -20,6 +20,11 @@ export function resolveAgentErrorMessage(
   return fallbackMessage;
 }
 
+/** A provider reports a rate limit through either the status or the error kind. */
+export function isRateLimitedResponse(response: Pick<AgentResponse, 'status' | 'errorKind'>): boolean {
+  return response.status === 'rate_limited' || response.errorKind === 'rate_limit';
+}
+
 export function sumRetryCounts(
   responses: readonly Pick<AgentResponse, 'retryCount'>[],
 ): number | undefined {

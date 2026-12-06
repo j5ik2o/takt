@@ -1,7 +1,7 @@
 import type { AgentResponse, RuleMatchMethod, Language, PermissionMode } from '../core/models/types.js';
 import type { StepProviderOptions } from '../core/models/workflow-types.js';
 import type { SemanticRuleCandidate } from '../core/models/workflow-rule-condition.js';
-import type { ProviderUsageSnapshot } from '../core/models/response.js';
+import { isRateLimitedResponse, type ProviderUsageSnapshot } from '../core/models/response.js';
 import type { ProviderType } from '../core/workflow/types.js';
 import type { RunAgentOptions, StreamCallback } from './runner.js';
 import { detectJudgeIndex, buildJudgePrompt } from './judge-utils.js';
@@ -20,6 +20,7 @@ import {
 } from '../core/workflow/engine/structured-output-schema-validator.js';
 import { getErrorMessage } from '../shared/utils/index.js';
 import { RuleDetectionExhaustedError } from '../core/workflow/evaluation/RuleDetectionExhaustedError.js';
+import { JudgmentRateLimitError, type JudgmentMethod } from '../core/workflow/evaluation/JudgmentRateLimitError.js';
 import { loadCustomAgents } from '../infra/config/loaders/agentLoader.js';
 import { resolveFacetPath } from '../infra/config/loaders/resource-resolver.js';
 
@@ -68,14 +69,40 @@ export interface JudgeStatusOptions {
 
 export interface JudgeStageLogEntry {
   stage: 1 | 2 | 3;
-  method: 'structured_output' | 'phase3_tag' | 'ai_judge';
+  method: JudgmentMethod;
   status: 'done' | 'error' | 'skipped';
+  /** Set when the provider refused the call with a rate limit, so no judgment answer exists. */
+  failureKind?: 'rate_limited';
   instruction: string;
   response: string;
   providerUsage?: ProviderUsageSnapshot;
 }
 
-type JudgeResponseEntry = Pick<JudgeStageLogEntry, 'instruction' | 'status' | 'response' | 'providerUsage'>;
+type JudgeResponseEntry = Pick<
+  JudgeStageLogEntry,
+  'instruction' | 'status' | 'response' | 'providerUsage' | 'failureKind'
+>;
+
+function rateLimitedResponseOf(error: unknown): AgentResponse | undefined {
+  return error instanceof StructuredAgentResponseError && isRateLimitedResponse(error.response)
+    ? error.response
+    : undefined;
+}
+
+function judgmentRateLimit(
+  stepName: string,
+  method: JudgmentMethod,
+  response: AgentResponse,
+  options: Pick<JudgeStatusOptions, 'provider' | 'resolvedProvider' | 'resolvedModel'>,
+): JudgmentRateLimitError {
+  return new JudgmentRateLimitError(
+    stepName,
+    { phase: 3, method },
+    response,
+    options.resolvedProvider ?? options.provider,
+    options.resolvedModel,
+  );
+}
 
 export interface TagJudgeRunOptions {
   cwd: string;
@@ -136,14 +163,19 @@ export async function runTagJudgeStage(
       onPromptResolved: runOptions.onPromptResolved,
     });
   } catch (error) {
+    const rateLimited = rateLimitedResponseOf(error);
     onJudgeStage?.({
       stage: 2,
       method: 'phase3_tag',
       status: 'error',
+      ...(rateLimited === undefined ? {} : { failureKind: 'rate_limited' as const, providerUsage: rateLimited.providerUsage }),
       instruction: tagInstruction,
       response: getErrorMessage(error),
     });
     runOptions.abortSignal?.throwIfAborted();
+    if (rateLimited !== undefined) {
+      throw judgmentRateLimit(runOptions.stepName, 'phase3_tag', rateLimited, runOptions);
+    }
     return undefined;
   }
 
@@ -204,6 +236,8 @@ export interface EvaluateConditionOptions {
     status: 'done' | 'error';
     response: string;
     providerUsage?: ProviderUsageSnapshot;
+    /** The provider response when it refused the call with a rate limit. */
+    rateLimitedResponse?: AgentResponse;
   }) => void;
 }
 
@@ -275,6 +309,7 @@ export async function evaluateCondition(
       : response.status === 'done' ? 'done' : 'error',
     response: response.content,
     providerUsage: response.providerUsage,
+    ...(response.status !== 'done' && isRateLimitedResponse(response) ? { rateLimitedResponse: response } : {}),
   });
 
   options.abortSignal?.throwIfAborted();
@@ -331,6 +366,7 @@ async function runAiJudgeStage(
 ): Promise<JudgeStatusResult | undefined> {
   const conditions = candidates.map((candidate, index) => ({ index, text: candidate.label }));
   const stage3 = createJudgeStageRecorder();
+  let rateLimited: AgentResponse | undefined;
   let candidateIndex: number;
   try {
     candidateIndex = await evaluate(options.judgmentInput, conditions, {
@@ -350,7 +386,10 @@ async function runAiJudgeStage(
       failureDir: options.failureDir,
       onStream: options.onStream,
       onActivity: options.onActivity,
-      onJudgeResponse: stage3.capture,
+      onJudgeResponse: ({ rateLimitedResponse, ...entry }) => {
+        rateLimited = rateLimitedResponse;
+        stage3.capture(rateLimitedResponse === undefined ? entry : { ...entry, failureKind: 'rate_limited' });
+      },
     });
   } catch (error) {
     const entry = stage3.stage({ stage: 3, method: 'ai_judge' });
@@ -367,6 +406,9 @@ async function runAiJudgeStage(
   }
 
   options.onJudgeStage?.(stage3.stage({ stage: 3, method: 'ai_judge' }));
+  if (rateLimited !== undefined) {
+    throw judgmentRateLimit(options.stepName, 'ai_judge', rateLimited, options);
+  }
   return isValidCandidateIndex(candidateIndex, candidates)
     ? { candidateIndex, method: 'ai_judge' }
     : undefined;
@@ -472,16 +514,22 @@ export async function judgeStatus(
     const failedResponse = error instanceof StructuredAgentResponseError
       ? error.response
       : undefined;
+    const rateLimited = rateLimitedResponseOf(error);
     options.onJudgeStage?.({
       stage: 1,
       method: 'structured_output',
       status: options.abortSignal?.aborted === true
         ? 'error'
         : failedResponse?.status === 'done' ? 'done' : 'error',
+      ...(rateLimited === undefined ? {} : { failureKind: 'rate_limited' as const }),
       instruction: structuredInstruction,
-      response: failedResponse?.content ?? getErrorMessage(error),
+      response: rateLimited === undefined ? failedResponse?.content ?? getErrorMessage(error) : getErrorMessage(error),
       providerUsage: failedResponse?.providerUsage,
     });
+    if (rateLimited !== undefined) {
+      options.abortSignal?.throwIfAborted();
+      throw judgmentRateLimit(options.stepName, 'structured_output', rateLimited, options);
+    }
     return runJudgeFallbackStages(
       tagInstruction,
       candidates,

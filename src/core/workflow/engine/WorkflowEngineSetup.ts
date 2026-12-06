@@ -645,6 +645,7 @@ export function createWorkflowEngineServices(params: WorkflowEngineSetupParams):
     getMaxSteps: params.getMaxSteps,
     language: params.options.language,
     internalAgentSeats: params.options.internalAgentSeats,
+    rateLimitSwitchChain: params.options.rateLimitFallback?.switchChain,
     updatePersonaSession: params.updatePersonaSession,
     resolveNextStepFromDone: params.resolveNextStepFromDone as never,
     onStepStart: (step, iteration, instruction, providerInfo, resumeStepName, stepIteration) => {
