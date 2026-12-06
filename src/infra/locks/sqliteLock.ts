@@ -65,6 +65,8 @@ export interface HeldDatabaseLock {
 }
 
 const retained = new Map<string, { readonly path: string; readonly acquiredAt: string; readonly error: unknown }>();
+// The connections themselves stay referenced: a collected DatabaseSync closes and would release its lock early.
+const retainedConnections = new Set<DatabaseSync>();
 
 /** Connections whose release failed. They keep holding until this process exits. */
 export function retainedLockConnections(): ReadonlyArray<{ readonly path: string; readonly acquiredAt: string; readonly error: unknown }> {
@@ -117,6 +119,7 @@ export function tryLockDatabase(sqlite: SqliteModule, root: LockRoot, key: LockK
         db.close();
       } catch (error) {
         retained.set(`${path}#${acquiredAt}`, { path, acquiredAt, error });
+        retainedConnections.add(db);
         throw error;
       }
     };

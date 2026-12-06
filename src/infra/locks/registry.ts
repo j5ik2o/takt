@@ -1,5 +1,5 @@
 import { randomInt, randomUUID } from 'node:crypto';
-import { mkdir, open, readdir } from 'node:fs/promises';
+import { mkdir, open, readdir, rmdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
@@ -63,6 +63,22 @@ async function waitUntil(check: () => boolean, failure: () => Error): Promise<vo
 
 interface IssuedName { readonly name: string; readonly attachment: string | null }
 
+/** Creates a new database with a fresh identity token for each name; a name whose file already exists is contended. */
+async function prepareKeyDatabases(sqlite: SqliteModule, root: LockRoot, generation: string, names: readonly string[]):
+Promise<{ created: Array<{ name: string; token: number }>; contended: string[] }> {
+  const created: Array<{ name: string; token: number }> = [];
+  const contended: string[] = [];
+  for (const name of names) {
+    const path = keyDatabasePath(root, generation, name);
+    if (!await createEmptyFile(path)) { contended.push(name); continue; }
+    const token = randomInt(1, 2 ** 31 - 1);
+    const db = openExistingDatabase(sqlite, path, 0);
+    try { db.exec(`PRAGMA user_version = ${token}`); } finally { db.close(); }
+    created.push({ name, token });
+  }
+  return { created, contended };
+}
+
 async function issueInRoot(root: LockRoot, keys: readonly LockKey[], attachment: string | undefined): Promise<void> {
   for (const key of keys) {
     if (lockKeySide(key) !== root.side) throw new Error(`Lock key ${key.kind} does not belong to the ${root.side} root`);
@@ -83,16 +99,7 @@ async function issueNamesInRoot(root: LockRoot, entries: readonly IssuedName[]):
   };
   const { generation, registered } = read();
   // Each new key gets its own new file first; the registry transaction that follows stays synchronous.
-  const created: Array<{ name: string; token: number }> = [];
-  const contended: string[] = [];
-  for (const name of names.filter((value) => !registered.has(value))) {
-    const path = keyDatabasePath(root, generation, name);
-    if (!await createEmptyFile(path)) { contended.push(name); continue; }
-    const token = randomInt(1, 2 ** 31 - 1);
-    const db = openExistingDatabase(sqlite, path, 0);
-    try { db.exec(`PRAGMA user_version = ${token}`); } finally { db.close(); }
-    created.push({ name, token });
-  }
+  const { created, contended } = await prepareKeyDatabases(sqlite, root, generation, names.filter((value) => !registered.has(value)));
   if (created.length > 0) {
     const registry = openRegistry(sqlite, root);
     try {
@@ -125,8 +132,9 @@ export async function issueLockKeys(root: LockRoot, keys: readonly LockKey[], at
   await serialized(root, () => issueInRoot(root, keys, attachment));
 }
 
-const SCHEMA = `CREATE TABLE meta (name TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
-CREATE TABLE keys (name TEXT PRIMARY KEY, token INTEGER NOT NULL, issued_at TEXT NOT NULL, attachment TEXT) STRICT;`;
+// IF NOT EXISTS lets a later run finish a registry whose creation stopped before its schema was committed.
+const SCHEMA = `CREATE TABLE IF NOT EXISTS meta (name TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+CREATE TABLE IF NOT EXISTS keys (name TEXT PRIMARY KEY, token INTEGER NOT NULL, issued_at TEXT NOT NULL, attachment TEXT) STRICT;`;
 
 const generationName = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
@@ -170,7 +178,10 @@ async function withEveryOldKeyHeld<T>(sqlite: SqliteModule, root: LockRoot, acti
   }
 }
 
-/** Creates the registry of a never-used root and publishes its first generation in one transaction. */
+/**
+ * Creates the registry of a never-used root and publishes its first generation in one transaction. A registry left
+ * empty by a creation that stopped before its commit is finished here; one that already published is reused.
+ */
 async function createRegistry(root: LockRoot): Promise<'initialized' | 'reused'> {
   await mkdir(lockStorageDirectory(root), { recursive: true, mode: 0o700 });
   const sqlite = await loadSqlite();
@@ -179,23 +190,21 @@ async function createRegistry(root: LockRoot): Promise<'initialized' | 'reused'>
     // run while every TAKT process is stopped, may create a registry here again.
     throw new LockStorageUnavailableError(`The lock registry of ${root.directory} is missing although its lock databases exist`);
   }
-  if (!await createEmptyFile(registryDatabasePath(root))) {
-    await waitUntil(() => {
-      try { const registry = openRegistry(sqlite, root); try { registryGeneration(registry, root); return true; } finally { registry.close(); } }
-      catch (error) { if (error instanceof LockStorageUnavailableError) return false; throw error; }
-    }, () => new LockStorageUnavailableError(`Lock storage registry exists but never published a generation: ${root.directory}`));
-    return 'reused';
-  }
   const generation = randomUUID();
   await mkdir(generationDirectory(root, generation), { mode: 0o700 });
+  await createEmptyFile(registryDatabasePath(root));
   const registry = openExistingDatabase(sqlite, registryDatabasePath(root), REGISTRY_BUSY_TIMEOUT_MS);
+  let outcome: 'initialized' | 'reused';
   try {
-    inTransaction(registry, () => {
+    outcome = inTransaction(registry, () => {
       registry.exec(SCHEMA);
+      if (registry.prepare('SELECT 1 FROM meta WHERE name = ?').get('generation') !== undefined) return 'reused' as const;
       registry.prepare('INSERT INTO meta (name, value) VALUES (?, ?), (?, ?)').run('generation', generation, 'side', root.side);
+      return 'initialized' as const;
     });
   } finally { registry.close(); }
-  return 'initialized';
+  if (outcome === 'reused') await rmdir(generationDirectory(root, generation));
+  return outcome;
 }
 
 async function isPublished(sqlite: SqliteModule, root: LockRoot): Promise<boolean> {
@@ -233,26 +242,31 @@ export async function recoverLockRoot(side: LockRootSide, directory: string, bas
   const root = rootOf(side, directory);
   const sqlite = await loadSqlite();
   await serialized(root, async () => withEveryOldKeyHeld(sqlite, root, async () => {
-    const generation = randomUUID();
-    await mkdir(generationDirectory(root, generation), { recursive: true, mode: 0o700 });
-    if (await createEmptyFile(registryDatabasePath(root))) {
-      const registry = openExistingDatabase(sqlite, registryDatabasePath(root), REGISTRY_BUSY_TIMEOUT_MS);
-      try { inTransaction(registry, () => registry.exec(SCHEMA)); } finally { registry.close(); }
-    }
-    let previous: IssuedName[] = [];
+    await mkdir(lockStorageDirectory(root), { recursive: true, mode: 0o700 });
+    await createEmptyFile(registryDatabasePath(root));
     const registry = openExistingDatabase(sqlite, registryDatabasePath(root), REGISTRY_BUSY_TIMEOUT_MS);
     try {
-      inTransaction(registry, () => {
-        previous = (registry.prepare('SELECT name, attachment FROM keys').all() as Array<{ name: string; attachment: string | null }>)
+      const previous = inTransaction(registry, () => {
+        registry.exec(SCHEMA);
+        return (registry.prepare('SELECT name, attachment FROM keys').all() as Array<{ name: string; attachment: string | null }>)
           .map(({ name, attachment }) => ({ name, attachment }));
+      });
+      const entries = [...previous, ...baseKeys.map((key) => ({ name: lockKeyName(key), attachment: null }))
+        .filter(({ name }) => !previous.some((entry) => entry.name === name))];
+      // Build the whole new generation first; the old registry rows stay current until one transaction switches over.
+      const generation = randomUUID();
+      await mkdir(generationDirectory(root, generation), { mode: 0o700 });
+      const { created, contended } = await prepareKeyDatabases(sqlite, root, generation, entries.map(({ name }) => name));
+      if (contended.length > 0) throw new LockStorageUnavailableError(`New lock files were in the way during recovery of ${root.directory}`);
+      const attachments = new Map(entries.map(({ name, attachment }) => [name, attachment]));
+      inTransaction(registry, () => {
         registry.exec('DELETE FROM keys');
+        const insert = registry.prepare('INSERT INTO keys (name, token, issued_at, attachment) VALUES (?, ?, ?, ?)');
+        for (const { name, token } of created) insert.run(name, token, new Date().toISOString(), attachments.get(name) ?? null);
         registry.prepare('INSERT INTO meta (name, value) VALUES (?, ?), (?, ?) ON CONFLICT (name) DO UPDATE SET value = excluded.value')
           .run('generation', generation, 'side', root.side);
       });
     } finally { registry.close(); }
-    await issueNamesInRoot(root, [...previous, ...baseKeys
-      .map((key) => ({ name: lockKeyName(key), attachment: null }))
-      .filter(({ name }) => !previous.some((entry) => entry.name === name))]);
   }));
 }
 
