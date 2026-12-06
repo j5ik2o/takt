@@ -610,6 +610,10 @@ export const heavyParallelIntegrationTestFiles = Object.freeze([
   'src/__tests__/it-manager-tui.test.ts',
   'src/__tests__/it-workflow-maker-retry-availability.test.ts',
   'src/__tests__/tui-conversation-view.test.tsx',
+  // SQLite lock storage with real Git repositories, and a child process for the activation check.
+  'src/__tests__/sqlite-lock-director-registration.test.ts',
+  'src/__tests__/sqlite-lock-off.test.ts',
+  'src/__tests__/sqlite-lock-storage.test.ts',
 ]);
 
 export const parallelIntegrationTestFiles = Object.freeze([

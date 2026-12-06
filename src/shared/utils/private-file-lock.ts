@@ -10,6 +10,7 @@ import {
   writeNewPrivateFileWithMode,
   type PrivateFileState,
 } from './private-file.js';
+import { assertNotMigratedLockPath } from './sqlite-lock-activation.js';
 
 const LOCK_MODE = 0o600;
 const LOCK_RETRY_DELAY_MS = 10;
@@ -193,6 +194,7 @@ function assertLockDeadline(lockPath: string, deadline: number): void {
 }
 
 function acquirePrivateFileLock(lockPath: string): AcquiredPrivateFileLock {
+  assertNotMigratedLockPath(resolve(lockPath));
   ensurePrivateDirectory(dirname(lockPath));
   const deadline = Date.now() + LOCK_TIMEOUT_MS;
   while (true) {
@@ -210,6 +212,7 @@ export async function runPrivateFileExclusiveAsync<Result>(
   action: () => Result | PromiseLike<Result>,
   options: PrivateFileExclusiveAsyncOptions = {},
 ): Promise<Result> {
+  assertNotMigratedLockPath(resolve(lockPath));
   ensurePrivateDirectory(dirname(lockPath));
   const deadline = Date.now() + (options.timeoutMs ?? LOCK_TIMEOUT_MS);
   while (true) {
@@ -237,6 +240,7 @@ export function tryAcquirePrivateFileLockHandle(
   lockPath: string,
   options: { readonly recover?: boolean } = {},
 ): PrivateFileLockHandle | { readonly acquired: false; readonly reason: Error } {
+  assertNotMigratedLockPath(resolve(lockPath));
   ensurePrivateDirectory(dirname(lockPath));
   const result = tryAcquirePrivateFileLock(lockPath, options.recover);
   if (result.acquired === undefined) {

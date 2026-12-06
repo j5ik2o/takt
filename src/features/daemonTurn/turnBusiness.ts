@@ -12,6 +12,7 @@ import { createConversationTurnService } from '../manager/conversationService.js
 import { prepareSharedServerPoolForForcedShutdown } from '../../infra/opencode/server-pool.js';
 import { withdrawDirectorManagerInquiry } from '../director/withdrawInquiry.js';
 import { assertDirectorGoalQuestionRouteInstruction, changeDirectorGoalQuestionRoute } from '../director/goalQuestions.js';
+import { ManagerLifecycleError } from '../../core/daemon/managerLifecycleFailure.js';
 import { assertDirectorManagerHumanMessage } from '../../core/daemon/directorAuthorization.js';
 
 export async function createTurnBusiness(configDirectory: string, assignment: ConversationAssignment): Promise<TurnBusiness> {
@@ -45,6 +46,9 @@ export async function createTurnBusiness(configDirectory: string, assignment: Co
       const turn = current;
       if (turn === undefined || turn.input.state.assignment.kind !== 'daemon') throw new Error('Director turn required');
       const reply = await turn.io.request({ kind: 'fire_director_manager', managerId }, signal);
+      if (reply.kind === 'error' && reply.lifecycle !== undefined) {
+        throw new ManagerLifecycleError(reply.lifecycle.codes, reply.lifecycle.saved, reply.lifecycle.correlationId);
+      }
       if (reply.kind === 'error') throw new Error(reply.message);
       if (reply.kind !== 'director_manager_fired' || reply.managerId !== managerId) throw new Error('Manager was not fired');
       return { managerId: reply.managerId };

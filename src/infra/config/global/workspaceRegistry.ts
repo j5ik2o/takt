@@ -7,6 +7,8 @@ import { warn } from '../../../shared/ui/LogManager.js';
 import { resolveGitRepositoryDirectory } from '../../task/repositoryDirectory.js';
 import { conversationId } from '../../conversations/identity.js';
 import { withManagerLifecycleLock } from '../../conversations/managerLifecycleLock.js';
+import { sqliteLocksEnabled } from '../../../shared/utils/sqlite-lock-activation.js';
+import { issueWorkspaceLockKeys, reserveRepositoryLockKeys } from '../../locks/registry.js';
 import { withRepositoryAssignmentLocks } from '../../conversations/assignmentLock.js';
 
 const WORKSPACE_FILE_NAME = 'workspace.json';
@@ -141,6 +143,7 @@ export async function createWorkspace(options: {
 }): Promise<Workspace> {
   const repositoryDirectories = [...new Set(await Promise.all(options.repositoryDirectories.map(resolveGitRepositoryDirectory)))];
   const signal = new AbortController().signal;
+  await reserveRepositoryLocks(options.globalConfigDirectory, repositoryDirectories);
   return withRepositoryAssignmentLocks(options.globalConfigDirectory, repositoryDirectories, signal,
     () => publishWorkspace(options.globalConfigDirectory, options.name, repositoryDirectories, signal));
 }
@@ -150,7 +153,14 @@ async function publishWorkspace(globalConfigDirectory: string, name: string, rep
   const workspace = WorkspaceSchema.parse({ id: randomUUID(), name, repositoryDirectories });
   for (const directory of repositoryDirectories) await assertUnassigned(globalConfigDirectory, directory, workspace.id);
   signal.throwIfAborted();
+  if (sqliteLocksEnabled()) await issueWorkspaceLockKeys(globalConfigDirectory, workspace.id);
   return writeWorkspace(globalConfigDirectory, workspace, signal);
+}
+
+/** With SQLite locks on, a repository's 2b, 3 and 4 are reserved before any of them is taken. */
+export async function reserveRepositoryLocks(globalConfigDirectory: string, canonicalRepositories: readonly string[]): Promise<void> {
+  if (!sqliteLocksEnabled()) return;
+  for (const repository of canonicalRepositories) await reserveRepositoryLockKeys(globalConfigDirectory, repository);
 }
 
 // The director retains assignment locks until its response completes; reacquiring them here would deadlock.
@@ -170,6 +180,7 @@ export function generateWorkspaceName(repositoryDirectories: readonly string[]):
 
 export async function addWorkspaceRepository(globalConfigDirectory: string, id: string, repositoryDirectory: string): Promise<Workspace> {
   const directory = await resolveGitRepositoryDirectory(repositoryDirectory);
+  await reserveRepositoryLocks(globalConfigDirectory, [directory]);
   return updateWorkspace(globalConfigDirectory, id, [directory], async (workspace) => {
     await assertUnassigned(globalConfigDirectory, directory, id);
     return workspace.repositoryDirectories.includes(directory) ? workspace

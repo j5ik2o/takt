@@ -13,6 +13,8 @@ import type { DaemonConversations } from '../daemon/conversationState.js';
 import { routeAssignment, type DaemonRouting } from '../daemon/routing.js';
 import { resolveManagerRepositories } from './managerRepositories.js';
 import { MAX_WATCH_ENTRIES } from '../daemon/watchers/files.js';
+import { FileLockBusyError, FileLockReleaseError } from '../../infra/daemon/lock.js';
+import { ManagerLifecycleError, type ManagerLifecycleErrorCode } from '../../core/daemon/managerLifecycleFailure.js';
 
 export async function addDirectorManager(conversations: Pick<DaemonConversations, 'routing' | 'ensure'>,
   lockedDirectories: readonly string[], signal: AbortSignal): Promise<{ managerId: string }> {
@@ -53,8 +55,32 @@ export async function addDirectorManager(conversations: Pick<DaemonConversations
   return { managerId };
 }
 
+/** Busy counts only outside a release failure: a busy error there belongs to cleanup, not to acquisition. */
+function lifecycleLockFailureCodes(error: unknown): ManagerLifecycleErrorCode[] {
+  const codes = new Set<ManagerLifecycleErrorCode>();
+  const visit = (value: unknown, releasing: boolean): void => {
+    if (value instanceof FileLockReleaseError) codes.add('MANAGER_LIFECYCLE_CLEANUP_FAILED');
+    else if (value instanceof FileLockBusyError && !releasing) codes.add('MANAGER_LIFECYCLE_BUSY');
+    if (value instanceof AggregateError) for (const inner of value.errors) visit(inner, releasing || value instanceof FileLockReleaseError);
+  };
+  visit(error, false);
+  return (['MANAGER_LIFECYCLE_BUSY', 'MANAGER_LIFECYCLE_CLEANUP_FAILED'] as const).filter((code) => codes.has(code));
+}
+
 export async function fireDirectorManager(routing: DaemonRouting, managerId: string, signal: AbortSignal): Promise<{ managerId: string }> {
   signal.throwIfAborted();
+  let saved = false;
+  try {
+    return await fireUnderLifecycleLocks(routing, managerId, signal, () => { saved = true; });
+  } catch (error) {
+    const codes = lifecycleLockFailureCodes(error);
+    if (codes.length === 0) throw error;
+    throw new ManagerLifecycleError(codes, saved, undefined, { cause: error });
+  }
+}
+
+async function fireUnderLifecycleLocks(routing: DaemonRouting, managerId: string, signal: AbortSignal,
+  onSaved: () => void): Promise<{ managerId: string }> {
   return withManagerLifecycleLock(routing.directory, managerId, signal, async () => {
     const states = new DirectorManagerStateStore(routing.directory);
     const assignment = (await routing.assignments()).find((manager) => conversationId(manager) === managerId);
@@ -81,10 +107,11 @@ export async function fireDirectorManager(routing: DaemonRouting, managerId: str
         }
       }
       await states.setFired(managerId, true, signal);
+      onSaved();
       return { managerId };
     };
     return assignment.kind === 'repository' ? fire()
       : withManagerLifecycleLocks(routing.directory, repositories.map(({ canonical }) =>
-        conversationId({ kind: 'repository', repositoryDirectory: canonical })), signal, fire);
-  });
+        conversationId({ kind: 'repository', repositoryDirectory: canonical })), signal, fire, { busyOnDeadline: true });
+  }, { busyOnDeadline: true });
 }

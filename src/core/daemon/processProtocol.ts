@@ -2,6 +2,7 @@ import { ManagerDelegationRefSchema, ManagerResultEventSchema } from './managerR
 import { WaitCommandCompletedSchema, WaitCommandInputSchema } from './waitCommand.js';
 import { EpicEventSchema, PatrolEventSchema } from './epicEvent.js';
 import { z } from 'zod/v4';
+import { ManagerLifecycleFailureSchema } from './managerLifecycleFailure.js';
 import { ConversationActivitySchema, ConversationToolEventSchema, MAX_CONVERSATION_TEXT_BYTES as MAX_PROCESS_PROGRESS_BYTES } from '../../shared/types/conversation-activity.js';
 import { ConversationCommandSchema } from '../../features/manager/conversationCommands.js';
 import { ApprovalSchema, DirectorMessageOriginSchema, ConversationActorSchema, ConversationAgentOverridesSchema, ConversationAssignmentSchema, PendingSummarySchema } from '../../infra/conversations/schema.js';
@@ -116,7 +117,8 @@ const stateReply = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('notification_saved'), notificationId: id, saved: z.boolean().optional() }).strict(),
   z.object({ kind: z.literal('delivery'), conversationId: id, assignment: ConversationAssignmentSchema,
     connectedPorts: z.array(id) }).strict(),
-  z.object({ kind: z.literal('error'), code: z.enum(['stale_turn', 'version_conflict', 'forbidden', 'capacity', 'storage', 'stopping']), message: text }).strict(),
+  z.object({ kind: z.literal('error'), code: z.enum(['stale_turn', 'version_conflict', 'forbidden', 'capacity', 'storage', 'stopping']), message: text,
+    lifecycle: ManagerLifecycleFailureSchema.optional() }).strict(),
 ]);
 export type DaemonStateRequest = z.infer<typeof stateRequest>;
 export type DaemonStateReply = z.infer<typeof stateReply>;

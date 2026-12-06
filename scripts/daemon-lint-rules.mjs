@@ -22,7 +22,8 @@ export const daemonRules = {
     { selector: `ExportAllDeclaration[exportKind!='type'][source.value=${modulePattern}]`, message: 'Do not re-export builtin namespaces.' },
     { selector: `ExportNamedDeclaration[exportKind!='type'][source.value=${modulePattern}] > ExportSpecifier[exportKind!='type'][local.name=/Sync$|^createRequire$|^default$/]`, message: 'Do not re-export synchronous builtins or createRequire.' },
     { selector: 'TSImportEqualsDeclaration[importKind!="type"]', message: 'Use ESM value imports in daemon code.' },
-    { selector: 'MemberExpression[computed=false][property.name=/Sync$/], MemberExpression[computed=true][property.value=/Sync$/], Property[key.name=/Sync$/]', message: 'Synchronous methods are forbidden in daemon code.' },
+    // node:sqlite has only DatabaseSync. The SQLite lock opens it with a zero busy timeout and polls asynchronously (#373).
+    { selector: 'MemberExpression[computed=false][property.name=/Sync$/]:not([property.name="DatabaseSync"]), MemberExpression[computed=true][property.value=/Sync$/], Property[key.name=/Sync$/]', message: 'Synchronous methods are forbidden in daemon code.' },
     { selector: 'ImportExpression[source.value=/^(node:)?(fs|child_process|module|vm)$/]', message: 'Dynamic builtin namespaces bypass daemon import restrictions.' },
     { selector: 'ImportExpression:not([source.type="Literal"])', message: 'Daemon dynamic imports must have a literal specifier.' },
     { selector: 'Identifier[name=/^(Atomics|require|createRequire|eval|Function)$/]', message: 'Blocking primitives and dynamic loading escape hatches are forbidden in daemon code.' },

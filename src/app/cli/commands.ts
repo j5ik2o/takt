@@ -406,6 +406,25 @@ program
     await resumeDirectRun(getCliExecutionContext().cwd, resolveAgentOverrides(program));
   });
 
+program.command('locks').description('Manage the SQLite lock storage')
+  .command('init').description('Prepare the lock storage of a repository and of its configuration, while every TAKT process is stopped')
+  .argument('[repository]', 'Repository directory (default: current directory)')
+  .option('--confirm-stopped', 'Confirm that no TAKT process uses this repository or configuration')
+  .option('--recover', 'Replace the lock storage after a lock database was lost')
+  .action(async (repository: string | undefined, opts: { confirmStopped?: boolean; recover?: boolean }) => {
+    if (opts.confirmStopped !== true) {
+      process.stderr.write('takt locks init changes shared lock storage. Stop every TAKT process for this repository and configuration, then pass --confirm-stopped.\n');
+      process.exitCode = 1;
+      return;
+    }
+    const { getCliExecutionContext } = await import('./initialization.js');
+    const { getGlobalConfigDir } = await import('../../infra/config/paths.js');
+    const { initLocks } = await import('../../features/locks/initLocks.js');
+    const result = await initLocks({ repositoryDirectory: repository ?? getCliExecutionContext().cwd,
+      configDirectory: getGlobalConfigDir(), recover: opts.recover === true });
+    process.stdout.write(`Lock storage: repository ${result.repository}, configuration ${result.config} (${result.repositoryDirectory})\n`);
+  });
+
 program
   .command('exec')
   .description('Start instant multi-agent exec mode')
