@@ -75,14 +75,20 @@ if (process.argv[2] === 'hold') {
       const path = join(root, 'killed.db');
       createEmpty(path);
       const child = spawn(process.execPath, [fileURLToPath(import.meta.url), 'hold', path], { stdio: ['ignore', 'pipe', 'inherit'] });
-      await new Promise((resolve, reject) => {
-        child.stdout.on('data', (data) => { if (String(data).includes('held')) resolve(); });
-        child.once('exit', () => reject(new Error('holder exited early')));
-      });
-      if (tryAcquire(path) !== undefined) throw new Error('acquired while the child held the lock');
       const exited = new Promise((resolve) => child.once('exit', resolve));
-      child.kill('SIGKILL');
-      await exited;
+      try {
+        let timer;
+        await new Promise((resolve, reject) => {
+          timer = setTimeout(() => reject(new Error('holder did not report held within 30 seconds')), 30_000);
+          child.stdout.on('data', (data) => { if (String(data).includes('held')) resolve(); });
+          child.once('exit', () => reject(new Error('holder exited early')));
+        }).finally(() => clearTimeout(timer));
+        const contender = tryAcquire(path);
+        if (contender !== undefined) { release(contender); throw new Error('acquired while the child held the lock'); }
+      } finally {
+        child.kill('SIGKILL');
+        await exited;
+      }
       const after = tryAcquire(path);
       if (after === undefined) throw new Error('busy after the holder was killed');
       release(after);
