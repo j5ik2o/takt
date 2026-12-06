@@ -56,6 +56,36 @@ async function withClient<T>(
   }
 }
 
+interface CleanupPage {
+  results?: Array<{ name: string; success: boolean }>;
+  tasks?: Array<{ name: string }>;
+  remainingCount?: number;
+  nextCursor?: string;
+  truncated?: boolean;
+  error?: string;
+}
+
+const remoteUuid = '11111111-1111-4111-8111-111111111111';
+
+function stoppedTask(name: string, extra: Record<string, unknown> = {}) {
+  return {
+    name, status: 'completed' as const, content: name.slice(0, 32), branch: 'feature/shared', goal_id: goalId,
+    worktree: false, created_at: '2026-02-09T00:00:00Z', started_at: '2026-02-09T00:01:00Z',
+    completed_at: '2026-02-09T00:02:00Z', ...extra,
+  };
+}
+
+function remoteTask(name: string) {
+  return stoppedTask(name, {
+    worker_name: 'worker', execution_id: remoteUuid, remote_assignment: {
+      workerId: 'w1', registrationGeneration: remoteUuid, projectId: 'project', taskName: name, executionId: remoteUuid,
+      assignmentGeneration: 1, workerName: 'worker', requestId: remoteUuid, originalSha: 'a'.repeat(40),
+      origin: 'file:///unused', branch: 'feature/shared', leaseExpiresAt: 1, lastAcknowledgedLogSequence: 0,
+      controlSequence: 0, workLocation: '/unused', retryReservation: false,
+    },
+  });
+}
+
 async function callCleanup(input: Record<string, unknown>): Promise<CallToolResult> {
   return withClient('all', async (client) => await client.callTool({
     name: 'takt_cleanup_tasks', arguments: { cwd: project, reason: 'Finished work', ...input },
@@ -79,7 +109,7 @@ describe('MCP task cleanup', () => {
     const payload = JSON.parse(firstTextContent(result.content)) as { tasks: Array<{ name: string; goalId: string }> };
 
     expect(result.isError).not.toBe(true);
-    expect(payload.tasks.map((task) => task.name)).toEqual([...statuses]);
+    expect(payload.tasks.map((task) => task.name).sort()).toEqual([...statuses].sort());
     expect(payload.tasks.every((task) => task.goalId === goalId)).toBe(true);
     expect(remove).not.toHaveBeenCalled();
     expect(json).toHaveBeenCalled();
@@ -97,8 +127,9 @@ describe('MCP task cleanup', () => {
     expect(payload.results).toHaveLength(5);
     expect(payload.results.every((item) => item.success)).toBe(true);
     expect(remove.mock.calls.map(([task, options]) => [task.kind, options])).toEqual(
-      statuses.map((status) => [status, { quiet: true }]),
+      expect.arrayContaining(statuses.map((status) => [status, { quiet: true }])),
     );
+    expect(remove).toHaveBeenCalledTimes(statuses.length);
     expect(json).toHaveBeenCalled();
     expect(new TaskRunner(project).listAllTaskItems().map((task) => task.kind)).toEqual(['running']);
   });
@@ -110,7 +141,8 @@ describe('MCP task cleanup', () => {
     const text = firstTextContent(reply.content);
     expect(reply.isError).not.toBe(true);
     expect(text).not.toContain(marker);
-    expect(JSON.parse(text).tasks).toEqual(statuses.map(kind => ({ name: kind, kind, goalId, branch: 'feature/shared' })));
+    expect(JSON.parse(text).tasks).toEqual(expect.arrayContaining(statuses.map(kind => ({ name: kind, kind, goalId, branch: 'feature/shared' }))));
+    expect(JSON.parse(text).tasks).toHaveLength(statuses.length);
   });
 
   it('keeps both clones, unpublished commits and ignored videos during real batch cleanup', async () => {
@@ -141,7 +173,7 @@ describe('MCP task cleanup', () => {
     expect(reply.isError).not.toBe(true);
     expect(text).not.toContain(marker);
     const payload = JSON.parse(text);
-    expect(payload.results).toEqual(clones.map(({ kind }) =>
+    expect([...payload.results].sort((a: { name: string }, b: { name: string }) => a.name.localeCompare(b.name))).toEqual(clones.map(({ kind }) =>
       ({ name: kind, kind, branch: kind, goalId, success: true, worktreeKept: { path: realpathSync(base) + '/' + kind } }))
       .sort((a, b) => a.name.localeCompare(b.name)));
     expect(payload.keptCloneNotes).toEqual([
@@ -174,7 +206,7 @@ describe('MCP task cleanup', () => {
     const text = firstTextContent(reply.content);
     expect(text).not.toContain(marker);
     const payload = JSON.parse(text);
-    expect(payload.results).toEqual(['completed','failed'].map(kind => ({ name: kind, kind,
+    expect([...payload.results].sort((a: { name: string }, b: { name: string }) => a.name.localeCompare(b.name))).toEqual(['completed','failed'].map(kind => ({ name: kind, kind,
       goalId, branch: 'feature/shared', success: false, reason: kind === 'completed'
         ? 'The task is assigned to a remote worker; remove it with takt_remove_goal_task.'
         : 'The task could not be removed. Check its state with takt_list_tasks before retrying.' })));
@@ -254,5 +286,132 @@ describe('MCP task cleanup', () => {
     expect(payload.results).toEqual([expect.objectContaining({ success: false })]);
     expect(json).toHaveBeenCalled();
     expect(new TaskRunner(project).listAllTaskItems().map((task) => task.name)).toContain('completed');
+  });
+
+  // 呼び手と同じ手順で続ける：remainingCount があれば同じ条件で呼び直し、nextCursor が返っていればそれを渡す。
+  async function sweep(input: Record<string, unknown>, maxCalls = 10): Promise<Array<{ reply: CallToolResult; page: CleanupPage }>> {
+    const pages: Array<{ reply: CallToolResult; page: CleanupPage }> = [];
+    let cursor: string | undefined;
+    while (pages.length < maxCalls) {
+      const reply = await callCleanup({ ...input, ...(cursor === undefined ? {} : { cursor }) });
+      expect(response.responseBytes(reply)).toBeLessThanOrEqual(response.MCP_RESPONSE_MAX_BYTES);
+      const page = JSON.parse(firstTextContent(reply.content)) as CleanupPage;
+      pages.push({ reply, page });
+      if (page.remainingCount === undefined) break;
+      cursor = page.nextCursor;
+    }
+    return pages;
+  }
+
+  it('reaches a deletable task behind remote failures that fill the response budget', async () => {
+    const store = new TaskStore(project);
+    const remoteNames = Array.from({ length: 96 }, (_, i) => `a-${String(i).padStart(3, '0')}-${'r'.repeat(800)}`);
+    const localName = 'z-local';
+    store.update(() => ({ tasks: [...remoteNames.map(remoteTask), stoppedTask(localName)] }));
+
+    const pages = await sweep({ statuses: ['completed'], confirm: true });
+    const attempted = pages.flatMap(({ page }) => page.results ?? []);
+
+    expect(pages[0]!.reply.isError).toBe(true);
+    expect(pages[0]!.page.remainingCount).toBeGreaterThan(0);
+    expect(typeof pages[0]!.page.nextCursor).toBe('string');
+    expect(pages.length).toBeGreaterThan(1);
+    expect(pages.every(({ page }) => page.truncated === undefined)).toBe(true);
+    const last = pages.at(-1)!.page;
+    expect(last).not.toHaveProperty('remainingCount');
+    expect(last).not.toHaveProperty('nextCursor');
+    expect(attempted.map((entry) => entry.name).sort()).toEqual([...remoteNames, localName].sort());
+    expect(attempted.find((entry) => entry.name === localName)?.success).toBe(true);
+    expect(store.read().tasks.map((task) => task.name).sort()).toEqual(remoteNames);
+  });
+
+  it('continues past a failed task whose name alone exceeds the response budget', async () => {
+    const store = new TaskStore(project);
+    const longName = `a-${'x'.repeat(70_000)}`;
+    const localNames = ['b-local', 'c-local'];
+    store.update(() => ({ tasks: [remoteTask(longName), ...localNames.map((name) => stoppedTask(name))] }));
+
+    const pages = await sweep({ statuses: ['completed'], confirm: true });
+
+    for (const { page } of pages) {
+      if (page.nextCursor !== undefined) expect(Buffer.byteLength(page.nextCursor)).toBeLessThanOrEqual(64);
+    }
+    const last = pages.at(-1)!.page;
+    expect(last).not.toHaveProperty('remainingCount');
+    expect(last).not.toHaveProperty('error');
+    expect(pages.flatMap(({ page }) => page.results ?? []).filter((entry) => entry.success).map((entry) => entry.name).sort())
+      .toEqual(localNames);
+    expect(store.read().tasks.map((task) => task.name)).toEqual([longName]);
+  });
+
+  it('pages the preview, keeps its cursor out of deletion, and ends with an empty page', async () => {
+    const store = new TaskStore(project);
+    const names = Array.from({ length: 96 }, (_, i) => `p-${String(i).padStart(3, '0')}-${'n'.repeat(800)}`);
+    store.update(() => ({ tasks: names.map((name) => stoppedTask(name, { status: 'pending', started_at: null, completed_at: null })) }));
+    const remove = vi.spyOn(deletion, 'deleteTaskResources');
+
+    const pages = await sweep({ statuses: ['pending'] });
+    const firstCursor = pages[0]!.page.nextCursor;
+    expect(typeof firstCursor).toBe('string');
+    expect(pages.length).toBeGreaterThan(1);
+    expect(pages.every(({ reply, page }) => reply.isError !== true && page.truncated === undefined)).toBe(true);
+    expect(pages.flatMap(({ page }) => page.tasks ?? []).map((task) => task.name).sort()).toEqual(names);
+    expect(pages.at(-1)!.page).not.toHaveProperty('nextCursor');
+
+    const crossMode = await callCleanup({ statuses: ['pending'], confirm: true, cursor: firstCursor });
+    expect(crossMode.isError).toBe(true);
+    expect(JSON.parse(firstTextContent(crossMode.content)).error).toContain('preview');
+    expect(remove).not.toHaveBeenCalled();
+    expect(store.read().tasks).toHaveLength(names.length);
+
+    store.update(() => ({ tasks: [] }));
+    const afterClear = await callCleanup({ statuses: ['pending'], cursor: firstCursor });
+    expect(afterClear.isError).not.toBe(true);
+    expect(JSON.parse(firstTextContent(afterClear.content))).toEqual({ tasks: [] });
+  });
+
+  it.each([false, true])('pages through records sharing one name and status, removal succeeds=%s', async (succeeds) => {
+    const store = new TaskStore(project);
+    const dupName = `dup-${'d'.repeat(800)}`;
+    store.update(() => ({ tasks: [
+      ...Array.from({ length: 90 }, () => stoppedTask(dupName, { content: 'identical' })),
+      ...Array.from({ length: 10 }, (_, i) => stoppedTask(dupName, { content: `variant-${i}` })),
+    ] }));
+    if (!succeeds) vi.spyOn(deletion, 'deleteTaskResources').mockReturnValue(false);
+
+    const pages = await sweep({ statuses: ['completed'], confirm: true });
+
+    expect(pages.at(-1)!.page).not.toHaveProperty('remainingCount');
+    if (succeeds) {
+      // 1件の削除で同じ名前と状態の記録はまとめて消える。
+      expect(store.read().tasks).toEqual([]);
+    } else {
+      expect(pages.length).toBeGreaterThan(1);
+      expect(pages.reduce((count, { page }) => count + (page.results?.length ?? 0), 0)).toBe(100);
+      expect(store.read().tasks).toHaveLength(100);
+    }
+  });
+
+  it.each([false, true])('rejects malformed and mismatched cursors without deleting, confirm=%s', async (confirm) => {
+    const store = new TaskStore(project);
+    const names = Array.from({ length: 96 }, (_, i) => `t-${String(i).padStart(3, '0')}-${'n'.repeat(800)}`);
+    store.update(() => ({ tasks: names.map((name) => stoppedTask(name)) }));
+    const first = JSON.parse(firstTextContent((await callCleanup({ statuses: ['completed'], confirm: false })).content)) as CleanupPage;
+    expect(typeof first.nextCursor).toBe('string');
+    const remove = vi.spyOn(deletion, 'deleteTaskResources');
+
+    for (const input of [
+      { statuses: ['completed'], cursor: '' },
+      { statuses: ['completed'], cursor: 'not!valid!cursor' },
+      { statuses: ['completed'], cursor: 'a'.repeat(65) },
+      { statuses: ['completed'], cursor: Buffer.from('{"v":1}').toString('base64url') },
+      { statuses: ['failed'], cursor: first.nextCursor },
+      { statuses: ['completed'], branch: 'feature/shared', cursor: first.nextCursor },
+    ]) {
+      const reply = await callCleanup({ ...input, confirm });
+      expect(reply.isError, JSON.stringify(input)).toBe(true);
+    }
+    expect(remove).not.toHaveBeenCalled();
+    expect(store.read().tasks).toHaveLength(names.length);
   });
 });
