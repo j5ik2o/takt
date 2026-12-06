@@ -20,7 +20,11 @@ function getOriginUrl(projectDir: string): string {
   ).trim();
 }
 
-/** The user and password of a URL remote, raw and percent-decoded; `https://TOKEN@host` has no colon for the shared redaction to find. */
+/**
+ * The password of a URL remote, and over HTTP(S) also the user, raw and percent-decoded:
+ * `https://TOKEN@host` has no colon for the shared redaction to find. An SSH user such as
+ * `git` is not a secret, and hiding it would hide every `git` in the message.
+ */
 function urlCredentials(url: string): string[] {
   let parsed: URL;
   try {
@@ -28,8 +32,9 @@ function urlCredentials(url: string): string[] {
   } catch {
     return [];
   }
+  const userIsSecret = parsed.protocol === 'https:' || parsed.protocol === 'http:';
   const credentials = new Set<string>();
-  for (const raw of [parsed.username, parsed.password]) {
+  for (const raw of [userIsSecret ? parsed.username : '', parsed.password]) {
     if (!raw) continue;
     credentials.add(raw);
     try {

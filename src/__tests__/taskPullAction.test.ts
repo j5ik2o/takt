@@ -177,6 +177,24 @@ describe('pullFromRemote', () => {
     expect(JSON.stringify(mockLogError.mock.calls)).not.toContain(token);
   });
 
+  it('should keep the SSH user of the origin URL readable in a failed fetch message', () => {
+    const sshUrl = 'ssh://git@github.com/user/repo.git';
+    gitWith(sshUrl, { on: 'fetch', error: (args) => new Error(`Command failed: git ${args.join(' ')}`) });
+
+    pullFromRemote(PROJECT_DIR, makeTask());
+
+    expect(mockLogError).toHaveBeenCalledWith(expect.stringContaining(`Command failed: git fetch -- ${sshUrl}`));
+  });
+
+  it('should return false without fetching when the branch name is not a valid local branch', () => {
+    gitWith(ORIGIN_URL);
+
+    const result = pullFromRemote(PROJECT_DIR, makeTask({ branch: '--upload-pack=touch /tmp/pwned' }));
+
+    expect(result).toBe(false);
+    expect(mockExecFileSync).not.toHaveBeenCalledWith('git', expect.arrayContaining(['fetch']), expect.anything());
+  });
+
   it('should return false when getOriginUrl fails (root repo has no origin)', () => {
     mockExecFileSync.mockImplementation((_cmd, args) => {
       const argsArr = args as string[];
