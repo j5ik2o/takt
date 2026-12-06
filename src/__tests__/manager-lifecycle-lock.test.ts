@@ -5,7 +5,8 @@ import { withManagerLifecycleLock, withManagerLifecycleLocks } from '../infra/co
 import { deferred } from './helpers/daemon-turn.js';
 
 const doubles = vi.hoisted(() => ({ acquire: vi.fn() }));
-vi.mock('../infra/daemon/lock.js', () => ({ FileAsyncLock: class { acquire = doubles.acquire; } }));
+vi.mock('../infra/daemon/lock.js', async (original) => ({ ...await original<typeof import('../infra/daemon/lock.js')>(), FileAsyncLock: class { acquire = doubles.acquire; } }));
+const { FileLockReleaseError } = await import('../infra/daemon/lock.js');
 vi.mock('node:fs/promises', () => ({ realpath: async () => '/config' }));
 const ids = ['/a', '/b', '/c'].map((repositoryDirectory) => conversationId({ kind: 'repository', repositoryDirectory })).sort();
 const signal = () => new AbortController().signal;
@@ -58,14 +59,17 @@ it('attempts every release and propagates action and cleanup failures together',
   const releases = [vi.fn(async () => {}), vi.fn(async () => { throw cleanup; }), vi.fn(async () => {})];
   for (const release of releases) doubles.acquire.mockResolvedValueOnce(release);
   const result = withManagerLifecycleLocks('/config', ids, signal(), async () => { throw operation; });
-  await expect(result).rejects.toMatchObject({ errors: [operation, cleanup] });
+  await expect(result).rejects.toMatchObject({ errors: [operation, expect.any(FileLockReleaseError)] });
+  await expect(result).rejects.toMatchObject({ errors: [operation, { errors: [cleanup] }] });
   for (const release of releases) expect(release).toHaveBeenCalledOnce();
 });
 
 it('propagates a release failure after a successful action', async () => {
   const failure = new Error('release failed');
   doubles.acquire.mockResolvedValue(async () => { throw failure; });
-  await expect(withManagerLifecycleLock('/config', ids[0]!, signal(), async () => 'done')).rejects.toBe(failure);
+  const result = withManagerLifecycleLock('/config', ids[0]!, signal(), async () => 'done');
+  await expect(result).rejects.toBeInstanceOf(FileLockReleaseError);
+  await expect(result).rejects.toMatchObject({ errors: [failure] });
 });
 
 it('does not apply the acquisition timeout to the protected operation', async () => {

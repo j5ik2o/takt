@@ -5,6 +5,7 @@ import { ManagerRepositoriesError, resolveManagerRepositories } from './managerR
 import { safeExternalErrorMessage } from '../../shared/utils/safeExternalErrorMessage.js';
 import { acquireRepositoryAssignmentLocks } from '../../infra/conversations/assignmentLock.js';
 import { FileLockBusyError } from '../../infra/daemon/lock.js';
+import { ManagerLifecycleError } from '../../core/daemon/managerLifecycleFailure.js';
 import type { McpResponseResources } from '../mcp/responseResources.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod/v4';
@@ -137,7 +138,12 @@ export function createDirectorMcpServer(configDirectory: string, actions: Direct
     // 指定 manager が daemon の担当に含まれることを確かめてから発行する（担当外はここで拒む）。
     await resolveDirectorManager(configDirectory, value.managerId);
     issuer.issueForTool();
-    return jsonResult(await actions.fireManager(value.managerId, active));
+    try { return jsonResult(await actions.fireManager(value.managerId, active)); }
+    catch (error) {
+      if (!(error instanceof ManagerLifecycleError)) throw error;
+      return jsonResult({ managerId: value.managerId, errors: error.codes, saved: error.saved,
+        ...(error.correlationId === undefined ? {} : { correlationId: error.correlationId }), message: error.message }, true);
+    }
   });
   registerGuarded('takt_list_managers', { description: 'List every manager assigned to this daemon.', inputSchema: z.object(page).strict() },
     async (value: { offset?: number; limit?: number }, _active, _requestId, issuer) => {

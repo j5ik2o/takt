@@ -3,6 +3,7 @@ import type { CallToolResult, JSONRPCRequest, RequestId } from '@modelcontextpro
 import type { ZodType } from 'zod/v4';
 import { createDirectorMcpServer, DIRECTOR_TOOL_ALLOWLIST } from '../features/director/mcp.js';
 import { firstTextContent } from './helpers/mcp-content.js';
+import { ManagerLifecycleError } from '../core/daemon/managerLifecycleFailure.js';
 
 const doubles = vi.hoisted(() => ({
   handlers: new Map<string, (args: Record<string, unknown>) => Promise<CallToolResult>>(),
@@ -258,6 +259,17 @@ it('returns the reason for refusing to fire a manager', async () => {
   expect(result.isError).toBe(true);
   expect(result.content).toEqual(expect.arrayContaining([expect.objectContaining({ type: 'text', text: expect.stringContaining('unfinished goal') })]));
 });
+it('returns lifecycle failure codes, the saved state and the correlation ID as structured fire output', async () => {
+  const f = fixture();
+  const managerId = `manager-${'a'.repeat(64)}`;
+  f.actions.fireManager.mockRejectedValueOnce(new ManagerLifecycleError(['MANAGER_LIFECYCLE_BUSY', 'MANAGER_LIFECYCLE_CLEANUP_FAILED'], false,
+    '0f8fad5b-d9cb-469f-a165-70867728950e'));
+  const result = await doubles.handlers.get('takt_fire_manager')!({ managerId });
+  expect(result.isError).toBe(true);
+  expect(JSON.parse(firstTextContent(result.content))).toEqual({ managerId, errors: ['MANAGER_LIFECYCLE_BUSY', 'MANAGER_LIFECYCLE_CLEANUP_FAILED'],
+    saved: false, correlationId: '0f8fad5b-d9cb-469f-a165-70867728950e', message: expect.stringMatching(/^MANAGER_LIFECYCLE_BUSY, MANAGER_LIFECYCLE_CLEANUP_FAILED: .*Check whether the manager is fired before retrying\.$/) });
+});
+
 it('requires explicit human or director authorship on the MCP input', () => {
   fixture();
   const schema = doubles.schemas.get('takt_tell_manager')!;

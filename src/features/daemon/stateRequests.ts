@@ -16,6 +16,20 @@ import { DirectorManagerStateStore } from '../../infra/director/managerState.js'
 import { addDirectorManager, fireDirectorManager } from '../director/managerLifecycle.js';
 import { getErrorMessage } from '../../shared/utils/error.js';
 import { sanitizeSensitiveText } from '../../shared/utils/sensitiveText.js';
+import { reportDaemonMessage } from '../../infra/daemon/diagnostics.js';
+import { ManagerLifecycleError } from '../../core/daemon/managerLifecycleFailure.js';
+import { randomUUID } from 'node:crypto';
+import { FileLockBusyError, FileLockReleaseError } from '../../infra/daemon/lock.js';
+
+type LifecycleFailureRole = 'acquisition' | 'action' | 'release';
+
+function lifecycleFailureCauses(error: unknown, releasing = false): Array<{ role: LifecycleFailureRole; message: string }> {
+  if (error instanceof AggregateError) {
+    return error.errors.flatMap((inner: unknown) => lifecycleFailureCauses(inner, releasing || error instanceof FileLockReleaseError));
+  }
+  const role: LifecycleFailureRole = releasing ? 'release' : error instanceof FileLockBusyError ? 'acquisition' : 'action';
+  return [{ role, message: sanitizeSensitiveText(getErrorMessage(error)) }];
+}
 
 export function createDaemonStateRequests(options: {
   conversations: DaemonConversations;
@@ -107,6 +121,17 @@ export function createDaemonStateRequests(options: {
           }
           return { kind: 'director_manager_fired', ...await fireDirectorManager(conversations.routing, request.managerId, signal) };
         } catch (error) {
+          if (error instanceof ManagerLifecycleError) {
+            const correlationId = randomUUID();
+            // Log before honoring cancellation so a release failure is never lost.
+            reportDaemonMessage([
+              `Manager lifecycle lock failure ${correlationId}: manager=${request.kind === 'fire_director_manager' ? request.managerId : 'unknown'} codes=${error.codes.join(',')} saved=${error.saved}`,
+              ...lifecycleFailureCauses(error.cause).map(({ role, message }) => `Manager lifecycle lock failure ${correlationId}: ${role}: ${message}`),
+            ].join('\n'));
+            signal.throwIfAborted();
+            return { kind: 'error', code: 'forbidden', message: error.message,
+              lifecycle: { codes: [...error.codes], saved: error.saved, correlationId } };
+          }
           signal.throwIfAborted();
           return { kind: 'error', code: 'forbidden', message: sanitizeSensitiveText(getErrorMessage(error)) };
         }

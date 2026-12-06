@@ -1,4 +1,4 @@
-import { FileAsyncLock, type FileLockContentionOptions } from './lock.js';
+import { FileAsyncLock, FileLockReleaseError, type FileLockContentionOptions } from './lock.js';
 
 export async function acquireFileLocks(paths: readonly string[], signal: AbortSignal, options?: FileLockContentionOptions): Promise<() => Promise<void>> {
   const releases: Array<() => Promise<void>> = [];
@@ -7,8 +7,7 @@ export async function acquireFileLocks(paths: readonly string[], signal: AbortSi
     for (const unlock of [...releases].reverse()) {
       try { await unlock(); } catch (error) { failures.push(error); }
     }
-    if (failures.length === 1) throw failures[0];
-    if (failures.length > 1) throw new AggregateError(failures, 'File lock cleanup failed');
+    if (failures.length > 0) throw new FileLockReleaseError(failures);
   };
   try {
     for (const path of [...new Set(paths)].sort()) {
