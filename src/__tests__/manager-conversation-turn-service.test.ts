@@ -25,7 +25,6 @@ import { runFormalSpecVerification, cleanupFormalSpecVerificationArtifacts } fro
 import type { ProviderAgent } from '../infra/providers/types.js';
 import { makeProvider } from './test-helpers.js';
 import * as fsPromises from 'node:fs/promises';
-import * as lifecycle from '../infra/conversations/managerLifecycleLock.js';
 import { conversationId } from '../infra/conversations/identity.js';
 import type { ManagerAssignment } from '../features/manager/startupResolution.js';
 
@@ -40,7 +39,7 @@ vi.mock('../features/interactive/formalSpecVerification.js', () => ({
 vi.mock('../features/interactive/taskInstructionFormat.js', () => ({ resolveFormalSpecConfigurationWithoutPrompt: doubles.formalSpec }));
 
 const doubles = vi.hoisted(() => ({ directorManager: vi.fn(), directorManagers: vi.fn(), epics: vi.fn(), readTasks: vi.fn(), assignment: vi.fn(), formalSpec: vi.fn(), register: vi.fn(), artifacts: vi.fn(),
-  validateBranches: vi.fn(), autoRun: vi.fn(), notify: vi.fn(), reconcile: vi.fn(), findGoal: vi.fn(), getGoal: vi.fn(), mergePr: vi.fn(), updateGoal: vi.fn(), setStatus: vi.fn(), invalidate: vi.fn(), list: vi.fn(() => []), reverify: vi.fn() }));
+  validateBranches: vi.fn(), autoRun: vi.fn(), notify: vi.fn(), reconcile: vi.fn(), findGoal: vi.fn(), getGoal: vi.fn(), mergePr: vi.fn(), updateGoal: vi.fn(), setStatus: vi.fn(), invalidate: vi.fn(), list: vi.fn(() => []) }));
 vi.mock('../infra/daemon/epicFiles.js', () => ({ DaemonEpicFiles: class { async *list(workspaceId: string) { yield* await doubles.epics(workspaceId); } } }));
 vi.mock('../features/director/managers.js', () => ({ resolveDirectorManager: doubles.directorManager, listDirectorManagers: doubles.directorManagers }));
 vi.mock('../features/daemon/watchers/state.js', () => ({ readWatchTasks: doubles.readTasks }));
@@ -61,18 +60,15 @@ vi.mock('../features/manager/assignment.js', async (original) => ({ ...await ori
   },
   findAssignedGoalRepository: async () => '/repository' }));
 vi.mock('../infra/goals/service.js', async (original) => ({ ...await original<typeof import('../infra/goals/service.js')>(),
-  registerReservedGoal: doubles.register, reverifyReservedGoal: doubles.reverify, hasGoalRegistrationArtifacts: doubles.artifacts }));
+  hasGoalRegistrationArtifacts: doubles.artifacts }));
+vi.mock('../infra/goals/registrationBoundary.js', async (original) => ({ ...await original<typeof import('../infra/goals/registrationBoundary.js')>(),
+  registerGoalAtBoundary: doubles.register }));
 vi.mock('../infra/goals/git.js', async (original) => ({ ...await original<typeof import('../infra/goals/git.js')>(),
   validateGoalBranchReferences: doubles.validateBranches }));
 vi.mock('../features/manager/autoRun.js', () => ({ ensureManagerRun: doubles.autoRun }));
 vi.mock('../features/manager/turnFailureNotification.js', () => ({ notifyManagerTurnFailure: doubles.notify }));
 vi.mock('../features/daemonTurn/turnContext.js', () => ({ buildTurnBusinessContext: async () => 'saved-goal-memory' }));
 vi.mock('../infra/config/resolveConfigValue.js', () => ({ resolveConfigValue: () => 'en' }));
-vi.mock('../infra/conversations/managerLifecycleLock.js', () => ({
-  withManagerLifecycleLock: async (_directory: string, _id: string, signal: AbortSignal, action: () => Promise<unknown>) => {
-    signal.throwIfAborted(); return action();
-  },
-}));
 
 function fixture() {
   const execute = vi.fn<PreparedConversationRuntime['executor']['execute']>(async () => ({ message: 'reply', summary: null, sessionId: 'session-after', assignment: undefined }));
@@ -245,8 +241,13 @@ it('registers the saved director proposal after one human approval without anoth
 
   expect(await f.run(directorApproval(revision))).toMatchObject({ result: { kind: 'goal_registered' } });
   const { managerId: _managerId, repositoryDirectory: _repositoryDirectory, ...content } = summary;
-  expect(doubles.register).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ ...content, cwd: '/blog',
-    creationOrigin: 'director', directorProposal: { conversationId: conversationId({ kind: 'daemon' }), revision } }), expect.any(AbortSignal));
+  expect(doubles.register).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    mode: 'reserved',
+    input: expect.objectContaining({ ...content, cwd: '/blog',
+      creationOrigin: 'director', directorProposal: { conversationId: conversationId({ kind: 'daemon' }), revision } }),
+    commit: expect.objectContaining({ kind: 'conversation_director', configDirectory: '/config', expectedManagerId: summary.managerId, expectedApprovalRevision: revision }),
+    signal: expect.any(AbortSignal),
+  }));
   expect(f.state()).toMatchObject({ pending: null, approval: { state: 'registered', revision } });
   expect(f.execute).toHaveBeenCalledOnce();
 });
@@ -858,8 +859,11 @@ it('saves an explicitly requested proposal and registers it only after approval'
   expect(await f.run({ kind: 'human_command', speaker: { namespace: 'human', id: 'test' },
     command: { kind: 'approve_summary', revision: pending.revision, conversationId: turnConversationId } })).toMatchObject({ kind: 'completed', result: { kind: 'goal_registered' } });
   expect(doubles.register).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-    ...summary, creationOrigin: 'manager',
-  }), expect.any(AbortSignal));
+    mode: 'reserved',
+    input: expect.objectContaining({ ...summary, creationOrigin: 'manager' }),
+    commit: expect.objectContaining({ kind: 'conversation_manager', configDirectory: '/config', expectedManagerId: turnConversationId, expectedApprovalRevision: pending.revision }),
+    signal: expect.any(AbortSignal),
+  }));
   expect(f.state()).toMatchObject({ pending: null, approval: { state: 'registered', revision: pending.revision } });
 });
 
@@ -894,7 +898,12 @@ it('saves approval reservation before registering a goal and uses the returned s
   expect(doubles.register).not.toHaveBeenCalled();
   confirmation.resolve();
   const outcome = await execution;
-  expect(doubles.register).toHaveBeenCalledWith(expect.objectContaining({ cwd: '/repository', objective: 'goal' }), f.io.signal);
+  expect(doubles.register).toHaveBeenCalledWith(expect.objectContaining({
+    mode: 'reserved',
+    input: expect.objectContaining({ cwd: '/repository', objective: 'goal' }),
+    commit: expect.objectContaining({ kind: 'conversation_manager', configDirectory: '/config', expectedManagerId: turnConversationId, expectedApprovalRevision: 1 }),
+    signal: f.io.signal,
+  }));
   expect(outcome).toMatchObject({ kind: 'completed', result: { kind: 'goal_registered', goal }, change: { expectedVersion: 42,
     approval: { state: 'registered' }, proposal: { revision: 2, pending: null } } });
   expect(f.execute).not.toHaveBeenCalled();
@@ -911,12 +920,15 @@ it('uses the canonical destination repository for workspace approval locking and
     summary: { objective: 'goal', acceptanceCriteria: ['criterion'], constraints: [], outOfScope: [] } };
   f.input.event.event = { kind: 'human_command', speaker: { namespace: 'human', id: 'test' }, command: { kind: 'approve_summary', revision: 1, conversationId: f.input.turn.conversationId } };
   vi.spyOn(fsPromises, 'realpath').mockResolvedValue('/canonical');
-  const lock = vi.spyOn(lifecycle, 'withManagerLifecycleLock');
   doubles.register.mockResolvedValue(goalRecord());
   expect(await f.service.execute(f.input, f.io)).toMatchObject({ kind: 'completed', result: { kind: 'goal_registered' } });
   expect(fsPromises.realpath).toHaveBeenCalledWith('/second');
-  expect(lock).toHaveBeenCalledWith('/config', conversationId({ kind: 'repository', repositoryDirectory: '/canonical' }), f.io.signal, expect.any(Function));
-  expect(doubles.register).toHaveBeenCalledWith(expect.objectContaining({ cwd: '/canonical' }), f.io.signal);
+  expect(doubles.register).toHaveBeenCalledWith(expect.objectContaining({
+    mode: 'reserved',
+    input: expect.objectContaining({ cwd: '/canonical' }),
+    commit: expect.objectContaining({ kind: 'conversation_manager', configDirectory: '/config', expectedManagerId: f.input.turn.conversationId, expectedApprovalRevision: 1 }),
+    signal: f.io.signal,
+  }));
 });
 
 it('never creates a goal if the reservation is rejected', async () => {
@@ -988,9 +1000,13 @@ it('resumes a saved goal when its approved branch disappears before approval is 
   const outcome = await f.service.execute(f.input, f.io);
 
   expect(doubles.validateBranches).not.toHaveBeenCalled();
-  expect(doubles.register).toHaveBeenCalledWith(expect.objectContaining({ cwd: '/repository', id: goal.id,
-    objective: goal.objective, acceptanceCriteria: goal.acceptanceCriteria, constraints: goal.constraints,
-    outOfScope: goal.outOfScope, startBranch: goal.startBranch, integrationBranch: goal.integrationBranch }), f.io.signal);
+  expect(doubles.register).toHaveBeenCalledWith(expect.objectContaining({
+    mode: 'reserved',
+    input: expect.objectContaining({ cwd: '/repository', id: goal.id,
+      objective: goal.objective, acceptanceCriteria: goal.acceptanceCriteria, constraints: goal.constraints,
+      outOfScope: goal.outOfScope, startBranch: goal.startBranch, integrationBranch: goal.integrationBranch }),
+    signal: f.io.signal,
+  }));
   expect(outcome).toMatchObject({ kind: 'completed', result: { kind: 'goal_registered', goal },
     change: { approval: { state: 'registered', goalId: goal.id }, proposal: { pending: null } } });
 });
@@ -1020,21 +1036,27 @@ function reservedRegistration() {
 }
 it('re-verifies a reserved registration only when the approval asks for it', async () => {
   const { f, goal, approve } = reservedRegistration();
-  doubles.register.mockRejectedValue(Object.assign(new Error('Reserved goal verification has not completed'), { code: 'registration_recovery' }));
-  doubles.reverify.mockResolvedValue(goal);
+  doubles.register.mockImplementation(async (request: { mode: string }) => {
+    if (request.mode === 'reverify') return goal;
+    throw Object.assign(new Error('Reserved goal verification has not completed'), { code: 'registration_recovery' });
+  });
 
   expect(await approve()).toMatchObject({ kind: 'completed', result: { kind: 'error', code: 'registration_recovery' } });
-  expect(doubles.reverify).not.toHaveBeenCalled();
+  expect(doubles.register).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ mode: 'reserved' }));
 
   const outcome = await approve(true);
-  expect(doubles.reverify).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ cwd: '/repository', id: goal.id, objective: goal.objective }), f.io.signal);
-  expect(doubles.register).toHaveBeenCalledOnce();
+  expect(doubles.register).toHaveBeenCalledTimes(2);
+  expect(doubles.register).toHaveBeenNthCalledWith(2, expect.objectContaining({
+    mode: 'reverify',
+    input: expect.objectContaining({ cwd: '/repository', id: goal.id, objective: goal.objective }),
+    signal: f.io.signal,
+  }));
   expect(outcome).toMatchObject({ kind: 'completed', result: { kind: 'goal_registered', goal },
     change: { approval: { state: 'registered', goalId: goal.id }, proposal: { pending: null } } });
 });
 it('keeps the reservation and reports the verdict when the requested re-verification does not pass', async () => {
   const { f, goal, approve } = reservedRegistration();
-  doubles.reverify.mockRejectedValue(new GoalRegistrationVerificationError('failed', 'Formal specification verification: failed'));
+  doubles.register.mockRejectedValue(new GoalRegistrationVerificationError('failed', 'Formal specification verification: failed'));
 
   const outcome = await approve(true);
   expect(outcome).toMatchObject({ kind: 'completed', result: { kind: 'error', code: 'operation_failed',
@@ -1047,7 +1069,6 @@ it('rejects a re-verification request without a reservation before touching the 
   const { f, approve } = reservedRegistration();
   f.input.state.approval = null;
   expect(await approve(true)).toMatchObject({ kind: 'completed', result: { kind: 'error', code: 'invalid_input' } });
-  expect(doubles.reverify).not.toHaveBeenCalled();
   expect(doubles.register).not.toHaveBeenCalled();
   expect(f.request).not.toHaveBeenCalled();
 });
@@ -1123,7 +1144,7 @@ it.each(['result save failure', 'caller cancellation'])('completes approval with
   const outcome = await f.run(command);
   expect(outcome).toMatchObject({ kind: 'completed', result: { kind: 'goal_registered', goal } });
   expect(f.state()).toMatchObject({ approval: { ...reservation, state: 'registered' }, pending: null });
-  expect(doubles.register.mock.calls[1]![0]).toMatchObject({ id: reservation!.goalId });
+  expect(doubles.register.mock.calls[1]![0]).toMatchObject({ mode: 'reserved', input: { id: reservation!.goalId } });
 });
 
 it('keeps the reservation and reports reconciliation failure when registration artifacts cannot be checked', async () => {

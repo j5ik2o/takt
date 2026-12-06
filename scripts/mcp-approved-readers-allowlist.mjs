@@ -310,6 +310,7 @@ export const MCP_APPROVED_READER_ALLOWLIST = [
   { caller: "src/infra/fs/file-lock.ts", callee: "node:fs", symbol: "readFileSync" },
   { caller: "src/infra/fs/session.ts", callee: "node:fs", symbol: "readFileSync" },
   { caller: "src/infra/goals/deletion.ts", callee: "src/infra/config/global/workspaceRegistry.ts", symbol: "readWorkspaceRegistry" },
+  { caller: "src/infra/goals/registrationBoundary.ts", callee: "src/infra/config/global/workspaceRegistry.ts", symbol: "findWorkspaceForRepository" },
   { caller: "src/infra/goals/driver-lease.ts", callee: "node:fs", symbol: "readFileSync" },
   { caller: "src/infra/goals/events.ts", callee: "node:fs", symbol: "readdirSync" },
   { caller: "src/infra/goals/events.ts", callee: "node:fs", symbol: "readFileSync" },

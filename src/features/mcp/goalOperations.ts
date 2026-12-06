@@ -1,10 +1,8 @@
 import { resolveTaskOrderContent } from '../tasks/orderRevision.js';
 import { appendGoalWorkLog } from '../../infra/goals/workLog.js';
 import { GoalStore } from '../../infra/goals/store.js';
-import { createGoal } from '../../infra/goals/service.js';
+import { registerGoalAtBoundary } from '../../infra/goals/registrationBoundary.js';
 import { getGlobalConfigDir } from '../../infra/config/paths.js';
-import { conversationId } from '../../infra/conversations/identity.js';
-import { withManagerLifecycleLock } from '../../infra/conversations/managerLifecycleLock.js';
 import type { GoalCreateInput } from '../../infra/goals/schema.js';
 import { ensureManagerRun } from '../manager/autoRun.js';
 import { enqueueTask } from '../../infra/task/enqueueService.js';
@@ -113,9 +111,12 @@ export async function createTaktGoal(input: GoalCreateInput, deps: McpOperationD
     }
     const configDirectory = getGlobalConfigDir();
     await mkdir(configDirectory, { recursive: true, mode: 0o700 });
-    const managerId = conversationId({ kind: 'repository', repositoryDirectory: root });
-    const goal = await withManagerLifecycleLock(configDirectory, managerId, signal,
-      () => createGoal({ ...input, cwd: root }, signal));
+    const goal = await registerGoalAtBoundary({
+      mode: 'create',
+      input: { ...input, cwd: root },
+      commit: { kind: 'direct_mcp', configDirectory },
+      signal,
+    });
     return jsonResult({ goal: goalWriteSummary(goal) });
   } catch (error) { return errorResult('Goal creation failed', error); }
 }

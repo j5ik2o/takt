@@ -3,7 +3,7 @@ import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { getGlobalConfigDir } from '../infra/config/paths.js';
-import { registerReservedGoal } from '../infra/goals/service.js';
+import { registerReservedGoal } from '../infra/goals/registrationService.js';
 import { readManagerEvents, saveManagerEvent } from '../infra/goals/events.js';
 import { goalRecord, goalInput } from './helpers/goal-fixtures.js';
 import { GoalStore } from '../infra/goals/store.js';

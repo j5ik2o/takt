@@ -18,7 +18,7 @@ import { createTaktGoal } from '../features/mcp/goalOperations.js';
 import { readManagerEvents } from '../infra/goals/events.js';
 import { goalId, goalInput } from './helpers/goal-fixtures.js';
 import { GoalStore } from '../infra/goals/store.js';
-import * as registration from '../infra/goals/service.js';
+import * as goalGit from '../infra/goals/git.js';
 import { fireDirectorManager } from '../features/director/managerLifecycle.js';
 import { listDirectorManagers } from '../features/director/managers.js';
 import { DaemonRouting } from '../features/daemon/routing.js';
@@ -90,9 +90,9 @@ function childOperation(identity: Exclude<ConversationAssignment, { kind: 'daemo
 it.each([false, true])('waits for approval in another process before fire checks every goal (workspace: %s)', async (workspace) => {
   const identity = await assignment(workspace); const id = conversationId(identity);
   const entered = deferred<void>(); const release = deferred<void>();
-  const register = registration.registerReservedGoal;
-  vi.spyOn(registration, 'registerReservedGoal').mockImplementation(async (...args) => {
-    entered.resolve(); await release.promise; return register(...args);
+  const saveGoal = GoalStore.prototype.create;
+  vi.spyOn(GoalStore.prototype, 'create').mockImplementationOnce(async function(this: GoalStore, ...args) {
+    entered.resolve(); await release.promise; return saveGoal.apply(this, args);
   });
   const approval = managerApproval(config, identity, repository, signal(), () => {}).run();
   cleanups.push(async () => { release.resolve(); await approval; });
@@ -158,15 +158,26 @@ it.each([1, 2, 3].flatMap((run) => ['add', 'create', 'remove'].flatMap((mutation
     };
     let identity = before ? await mutate() : undefined;
     const create = await publicGoalCreator();
+    const preparedEntered = deferred<void>(); const releasePrepare = deferred<void>();
+    if (!before) {
+      const prepare = goalGit.prepareGoalBranch;
+      vi.spyOn(goalGit, 'prepareGoalBranch').mockImplementationOnce(async (...args) => {
+        preparedEntered.resolve(); await releasePrepare.promise; return prepare(...args);
+      });
+    }
     const entered = deferred<void>(); const release = deferred<void>();
-    const register = registration.createGoal;
-    vi.spyOn(registration, 'createGoal').mockImplementation(async (...args) => {
-      entered.resolve(); await release.promise; return register(...args);
+    const saveGoal = GoalStore.prototype.create;
+    vi.spyOn(GoalStore.prototype, 'create').mockImplementationOnce(async function(this: GoalStore, ...args) {
+      entered.resolve(); await release.promise; return saveGoal.apply(this, args);
     });
     const creation = create();
-    cleanups.push(async () => { release.resolve(); await creation; });
+    cleanups.push(async () => { releasePrepare.resolve(); release.resolve(); await creation; });
+    if (identity === undefined) {
+      await preparedEntered.promise;
+      identity = await mutate();
+      releasePrepare.resolve();
+    }
     await entered.promise;
-    if (identity === undefined) identity = await mutate();
     const id = conversationId(identity);
     const child = childOperation(identity, 'fire');
     const boundary = await child.waitFor((value) => attemptedHeldLock(value) || value.kind === 'result');
@@ -233,9 +244,9 @@ it.each([false, true])('waits for public MCP creation before fire scans (workspa
   const identity = await assignment(workspace); const id = conversationId(identity);
   const create = await publicGoalCreator();
   const entered = deferred<void>(); const release = deferred<void>();
-  const register = registration.createGoal;
-  vi.spyOn(registration, 'createGoal').mockImplementation(async (...args) => {
-    entered.resolve(); await release.promise; return register(...args);
+  const saveGoal = GoalStore.prototype.create;
+  vi.spyOn(GoalStore.prototype, 'create').mockImplementationOnce(async function(this: GoalStore, ...args) {
+    entered.resolve(); await release.promise; return saveGoal.apply(this, args);
   });
   const creation = create();
   cleanups.push(async () => { release.resolve(); await creation; });
@@ -274,11 +285,11 @@ it.each([
   expect((await new GoalStore(repository).list()).goals).toEqual([]);
   release.resolve();
   await expect(firing).resolves.toEqual({ managerId: id });
-  expect(await child.wait('acquired')).toMatchObject({ fired: true });
-  expect(await child.wait('saved')).toMatchObject({ fired: true });
-  expect(await child.wait('result')).toMatchObject({ failed: false });
+  expect(await child.waitFor((value) => value.kind === 'acquired' && typeof value.path === 'string' && value.path.includes('manager-locks')))
+    .toMatchObject({ fired: true });
+  expect(await child.wait('result')).toMatchObject({ failed: true });
   await child.exited;
-  expect((await new GoalStore(repository).list()).goals).toHaveLength(1);
+  expect((await new GoalStore(repository).list()).goals).toEqual([]);
   expect((await listDirectorManagers(config)).managers.map(conversationId)).not.toContain(id);
 });
 
@@ -352,25 +363,27 @@ it.each([
   expect((await new GoalStore(repository).list()).goals).toEqual([]);
   release.resolve();
   expect(await firing).toEqual({ managerId: id });
-  expect(await child.wait('acquired')).toMatchObject({ fired: true });
-  expect(await child.wait('result')).toMatchObject({ outcome: { kind: 'completed', result: { kind: 'goal_registered' } } });
+  expect(await child.waitFor((value) => value.kind === 'acquired' && typeof value.path === 'string' && value.path.includes('manager-locks')))
+    .toMatchObject({ fired: true });
+  expect(await child.wait('result')).toMatchObject({ outcome: { kind: 'completed', result: { kind: 'error', code: 'invalid_assignment' } } });
   await child.exited;
-  expect((await new GoalStore(repository).list()).goals).toHaveLength(1);
+  expect((await new GoalStore(repository).list()).goals).toEqual([]);
   expect((await listDirectorManagers(config)).managers.map(conversationId)).not.toContain(id);
 });
 
-it('releases the lifecycle lock after registration failure and permits retry without reviving a fired manager', async () => {
+it('releases the lifecycle lock after registration failure and rejects retry for a fired manager', async () => {
   const identity = await assignment(false); const id = conversationId(identity);
-  vi.spyOn(registration, 'registerReservedGoal').mockRejectedValueOnce(new Error('Registration failed'));
+  vi.spyOn(GoalStore.prototype, 'create').mockRejectedValueOnce(new Error('Registration failed'));
   const approval = managerApproval(config, identity, repository, signal(), () => {});
   expect(await approval.run()).toMatchObject({ kind: 'completed', result: { kind: 'error' } });
   expect((await new GoalStore(repository).list()).goals).toEqual([]);
   expect(await fireDirectorManager(new DaemonRouting(config), id, signal())).toEqual({ managerId: id });
-  expect(await approval.run()).toMatchObject({ kind: 'completed', result: { kind: 'goal_registered' } });
+  expect(await approval.run()).toMatchObject({ kind: 'completed', result: { kind: 'error', code: 'invalid_assignment' } });
+  expect((await new GoalStore(repository).list()).goals).toEqual([]);
   expect((await listDirectorManagers(config)).managers.map(conversationId)).not.toContain(id);
 });
 
-it('cancels approval while waiting for the lifecycle lock and leaves it available for fire and retry', async () => {
+it('cancels approval while waiting for the lifecycle lock and leaves it available for fire before rejecting retry', async () => {
   const identity = await assignment(false); const id = conversationId(identity);
   const held = deferred<void>(); const release = deferred<void>();
   const holding = withManagerLifecycleLock(config, id, signal(), async () => { held.resolve(); await release.promise; });
@@ -387,7 +400,10 @@ it('cancels approval while waiting for the lifecycle lock and leaves it availabl
   expect((await new GoalStore(repository).list()).goals).toEqual([]);
   release.resolve(); await holding;
   expect(await fireDirectorManager(new DaemonRouting(config), id, signal())).toEqual({ managerId: id });
-  expect(await managerApproval(config, identity, repository, signal(), () => {}).run()).toMatchObject({ kind: 'completed', result: { kind: 'goal_registered' } });
+  expect(await managerApproval(config, identity, repository, signal(), () => {}).run()).toMatchObject({
+    kind: 'completed', result: { kind: 'error', code: 'invalid_assignment' },
+  });
+  expect((await new GoalStore(repository).list()).goals).toEqual([]);
 });
 
 it.each([false, true])('returns busy without firing when another holder keeps the lifecycle lock past the deadline (workspace: %s)', async (workspace) => {

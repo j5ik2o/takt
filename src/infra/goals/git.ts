@@ -42,8 +42,22 @@ export function validateGoalBranchReferences(cwd: string, requestedStart: string
   for (const branch of branches) resolveLocalBranchCommit(cwd, branch);
 }
 
+export interface PreparedGoalBranch {
+  readonly branch: string;
+  readonly startBranch: string;
+  /** Exact ref the start commit was resolved from. */
+  readonly startRef?: string;
+  /** Resolved startRef^{commit} at preparation time. */
+  readonly startCommit?: string;
+  /** Kept for existing callers; always equals startCommit. */
+  readonly commit: string;
+  readonly integrationBranch: string;
+  readonly integrationRef?: string;
+  readonly integrationCommit?: string;
+}
+
 export async function prepareGoalBranch(cwd: string, id: string, requestedStart: string | undefined,
-  requestedIntegration: string | undefined, signal?: AbortSignal) {
+  requestedIntegration: string | undefined, signal?: AbortSignal): Promise<PreparedGoalBranch> {
   signal?.throwIfAborted();
   GoalIdSchema.parse(id);
   const configuredIntegration = requestedIntegration ?? resolveConfigValue(cwd, 'baseBranch');
@@ -62,18 +76,23 @@ export async function prepareGoalBranch(cwd: string, id: string, requestedStart:
       log.info('Failed to fetch from remote, continuing with local state', { startBranch, error: String(error) });
     }
   }
+  let startRef: string;
   let commit: string;
   if (requestedStart === undefined) {
-    const startRef = await resolveDefaultBranchRef(cwd, startBranch, fetchSucceeded, signal);
+    startRef = await resolveDefaultBranchRef(cwd, startBranch, fetchSucceeded, signal);
     signal?.throwIfAborted();
     commit = git(cwd, ['rev-parse', '--verify', `${startRef}^{commit}`]);
   } else {
+    startRef = toLocalBranchRef(startBranch);
     commit = resolveLocalBranchCommit(cwd, startBranch);
   }
   signal?.throwIfAborted();
-  if (configuredIntegration !== undefined) resolveLocalBranchCommit(cwd, configuredIntegration);
+  const integrationCommit = configuredIntegration === undefined ? undefined : resolveLocalBranchCommit(cwd, configuredIntegration);
   const branch = createTimestampedTaktBranchName(`goal-${id.slice(0, 8)}`);
-  return { branch, startBranch, integrationBranch, commit };
+  return {
+    branch, startBranch, startRef, startCommit: commit, commit, integrationBranch,
+    ...(configuredIntegration === undefined ? {} : { integrationRef: toLocalBranchRef(integrationBranch), integrationCommit }),
+  };
 }
 
 export function createGoalBranch(cwd: string, branch: string, commit: string): void {
