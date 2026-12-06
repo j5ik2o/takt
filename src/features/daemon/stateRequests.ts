@@ -16,13 +16,11 @@ import { DirectorManagerStateStore } from '../../infra/director/managerState.js'
 import { addDirectorManager, fireDirectorManager } from '../director/managerLifecycle.js';
 import { getErrorMessage } from '../../shared/utils/error.js';
 import { sanitizeSensitiveText } from '../../shared/utils/sensitiveText.js';
-import { createLogger } from '../../shared/utils/debug.js';
+import { reportDaemonMessage } from '../../infra/daemon/diagnostics.js';
 import { ManagerLifecycleError } from '../../core/daemon/managerLifecycleFailure.js';
 import { randomUUID } from 'node:crypto';
 import { FileLockReleaseError } from '../../infra/daemon/fileLocks.js';
 import { FileLockBusyError } from '../../infra/daemon/lock.js';
-
-const log = createLogger('daemon');
 
 type LifecycleFailureRole = 'acquisition' | 'action' | 'release';
 
@@ -127,8 +125,10 @@ export function createDaemonStateRequests(options: {
           if (error instanceof ManagerLifecycleError) {
             const correlationId = randomUUID();
             // Log before honoring cancellation so a release failure is never lost.
-            log.error('Manager lifecycle lock failure', { correlationId, managerId: request.kind === 'fire_director_manager' ? request.managerId : undefined,
-              codes: error.codes, saved: error.saved, causes: lifecycleFailureCauses(error.cause) });
+            reportDaemonMessage([
+              `Manager lifecycle lock failure ${correlationId}: manager=${request.kind === 'fire_director_manager' ? request.managerId : 'unknown'} codes=${error.codes.join(',')} saved=${error.saved}`,
+              ...lifecycleFailureCauses(error.cause).map(({ role, message }) => `Manager lifecycle lock failure ${correlationId}: ${role}: ${message}`),
+            ].join('\n'));
             signal.throwIfAborted();
             return { kind: 'error', code: 'forbidden', message: error.message,
               lifecycle: { codes: [...error.codes], saved: error.saved, correlationId } };

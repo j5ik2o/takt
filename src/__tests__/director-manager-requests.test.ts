@@ -12,9 +12,8 @@ import { ManagerLifecycleError } from '../core/daemon/managerLifecycleFailure.js
 import { FileLockReleaseError } from '../infra/daemon/fileLocks.js';
 import { FileLockBusyError } from '../infra/daemon/lock.js';
 
-const doubles = vi.hoisted(() => ({ add: vi.fn(), fire: vi.fn(), isFired: vi.fn(), logError: vi.fn() }));
-vi.mock('../shared/utils/debug.js', async (original) => ({ ...await original<typeof import('../shared/utils/debug.js')>(),
-  createLogger: () => ({ trace: vi.fn(), debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: doubles.logError, enter: vi.fn(), exit: vi.fn() }) }));
+const doubles = vi.hoisted(() => ({ add: vi.fn(), fire: vi.fn(), isFired: vi.fn(), report: vi.fn() }));
+vi.mock('../infra/daemon/diagnostics.js', () => ({ reportDaemonMessage: doubles.report }));
 vi.mock('../features/director/managerLifecycle.js', () => ({ addDirectorManager: doubles.add, fireDirectorManager: doubles.fire }));
 vi.mock('../infra/director/managerState.js', () => ({ DirectorManagerStateStore: class { isFired = doubles.isFired; } }));
 beforeEach(() => { vi.resetAllMocks(); doubles.isFired.mockResolvedValue(false); });
@@ -89,9 +88,13 @@ it('returns both lifecycle codes with one correlation ID and logs each cause und
     lifecycle: { codes: ['MANAGER_LIFECYCLE_BUSY', 'MANAGER_LIFECYCLE_CLEANUP_FAILED'], saved: false, correlationId: expect.any(String) } });
   if (reply.kind !== 'error' || reply.lifecycle === undefined) throw new Error('Expected lifecycle failure');
   expect(reply.message).not.toContain('/config');
-  expect(doubles.logError).toHaveBeenCalledExactlyOnceWith('Manager lifecycle lock failure', expect.objectContaining({
-    correlationId: reply.lifecycle.correlationId, managerId: f.managerId,
-    causes: [{ role: 'acquisition', message: 'File lock is held' }, { role: 'release', message: expect.stringContaining('release failed') }] }));
+  const id = reply.lifecycle.correlationId;
+  expect(doubles.report).toHaveBeenCalledOnce();
+  expect(String(doubles.report.mock.calls[0]![0]).split('\n')).toEqual([
+    `Manager lifecycle lock failure ${id}: manager=${f.managerId} codes=MANAGER_LIFECYCLE_BUSY,MANAGER_LIFECYCLE_CLEANUP_FAILED saved=false`,
+    `Manager lifecycle lock failure ${id}: acquisition: File lock is held`,
+    expect.stringMatching(new RegExp(`^Manager lifecycle lock failure ${id}: release: release failed`)),
+  ]);
 });
 
 it('logs a lifecycle release failure even when the request was cancelled', async () => {
@@ -102,8 +105,8 @@ it('logs a lifecycle release failure even when the request was cancelled', async
     throw new ManagerLifecycleError(['MANAGER_LIFECYCLE_CLEANUP_FAILED'], true, undefined, { cause: new FileLockReleaseError([new Error('release failed')]) });
   });
   await expect(f.owner.handle(f.turn, { kind: 'fire_director_manager', managerId: f.managerId }, controller.signal)).rejects.toThrow('cancelled');
-  expect(doubles.logError).toHaveBeenCalledExactlyOnceWith('Manager lifecycle lock failure', expect.objectContaining({ saved: true,
-    causes: [{ role: 'release', message: 'release failed' }] }));
+  expect(doubles.report).toHaveBeenCalledOnce();
+  expect(String(doubles.report.mock.calls[0]![0])).toMatch(/saved=true\n.*: release: release failed$/);
 });
 
 it('rechecks cancellation when a queued lifecycle request starts', async () => {
