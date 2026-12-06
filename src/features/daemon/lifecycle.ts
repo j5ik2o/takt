@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { open, realpath } from 'node:fs/promises';
+import { open, realpath, rm, stat } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -12,12 +12,16 @@ import { createLogger } from '../../shared/utils/debug.js';
 import { ensurePrivateDirectory } from '../../infra/daemon/privateFile.js';
 import { resolveDaemonConfigDirectory } from '../../infra/daemon/ipcEndpoint.js';
 import { connectConversationIpc } from './conversationReadiness.js';
+import { isMissing, listWatchEntries } from './watchers/files.js';
 import type { Socket } from 'node:net';
 
 const PROCESS_WAIT_MS = 5_000;
 // 子の終了猶予（5秒）に加え、強制終了・保存・watcher/IPC の後片付けを待つ。
 const STOP_WAIT_MS = 30_000;
 const PROCESS_POLL_MS = 50;
+// The daemon caps each startup log at 1 MiB, so keeping 20 bounds the directory at about 20 MiB (#220).
+const STARTUP_LOG_FILES = 20;
+const STARTUP_LOG_NAME = /^daemon-start-.+\.log$/;
 const log = createLogger('daemon');
 const io = () => ({ signal: new AbortController().signal, timeoutMs: PROCESS_WAIT_MS });
 export const daemonEntryPath = (): string => fileURLToPath(new URL('../../app/daemon/index.js', import.meta.url));
@@ -29,6 +33,23 @@ export const daemonEntryPath = (): string => fileURLToPath(new URL('../../app/da
 async function isCurrentInstallation(owner: DaemonOwner, cliPath: string): Promise<boolean> {
   if (owner.version !== packageVersion) return false;
   return owner.cliPath === cliPath || owner.cliPath === await realpath(cliPath);
+}
+
+/** Deletes the oldest startup logs so that at most `keep` remain. A concurrent starter may delete a file first. */
+async function removeOldStartupLogs(directory: string, keep: number): Promise<void> {
+  const names = (await listWatchEntries(directory)).map((entry) => entry.name).filter((name) => STARTUP_LOG_NAME.test(name));
+  if (names.length <= keep) return;
+  const entries = await Promise.all(names.map(async (name) => {
+    const path = join(directory, name);
+    const modified = await stat(path).then((stats) => stats.mtimeMs, (error: unknown) => {
+      if (isMissing(error)) return undefined;
+      throw error;
+    });
+    return { path, modified };
+  }));
+  const present = entries.filter((entry): entry is { path: string; modified: number } => entry.modified !== undefined);
+  present.sort((left, right) => right.modified - left.modified);
+  await Promise.all(present.slice(keep).map((entry) => rm(entry.path, { force: true })));
 }
 
 export async function stopDaemon(): Promise<void> {
@@ -84,6 +105,7 @@ export async function ensureDaemon(options?: { retainConnection: true }): Promis
   }
   const logs = join(directory, 'logs');
   await ensurePrivateDirectory(logs);
+  await removeOldStartupLogs(logs, STARTUP_LOG_FILES - 1);
   const descriptor = await open(join(logs, `daemon-start-${randomUUID()}.log`), 'wx', 0o600);
   let child: ReturnType<typeof spawn>;
   try {
