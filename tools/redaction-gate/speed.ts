@@ -1,6 +1,7 @@
 // Speed of design 8.3, through the public redactor (`createSensitiveTextStreamRedactor`) of each tree.
 //   tsx speed.ts gate   [--reps 3]          18 rows: 64→256 KiB ratio ≤ 4.32, 256 KiB ≤ 2.0 × base (best of 3)
 //   tsx speed.ts edge   [--rounds 3]        rows at the edge: candidate and base alternate, best of 5, three rounds
+//   tsx speed.ts recheck --only <shape> --write 4k|lines --preview yes|no   a gate row past 4.32, both sizes alternated
 //   tsx speed.ts source [--rounds 3]        "the source of going past 2.0": small writes, PEM inside jsonLog
 //   tsx speed.ts pair --pair a,b            5.3-4's seven shapes: two trees that differ only in the optimisation,
 //                                           output equal write by write, time ≤ 1.2 ×
@@ -122,6 +123,25 @@ function alternate(a: Impl, b: Impl, writesA: readonly string[], writesB: readon
   return { a: ra, b: rb, load: l };
 }
 
+/** A gate row past 4.32: base and candidate alternate at 64 and at 256 KiB, best of 5, three rounds (design 8.3). */
+function recheck(base: Impl, cand: Impl, rounds: number): void {
+  const write = arg('write', 'lines');
+  const preview = arg('preview', 'no') === 'yes';
+  for (const [name, head, line] of [...SHAPES, OPEN_233]) {
+    if (!wanted(name)) continue;
+    const w64 = writesOf(build(head, line, 64 * 1024), write);
+    const w256 = writesOf(build(head, line, 256 * 1024), write);
+    const m64 = alternate(cand, base, w64, w64, preview, rounds);
+    const m256 = alternate(cand, base, w256, w256, preview, rounds);
+    const ratio = Math.min(...m256.a) / Math.min(...m64.a);
+    record({
+      shape: name, write, preview, ratio, baseRatio: Math.min(...m256.b) / Math.min(...m64.b),
+      perRound: m256.a.map((x, i) => `${(x / m64.a[i]!).toFixed(2)}/${(m256.b[i]! / m64.b[i]!).toFixed(2)}`).join(' '),
+      vsBase: Math.min(...m256.a) / Math.min(...m256.b), ratioOk: ratio <= 4.32, load: Math.max(m64.load, m256.load),
+    });
+  }
+}
+
 function edge(base: Impl, cand: Impl, rounds: number): void {
   const cases: [string, boolean][] = [['gHeadJson', true], ['plainLog', false], ['plainLog', true], ['jsonLog', false], ['jsonLog', true], ['daemonEsc', false], ['daemonEsc', true]];
   for (const [name, preview] of cases) {
@@ -218,6 +238,7 @@ if (kind === 'pair') {
   const cand = await loadImpl(arg('candidate', 'candidate'));
   if (kind === 'gate') await gate(base, cand, Number(arg('reps', '3')));
   else if (kind === 'edge') edge(base, cand, rounds);
+  else if (kind === 'recheck') recheck(base, cand, rounds);
   else if (kind === 'source') source(base, cand, rounds);
   else throw new Error(`unknown kind ${kind}`);
 }

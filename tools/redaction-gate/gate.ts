@@ -1,6 +1,6 @@
 // The leak gate of design 8.1: base (e626fcce3) against a candidate, input by input, on every dimension.
 //   tsx gate.ts --candidate candidate|base|maskAll|mutant:<name>|module:<path> [--set gate|execution] [--group <g>] [--shard i/n]
-//               [--dims oneshot,stream,stdout,exec] [--limit n]
+//               [--dims oneshot,stream,stdout,exec] [--sample step:offset] [--limit n] [--tag name]
 // Writes .work/results/<candidate>-<set>-<group>-<shard>.json. A rig error (an adapter that does not compose the public
 // output, a tag that cannot be placed, a divergent display) stops the run.
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -95,7 +95,11 @@ export async function main(): Promise<void> {
   const base = await loadImpl('base');
   const cand = await candidateImpl(candidateName, base);
   const display = dims.has('stdout') ? await loadDisplay() : undefined;
-  const cases = casesOf(set, only).filter((_, i) => i % sn === si).slice(0, limit);
+  // `--sample step:offset` keeps the inputs whose index in the full list (group order, as casesOf builds it) is offset
+  // modulo step. No random draw: the rule alone picks the same inputs again, and the rest of the list is what remains.
+  const [step, offset] = (arg('sample', '1:0')!).split(':').map(Number) as [number, number];
+  const sampled = casesOf(set, only).filter((_, i) => i % step === offset);
+  const cases = sampled.filter((_, i) => i % sn === si).slice(0, limit);
 
   const t0 = Date.now();
   const loadStart = loadavg()[0]!;
@@ -138,7 +142,8 @@ export async function main(): Promise<void> {
   }
   if (unfaithful > 0) throw new Error(`rig error: the commit adapter does not compose the public redactor on ${unfaithful} inputs`);
   const result = {
-    candidate: candidateName, set, group: only ?? 'all', shard: `${si}/${sn}`, processed: cases.length,
+    candidate: candidateName, set, group: only ?? 'all', shard: `${si}/${sn}`, processed: cases.length, dims: [...dims],
+    sample: { step, offset, rule: 'index in casesOf(set, group) modulo step equals offset; then index modulo shards' },
     ms: Date.now() - t0, load: { start: loadStart, end: loadavg()[0]! }, perDim, perFamily, ids,
   };
   const dir = join(WORK, 'results');
