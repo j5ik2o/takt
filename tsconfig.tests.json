@@ -557,6 +557,7 @@
     "src/__tests__/it-progress-notes-final-answer.test.ts",
     "src/__tests__/it-project-execution-entrypoints.test.ts",
     "src/__tests__/it-project-execution-lock.test.ts",
+    "src/__tests__/it-real-git-config-guard.test.ts",
     "src/__tests__/it-real-user-home-guard.test.ts",
     "src/__tests__/it-report-generation-index.test.ts",
     "src/__tests__/it-report-inheritance-task-resume.test.ts",

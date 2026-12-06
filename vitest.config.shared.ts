@@ -89,7 +89,7 @@ export const commonSrcTestConfig = {
   environment: 'node',
   globals: false,
   reporters: ['dot'],
-  setupFiles: ['scripts/test-child-isolation.cjs', 'scripts/test-notification-silence.cjs', 'src/__tests__/test-setup.ts'],
+  setupFiles: ['scripts/test-child-isolation.cjs', 'scripts/test-notification-silence.cjs', 'scripts/test-real-git-config-watch.mjs', 'src/__tests__/test-setup.ts'],
   testTimeout,
   // Vitest's default, spelled out so that TEST_TIME_FACTOR reaches it.
   hookTimeout: scaledMs(10_000),
