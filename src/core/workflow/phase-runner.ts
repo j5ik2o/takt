@@ -143,6 +143,8 @@ export interface StatusJudgmentPhaseContext extends BasePhaseRunnerContext {
   reportsRootDir?: string;
   /** Exact resume snapshot consumer mapping used by the shared report resolver. */
   resumeReportConsumerKey?: string;
+  /** When set, only these reports were written by this attempt; any other report counts as missing. */
+  judgmentReportNames?: ReadonlySet<string>;
   resolveStepProviderModel: (step: WorkflowStep) => StepProviderInfo;
   /** Callback for Phase 3 internal stage logging */
   onJudgeStage?: (

@@ -647,6 +647,8 @@ export interface FallbackContext {
   stepName: string;
   reportDir: string;
   origin: FallbackOperationOrigin;
+  /** The previous attempt's own Phase 3 hit the limit, so its reports may be stale for the retry. */
+  judgmentRateLimited?: true;
 }
 
 export interface RateLimitFallbackState {

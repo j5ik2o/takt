@@ -196,6 +196,9 @@ export interface NdjsonPhaseJudgeStage {
   stage: 1 | 2 | 3;
   method: 'structured_output' | 'phase3_tag' | 'ai_judge';
   status: 'done' | 'error' | 'skipped';
+  failureKind?: 'rate_limited';
+  provider?: string;
+  model?: string;
   instruction: string;
   response: string;
   timestamp: string;

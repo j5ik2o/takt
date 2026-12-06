@@ -391,6 +391,7 @@ function buildJudgeStageAttributes(params: JudgeStageSpanParams): Attributes {
     'takt.judge.stage': params.entry.stage,
     'takt.judge.method': params.entry.method,
     'takt.judge.status': params.entry.status,
+    'takt.judge.failure_kind': params.entry.failureKind,
     'takt.judge.instruction': sanitizeSpanText(params.sanitizeText, params.entry.instruction),
     'takt.judge.response': sanitizeSpanText(params.sanitizeText, params.entry.response),
   });
