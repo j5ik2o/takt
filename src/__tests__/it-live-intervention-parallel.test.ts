@@ -234,6 +234,58 @@ describe('ParallelRunner live intervention integration', () => {
     });
   });
 
+  it('keeps a reviewer on its rate limit fallback across a restart and moves it past every candidate it used (#379)', async () => {
+    const store = new LiveInterventionFileStore(projectCwd, REPORT_DIR);
+    const codexTurn = createDeferred<AgentResponse>();
+    const codexTurnStarted = createDeferred<void>();
+    const limited = (persona: string): AgentResponse => makeResponse({
+      persona,
+      status: 'rate_limited',
+      content: '',
+      errorKind: 'rate_limit',
+      rateLimitInfo: { provider: 'mock', detectedAt: new Date('2026-12-06T00:00:00.000Z'), source: 'sdk_error' },
+    });
+    const providers: string[] = [];
+    vi.mocked(runAgent).mockImplementation(async (persona, instruction, options) => {
+      markProviderDispatch(persona, instruction, options);
+      const provider = options.resolvedExecution?.provider ?? options.resolvedProvider ?? '(none)';
+      const name = persona === '../personas/a.md' ? 'a' : 'b';
+      providers.push(`${name}:${provider}`);
+      if (name === 'b') return makeResponse({ persona: name, content: 'b done' });
+      if (provider === 'codex' && providers.filter((entry) => entry === 'a:codex').length === 1) {
+        codexTurnStarted.resolve();
+        return codexTurn.promise;
+      }
+      return provider === 'opencode' ? makeResponse({ persona: name, content: 'a done' }) : limited(name);
+    });
+    const config: WorkflowConfig = {
+      name: 'live-intervention-parallel-rate-limit',
+      maxSteps: 10,
+      initialStep: 'reviewers',
+      steps: [makeStep('reviewers', {
+        concurrency: 1,
+        parallel: [
+          makeStep('a', { rules: [makeRule('approved', 'COMPLETE')] }),
+          makeStep('b', { rules: [makeRule('approved', 'COMPLETE')] }),
+        ],
+        rules: [makeRule('all("approved")', 'COMPLETE')],
+      })],
+    };
+
+    engine = new WorkflowEngine(config, projectCwd, 'test task', {
+      ...createEngineOptions(projectCwd, store),
+      rateLimitFallback: { switchChain: [{ provider: 'codex', model: 'gpt-5' }, { provider: 'opencode', model: 'opencode/big-pickle' }] },
+    });
+    const runPromise = engine.run();
+    await codexTurnStarted.promise;
+    await store.issue('restart while a runs on its fallback', '2026-12-06T00:00:00.000Z');
+    codexTurn.resolve(limited('a'));
+    const state = await runPromise;
+
+    expect(state.status).toBe('completed');
+    expect(providers).toEqual(['a:mock', 'b:mock', 'a:codex', 'a:codex', 'b:mock', 'a:opencode']);
+  });
+
   it('delivers a completed gate failure with a live instruction only to its own sub-step', async () => {
     const store = new LiveInterventionFileStore(projectCwd, REPORT_DIR);
     const firstInstruction = 'Revise the parallel implementation';

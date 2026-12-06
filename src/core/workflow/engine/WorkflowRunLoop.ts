@@ -1,6 +1,5 @@
 import type { PreparedStepInstruction } from '../instruction/prepared-instruction.js';
 import { createLogger, getErrorMessage } from '../../../shared/utils/index.js';
-import { RATE_LIMIT_ERROR_MESSAGE } from '../../models/response.js';
 import type {
   AgentResponse,
   FallbackContext,
@@ -45,6 +44,7 @@ import type { WorkflowCallExecutionToken } from './WorkflowCallRunner.js';
 import { requireWorkflowResumeStackSnapshot } from '../run/resume-point.js';
 import { createRunFailure } from '../run/run-failure.js';
 import {
+  createFallbackContext,
   fallbackContextForOperation,
   pickNextFallbackProvider,
   sameFallbackProvider,
@@ -374,18 +374,14 @@ function buildFallbackContext(
   if (!current.provider) {
     throw new Error(`Step "${step.name}" has no resolved provider for rate limit fallback`);
   }
-  return {
-    reason: 'rate_limited',
-    reasonDetail: RATE_LIMIT_ERROR_MESSAGE,
-    originalIteration,
-    previousProvider: current.provider,
-    ...(current.model !== undefined ? { previousModel: current.model } : {}),
-    currentProvider: fallback.provider,
-    ...(fallback.model !== undefined ? { currentModel: fallback.model } : {}),
+  return createFallbackContext({
     stepName: step.name,
     reportDir: deps.getReportDir(),
+    originalIteration,
     origin,
-  };
+    previous: toFallbackProvider(current),
+    next: fallback,
+  });
 }
 
 function withFallbackRuntime(
@@ -762,6 +758,19 @@ function prepareRateLimitFallback(
   return { queued: true };
 }
 
+/** A parallel step that ran out of fallback candidates announces its rate limit here, once. */
+function abortTerminalStep(
+  deps: WorkflowRunLoopDeps,
+  step: WorkflowStep,
+  result: StepRunResult,
+  terminalAbort: NonNullable<StepRunResult['terminalAbort']>,
+): WorkflowAbortResult {
+  if (terminalAbort.kind === 'rate_limited') {
+    deps.emit('step:rate_limited', step, result.response, result.response.rateLimitInfo);
+  }
+  return abortWorkflow(deps, terminalAbort.kind, terminalAbort.reason);
+}
+
 function requireNextStep(step: WorkflowStep, transition: WorkflowRuleTransition): string {
   if (transition.nextStep) {
     return transition.nextStep;
@@ -1082,7 +1091,7 @@ async function runWorkflowToCompletionCore(deps: WorkflowRunLoopDeps): Promise<W
       }
 
       if (result.terminalAbort !== undefined) {
-        abort = abortWorkflow(deps, result.terminalAbort.kind, result.terminalAbort.reason);
+        abort = abortTerminalStep(deps, step, result, result.terminalAbort);
         break;
       }
 
@@ -1474,7 +1483,7 @@ async function runSingleWorkflowIterationCore(deps: WorkflowRunLoopDeps): Promis
   }
 
   if (result.terminalAbort !== undefined) {
-    const abort = abortWorkflow(deps, result.terminalAbort.kind, result.terminalAbort.reason);
+    const abort = abortTerminalStep(deps, step, result, result.terminalAbort);
     return { response, nextStep: ABORT_STEP, isComplete: true, loopDetected: loopCheck.isLoop, abort };
   }
 
