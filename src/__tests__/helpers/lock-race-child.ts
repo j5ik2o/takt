@@ -5,6 +5,7 @@ import { withWorkspaceEpicLock } from '../../infra/epics/lock.js';
 import { withGoalExecutionLock } from '../../infra/goals/execution-lock.js';
 import { withGoalRecordLock } from '../../infra/goals/goal-lock.js';
 import { TaskStore } from '../../infra/task/store.js';
+import { withSqliteLocks } from '../../infra/locks/acquireAsync.js';
 import { useLockImplementationInThisProcess, type LockRaceRoots } from './lock-roots.js';
 
 const [scenario, roleArgument, directoryArgument, serializedRoots] = process.argv.slice(2);
@@ -34,7 +35,14 @@ const scenarios: Record<string, () => unknown> = {
   'private-file-sync-goal-execution': () => withGoalExecutionLock(roots.repository, critical),
   'file-lock-goal-record': () => withGoalRecordLock(roots.repository, roots.goalId, critical),
   'file-lock-direct-create-tasks': () => new TaskStore(roots.repository).update(() => { critical(); return undefined; }),
+  // The asynchronous entry the daemon uses for the same keys; LOCK_RACE_IMMEDIATE tries once without waiting.
+  'async-tasks': () => withSqliteLocks(roots.repository, [{ kind: 'tasks' }], async () => critical(), asyncOptions()),
+  'async-goal-execution': () => withSqliteLocks(roots.repository, [{ kind: 'goal-execution' }], async () => critical(), asyncOptions()),
 };
+
+function asyncOptions() {
+  return { signal: new AbortController().signal, timeoutMs: 20_000, ...(process.env.LOCK_RACE_IMMEDIATE === '1' ? { failIfLocked: true as const } : {}) };
+}
 
 try {
   useLockImplementationInThisProcess();
