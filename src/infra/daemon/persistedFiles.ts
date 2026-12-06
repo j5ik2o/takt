@@ -255,8 +255,10 @@ export class DaemonPersistedFiles {
    */
   async markGoalTaskCompletionPublished(repositoryDirectory: string, identity: GoalTaskCompletionIdentity): Promise<boolean> {
     const path = join(repositoryDirectory, '.takt', 'tasks.yaml');
-    const lock = new FileAsyncLock();
-    return lock.exclusive(`${path}.lock`, async () => {
+    const lockTasks = <T>(action: () => Promise<T>): Promise<T> => sqliteLocksEnabled()
+      ? withSqliteLocks(repositoryDirectory, [{ kind: 'tasks' }], action, { signal: new AbortController().signal, timeoutMs: 5000 })
+      : new FileAsyncLock().exclusive(`${path}.lock`, action, { signal: new AbortController().signal, timeoutMs: 5000 });
+    return lockTasks(async () => {
       const content = await readEntirePrivateFile(path);
       if (content === undefined) return false;
       const document = parseYamlDocument(content.toString('utf8'), { warningPolicy: 'suppress' });
@@ -334,7 +336,7 @@ export class DaemonPersistedFiles {
       }
       await writePrivateFile(path, rewritten);
       return true;
-    }, { signal: new AbortController().signal, timeoutMs: 5000 });
+    });
   }
 
   async readInboxEvent(repositoryDirectory: string, name: string) {

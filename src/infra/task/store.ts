@@ -3,7 +3,9 @@ import * as path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { stringify as stringifyYaml } from 'yaml';
 import { parseYaml } from '../../shared/utils/yaml.js';
-import { isRecordedProcessAlive, withFileLock, type FileLockAcquisitionErrorHandler } from '../fs/file-lock.js';
+import { fileLockTimeoutError, FILE_LOCK_TIMEOUT_MS, isRecordedProcessAlive, withFileLock, type FileLockAcquisitionErrorHandler } from '../fs/file-lock.js';
+import { sqliteLocksEnabled } from '../../shared/utils/sqlite-lock-activation.js';
+import { withSqliteLockSync } from '../locks/acquireSync.js';
 import { TasksFileSchema, serializeTasksFileData, type TaskRecord, type TasksFileData } from './schema.js';
 import { normalizePersistedTasksFile } from './taskConfigSerialization.js';
 import { createLogger } from '../../shared/utils/index.js';
@@ -294,7 +296,13 @@ export class TaskStore {
     this.locked = true;
     try {
       this.ensureDirs();
-      return withFileLock(this.lockFile, fn, { onAcquisitionError: onAcquisitionError ?? this.onAcquisitionError, directCreate: true });
+      const handler = onAcquisitionError ?? this.onAcquisitionError;
+      if (sqliteLocksEnabled()) {
+        return withSqliteLockSync(this.projectDir, { kind: 'tasks' }, fn, {
+          timeoutMs: FILE_LOCK_TIMEOUT_MS, timeoutError: () => fileLockTimeoutError(this.lockFile), onAcquisitionError: handler,
+        });
+      }
+      return withFileLock(this.lockFile, fn, { onAcquisitionError: handler, directCreate: true });
     } finally {
       this.locked = false;
     }
