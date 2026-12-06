@@ -15,7 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
-          fetch-depth: 3
+          fetch-depth: 5
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
@@ -25,9 +25,9 @@ jobs:
         run: |
           $candidate = '57a6b0d98245ad322bad29b71633736e26490c6d'
           $baseline = 'b3990700bc5ff51a4ba7e7f232b15407d8276cd6'
-          if ((git rev-parse 'HEAD^') -ne $candidate -or (git rev-parse "$candidate^") -ne $baseline) {
-            throw 'Unexpected candidate ancestry'
-          }
+          git merge-base --is-ancestor $candidate HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Candidate is not an ancestor of HEAD' }
+          if ((git rev-parse "$candidate^") -ne $baseline) { throw 'Unexpected baseline parent' }
           git diff --exit-code $candidate HEAD -- . ':(exclude).github/workflows/windows-review-copilot-stdin.yml'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - run: npm ci --ignore-scripts --no-audit --no-fund
@@ -36,7 +36,7 @@ jobs:
         shell: pwsh
         run: |
           $probeScript = @'
-          import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+          import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
           import { tmpdir } from 'node:os';
           import { join } from 'node:path';
           import { pathToFileURL } from 'node:url';
@@ -47,7 +47,6 @@ jobs:
 
           const workDir = mkdtempSync(join(tmpdir(), 'takt-win-copilot-probe-'));
           const binDir = join(workDir, 'bin');
-          const { mkdirSync } = await import('node:fs');
           mkdirSync(binDir, { recursive: true });
 
           const mockJs = join(binDir, 'mock-copilot.mjs');
@@ -65,7 +64,7 @@ jobs:
           if (process.env.TAKT_PROBE_OUT) {
             writeFileSync(process.env.TAKT_PROBE_OUT, JSON.stringify(record), 'utf8');
           }
-          process.stdout.write(JSON.stringify({ type: 'assistant.message', data: { content: 'ok' } }) + '\\n');
+          process.stdout.write(JSON.stringify({ type: 'assistant.message', data: { content: JSON.stringify(record) } }) + '\\n');
           process.stdout.write(JSON.stringify({ type: 'result', sessionId: 'win-probe-1', exitCode: 0 }) + '\\n');
           `,
             'utf8',
@@ -107,10 +106,10 @@ jobs:
             if (mode === 'baseline') {
               const c = cases[0];
               const outFile = join(workDir, 'baseline.json');
+              process.env.TAKT_PROBE_OUT = outFile;
               const res = await callCopilot('coder', c.prompt, {
                 cwd: workDir,
                 systemPrompt: c.systemPrompt,
-                childProcessEnv: { TAKT_PROBE_OUT: outFile },
               });
               console.log('BASELINE_RESULT:', JSON.stringify({ case: c.name, status: res.status, error: res.error, content: res.content }));
               if (res.status !== 'error') {
@@ -123,10 +122,10 @@ jobs:
               const c = cases[i];
               const expectedStdin = c.systemPrompt ? `${c.systemPrompt}\n\n${c.prompt}` : c.prompt;
               const outFile = join(workDir, `case-${i}.json`);
+              process.env.TAKT_PROBE_OUT = outFile;
               const res = await callCopilot('coder', c.prompt, {
                 cwd: workDir,
                 ...(c.systemPrompt ? { systemPrompt: c.systemPrompt } : {}),
-                childProcessEnv: { TAKT_PROBE_OUT: outFile },
               });
               if (res.status !== 'done') {
                 throw new Error(`Case "${c.name}" failed: status=${res.status} error=${res.error ?? res.content}`);
