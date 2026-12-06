@@ -73,7 +73,9 @@ describe('CLI errors carry the running takt version', () => {
 
     const output = result.stdout + result.stderr;
     expect(result.status, output).toBe(1);
-    expect(lineContaining(output, 'Configuration error').endsWith(` ${note}`), output).toBe(true);
+    const line = lineContaining(output, '[ERROR]');
+    expect(line).toContain('"language"');
+    expect(line.endsWith(` ${note}`), output).toBe(true);
     expect(output).not.toContain('0.0.0-cwd-decoy');
   });
 
