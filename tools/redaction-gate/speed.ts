@@ -242,6 +242,7 @@ if (kind === 'pair') {
   else if (kind === 'source') source(base, cand, rounds);
   else throw new Error(`unknown kind ${kind}`);
 }
+if (onlyAt >= 0 && rows.length === 0) throw new Error(`--only ${process.argv[onlyAt + 1]} matched no ${kind} shape`);
 const fmt = (v: string | number | boolean) => (typeof v === 'number' ? (Number.isInteger(v) ? String(v) : v.toFixed(v < 10 ? 3 : 1)) : String(v));
 const cols = [...new Set(rows.flatMap((r) => Object.keys(r)))];
 console.log(`| ${cols.join(' | ')} |\n|${cols.map(() => '---').join('|')}|`);
