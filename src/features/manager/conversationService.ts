@@ -19,7 +19,7 @@ import type { ConversationRuntime } from './conversationRuntime.js';
 import type { ManagerTurnInput } from './turnExecutor.js';
 import type { IdentifiedToolActivityEvent } from '../../shared/tool-activity/types.js';
 import { conversationId } from '../../infra/conversations/identity.js';
-import { withManagerLifecycleLock } from '../../infra/conversations/managerLifecycleLock.js';
+import { GoalRegistrationConflictError, registerGoalAtBoundary } from '../../infra/goals/registrationBoundary.js';
 import { resolveCurrentManagerAssignment, resolveAssignedProjectRoot, findAssignedGoalRepository } from './assignment.js';
 import { validateManagerSummary } from './turnResponse.js';
 import { ConversationError, conversationErrorResult } from './conversationErrors.js';
@@ -28,7 +28,7 @@ import { listDirectorManagers, resolveDirectorManager } from '../director/manage
 import { CLEAR_COMMAND } from './conversationCommands.js';
 import { GoalStore } from '../../infra/goals/store.js';
 import type { Goal } from '../../infra/goals/schema.js';
-import { hasGoalRegistrationArtifacts, registerReservedGoal, reverifyReservedGoal } from '../../infra/goals/service.js';
+import { hasGoalRegistrationArtifacts } from '../../infra/goals/service.js';
 import { validateGoalBranchReferences } from '../../infra/goals/git.js';
 import { setGoalExecutionStatus } from '../../infra/goals/execution.js';
 import { GoalExecutionSavedError, throwGoalExecutionSavedError } from '../../infra/goals/goalExecutionSavedError.js';
@@ -244,12 +244,31 @@ export function createConversationTurnService(configDirectory: string, runtime: 
               }
               io.signal.throwIfAborted();
               const repositoryDirectory = await realpath(reservation.repositoryDirectory);
-              const managerId = conversationId({ kind: 'repository', repositoryDirectory });
-              const goal = await withManagerLifecycleLock(configDirectory, managerId, io.signal,
-                () => (command.reverifyRegistration ? reverifyReservedGoal : registerReservedGoal)({ ...priorPending.summary,
-                  ...(assignment.kind === 'daemon' ? { creationOrigin: 'director' as const,
-                    directorProposal: { conversationId: input.turn.conversationId, revision: reservation.revision } } : { creationOrigin: 'manager' as const }),
-                  cwd: repositoryDirectory, id: reservation.goalId }, io.signal));
+              const approvalRevision = reservation.revision;
+              const expectedManagerId = assignment.kind === 'daemon'
+                ? reservation.managerId ?? conversationId({ kind: 'repository', repositoryDirectory })
+                : input.turn.conversationId;
+              const assertReservationCurrent = (): void => {
+                const current = state.current;
+                if (current.approval?.state !== 'reserved' || current.approval.revision !== approvalRevision
+                  || current.approval.goalId !== reservation.goalId || current.pending?.revision !== approvalRevision
+                  || current.revision !== approvalRevision) {
+                  throw new GoalRegistrationConflictError('stale_approval_revision', 'Approval revision changed during registration');
+                }
+              };
+              const registrationInput = { ...priorPending.summary,
+                ...(assignment.kind === 'daemon' ? { creationOrigin: 'director' as const,
+                  directorProposal: { conversationId: input.turn.conversationId, revision: reservation.revision } } : { creationOrigin: 'manager' as const }),
+                cwd: repositoryDirectory, id: reservation.goalId };
+              const goal = await registerGoalAtBoundary({
+                mode: command.reverifyRegistration ? 'reverify' : 'reserved',
+                input: registrationInput,
+                commit: {
+                  kind: assignment.kind === 'daemon' ? 'conversation_director' : 'conversation_manager',
+                  configDirectory, expectedManagerId, expectedApprovalRevision: approvalRevision, assertReservationCurrent,
+                },
+                signal: io.signal,
+              });
               return { kind: 'completed', result: { kind: 'goal_registered', goal }, change: state.change({
                 approval: { ...reservation, state: 'registered' }, proposal: { revision: nextRevision(state.current.revision), pending: null },
               }) };
@@ -262,6 +281,11 @@ export function createConversationTurnService(configDirectory: string, runtime: 
                 } catch (reconciliationError) {
                   throw new Error(`Goal registration failed: ${String(error)}; reservation reconciliation failed: ${String(reconciliationError)}`, { cause: error });
                 }
+              }
+              if (error instanceof GoalRegistrationConflictError) {
+                // Map the boundary's structured conflicts to the conversation contract.
+                if (error.reason === 'assignment_changed' || error.reason === 'manager_fired') throw new ConversationError('invalid_assignment');
+                if (error.reason === 'stale_approval_revision') throw new ConversationError('stale_summary');
               }
               throw error;
             }
