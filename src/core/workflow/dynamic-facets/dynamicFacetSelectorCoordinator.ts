@@ -16,6 +16,7 @@ import { recordAgentUsageEvent } from '../engine/agent-usage-event.js';
 import { buildDynamicParallelSelectionIdentityFromPath } from '../dynamic-parallel/identity.js';
 import {
   createSelectorContract,
+  createSelectorRedactor,
   describeSelectorError,
   SELECTOR_READ_ONLY_TOOLS,
   validateSelectorResponse,
@@ -28,10 +29,7 @@ import { resolveSelectorReportNames } from '../dynamic-parallel/selector-input.j
 import { composeDynamicFacets, type FixedFacets } from './dynamicFacetComposer.js';
 import type { DynamicFacetSelectionStore } from './dynamicFacetSelectionStore.js';
 import { truncateUtf8 } from '../../../shared/utils/utf8.js';
-import {
-  createBoundedSensitiveValues,
-  sanitizeSensitiveTextWithKnownValues,
-} from '../../../shared/utils/sensitiveText.js';
+import { createBoundedSensitiveValues } from '../../../shared/utils/sensitiveText.js';
 import { SelectorInputReader } from '../dynamic-parallel/selector-input-reader.js';
 import type {
   ProviderActivityCallback,
@@ -76,6 +74,7 @@ export interface DynamicFacetSelectionResult {
   readonly selectedIds: readonly string[];
   readonly effectivePolicyContents: readonly string[];
   readonly effectiveKnowledgeContents: readonly string[];
+  readonly machineCheckIds: readonly string[];
   readonly snapshot: DynamicFacetSelectionSnapshot;
 }
 
@@ -158,7 +157,7 @@ export class DynamicFacetSelectorCoordinator {
       targetAgentPrompt,
       candidates: pool.candidates.map((candidate) => ({ id: candidate.id, description: candidate.description })),
     });
-    const redact = (text: string): string => sanitizeSensitiveTextWithKnownValues(text, sensitiveValues);
+    const redact = createSelectorRedactor(sensitiveValues.values);
 
     let response: AgentResponse | undefined;
     let selectorResult: ReturnType<typeof validateSelectorResponse>;
@@ -304,10 +303,19 @@ export class DynamicFacetSelectorCoordinator {
       knowledgeContents: step.knowledgeContents ?? [],
     };
     const composed = composeDynamicFacets(pool, selectedIds, fixed);
+    const selectedIdSet = new Set(selectedIds);
+    const machineCheckIds = new Set((step.policyContents ?? []).flatMap((content) => content.machineCheckIds ?? []));
+    for (const candidate of pool.candidates) {
+      if (!selectedIdSet.has(candidate.id)) continue;
+      for (const content of candidate.resolvedPolicyContents) {
+        for (const id of content.machineCheckIds ?? []) machineCheckIds.add(id);
+      }
+    }
     return {
       selectedIds,
       effectivePolicyContents: composed.policyContents,
       effectiveKnowledgeContents: composed.knowledgeContents,
+      machineCheckIds: [...machineCheckIds],
       snapshot,
     };
   }

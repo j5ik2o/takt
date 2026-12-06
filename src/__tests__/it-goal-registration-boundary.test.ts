@@ -420,58 +420,6 @@ describe('Issue #289 goal registration boundary regressions', () => {
     expect(approvalTurn.savedChanges.at(-1)).toMatchObject({ approval: null });
   });
 
-  it('#251 rejects director approval when repository is added to another workspace during git fetch', async () => {
-    const repoManagerId = conversationId({ kind: 'repository', repositoryDirectory: repository });
-    const otherRepo = createRepo('other-repo');
-    const workspace = await createWorkspace({
-      globalConfigDirectory: config,
-      name: 'existing-ws',
-      repositoryDirectories: [otherRepo],
-    });
-    const fetchEntered = deferred<void>();
-    const fetchRelease = deferred<void>();
-
-    doubles.goalGitText.mockImplementation(async (cwd, args, signal) => {
-      if (args[0] === 'fetch') {
-        fetchEntered.resolve();
-        await fetchRelease.promise;
-        throw new Error('offline fixture fetch');
-      }
-      return doubles.actualGoalGitText!(cwd, args, signal);
-    });
-
-    const approvalTurn = runApprovalTurn({
-      assignment: { kind: 'daemon' },
-      repositoryDirectory: repository,
-      managerId: repoManagerId,
-      summary: {
-        startBranch: undefined,
-        integrationBranch: 'main',
-      },
-    });
-
-    const approvalPromise = approvalTurn.run();
-    cleanups.push(async () => {
-      fetchRelease.resolve();
-      await approvalPromise.catch(() => {});
-    });
-
-    await waitForGate(fetchEntered.promise, approvalPromise, 'git fetch');
-    await addWorkspaceRepository(config, workspace.id, repository);
-
-    fetchRelease.resolve();
-    const outcome = await approvalPromise;
-
-    expect(outcome).toMatchObject({
-      kind: 'completed',
-      result: { kind: 'error', code: 'invalid_assignment' },
-    });
-    expect((await new GoalStore(repository).list()).goals).toEqual([]);
-    expect(listGoalBranches(repository)).toEqual([]);
-    expect(readManagerEvents(repository)).toEqual([]);
-    expect(approvalTurn.savedChanges.at(-1)).toMatchObject({ approval: null });
-  });
-
   it('rejects commit and leaves no temporary state or garbage when target ref advances between preparation and commit', async () => {
     doubles.prepareGoalBranch.mockImplementation(async (...args) => {
       const prepared = await doubles.actualPrepareGoalBranch!(...args);

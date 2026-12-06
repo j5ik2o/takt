@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { isDirectorDelegation, type ManagerDelegationRef, type ManagerResultEvent } from '../../core/daemon/managerResult.js';
 import { assertDirectorManagerHumanMessage, isDirectorHumanInstruction } from '../../core/daemon/directorAuthorization.js';
 import { getErrorMessage } from '../../shared/utils/error.js';
+import { currentIpcTiming } from '../../shared/utils/ipc-request-timing.js';
 import type { AcceptedEvent, Admission, ControlEvent, ControlReceipt, EventInput } from '../../core/daemon/events.js';
 import type { ConversationSnapshot, RuntimeMessage, TurnIdentity, TurnOutcome, TurnResult } from '../../core/daemon/messages.js';
 import type {
@@ -117,7 +119,13 @@ export class DaemonDispatcher implements DaemonIngress, DaemonBus {
 
   snapshot(conversationId: string, request?: { toolHistory: boolean; capture?: (snapshot: ConversationSnapshot) => void }): Promise<ConversationSnapshot> {
     const response = reply<ConversationSnapshot>();
-    this.send({ kind: 'snapshot', conversationId, toolHistory: request?.toolHistory === true, capture: request?.capture, reply: response });
+    const timing = currentIpcTiming();
+    timing?.mark('dispatcherQueued');
+    const notice: DispatcherNotice = { kind: 'snapshot', conversationId, toolHistory: request?.toolHistory === true,
+      capture: request?.capture, reply: response, timing };
+    // Mailbox processing can launch unrelated effects. Restore timing only for this notice's read.
+    if (timing === undefined) this.send(notice);
+    else timing.runWithoutTracking(() => this.send(notice));
     return response.promise;
   }
 
@@ -204,13 +212,17 @@ export class DaemonDispatcher implements DaemonIngress, DaemonBus {
       case 'result_settled':
       case 'result_committed': this.resultCompleted(notice, effects); break;
       case 'snapshot': {
-        const { conversationId, reply: response } = notice;
+        const { conversationId, reply: response, timing } = notice;
         const id = ++this.nextId;
         this.ancillaryEffects.add(id);
-        effects.push(effect(() => this.dependencies.conversations.snapshot(conversationId, { toolHistory: notice.toolHistory, capture: (snapshot) => {
+        const read = () => this.dependencies.conversations.snapshot(conversationId, { toolHistory: notice.toolHistory, capture: (snapshot) => {
           snapshot.queuedMessageCount = this.queues.pending(conversationId).filter((event) => event.lane === 'human' && event.operationId !== snapshot.operationId).length;
           notice.capture?.(snapshot);
-        } }), (result) => ({ kind: 'snapshot_read', id, conversationId, reply: response, result })));
+        } });
+        effects.push(effect(() => {
+          timing?.mark('dispatcherReadStarted');
+          return timing === undefined ? read() : timing.run(read);
+        }, (result) => ({ kind: 'snapshot_read', id, conversationId, reply: response, result })));
         break;
       }
       case 'snapshot_read': {
@@ -326,7 +338,15 @@ export class DaemonDispatcher implements DaemonIngress, DaemonBus {
     // A delegation result is part of settling an already accepted request, including at shutdown.
     if (this.shutdown !== undefined && !settlementEvent) { response.reply.resolve({ kind: 'rejected', reason: 'stopping' }); return; }
     const duplicate = this.admissions.get(this.requestKey(input)) ?? this.eventAdmissions.get(input.eventId);
-    if (duplicate !== undefined) { response.reply = duplicate.reply; return; }
+    if (duplicate !== undefined) {
+      if (input.event.kind === 'director_message' && input.event.registration !== undefined
+        && !isDeepStrictEqual(duplicate.event.event, input.event)) {
+        response.reply.resolve({ kind: 'rejected', reason: 'storage' });
+        return;
+      }
+      response.reply = duplicate.reply;
+      return;
+    }
     const event: AcceptedEvent = {
       ...input, operationId: notice.operationId, acceptedSequence: ++this.sequence,
       lane: input.event.kind === 'human_command' || input.event.kind === 'inquiry_answer' ? 'human' : 'other',
@@ -506,7 +526,9 @@ export class DaemonDispatcher implements DaemonIngress, DaemonBus {
     const id = ++this.nextId;
     active.requests.set(id, response);
     const requestSignal = AbortSignal.any([signal, active.abort.signal, active.requestAbort.signal]);
-    const context = event.kind === 'manager_result' && request.kind === 'notify_director' ? [event] as const
+    const context = request.kind === 'handoff_director_goal' && event.kind === 'human_command' && event.command.kind === 'approve_summary'
+      ? [{ kind: 'human_approval', revision: event.command.revision }] as const
+      : event.kind === 'manager_result' && request.kind === 'notify_director' ? [event] as const
       : request.kind === 'accept_director_message' && request.origin === 'human' && isDirectorHumanInstruction(active.event)
         ? [{ kind: 'human_instruction', occurredAt: active.event.occurredAt }] as const : [];
     effects.push(effect(() => this.dependencies.stateRequests.handle(turn, request, requestSignal, ...context),
@@ -520,7 +542,8 @@ export class DaemonDispatcher implements DaemonIngress, DaemonBus {
       outcome = { ...outcome, result: { kind: 'notice', message: '' } };
     }
     if (!preserveOutcome && outcome.kind === 'interrupted' && active.event.lane === 'other'
-      && (active.interruption === 'shutdown' || active.interruption === 'restart')) {
+      && (active.interruption === 'shutdown' || active.interruption === 'restart')
+      && !(event.kind === 'director_message' && event.registration !== undefined)) {
       outcome = { kind: 'deferred' };
     }
     if (!preserveOutcome && outcome.kind === 'interrupted' && outcome.change?.interruptedMessage === undefined

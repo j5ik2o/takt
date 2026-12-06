@@ -65,6 +65,7 @@ const NORMAL_TOOL_NAMES = [
   'takt_record_goal_work_log',
   'takt_recover_goal_task',
   'takt_refresh_epic_targets',
+  'takt_register_director_goal',
   'takt_reject_goal_proposal',
   'takt_reject_goal_registration',
   'takt_remove_epic_member',

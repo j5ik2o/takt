@@ -91,7 +91,7 @@ takt update codex     # 指定対象だけを更新
 
 `takt install deepseek-harness` は必要な公式 SDK を導入します。npm レジストリへの接続が必要です。導入後も動作しない場合は `takt install deepseek-harness --force` で入れ直してください。認証情報と `provider: deepseek-harness` の設定は[設定ガイド](./configuration.ja.md#deepseek-harness-deepseek-harness)を参照してください。
 
-## manager（実験的）
+## manager
 
 manager の TUI では `Ctrl+R` で問い合わせ、`Ctrl+G` で進行中のゴールを開きます。この2つのキーは manager が処理中でも使えます。
 
@@ -125,7 +125,7 @@ daemon がすでに動いている場合、このコマンドは既存 daemon �
 
 daemon を必要とするコマンドは、TAKT のバージョンと daemon のプログラムファイルが自分と同じなら、起動中の daemon をそのまま使います。シンボリックリンク経由で起動したコマンドは、リンク先から動いている daemon と同じインストール先として扱うので、daemon のプロセス ID は変わりません。バージョンが違う場合と、別の場所にインストールした TAKT から起動された daemon の場合は、その daemon を止めて自分の daemon を起動します。インストール先を切り替えるときは、古いインストール先から起動した `takt manager`、`takt director`、`takt-mcp` を先にすべて終了してください。残っていると、新旧のコマンドが互いの daemon を交互に入れ替えます。
 
-`takt manager` は対話端末でゴール相談の TUI を起動します。manager は実験的機能です。動作・設定・保存するデータの形式は予告なく変わることがあります。自動でタスクを投入・実行するため、provider の API の費用がかかります。
+`takt manager` は対話端末でゴール相談の TUI を起動します。自動でタスクを投入・実行するため、provider の API の費用がかかります。
 
 ## worker
 
@@ -144,7 +144,7 @@ add/list/remove は daemon と同じユーザー・グローバル設定ディ�
 
 登録削除で接続トークンは無効になりますが、配布済みの Git トークンは失効しません。必要な失効は GitHub 側でも行ってください。組み込み上限と配布する認証情報は [daemon 設定](./configuration.ja.md#daemon-worker-pool)を参照してください。
 
-## director（実験的）
+## director
 
 `takt director` は対話端末で会話の TUI を開きます。会話は daemon が保持するため、閉じて起動し直すと前の会話の続きにつながります。別の担当リポジトリから起動しても同じ会話です。前の画面の発言や返事は再表示せず、履歴は provider のセッションで管理します。
 
@@ -153,7 +153,11 @@ takt director
 takt director --help
 ```
 
-director は実験的機能で、動作や保存するデータの形式は予告なく変わることがあります。人の発言とイベントによるターンには provider の費用がかかります。manager がゴールを進めてタスクを実行します。director は担当を選び、人が1回確認する登録案を出し、任されたゴールの通常質問に答え、人宛ての質問を届けます。人の明示的なマージ指示は担当 manager に転送し、director 自身は PR をマージしません。登録、質問の宛先、昇格と戻し、fire、Slack の設定と制限は[director の使い方](./director.ja.md)を参照してください。
+TUI では `Ctrl+V` と対応端末の直接貼り付けで画像を添付できます。本文中の `[Image #n]` を含む発言として送信します。保存先と provider ごとの制限は[画像を貼って相談する](./director.ja.md#画像を貼って相談する)を参照してください。
+
+director は必要な画像だけを `takt_tell_manager` の省略可能な `imageAttachmentIds` で指定し、manager に渡せます。指定できるのは、その director の会話ですでに受け取った画像の ID だけです。未送信の画像、別の会話の画像、不明な ID、利用不能な画像を指定すると伝言全体を拒否します。ID を省略した場合はテキストだけを送ります。指定画像は manager に複製され、AI に渡ります。未処理の伝言が参照する複製は片付けから保護されます。Slack の画像入力は未対応です。
+
+人の発言とイベントによるターンには provider の費用がかかります。manager がゴールを進めてタスクを実行します。director は担当を選び、人が1回確認する登録案を出し、任されたゴールの通常質問に答え、人宛ての質問を届けます。人の明示的なマージ指示は担当 manager に転送し、director 自身は PR をマージしません。登録、質問の宛先、昇格と戻し、fire、Slack の設定と制限は[director の使い方](./director.ja.md)を参照してください。
 
 `takt_tell_manager` の伝言は、manager が処理中でも保存されます。保存した時点で操作 ID と manager が返り、返事を待たずに保存順に処理されます。返事・失敗・中断は保存され、あとで同じ操作 ID 付きで director の画面に知らされます。manager 一覧（`takt_list_managers`）は、読めない project を理由付きで示し、読める manager の処理を続けます。
 

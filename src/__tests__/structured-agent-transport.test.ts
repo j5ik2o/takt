@@ -345,7 +345,7 @@ describe('executeStructuredAgent with output the provider rejected against the s
   });
 });
 
-/** The non-done branches of the transport before #162, written out. */
+/** The non-done branches of the transport before keeping rejected structured output, written out. */
 function baselineFailure(response: AgentResponse): { readonly type: 'failure' | 'response'; readonly error: Error } {
   if (response.failureCategory !== undefined) {
     return { type: 'failure', error: createAgentResponseFailureError(response, 'Structured agent "judge" did not complete') };

@@ -30,6 +30,7 @@ const inventory: readonly InventoryEntry[] = [
     diagnostic: 'shared/ui error() before each exit; the pipeline exit code follows its own shared/ui error() output' },
   { file: 'src/app/daemon-turn/index.ts', enclosing: 'fatal', syntax: 'exitCode', count: 2, diagnostic: 'machine-facing daemon child; follow-up fork scope' },
   { file: 'src/app/daemon-turn/index.ts', enclosing: 'exitAfter', syntax: 'exit', count: 1, diagnostic: 'machine-facing daemon child; follow-up fork scope' },
+  { file: 'src/app/daemon-turn/index.ts', enclosing: 'exitAfter', syntax: 'exitCode', count: 2, diagnostic: 'machine-facing daemon child: marks a timed-out or host-terminated turn as failed for the daemon host; follow-up fork scope' },
   { file: 'src/app/mcp/index.ts', enclosing: 'connectTaktMcpServerToHttp', syntax: 'exit', count: 1, diagnostic: 'MCP server process; follow-up fork scope' },
   { file: 'src/app/mcp/index.ts', enclosing: '<module>', syntax: 'exitCode', count: 1, diagnostic: 'MCP server process; follow-up fork scope' },
   { file: 'src/app/mcp/manager.ts', enclosing: '<module>', syntax: 'exitCode', count: 1, diagnostic: 'MCP server process; follow-up fork scope' },

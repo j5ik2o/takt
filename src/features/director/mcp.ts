@@ -48,7 +48,7 @@ export interface DirectorStateActions {
   authorizeAddManager(): void;
   addManager(canonicalRepositoryDirectories: readonly string[], signal: AbortSignal): Promise<{ managerId: string }>;
   fireManager(managerId: string, signal: AbortSignal): Promise<{ managerId: string }>;
-  tellManager(managerId: string, text: string, origin: DirectorMessageOrigin, cwd?: string): Promise<Record<string, unknown>>;
+  tellManager(managerId: string, text: string, origin: DirectorMessageOrigin, cwd?: string, imageAttachmentIds?: readonly string[]): Promise<Record<string, unknown>>;
   withdrawManagerInquiry(input: DirectorInquiryWithdrawal, signal: AbortSignal, failIfAssignmentLocked: boolean): Promise<DirectorInquiryWithdrawalResult>;
   notifyHuman(message: string, subject?: DirectorNotificationSubject): Promise<{ id: string; message: string; saved?: boolean }>;
 }
@@ -182,13 +182,14 @@ export function createDirectorMcpServer(configDirectory: string, actions: Direct
         ...(result.skippedInquiryFiles.length > 0 ? { skippedInquiryFiles: result.skippedInquiryFiles } : {}),
       });
   });
-  registerGuarded('takt_tell_manager', { description: 'Save a message for a manager through daemon IPC and return accepted with operationId and managerId immediately. Saved messages are processed in order. Replies, failures, and interruptions are saved and delivered to the director as events with the same operationId and managerId. The director decides what to notify the human. Acceptance does not mean a requested merge succeeded. Never automatically resend an accepted message.',
-    inputSchema: z.object({ managerId, cwd: z.string().min(1).optional().describe('Assigned repository cwd. Specify it for repository-specific requests, including merge instructions.'), text: z.string().min(1), origin: DirectorMessageOriginSchema.describe('Use director for your own request. Use human only to relay an instruction received from a person; put that instruction in text and keep your own requests separate.') }).strict() }, async (value: { managerId: string; cwd?: string; text: string; origin: DirectorMessageOrigin }, _active, _requestId, issuer) => {
+  registerGuarded('takt_tell_manager', { description: 'Save a message for a manager through daemon IPC and return accepted with operationId and managerId immediately. Saved messages are processed in order. Replies, failures, and interruptions are saved and delivered to the director as events with the same operationId and managerId. The director decides what to notify the human. Acceptance does not mean a requested merge succeeded. Never automatically resend an accepted message. Optional imageAttachmentIds forwards only selected images received in this Director conversation, using IDs from its image attachment information. Drafts and images from other conversations are not eligible. Any unavailable image rejects the entire message.',
+    inputSchema: z.object({ managerId, cwd: z.string().min(1).optional().describe('Assigned repository cwd. Specify it for repository-specific requests, including merge instructions.'), text: z.string().min(1), origin: DirectorMessageOriginSchema.describe('Use director for your own request. Use human only to relay an instruction received from a person; put that instruction in text and keep your own requests separate.'),
+      imageAttachmentIds: z.array(z.uuid()).optional().describe('Optional image IDs received in this Director conversation, available in its image attachment information. Choose only images the manager needs. The whole message is rejected if any image is unavailable; saved drafts and other conversations are not eligible.') }).strict() }, async (value: { managerId: string; cwd?: string; text: string; origin: DirectorMessageOrigin; imageAttachmentIds?: string[] }, _active, _requestId, issuer) => {
     const assignment = await resolveDirectorManager(configDirectory, value.managerId);
     if (value.cwd !== undefined && !assignment.repositoryDirectories.includes(value.cwd)) throw new Error('Repository is outside manager assignment');
     signal.throwIfAborted();
     issuer.issueForTool();
-    return jsonResult(await actions.tellManager(value.managerId, value.text, value.origin, value.cwd));
+    return jsonResult(await actions.tellManager(value.managerId, value.text, value.origin, value.cwd, value.imageAttachmentIds));
   });
   registerGuarded(WITHDRAW_INQUIRY_TOOL, {
     description: 'Withdraw one human inquiry when a human explicitly instructed the same manager about the same pending decision and takt_tell_manager already accepted the instruction. Use only in a human message turn. Supply the accepted operationId and exact target. Keep separate inquiries pending. The saved status is withdrawn or answered if a human already answered. A supersessionCandidate is a question ID to read before deciding whether the same instruction applies. Withdrawal grants no approval and sends no message to the manager.',
