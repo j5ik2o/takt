@@ -5,7 +5,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { closeSync, existsSync, mkdtempSync, openSync, readdirSync, rmSync, statSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 if (process.argv[2] === 'hold') {
   const { DatabaseSync } = await import('node:sqlite');
@@ -25,7 +25,13 @@ if (process.argv[2] === 'hold') {
     try { db.exec('BEGIN IMMEDIATE'); return db; } catch (error) { db.close(); if (isBusy(error)) return undefined; throw error; }
   };
   const release = (db) => { db.exec('ROLLBACK'); db.close(); };
-  const createEmpty = (path) => closeSync(openSync(path, 'wx', 0o600));
+  // The product issues each key as an empty file carrying an identity token in its header.
+  const createEmpty = (path) => {
+    closeSync(openSync(path, 'wx', 0o600));
+    const db = open(path);
+    try { db.exec('PRAGMA user_version = 373'); } finally { db.close(); }
+  };
+  const token = (db) => db.prepare('PRAGMA user_version').get().user_version;
   const checks = {};
   const check = async (name, run) => {
     try { checks[name] = { ok: true, ...(await run()) }; } catch (error) { checks[name] = { ok: false, error: String(error?.stack ?? error) }; }
@@ -36,6 +42,7 @@ if (process.argv[2] === 'hold') {
       createEmpty(path);
       const holder = tryAcquire(path);
       if (holder === undefined) throw new Error('first acquisition was busy');
+      if (token(holder) !== 373) throw new Error('identity token not readable inside the transaction');
       const contender = tryAcquire(path);
       if (contender !== undefined) throw new Error('second connection acquired while held');
       const journalWhileHeld = existsSync(`${path}-journal`);
@@ -67,7 +74,7 @@ if (process.argv[2] === 'hold') {
     await check('reacquireAfterKill', async () => {
       const path = join(root, 'killed.db');
       createEmpty(path);
-      const child = spawn(process.execPath, [new URL(import.meta.url).pathname, 'hold', path], { stdio: ['ignore', 'pipe', 'inherit'] });
+      const child = spawn(process.execPath, [fileURLToPath(import.meta.url), 'hold', path], { stdio: ['ignore', 'pipe', 'inherit'] });
       await new Promise((resolve, reject) => {
         child.stdout.on('data', (data) => { if (String(data).includes('held')) resolve(); });
         child.once('exit', () => reject(new Error('holder exited early')));
