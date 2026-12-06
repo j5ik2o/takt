@@ -134,6 +134,7 @@ export async function prepareGoalRegistration(
 
   if (existing !== undefined) {
     assertMatchingReservation(existing, parsed);
+    await assertRegistrationReceipt(canonicalRepositoryDirectory, existing);
     if (!needsRegistrationReverification(existing)) {
       return prepared({
         canonicalRepositoryDirectory, goalId: parsed.id, action: 'idempotent_existing', input: parsed,
