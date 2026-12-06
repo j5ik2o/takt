@@ -11,6 +11,7 @@ import type { ProviderType } from '../core/workflow/types.js';
 import { WorkflowEngine } from '../core/workflow/index.js';
 import { loopJudgeStepName } from '../core/workflow/loop-judge-step.js';
 import { cleanupWorkflowEngine, createTestTmpDir } from './engine-test-helpers.js';
+import { createParentWorkflow, createWorkflowCallOptions, writeWorkflow } from './helpers/engine-workflow-call-shared.js';
 import {
   CODEX_CHAIN,
   type Call,
@@ -298,6 +299,75 @@ describe('Phase 3 rate limit (#378)', () => {
       expect(countOf(calls, (call) => call.provider === 'codex')).toBe(0);
       expect(countOf(calls, (call) => call.schemaKeys.includes('parts') && !call.schemaKeys.includes('done'))).toBe(1);
       expect(countOf(calls, (call) => call.phase === 3)).toBe(1);
+    });
+  });
+
+  describe('workflow_call parent', () => {
+    function parentEngine(onChildAbort: 'replan' | 'ABORT'): WorkflowEngine {
+      writeWorkflow(tmpDir, 'child.yaml', `name: child
+subworkflow:
+  callable: true
+initial_step: adjudicate
+steps:
+  - name: adjudicate
+    persona: reviewer
+    instruction: "Adjudicate the review"
+    rules:
+      - condition: needs_fix
+        next: COMPLETE
+      - condition: approved
+        next: COMPLETE
+`);
+      const config = createParentWorkflow(tmpDir, {
+        name: 'parent',
+        initial_step: 'delegate',
+        max_steps: 5,
+        steps: [
+          {
+            name: 'delegate',
+            kind: 'workflow_call',
+            call: 'child',
+            rules: [
+              { condition: 'COMPLETE', next: 'COMPLETE' },
+              { condition: 'ABORT', next: onChildAbort },
+            ],
+          },
+          {
+            name: 'replan',
+            persona: 'planner',
+            instruction: 'Replan',
+            rules: [{ condition: 'replanned', next: 'COMPLETE' }],
+          },
+        ],
+      });
+      return new WorkflowEngine(config, tmpDir, 'task', createWorkflowCallOptions(tmpDir, { provider: 'claude', model: 'opus' }));
+    }
+
+    const childLimited = stepResponder((call) => call.step === 'adjudicate' ? limit : select(1));
+
+    it('(j) a parent ABORT rule that points at a normal step takes that transition', async () => {
+      const calls = drive(childLimited);
+      engine = parentEngine('replan');
+      const observed = observe(engine);
+
+      const state = await engine.run();
+
+      expect(state.status).toBe('completed');
+      expect(observed.startedSteps).toContain('replan');
+      expect(countOf(calls, (call) => call.step === 'adjudicate' && call.phase === 3)).toBe(1);
+      expect(observed.aborts.map((abort) => abort.kind)).not.toContain('rule_no_match');
+    });
+
+    it('(j) a parent that stops as well keeps the child rate limit as the abort kind', async () => {
+      drive(childLimited);
+      engine = parentEngine('ABORT');
+      const observed = observe(engine);
+
+      const state = await engine.run();
+
+      expect(state.status).toBe('aborted');
+      expect(observed.startedSteps).not.toContain('replan');
+      expect(observed.aborts.at(-1)?.kind).toBe('rate_limited');
     });
   });
 
