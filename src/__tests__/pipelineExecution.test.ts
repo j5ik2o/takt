@@ -87,6 +87,17 @@ vi.mock('../features/tasks/execute/taskExecution.js', () => ({
   }),
 }));
 
+vi.mock('../features/tasks/execute/projectExecution.js', () => ({
+  withProjectExecution: async (
+    _cwd: string,
+    _kind: string,
+    execute: (signals: { schedulingSignal: AbortSignal; taskAbortSignal: AbortSignal }) => Promise<unknown>,
+  ) => execute({
+    schedulingSignal: new AbortController().signal,
+    taskAbortSignal: new AbortController().signal,
+  }),
+}));
+
 const mockResolveConfigValues = vi.fn();
 const mockResolveConfigValue = vi.fn();
 vi.mock('../infra/config/index.js', () => ({

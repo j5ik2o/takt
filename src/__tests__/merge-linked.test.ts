@@ -40,6 +40,16 @@ vi.mock('../features/pipeline/prSubmission.js', () => ({ submitPullRequest: mock
 vi.mock('../features/tasks/execute/loopAnalysisPublication.js', () => ({
   createLoopAnalysisPublicationCoordinator: vi.fn(), settleLoopAnalysisPublication: vi.fn(),
 }));
+vi.mock('../features/tasks/execute/projectExecution.js', () => ({
+  withProjectExecution: async (
+    _cwd: string,
+    _kind: string,
+    execute: (signals: { schedulingSignal: AbortSignal; taskAbortSignal: AbortSignal }) => Promise<unknown>,
+  ) => execute({
+    schedulingSignal: new AbortController().signal,
+    taskAbortSignal: new AbortController().signal,
+  }),
+}));
 vi.mock('../shared/ui/index.js', () => ({ info: vi.fn(), error: vi.fn(), success: vi.fn(), status: vi.fn(), blankLine: vi.fn() }));
 vi.mock('../shared/utils/index.js', async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
