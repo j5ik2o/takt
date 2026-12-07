@@ -32,15 +32,16 @@ afterEach(async () => {
   for (const directory of directories.splice(0)) await rm(directory, { recursive: true, force: true });
 });
 
+const retiredGoalId = '650e8400-e29b-41d4-a716-446655440000';
 const task = { repositoryDirectory: '/repo', goalId: 'goal', taskName: 'task', runSlug: 'run' };
 const retiredObservations = [
-  { kind: 'goal_pr_retry', repositoryDirectory: '/repo', goalId: 'goal', reason: 'PR failed',
+  { kind: 'goal_pr_retry', repositoryDirectory: '/repo', goalId: retiredGoalId, reason: 'PR failed',
     failureId: 'failure', expectedSha: 'a'.repeat(40), attempt: 1, maxAttempts: 6 },
   { kind: 'run_too_long', task, startedAt: '2020-01-01T00:00:00Z' },
   { kind: 'run_step_repeated', task, workflow: 'root', step: 'review', stepIdentity: 'review', count: 100 },
   { kind: 'run_log_stalled', task, lastUpdatedAt: '2020-01-01T00:00:00Z' },
-  { kind: 'inquiry_stalled', repositoryDirectory: '/repo', goalId: 'goal', questionId: 'question' },
-  { kind: 'goal_stalled', repositoryDirectory: '/repo', goalId: 'goal', lastUpdatedAt: '2020-01-01T00:00:00Z' },
+  { kind: 'inquiry_stalled', repositoryDirectory: '/repo', goalId: retiredGoalId, questionId: 'question' },
+  { kind: 'goal_stalled', repositoryDirectory: '/repo', goalId: retiredGoalId, lastUpdatedAt: '2020-01-01T00:00:00Z' },
 ] as const;
 
 function event(): AcceptedEvent {
