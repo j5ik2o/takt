@@ -8,7 +8,7 @@ import { mergeGoalBranch, targetWorktrees } from './merge-git.js';
 import {
   isGoalCommitIncluded, isGoalContentIncluded, isGoalContentIncludedSync,
   resolveGoalBranchSha, resolveGoalBranchShaSync,
-  fetchGoalIntegrationBranchSha, resolveGoalRemoteBranchShaSync,
+  fetchGoalIntegrationBranchSha, resolveGoalRemoteBranchShaSync, runGoalGit,
 } from './git-command.js';
 import { GOAL_DIFF_MAX_FILES, readGoalDiffSummary } from './diff-summary.js';
 import { appendGoalNotification, formatIntegratedWorkNotification, resolveActiveBlockedNotifications, type GoalNotificationPolicy, type IntegratedKeptCloneNotice } from './notifications.js';
@@ -51,23 +51,30 @@ function hasCompletedTaskResult(task: TaskState): boolean {
     || task.completion?.sha !== undefined || task.completion?.workflowResult === 'completed';
 }
 
+// A result commit made in an unpublished task clone never reaches the project repository,
+// so a missing commit counts as unintegrated instead of failing the content comparison.
+async function isTaskResultIncluded(
+  cwd: string, sha: string, referenceShas: readonly string[], signal: AbortSignal | undefined,
+): Promise<boolean> {
+  const commit = await runGoalGit(cwd, ['cat-file', '-e', '--', `${sha}^{commit}`], 0, signal, [0, 1, 128]);
+  if (commit.code !== 0) return false;
+  for (const referenceSha of referenceShas) {
+    if (await isGoalContentIncluded(cwd, sha, referenceSha, signal)) return true;
+  }
+  return false;
+}
+
 // Unlike assertNoUnintegratedResult (which treats missing completion.sha as unintegrated),
 // completion checks require a saved SHA to compare Git content and avoid flagging records without a SHA.
 async function findUnintegratedCompletedTasks(
-  cwd: string, goal: Goal, referenceSha: string, signal: AbortSignal | undefined,
+  cwd: string, goal: Goal, referenceShas: readonly string[], signal: AbortSignal | undefined,
 ): Promise<TaskState[]> {
-  const candidates = new TaskRunner(cwd).listTaskStateItems().filter((task) =>
-    task.goalId === goal.id
-    && task.mergeTask !== true
-    && task.status !== 'pending' && task.status !== 'running'
-    && hasCompletedTaskResult(task)
-    && task.completion?.sha !== undefined,
-  );
   const unintegrated: TaskState[] = [];
-  for (const task of candidates) {
-    if (!await isGoalContentIncluded(cwd, task.completion!.sha!, referenceSha, signal)) {
-      unintegrated.push(task);
-    }
+  for (const task of new TaskRunner(cwd).listTaskStateItems()) {
+    const sha = task.completion?.sha;
+    if (task.goalId !== goal.id || task.mergeTask === true || sha === undefined) continue;
+    if (task.status === 'pending' || task.status === 'running' || !hasCompletedTaskResult(task)) continue;
+    if (!await isTaskResultIncluded(cwd, sha, referenceShas, signal)) unintegrated.push(task);
   }
   return unintegrated;
 }
@@ -77,7 +84,7 @@ async function assertGoalCompletionTip(
 ): Promise<void> {
   const actual = await resolveGoalBranchSha(cwd, goal.branch, signal);
   if (actual === expectedSha) return;
-  const unintegrated = await findUnintegratedCompletedTasks(cwd, goal, actual, signal);
+  const unintegrated = await findUnintegratedCompletedTasks(cwd, goal, [actual], signal);
   const matched = unintegrated.find((task) => task.completion?.sha === expectedSha);
   if (matched !== undefined) {
     throw new Error(
@@ -323,7 +330,7 @@ export async function completeGoal(
   const result = included ? { status: 'merged' as const, sha: targetSha } : undefined;
   if (result?.status === 'merged') {
     if (goal.status === 'created') {
-      const unintegrated = await findUnintegratedCompletedTasks(cwd, goal, targetSha, signal);
+      const unintegrated = await findUnintegratedCompletedTasks(cwd, goal, [targetSha, expectedSha], signal);
       if (unintegrated.length > 0) {
         const names = unintegrated.map((task) => task.name).join(', ');
         throw new Error(

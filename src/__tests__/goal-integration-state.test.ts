@@ -1573,6 +1573,38 @@ describe('unintegrated task guard during goal completion (#328)', () => {
   const otherSha = '9'.repeat(40);
   const goalTipSha = 'a'.repeat(40);
 
+  beforeEach(() => {
+    publication.git.mockResolvedValue({ output: Buffer.alloc(0), code: 0, truncated: false });
+  });
+
+  it('lists a task whose result commit is missing from the project repository as unintegrated', async () => {
+    doubles.sha.mockResolvedValue(mainSha);
+    publication.git.mockResolvedValue({ output: Buffer.alloc(0), code: 128, truncated: false });
+    doubles.contentIncluded.mockRejectedValue(new Error('Goal Git merge-base failed (128): fatal: Not a valid commit name'));
+    doubles.tasks.mockReturnValue([{
+      name: 'ch18-ingest', goalId: goal.id, goalPurpose: '第18章を取り込む', status: 'exceeded',
+      branch: 'takt/ch18-ingest', completion: { branch: 'takt/ch18-ingest', sha: taskSha },
+    }]);
+
+    await expect(completeGoal('/project', goal.id, otherSha, 'evidence', 'approve', undefined, policy, 'Check', 'ja'))
+      .rejects.toThrow(/Reviewed SHA changed.*ch18-ingest.*takt_merge_goal_task/i);
+    expect(goal.status).toBe('created');
+  });
+
+  it('completes a created goal whose squashed target no longer merges an earlier task cleanly but the reviewed goal tip includes it', async () => {
+    doubles.sha.mockImplementation(async (_cwd: string, branch: string) => branch === goal.branch ? goalTipSha : mainSha);
+    doubles.contentIncluded.mockImplementation(async (_cwd: string, source: string, target: string) =>
+      source === goalTipSha || (source === taskSha && target === goalTipSha));
+    doubles.tasks.mockReturnValue([{
+      name: 'earlier-task', goalId: goal.id, goalPurpose: '先に取り込んだ', status: 'completed',
+      branch: 'takt/earlier', completion: { branch: 'takt/earlier', sha: taskSha },
+    }]);
+
+    const result = await completeGoal('/project', goal.id, goalTipSha, 'evidence', 'approve', undefined, policy, 'Check', 'ja');
+    expect(result).toMatchObject({ status: 'merged', sha: mainSha });
+    expect(goal.status).toBe('completed');
+  });
+
   it('diagnoses expectedSha matching an unintegrated task SHA instead of the goal branch tip', async () => {
     doubles.sha.mockResolvedValue(mainSha);
     doubles.contentIncluded.mockResolvedValue(false);
