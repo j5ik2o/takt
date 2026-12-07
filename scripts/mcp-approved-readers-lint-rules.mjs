@@ -434,24 +434,36 @@ const mcpApprovedReadersOnly = {
       return memberBindingOf(objectNode.object)?.callee === 'node:fs' ? FS_PROMISES_BINDING : undefined;
     }
 
-    /** 識別子で宣言した変数（分割代入でないもの）の初期値。 */
+    /** 宣言の後に再代入される変数か。再代入された変数の参照先は静的に決まらない。 */
+    function isReassigned(variable) {
+      return variable.references.some((reference) => reference.isWrite() && !reference.init);
+    }
+
+    /** 識別子で宣言した変数（分割代入でないもの）の初期値。再代入される変数は別名として追わない。 */
     function variableInitializers(identifierNode) {
       const variable = bindingKeyOf(identifierNode);
-      if (typeof variable === 'string') return [];
+      if (typeof variable === 'string' || isReassigned(variable)) return [];
       return variable.defs
         .filter((def) => def.type === 'Variable' && def.node.id.type === 'Identifier' && def.node.init !== null)
         .map((def) => def.node.init);
     }
 
-    /** node:module の createRequire を指す式か。名前空間・既定の import 経由のメンバー参照と、別名（4段まで）も含める。 */
+    /**
+     * node:module の createRequire を指す式か。名前空間・既定の import 経由のメンバー参照と、
+     * createRequire のキーから分割代入した変数と、別名（4段まで）も含める。
+     */
     function isCreateRequire(expression, depth = 0) {
       const calleeNode = unwrapTypeAssertions(expression);
       if (calleeNode.type === 'MemberExpression') return keyName(calleeNode.property, calleeNode.computed) === 'createRequire';
       if (calleeNode.type !== 'Identifier' || depth > 4) return false;
       const variable = bindingKeyOf(calleeNode);
-      if (typeof variable !== 'string' && variable.defs.some((def) => def.type === 'ImportBinding'
+      if (typeof variable === 'string' || isReassigned(variable)) return false;
+      const definedAsCreateRequire = variable.defs.some((def) => (def.type === 'ImportBinding'
         && def.node.type === 'ImportSpecifier' && keyName(def.node.imported, false) === 'createRequire'
-        && CREATE_REQUIRE_MODULES.has(def.parent.source.value))) return true;
+        && CREATE_REQUIRE_MODULES.has(def.parent.source.value))
+        || (def.type === 'Variable' && def.name.parent?.type === 'Property' && def.name.parent.value === def.name
+          && keyName(def.name.parent.key, def.name.parent.computed) === 'createRequire'));
+      if (definedAsCreateRequire) return true;
       return variableInitializers(calleeNode).some((init) => isCreateRequire(init, depth + 1));
     }
 
@@ -470,10 +482,10 @@ const mcpApprovedReadersOnly = {
       return isRequireFunction(calleeNode);
     }
 
-    /** 宣言の後に再代入されない変数にだけ束縛を移す。再代入された変数の参照先は静的に決まらない。 */
+    /** 宣言の後に再代入されない変数にだけ束縛を移す。 */
     function bindAlias(identifierNode, binding) {
       const key = bindingKeyOf(identifierNode);
-      if (typeof key !== 'string' && key.references.some((reference) => reference.isWrite() && !reference.init)) return;
+      if (typeof key !== 'string' && isReassigned(key)) return;
       memberBindings.set(key, binding);
     }
 
@@ -584,6 +596,20 @@ const mcpApprovedReadersOnly = {
           bindDynamicImportTarget(callback.params[0], source);
         }
       }
+    }
+
+    /**
+     * 束縛のパターン（宣言・引数）の分割代入の元が持つ registerTool が、McpServer の宣言でないと型から確かめられるか。
+     * 承認の登録アダプターを持つ依存からの取り出しだけを通す。型が引けないときと代入式の分割代入は確かめられないとする。
+     */
+    function destructuresNonServerRegisterTool(patternNode) {
+      const services = context.sourceCode.parserServices;
+      const checker = services?.program?.getTypeChecker();
+      const tsNode = services?.esTreeNodeToTSNodeMap?.get(patternNode);
+      if (checker === undefined || tsNode === undefined || !ts.isObjectBindingPattern(tsNode)) return false;
+      const declarations = checker.getTypeAtLocation(tsNode).getProperty(RAW_TOOL_REGISTRATION)?.declarations ?? [];
+      return declarations.length > 0 && declarations.every((declaration) =>
+        !(ts.isClassDeclaration(declaration.parent) && declaration.parent.name?.text === 'McpServer'));
     }
 
     function checkRawToolRegistration(node, propertyName) {
@@ -730,11 +756,10 @@ const mcpApprovedReadersOnly = {
         }
       },
       ObjectPattern(node) {
-        // 宣言と代入式の分割代入。関数の引数の分割代入は、受け取ったアダプターを取り出す形なので除く。
-        const holder = node.parent;
-        if (holder?.type !== 'VariableDeclarator' && holder?.type !== 'AssignmentExpression') return;
+        // 宣言・代入式・引数・入れ子の分割代入。登録アダプターを持つ依存から取り出す形だけを型で見分けて通す。
         for (const prop of node.properties) {
-          if (prop.type === 'Property') checkRawToolRegistration(prop, keyName(prop.key, prop.computed));
+          if (prop.type !== 'Property' || keyName(prop.key, prop.computed) !== RAW_TOOL_REGISTRATION) continue;
+          if (!destructuresNonServerRegisterTool(node)) checkRawToolRegistration(prop, RAW_TOOL_REGISTRATION);
         }
       },
       VariableDeclarator(node) {
