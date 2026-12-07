@@ -215,8 +215,23 @@ describe('pullFromRemote with real git (#296)', () => {
     expect(runGit(f.worktreePath, ['rev-parse', 'HEAD'])).toBe(latest);
   });
 
+  it('applies the project url.<base>.insteadOf rule to a relative origin before resolving it', () => {
+    const f = fixture();
+    runGit(f.projectDir, ['remote', 'set-url', 'origin', 'team/repo.git']);
+    runGit(f.projectDir, ['config', `url.${f.projectOrigin}.insteadOf`, 'team/repo.git']);
+    const latest = advanceProjectOrigin(f, 'work.txt', 'v2\n');
+
+    const result = pullFromRemote(f.projectDir, makeTask(f.projectDir, f.worktreePath));
+
+    expect(result).toBe(true);
+    expect(runGit(f.worktreePath, ['rev-parse', 'HEAD'])).toBe(latest);
+  });
+
   // A fictional token; port 1 refuses the connection, and port `bad` fails URL parsing in both git and `new URL`.
+  // The command line part of the message is fixed, so its hidden form is checked exactly; git's own
+  // stderr varies, so every URL user part in all observed text must be the hidden form.
   const TOKEN = ['Zq', '24', 'Fake', '96'].join('');
+  const FETCH_FAILED = 'Fetch from origin failed: ';
   it.each([
     ['user and token', `https://pull-user:${TOKEN}@127.0.0.1:1/missing.git`],
     ['token as the user', `https://${TOKEN}@127.0.0.1:1/missing.git`],
@@ -226,13 +241,22 @@ describe('pullFromRemote with real git (#296)', () => {
     const f = fixture();
     runGit(f.projectDir, ['remote', 'set-url', 'origin', originUrl]);
     const before = readCloneRemoteState(f.worktreePath);
+    const shownCommand = `${FETCH_FAILED}Command failed: git fetch -- ${originUrl.replace(/\/\/[^/?#]*@/, '//[REDACTED]@')} refs/heads/${BRANCH}`;
 
     const result = pullFromRemote(f.projectDir, makeTask(f.projectDir, f.worktreePath));
 
     expect(result).toBe(false);
-    expect(uiError).toHaveBeenCalledWith(expect.stringContaining('Fetch from origin failed'));
-    expect(JSON.stringify([uiError.mock.calls, uiSuccess.mock.calls, loggerCalls])).not.toContain(TOKEN);
-    expect(readFileSync(join(f.worktreePath, '.git', 'config'), 'utf-8')).not.toContain(TOKEN);
+    const messages = uiError.mock.calls.map(([message]) => String(message));
+    expect(messages).toHaveLength(1);
+    expect(messages[0]?.slice(0, shownCommand.length)).toBe(shownCommand);
+    const loggedErrors = loggerCalls.flatMap(([, meta]) =>
+      meta && typeof meta === 'object' && 'error' in meta ? [String((meta as { error: unknown }).error)] : []);
+    expect(loggedErrors).toEqual([messages[0]?.slice(FETCH_FAILED.length)]);
+    const cloneConfig = readFileSync(join(f.worktreePath, '.git', 'config'), 'utf-8');
+    const observed = [...messages, ...loggedErrors, JSON.stringify(loggerCalls), cloneConfig].join('\n');
+    const userParts = [...observed.matchAll(/\/\/([^/\s'"]*)@127\.0\.0\.1/g)].map((match) => match[1]);
+    expect(new Set(userParts)).toEqual(new Set(['[REDACTED]']));
+    for (const part of [TOKEN, 'pull-user']) expect(observed).not.toContain(part);
     expect(readCloneRemoteState(f.worktreePath)).toEqual(before);
   });
 

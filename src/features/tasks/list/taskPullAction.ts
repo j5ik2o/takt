@@ -14,9 +14,10 @@ import {
 
 const log = createLogger('list-tasks');
 
+/** `remote get-url` applies the project's `url.<base>.insteadOf` rules, which the clone does not share. */
 function getOriginUrl(projectDir: string): string {
   return execFileSync(
-    'git', ['config', '--get', 'remote.origin.url'],
+    'git', ['remote', 'get-url', 'origin'],
     { cwd: projectDir, encoding: 'utf-8', stdio: 'pipe' },
   ).trim();
 }

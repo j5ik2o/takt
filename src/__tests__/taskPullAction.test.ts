@@ -59,7 +59,7 @@ function makeTask(overrides: Partial<TaskListItem> = {}): TaskListItem {
 function gitWith(originUrl: string, fail: { readonly on: string; readonly error: (args: string[]) => Error } | undefined = undefined) {
   mockExecFileSync.mockImplementation((_cmd, args) => {
     const argsArr = args as string[];
-    if (argsArr[0] === 'config') return `${originUrl}\n` as never;
+    if (argsArr[1] === 'get-url') return `${originUrl}\n` as never;
     if (fail && argsArr[0] === fail.on) throw fail.error(argsArr);
     return '' as never;
   });
@@ -109,7 +109,7 @@ describe('pullFromRemote', () => {
     pullFromRemote(PROJECT_DIR, makeTask());
 
     expect(mockExecFileSync).toHaveBeenCalledWith(
-      'git', ['config', '--get', 'remote.origin.url'],
+      'git', ['remote', 'get-url', 'origin'],
       expect.objectContaining({ cwd: PROJECT_DIR }),
     );
   });
@@ -129,7 +129,10 @@ describe('pullFromRemote', () => {
       'git', ['merge', '--ff-only', 'FETCH_HEAD'],
       expect.objectContaining({ cwd: task.worktreePath }),
     );
-    expect(mockExecFileSync).not.toHaveBeenCalledWith('git', expect.arrayContaining(['remote']), expect.anything());
+    const cloneCommands = mockExecFileSync.mock.calls
+      .filter(([, , options]) => (options as { cwd?: string } | undefined)?.cwd === task.worktreePath)
+      .map(([, args]) => (args as string[])[0]);
+    expect(cloneCommands).toEqual(['fetch', 'merge']);
   });
 
   it('should relay push to origin after successful pull', () => {
@@ -165,71 +168,43 @@ describe('pullFromRemote', () => {
     expect(mockRelayPushCloneToOrigin).not.toHaveBeenCalled();
   });
 
-  it('should hide a bare token in the origin URL when a failed fetch echoes the URL', () => {
-    const token = ['Zq', '24', 'Fake', '99'].join('');
-    gitWith(`https://${token}@git.example.test/user/repo.git`, {
-      on: 'fetch',
-      error: (args) => new Error(`Command failed: git ${args.join(' ')}`),
-    });
-
-    const result = pullFromRemote(PROJECT_DIR, makeTask());
-
-    expect(result).toBe(false);
-    expect(mockLogError).toHaveBeenCalledWith(expect.stringContaining('git.example.test'));
-    expect(JSON.stringify(mockLogError.mock.calls)).not.toContain(token);
-  });
-
-  const FICTIONAL_TOKEN = ['Zq', '24', 'Fake', '95'].join('');
+  // Fictional credentials only. Each case echoes the URL and its credential parts outside the URL,
+  // and expects the exact text shown, so a partly hidden credential fails as well as a whole one.
+  const TOKEN = ['Zq', '24', 'Fake', '95'].join('');
+  const DECODED_PASSWORD = ['pa', '@', 'ss', 'Fake', '77'].join('');
+  const ENCODED_PASSWORD = encodeURIComponent(DECODED_PASSWORD);
+  const FAILURE_PREFIX = {
+    fetch: 'Fetch from origin failed: ',
+    merge: 'Pull failed (not fast-forwardable?): ',
+    push: 'Push failed after pull: ',
+  } as const;
   it.each([
-    ['fetch', `https://pull-user:${FICTIONAL_TOKEN}@git.example.test/repo.git`],
-    ['fetch', `https://pull-user:${FICTIONAL_TOKEN}@git.example.test:bad/repo.git`],
-    ['merge', `https://pull-user:${FICTIONAL_TOKEN}@git.example.test/repo.git`],
-    ['merge', `https://${FICTIONAL_TOKEN}@git.example.test:bad/repo.git`],
-    ['push', `https://pull-user:${FICTIONAL_TOKEN}@git.example.test/repo.git`],
-    ['push', `https://${FICTIONAL_TOKEN}@git.example.test:bad/repo.git`],
-  ])('should keep the token out of error text and logs when %s fails for %s', (failingStep, originUrl) => {
-    const echo = () => new Error(`Command failed against ${originUrl}\nfatal: token ${FICTIONAL_TOKEN} rejected`);
-    if (failingStep === 'push') {
+    ['fetch', `https://pull-user:${TOKEN}@git.example.test/repo.git`, [TOKEN, 'pull-user']],
+    ['fetch', `https://pull-user:${TOKEN}@git.example.test:bad/repo.git`, [TOKEN, 'pull-user']],
+    ['fetch', `https://${TOKEN}@git.example.test/repo.git`, [TOKEN]],
+    ['fetch', `ssh://user:${ENCODED_PASSWORD}@git.example.test/repo.git`, [DECODED_PASSWORD, ENCODED_PASSWORD]],
+    ['merge', `https://pull-user:${TOKEN}@git.example.test/repo.git`, [TOKEN, 'pull-user']],
+    ['merge', `https://${TOKEN}@git.example.test:bad/repo.git`, [TOKEN]],
+    ['push', `https://pull-user:${TOKEN}@git.example.test/repo.git`, [TOKEN, 'pull-user']],
+    ['push', `https://${TOKEN}@git.example.test:bad/repo.git`, [TOKEN]],
+  ] as const)('should show only the hidden form of the credentials when %s fails for %s', (step, originUrl, echoed) => {
+    const echo = () => new Error(`Command failed against ${originUrl}\nfatal: rejected ${echoed.join(' and ')}`);
+    if (step === 'push') {
       gitWith(originUrl);
       mockRelayPushCloneToOrigin.mockImplementation(() => { throw echo(); });
     } else {
-      gitWith(originUrl, { on: failingStep, error: echo });
+      gitWith(originUrl, { on: step, error: echo });
     }
+    const shownUrl = originUrl.replace(/\/\/[^/?#]*@/, '//[REDACTED]@');
+    const shown = `Error: Command failed against ${shownUrl}\nfatal: rejected ${echoed.map(() => '[REDACTED]').join(' and ')}`;
 
     const result = pullFromRemote(PROJECT_DIR, makeTask());
 
     expect(result).toBe(false);
-    expect(mockLogError).toHaveBeenCalledWith(expect.stringContaining('git.example.test'));
-    expect(JSON.stringify([mockLogError.mock.calls, loggerCalls])).not.toContain(FICTIONAL_TOKEN);
-  });
-
-  it('should hide the token of an HTTPS origin URL that URL parsing rejects', () => {
-    const token = ['Zq', '24', 'Fake', '98'].join('');
-    gitWith(`https://${token}@host.invalid:bad/repo.git`, {
-      on: 'fetch',
-      error: (args) => new Error(`Command failed: git ${args.join(' ')}`),
-    });
-
-    pullFromRemote(PROJECT_DIR, makeTask());
-
-    expect(mockLogError).toHaveBeenCalledWith(expect.stringContaining('host.invalid'));
-    expect(JSON.stringify(mockLogError.mock.calls)).not.toContain(token);
-  });
-
-  it('should hide a percent-encoded password in both its raw and decoded forms', () => {
-    const decoded = ['pa', '@', 'ss', 'Fake', '77'].join('');
-    const encoded = encodeURIComponent(decoded);
-    gitWith(`ssh://user:${encoded}@git.example.test/repo.git`, {
-      on: 'fetch',
-      error: (args) => new Error(`Command failed: git ${args.join(' ')}\nfatal: auth as ${decoded} failed`),
-    });
-
-    pullFromRemote(PROJECT_DIR, makeTask());
-
-    const shown = JSON.stringify(mockLogError.mock.calls);
-    expect(shown).toContain('git.example.test');
-    expect(shown).not.toContain(encoded);
-    expect(shown).not.toContain(decoded);
+    expect(mockLogError.mock.calls[0]).toEqual([`${FAILURE_PREFIX[step]}${shown}`]);
+    const loggedErrors = loggerCalls.flatMap(([, meta]) =>
+      meta && typeof meta === 'object' && 'error' in meta ? [(meta as { error: unknown }).error] : []);
+    expect(loggedErrors).toEqual([shown]);
   });
 
   it('should fetch a relative origin path from the project, not from the clone', () => {
@@ -265,7 +240,7 @@ describe('pullFromRemote', () => {
   it('should return false when getOriginUrl fails (root repo has no origin)', () => {
     mockExecFileSync.mockImplementation((_cmd, args) => {
       const argsArr = args as string[];
-      if (argsArr[0] === 'config') throw new Error('fatal: No such remote \'origin\'');
+      if (argsArr[1] === 'get-url') throw new Error("error: No such remote 'origin'");
       return '' as never;
     });
 
