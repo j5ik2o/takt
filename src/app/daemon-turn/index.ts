@@ -8,11 +8,11 @@ import { getGlobalConfigDir } from '../../infra/config/paths.js';
 
 if (process.send === undefined) throw new Error('Turn process requires Node IPC');
 // 子孫がジョブに入るよう、ジョブの用意ができるまでメッセージを処理しない。用意できなくても、ターンは今までどおり動く。
-// ホストはターン用プロセスの標準エラーを捨てるので、daemon のログにも残す。
-const windowsJob = process.platform === 'win32' ? startWindowsTurnJob().catch(async (error: unknown) => {
+// ホストはターン用プロセスの標準エラーを捨てるので、daemon のログにも残す。書込みの完了は待たない。
+const windowsJob = process.platform === 'win32' ? startWindowsTurnJob().catch((error: unknown) => {
   const message = `Windows turn job unavailable: ${error instanceof Error ? error.message : 'Error'}`;
   process.stderr.write(`${message}\n`);
-  await new DaemonLogger(getGlobalConfigDir()).write('error', message).catch(() => {});
+  void new DaemonLogger(getGlobalConfigDir()).write('error', message).catch(() => {});
   return undefined;
 }) : undefined;
 let failing = false;

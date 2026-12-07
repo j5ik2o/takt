@@ -332,10 +332,16 @@ async function startWindowsTree(configDirectory: string, options: { abort: 'igno
     ]).finally(() => { clearTimeout(timer); });
   };
   const start = turnStart();
-  child.send({ ...envelope, kind: 'initialize', conversationId: start.turn.conversationId, assignment: start.state.assignment, configDirectory } satisfies DaemonProcessMessage);
-  await reach('ready', ready.promise);
-  child.send({ ...envelope, kind: 'start_turn', input: start } satisfies DaemonProcessMessage);
-  return { child, turn: await reach('turn', turnPid.promise), descendants: await reach('descendants', descendants.promise), exit, stderr: () => stderr };
+  try {
+    child.send({ ...envelope, kind: 'initialize', conversationId: start.turn.conversationId, assignment: start.state.assignment, configDirectory } satisfies DaemonProcessMessage);
+    await reach('ready', ready.promise);
+    child.send({ ...envelope, kind: 'start_turn', input: start } satisfies DaemonProcessMessage);
+    return { child, turn: await reach('turn', turnPid.promise), descendants: await reach('descendants', descendants.promise), exit, stderr: () => stderr };
+  } catch (error) {
+    // 呼出側は tree を受け取れないので、ここで止める。relay のときは、ターン用プロセスも Node のジョブで止まる。
+    if (child.exitCode === null && child.signalCode === null) { child.kill('SIGKILL'); await exit; }
+    throw error;
+  }
 }
 
 async function settle<T>(promise: Promise<T>, timeout: number): Promise<T | 'still running'> {

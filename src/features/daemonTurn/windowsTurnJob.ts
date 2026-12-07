@@ -126,8 +126,10 @@ public static class TaktTurnJob {
             Console.ReadLine();
             return 0;
           }
-        } catch (ApiFailure) {
+        } catch (ApiFailure failure) {
+          Console.WriteLine("log Turn job drain failed in " + failure.Api + " (" + failure.Code + ")");
         } catch (InvalidOperationException) {
+          Console.WriteLine("log Turn job drain could not list every member");
         }
       }
       Console.WriteLine("log Turn process child tree required whole-job termination");
