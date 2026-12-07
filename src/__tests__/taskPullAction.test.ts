@@ -9,20 +9,21 @@ vi.mock('node:child_process', () => ({
   execFileSync: vi.fn(),
 }));
 
+const mockLogError = vi.fn();
 vi.mock('../shared/ui/index.js', () => ({
   success: vi.fn(),
-  error: vi.fn(),
+  error: (...args: unknown[]) => mockLogError(...args),
 }));
 
-vi.mock('../shared/utils/index.js', async (importOriginal) => ({
-  ...(await importOriginal<Record<string, unknown>>()),
-  createLogger: vi.fn(() => ({
-    info: vi.fn(),
-    error: vi.fn(),
-    debug: vi.fn(),
-  })),
-  getErrorMessage: vi.fn((err) => String(err)),
-}));
+const { loggerCalls } = vi.hoisted(() => ({ loggerCalls: [] as unknown[][] }));
+vi.mock('../shared/utils/index.js', async (importOriginal) => {
+  const record = (...args: unknown[]) => { loggerCalls.push(args); };
+  return {
+    ...(await importOriginal<Record<string, unknown>>()),
+    createLogger: vi.fn(() => ({ info: record, error: record, debug: record })),
+    getErrorMessage: vi.fn((err) => String(err)),
+  };
+});
 
 const mockRelayPushCloneToOrigin = vi.fn();
 vi.mock('../infra/task/index.js', async (importOriginal) => ({
@@ -32,6 +33,7 @@ vi.mock('../infra/task/index.js', async (importOriginal) => ({
 
 import * as fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
+import { join } from 'node:path';
 import { pullFromRemote } from '../features/tasks/list/taskPullAction.js';
 import type { TaskListItem } from '../infra/task/index.js';
 
@@ -54,12 +56,22 @@ function makeTask(overrides: Partial<TaskListItem> = {}): TaskListItem {
   };
 }
 
+function gitWith(originUrl: string, fail: { readonly on: string; readonly error: (args: string[]) => Error } | undefined = undefined) {
+  mockExecFileSync.mockImplementation((_cmd, args) => {
+    const argsArr = args as string[];
+    if (argsArr[1] === 'get-url') return `${originUrl}\n` as never;
+    if (fail && argsArr[0] === fail.on) throw fail.error(argsArr);
+    return '' as never;
+  });
+}
+
 describe('pullFromRemote', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    loggerCalls.length = 0;
     mockExistsSync.mockReturnValue(true);
     mockExecFileSync.mockReturnValue('' as never);
-    mockRelayPushCloneToOrigin.mockReturnValue(undefined);
+    mockRelayPushCloneToOrigin.mockImplementation(() => undefined);
   });
 
   it('should throw when called with a non-task BranchActionTarget', () => {
@@ -92,65 +104,43 @@ describe('pullFromRemote', () => {
   });
 
   it('should get origin URL from projectDir', () => {
-    const task = makeTask();
-    mockExecFileSync.mockImplementation((cmd, args) => {
-      const argsArr = args as string[];
-      if (argsArr[0] === 'config') return `${ORIGIN_URL}\n` as never;
-      return '' as never;
-    });
+    gitWith(ORIGIN_URL);
 
-    pullFromRemote(PROJECT_DIR, task);
+    pullFromRemote(PROJECT_DIR, makeTask());
 
     expect(mockExecFileSync).toHaveBeenCalledWith(
-      'git', ['config', '--get', 'remote.origin.url'],
+      'git', ['remote', 'get-url', 'origin'],
       expect.objectContaining({ cwd: PROJECT_DIR }),
     );
   });
 
-  it('should add temporary origin, pull, and remove origin', () => {
+  it('should fetch the branch by the project origin URL and fast-forward without touching clone remotes', () => {
     const task = makeTask();
-    const calls: string[][] = [];
-    mockExecFileSync.mockImplementation((cmd, args) => {
-      const argsArr = args as string[];
-      calls.push(argsArr);
-      if (argsArr[0] === 'config') return `${ORIGIN_URL}\n` as never;
-      return '' as never;
-    });
+    gitWith(ORIGIN_URL);
 
     const result = pullFromRemote(PROJECT_DIR, task);
 
     expect(result).toBe(true);
-
-    // Verify git remote add was called on worktree
     expect(mockExecFileSync).toHaveBeenCalledWith(
-      'git', ['remote', 'add', 'origin', ORIGIN_URL],
+      'git', ['fetch', '--', ORIGIN_URL, 'refs/heads/task/test-task'],
       expect.objectContaining({ cwd: task.worktreePath }),
     );
-
-    // Verify git pull --ff-only was called on worktree
     expect(mockExecFileSync).toHaveBeenCalledWith(
-      'git', ['pull', '--ff-only', 'origin', 'task/test-task'],
+      'git', ['merge', '--ff-only', 'FETCH_HEAD'],
       expect.objectContaining({ cwd: task.worktreePath }),
     );
-
-    // Verify git remote remove was called on worktree
-    expect(mockExecFileSync).toHaveBeenCalledWith(
-      'git', ['remote', 'remove', 'origin'],
-      expect.objectContaining({ cwd: task.worktreePath }),
-    );
+    const cloneCommands = mockExecFileSync.mock.calls
+      .filter(([, , options]) => (options as { cwd?: string } | undefined)?.cwd === task.worktreePath)
+      .map(([, args]) => (args as string[])[0]);
+    expect(cloneCommands).toEqual(['fetch', 'merge']);
   });
 
   it('should relay push to origin after successful pull', () => {
     const task = makeTask();
-    mockExecFileSync.mockImplementation((_cmd, args) => {
-      const argsArr = args as string[];
-      if (argsArr[0] === 'config') return `${ORIGIN_URL}\n` as never;
-      return '' as never;
-    });
+    gitWith(ORIGIN_URL);
 
     pullFromRemote(PROJECT_DIR, task);
 
-    // relay push: worktree → origin via root repo
     expect(mockRelayPushCloneToOrigin).toHaveBeenCalledWith(
       task.worktreePath,
       PROJECT_DIR,
@@ -158,106 +148,115 @@ describe('pullFromRemote', () => {
     );
   });
 
-  it('should return false and suggest sync when pull fails (not fast-forwardable)', () => {
-    const task = makeTask();
-    mockExecFileSync.mockImplementation((_cmd, args) => {
-      const argsArr = args as string[];
-      if (argsArr[0] === 'config') return `${ORIGIN_URL}\n` as never;
-      if (argsArr[0] === 'pull') throw new Error('fatal: Not possible to fast-forward');
-      return '' as never;
-    });
+  it('should return false without fast-forwarding or pushing when the fetch fails', () => {
+    gitWith(ORIGIN_URL, { on: 'fetch', error: () => new Error("fatal: couldn't find remote ref") });
 
-    const result = pullFromRemote(PROJECT_DIR, task);
+    const result = pullFromRemote(PROJECT_DIR, makeTask());
 
     expect(result).toBe(false);
-    // Should NOT push when pull fails
+    expect(mockExecFileSync).not.toHaveBeenCalledWith('git', expect.arrayContaining(['FETCH_HEAD']), expect.anything());
     expect(mockRelayPushCloneToOrigin).not.toHaveBeenCalled();
   });
 
-  it('should remove temporary remote even when pull fails', () => {
+  it('should return false and suggest sync when the fast-forward fails', () => {
+    gitWith(ORIGIN_URL, { on: 'merge', error: () => new Error('fatal: Not possible to fast-forward') });
+
+    const result = pullFromRemote(PROJECT_DIR, makeTask());
+
+    expect(result).toBe(false);
+    expect(mockLogError).toHaveBeenCalledWith('If the branch has diverged, use "Sync with root" instead.');
+    expect(mockRelayPushCloneToOrigin).not.toHaveBeenCalled();
+  });
+
+  // Fictional credentials only. Each case echoes the URL and its credential parts outside the URL,
+  // and expects the exact text shown, so a partly hidden credential fails as well as a whole one.
+  const TOKEN = ['Zq', '24', 'Fake', '95'].join('');
+  const DECODED_PASSWORD = ['pa', '@', 'ss', 'Fake', '77'].join('');
+  const ENCODED_PASSWORD = encodeURIComponent(DECODED_PASSWORD);
+  const FAILURE_PREFIX = {
+    fetch: 'Fetch from origin failed: ',
+    merge: 'Pull failed (not fast-forwardable?): ',
+    push: 'Push failed after pull: ',
+  } as const;
+  it.each([
+    ['fetch', `https://pull-user:${TOKEN}@git.example.test/repo.git`, [TOKEN, 'pull-user']],
+    ['fetch', `https://pull-user:${TOKEN}@git.example.test:bad/repo.git`, [TOKEN, 'pull-user']],
+    ['fetch', `https://${TOKEN}@git.example.test/repo.git`, [TOKEN]],
+    ['fetch', `ssh://user:${ENCODED_PASSWORD}@git.example.test/repo.git`, [DECODED_PASSWORD, ENCODED_PASSWORD]],
+    ['merge', `https://pull-user:${TOKEN}@git.example.test/repo.git`, [TOKEN, 'pull-user']],
+    ['merge', `https://${TOKEN}@git.example.test:bad/repo.git`, [TOKEN]],
+    ['push', `https://pull-user:${TOKEN}@git.example.test/repo.git`, [TOKEN, 'pull-user']],
+    ['push', `https://${TOKEN}@git.example.test:bad/repo.git`, [TOKEN]],
+  ] as const)('should show only the hidden form of the credentials when %s fails for %s', (step, originUrl, echoed) => {
+    const echo = () => new Error(`Command failed against ${originUrl}\nfatal: rejected ${echoed.join(' and ')}`);
+    if (step === 'push') {
+      gitWith(originUrl);
+      mockRelayPushCloneToOrigin.mockImplementation(() => { throw echo(); });
+    } else {
+      gitWith(originUrl, { on: step, error: echo });
+    }
+    const shownUrl = originUrl.replace(/\/\/[^/?#]*@/, '//[REDACTED]@');
+    const shown = `Error: Command failed against ${shownUrl}\nfatal: rejected ${echoed.map(() => '[REDACTED]').join(' and ')}`;
+
+    const result = pullFromRemote(PROJECT_DIR, makeTask());
+
+    expect(result).toBe(false);
+    expect(mockLogError.mock.calls[0]).toEqual([`${FAILURE_PREFIX[step]}${shown}`]);
+    const loggedErrors = loggerCalls.flatMap(([, meta]) =>
+      meta && typeof meta === 'object' && 'error' in meta ? [(meta as { error: unknown }).error] : []);
+    expect(loggedErrors).toEqual([shown]);
+  });
+
+  it('should fetch a relative origin path from the project, not from the clone', () => {
     const task = makeTask();
-    mockExecFileSync.mockImplementation((_cmd, args) => {
-      const argsArr = args as string[];
-      if (argsArr[0] === 'config') return `${ORIGIN_URL}\n` as never;
-      if (argsArr[0] === 'pull') throw new Error('fatal: Not possible to fast-forward');
-      return '' as never;
-    });
+    gitWith('upstream.git');
 
     pullFromRemote(PROJECT_DIR, task);
 
-    // Verify remote remove was still called (cleanup in finally)
     expect(mockExecFileSync).toHaveBeenCalledWith(
-      'git', ['remote', 'remove', 'origin'],
+      'git', ['fetch', '--', join(PROJECT_DIR, 'upstream.git'), 'refs/heads/task/test-task'],
       expect.objectContaining({ cwd: task.worktreePath }),
     );
   });
 
-  it('should not throw when git remote remove itself fails', () => {
-    const task = makeTask();
-    mockExecFileSync.mockImplementation((_cmd, args) => {
-      const argsArr = args as string[];
-      if (argsArr[0] === 'config') return `${ORIGIN_URL}\n` as never;
-      if (argsArr[0] === 'pull') throw new Error('pull failed');
-      if (argsArr[0] === 'remote' && argsArr[1] === 'remove') throw new Error('remove failed');
-      return '' as never;
-    });
+  it('should keep the SSH user of the origin URL readable in a failed fetch message', () => {
+    const sshUrl = 'ssh://git@github.com/user/repo.git';
+    gitWith(sshUrl, { on: 'fetch', error: (args) => new Error(`Command failed: git ${args.join(' ')}`) });
 
-    const result = pullFromRemote(PROJECT_DIR, task);
+    pullFromRemote(PROJECT_DIR, makeTask());
+
+    expect(mockLogError).toHaveBeenCalledWith(expect.stringContaining(`Command failed: git fetch -- ${sshUrl}`));
+  });
+
+  it('should return false without fetching when the branch name is not a valid local branch', () => {
+    gitWith(ORIGIN_URL);
+
+    const result = pullFromRemote(PROJECT_DIR, makeTask({ branch: '--upload-pack=touch /tmp/pwned' }));
 
     expect(result).toBe(false);
+    expect(mockExecFileSync).not.toHaveBeenCalledWith('git', expect.arrayContaining(['fetch']), expect.anything());
   });
 
   it('should return false when getOriginUrl fails (root repo has no origin)', () => {
-    const task = makeTask();
     mockExecFileSync.mockImplementation((_cmd, args) => {
       const argsArr = args as string[];
-      if (argsArr[0] === 'config') throw new Error('fatal: No such remote \'origin\'');
+      if (argsArr[1] === 'get-url') throw new Error("error: No such remote 'origin'");
       return '' as never;
     });
 
-    const result = pullFromRemote(PROJECT_DIR, task);
+    const result = pullFromRemote(PROJECT_DIR, makeTask());
 
     expect(result).toBe(false);
-    // Should not attempt remote add or pull
-    expect(mockExecFileSync).not.toHaveBeenCalledWith(
-      'git', expect.arrayContaining(['remote', 'add']),
-      expect.anything(),
-    );
-  });
-
-  it('should return false when git remote add fails', () => {
-    const task = makeTask();
-    mockExecFileSync.mockImplementation((_cmd, args) => {
-      const argsArr = args as string[];
-      if (argsArr[0] === 'config') return `${ORIGIN_URL}\n` as never;
-      if (argsArr[0] === 'remote' && argsArr[1] === 'add') throw new Error('fatal: remote origin already exists');
-      return '' as never;
-    });
-
-    const result = pullFromRemote(PROJECT_DIR, task);
-
-    expect(result).toBe(false);
-    // Should still attempt remote remove (finally block)
-    expect(mockExecFileSync).toHaveBeenCalledWith(
-      'git', ['remote', 'remove', 'origin'],
-      expect.objectContaining({ cwd: task.worktreePath }),
-    );
-    // Should not push
-    expect(mockRelayPushCloneToOrigin).not.toHaveBeenCalled();
+    expect(mockExecFileSync).not.toHaveBeenCalledWith('git', expect.arrayContaining(['fetch']), expect.anything());
   });
 
   it('should return false when relay push fails after pull', () => {
-    const task = makeTask();
-    mockExecFileSync.mockImplementation((_cmd, args) => {
-      const argsArr = args as string[];
-      if (argsArr[0] === 'config') return `${ORIGIN_URL}\n` as never;
-      return '' as never;
-    });
+    gitWith(ORIGIN_URL);
     mockRelayPushCloneToOrigin.mockImplementation(() => {
       throw new Error('push to origin failed');
     });
 
-    const result = pullFromRemote(PROJECT_DIR, task);
+    const result = pullFromRemote(PROJECT_DIR, makeTask());
 
     expect(result).toBe(false);
   });
