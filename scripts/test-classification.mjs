@@ -488,6 +488,7 @@ export const lightNamedIntegrationTestFiles = Object.freeze([
   'src/__tests__/interactive-resume-records.integration.test.ts',
   'src/__tests__/it-acp-workflow-bridge.test.ts',
   'src/__tests__/it-assistant-mcp-cli-args.test.ts',
+  'src/__tests__/it-claim-active-target-conflict.test.ts',
   'src/__tests__/it-cli-dynamic-import-error.test.ts',
   'src/__tests__/it-cli-entrypoint-lazy-loading.test.ts',
   'src/__tests__/it-cli-entrypoint-required-option-errors.test.ts',
