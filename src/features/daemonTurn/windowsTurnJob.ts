@@ -154,7 +154,7 @@ export function connectWindowsTurnJob(supervisor: Supervisor, options: { pid: nu
   lines.on('line', (line) => { if (line.startsWith('log ')) options.report(line.slice('log '.length)); });
   supervisor.on('error', () => { supervisor.stdin.destroy(); });
   supervisor.stdin.on('error', () => {});
-  const exchange = (input: string, expected: string, timeoutMs: number, onTimeout: () => void): Promise<void> => new Promise<void>((resolve, reject) => {
+  const exchange = (input: string, expected: string, timeoutMs: number): Promise<void> => new Promise<void>((resolve, reject) => {
     const complete = (error?: Error): void => {
       clearTimeout(timer);
       lines.off('line', onLine);
@@ -170,18 +170,18 @@ export function connectWindowsTurnJob(supervisor: Supervisor, options: { pid: nu
     };
     const failed = (): void => { complete(new Error('Windows turn job supervisor could not start')); };
     const exited = (code: number | null): void => { complete(new Error(`Windows turn job supervisor exited (${code ?? 'signal'})`)); };
-    const timer = setTimeout(() => { complete(new Error('Windows turn job supervisor timed out')); onTimeout(); }, timeoutMs);
+    const timer = setTimeout(() => { complete(new Error('Windows turn job supervisor timed out')); }, timeoutMs);
     lines.on('line', onLine);
     supervisor.once('error', failed);
     supervisor.once('exit', exited);
     supervisor.stdin.write(`${input}\n`);
   });
-  // 起動の応答がなければ監視を止め、ターンはジョブなしで動く。
+  // 応答がなくても監視は止めない。応答の直前にターンをジョブへ割り当て終えていると、止めた時点でジョブが閉じ、ターンが終了コード 0 で止められる。
+  // 止めなかった監視は、ターンが終わるとターンの libuv のジョブで止まり、最後のハンドルが閉じてジョブ全体が止まる。
+  // 起動の応答がなければ、ターンはジョブなしで動く。
   // 起動後の監視はターンのイベントループを生かし続ける。ターンが自然に終わると、終わる途中で監視がジョブを閉じ、ターンが終了コード 0 で止められるため。
-  return exchange(String(options.pid), 'ready', timeouts.startMs, () => { supervisor.kill(); }).then(() => ({
-    // 止める応答がなくても監視は止めない。止めるとジョブが閉じ、ターンが終了コード 0 で止められる。
-    // ターンが exit(1) すると監視もターンの libuv のジョブで止まり、最後のハンドルが閉じてジョブ全体が止まる。
-    drain: () => exchange('drain', 'drained', timeouts.drainMs, () => {}),
+  return exchange(String(options.pid), 'ready', timeouts.startMs).then(() => ({
+    drain: () => exchange('drain', 'drained', timeouts.drainMs),
   }));
 }
 

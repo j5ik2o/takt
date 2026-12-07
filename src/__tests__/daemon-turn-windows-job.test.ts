@@ -62,10 +62,11 @@ describe('the Windows turn job supervisor protocol', () => {
     await expect(starting).rejects.toThrow('Windows turn job supervisor exited (1)');
   });
 
-  it('stops a supervisor that does not answer the start in time', async () => {
+  // 応答の直前に割り当てを終えていると、監視を止めた時点でジョブが閉じ、ターンも止まる。
+  it('gives up on a supervisor that does not answer the start in time without stopping it', async () => {
     const fake = fakeSupervisor();
     await expect(connectWindowsTurnJob(fake.supervisor, { pid: 1, report: () => {}, timeouts: { startMs: 20, drainMs: 20 } })).rejects.toThrow('timed out');
-    expect(fake.kill).toHaveBeenCalledOnce();
+    expect(fake.kill).not.toHaveBeenCalled();
   });
 
   // ジョブに入った後で監視を止めると、KILL_ON_JOB_CLOSE でターンも止まり、終了コードを選べない。
