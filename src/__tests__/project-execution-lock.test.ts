@@ -199,7 +199,7 @@ describe('acquireProjectExecutionLock', () => {
       mocks.rename.mockImplementationOnce(() => { throw conflict; });
     });
 
-    const kinds = ['run', 'watch'] as const;
+    const kinds = ['run', 'watch', 'pipeline'] as const;
     const states = ['starting', 'running', 'stopping'] as const;
     const conflicts = kinds.flatMap((ownerKind) => kinds.flatMap((nextKind) => states.map((state) => ({ ownerKind, nextKind, state }))));
     it.each(conflicts)('$ownerKind/$state の生存所有者を $nextKind が種別・PID付きで拒否する', ({ ownerKind, nextKind, state }) => {

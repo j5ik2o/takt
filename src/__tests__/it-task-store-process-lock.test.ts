@@ -363,4 +363,70 @@ describe('TaskStore process lock', () => {
       if (holder !== undefined) await stopLockHolder(holder, signalsDir);
     }
   }, 60_000);
+
+  it('prevents concurrent processes from claiming two tasks for the same PR target under tasks.yaml.lock', async () => {
+    const projectDir = mkdtempSync(join(tmpdir(), 'takt-concurrent-claim-target-'));
+    testDirs.push(projectDir);
+    const signalsDir = join(projectDir, 'signals');
+    mkdirSync(signalsDir, { recursive: true });
+
+    const runner = new TaskRunner(projectDir);
+    const t1 = runner.addTask('PR 42 task 1', { slug: 'pr-42-first', pr_number: 42, branch: 'feat/pr-42' });
+    const t2 = runner.addTask('PR 42 task 2', { slug: 'pr-42-second', pr_number: 42, branch: 'feat/pr-42' });
+    const t3 = runner.addTask('Other branch task', { slug: 'other-branch', branch: 'feat/other' });
+
+    const readyFiles = [join(signalsDir, 'ready-1'), join(signalsDir, 'ready-2')];
+    const releaseFile = join(signalsDir, 'release');
+
+    const runClaimWorker = (workerId: number, readyFile: string): Promise<string[]> => new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [
+        '--import',
+        TSX_ESM_LOADER,
+        join(dirname(fixturePath), 'task-store-concurrent-claim.ts'),
+        projectDir,
+        String(workerId),
+        readyFile,
+        releaseFile,
+      ], {
+        cwd: process.cwd(),
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (chunk: Buffer) => { stdout += chunk.toString(); });
+      child.stderr.on('data', (chunk: Buffer) => { stderr += chunk.toString(); });
+      child.on('error', reject);
+      child.on('close', (code) => {
+        if (code === 0) resolve(JSON.parse(stdout) as string[]);
+        else reject(new Error(`Claim worker ${workerId} exited with ${String(code)}: ${stderr}`));
+      });
+    });
+
+    const workers = [
+      runClaimWorker(1, readyFiles[0]!),
+      runClaimWorker(2, readyFiles[1]!),
+    ] as const;
+    const settled = Promise.allSettled(workers);
+    try {
+      await waitUntilAllWorkersReady(readyFiles);
+    } finally {
+      writeFileSync(releaseFile, 'go', 'utf-8');
+      await settled;
+    }
+
+    const [claimed1, claimed2] = await Promise.all(workers);
+    const allClaimed = [...claimed1, ...claimed2];
+
+    expect(allClaimed).toHaveLength(2);
+    expect(allClaimed).toContain(t1.name);
+    expect(allClaimed).toContain(t3.name);
+    expect(allClaimed).not.toContain(t2.name);
+
+    const statuses = Object.fromEntries(runner.listTaskStateItems().map((task) => [task.name, task.status]));
+    expect(statuses).toEqual({
+      [t1.name]: 'running',
+      [t2.name]: 'pending',
+      [t3.name]: 'running',
+    });
+  }, 60_000);
 });

@@ -34,7 +34,7 @@ describe('withProjectExecution', () => {
     sigintBefore = process.rawListeners('SIGINT');
     exitBefore = process.rawListeners('exit');
   });
-  it.each(['run', 'watch'] as const)('%s は正常終了して所有権を解放し、run を自動起動しない', async (kind) => {
+  it.each(['run', 'watch', 'pipeline'] as const)('%s は正常終了して所有権を解放し、run を自動起動しない', async (kind) => {
     await expect(withProjectExecution('/project', kind, async () => 'done')).resolves.toBe('done');
     expect(mocks.release).toHaveBeenCalledOnce();
     expect(mocks.ensure).not.toHaveBeenCalled();
@@ -68,7 +68,7 @@ describe('withProjectExecution', () => {
     vi.useRealTimers();
   });
 
-  it.each(['run', 'watch'] as const)('%s は同じ停止信号で停止中に移り、終了まで保持する', async (kind) => {
+  it.each(['run', 'watch', 'pipeline'] as const)('%s は同じ停止信号で停止中に移り、終了まで保持する', async (kind) => {
     const result = await withProjectExecution('/project', kind, async (signals) => {
       expect(mocks.update).toHaveBeenLastCalledWith('running');
       expect(signals.schedulingSignal.aborted).toBe(false);
@@ -76,7 +76,7 @@ describe('withProjectExecution', () => {
       handler!.call(process, 'SIGINT');
       expect(mocks.update).toHaveBeenLastCalledWith('stopping');
       expect(signals.schedulingSignal.aborted).toBe(true);
-      expect(signals.taskAbortSignal.aborted).toBe(kind === 'run');
+      expect(signals.taskAbortSignal.aborted).toBe(kind !== 'watch');
       expect(mocks.release).not.toHaveBeenCalled();
       return 'done';
     });
@@ -201,7 +201,7 @@ describe('withProjectExecution', () => {
     expect(mocks.release).not.toHaveBeenCalled();
   });
 
-  it.each(['run', 'watch'] as const)('%s は初回 SIGINT の状態更新失敗を記録して停止と強制終了を続行する', async (kind) => {
+  it.each(['run', 'watch', 'pipeline'] as const)('%s は初回 SIGINT の状態更新失敗を記録して停止と強制終了を続行する', async (kind) => {
     vi.useFakeTimers();
     vi.stubEnv('TAKT_SHUTDOWN_TIMEOUT_MS', '100');
     const failure = new Error('stop write failed');
@@ -218,7 +218,7 @@ describe('withProjectExecution', () => {
       expect(mocks.logError).toHaveBeenCalledOnce();
       expect(mocks.logError.mock.calls[0]?.[1]).toEqual({ error: failure.message });
       expect(signals.schedulingSignal.aborted).toBe(true);
-      expect(signals.taskAbortSignal.aborted).toBe(kind === 'run');
+      expect(signals.taskAbortSignal.aborted).toBe(kind !== 'watch');
       expect(mocks.forceExitAfterOpenCodeCleanup).not.toHaveBeenCalled();
       await vi.advanceTimersByTimeAsync(100);
       expect(mocks.forceExitAfterOpenCodeCleanup).toHaveBeenCalledOnce();

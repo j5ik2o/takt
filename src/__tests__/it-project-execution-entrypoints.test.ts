@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
   claim: vi.fn(),
   states: vi.fn(),
   listFailed: vi.fn(),
+  listPending: vi.fn(),
   requeue: vi.fn(),
   pool: vi.fn(),
   executeTask: vi.fn(),
@@ -33,6 +34,7 @@ vi.mock('../infra/task/index.js', () => ({
     getTasksFilePath(): string { return '/project/.takt/tasks.yaml'; }
     listTasksForProviderPreflight(): never[] { return []; }
     listFailedTasks = mocks.listFailed;
+    listPendingTaskItems = mocks.listPending;
     listAllTaskItems(): never[] { return []; }
     listTaskStateItems = mocks.states;
   },
@@ -105,6 +107,7 @@ describe('プロジェクト実行ロックの入口', () => {
       autoRequeueMaxAttempts: 1, notificationSound: false });
     mocks.failInterrupted.mockReturnValue(0);
     mocks.listFailed.mockReturnValue([]);
+    mocks.listPending.mockReturnValue([]);
     mocks.requeue.mockReturnValue(false);
     mocks.claim.mockReturnValue([task]);
     mocks.states.mockReturnValue([]);
@@ -287,6 +290,19 @@ describe('プロジェクト実行ロックの入口', () => {
 
     expect(info).toHaveBeenCalledWith('No pending tasks in .takt/tasks.yaml');
     expect(info).toHaveBeenCalledWith('Use takt add to append tasks.');
+  });
+
+  it('run は pending が残ったまま1件も始められなかったとき、空キューではなく待っているタスクがあると案内する', async () => {
+    mocks.pool.mockResolvedValueOnce({ success: 0, fail: 0, executedTaskNames: [] });
+    mocks.listPending.mockReturnValue([{ name: 'blocked-by-running-pr' }]);
+
+    await runAllTasks('/project');
+
+    expect(info).toHaveBeenCalledWith(
+      'Pending tasks in .takt/tasks.yaml could not start now (for example, another run is working on the same PR or branch).',
+    );
+    expect(info).toHaveBeenCalledWith('Run takt run again once the cause is resolved.');
+    expect(info).not.toHaveBeenCalledWith('No pending tasks in .takt/tasks.yaml');
   });
 
 

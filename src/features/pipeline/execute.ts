@@ -9,6 +9,7 @@ import {
   EXIT_WORKFLOW_FAILED,
   EXIT_GIT_OPERATION_FAILED,
   EXIT_PR_CREATION_FAILED,
+  EXIT_SIGINT,
 } from '../../shared/exitCodes.js';
 import {
   resolveTaskContent,
@@ -32,6 +33,7 @@ import {
 } from '../tasks/execute/loopAnalysisPublication.js';
 import { runLinkedMergeSafely } from '../merge/index.js';
 import { runLinkedCacciaSafely } from '../caccia/linked.js';
+import { withProjectExecution } from '../tasks/execute/projectExecution.js';
 
 export type { PipelineExecutionOptions };
 
@@ -76,7 +78,7 @@ async function preparePipelineTaskSpec(
   }
 }
 
-async function runPipeline(options: PipelineExecutionOptions): Promise<PipelineOutcome> {
+async function runPipeline(options: PipelineExecutionOptions, abortSignal?: AbortSignal): Promise<PipelineOutcome> {
   const { cwd, workflow, autoPr, skipGit } = options;
   const pipelineConfig = resolveConfigValues(cwd, ['pipeline']).pipeline;
 
@@ -84,8 +86,11 @@ async function runPipeline(options: PipelineExecutionOptions): Promise<PipelineO
     success: false, workflow, issueNumber: options.issueNumber, ...overrides,
   });
 
+  if (abortSignal?.aborted) return { exitCode: EXIT_SIGINT, result: buildResult() };
+
   const taskContent = resolveTaskContent(options);
   if (!taskContent) return { exitCode: EXIT_ISSUE_FETCH_FAILED, result: buildResult() };
+  if (abortSignal?.aborted) return { exitCode: EXIT_SIGINT, result: buildResult() };
 
   const workflowSystemCommandsPolicy = taskContent.prBranch && !options.createWorktree && !options.skipGit
     ? resolveWorkflowSystemCommandsForProject(loadGlobalConfig(), loadProjectConfig(cwd))
@@ -104,12 +109,14 @@ async function runPipeline(options: PipelineExecutionOptions): Promise<PipelineO
     error(`Failed to prepare execution environment: ${getErrorMessage(err)}`);
     return { exitCode: EXIT_GIT_OPERATION_FAILED, result: buildResult() };
   }
+  if (abortSignal?.aborted) return { exitCode: EXIT_SIGINT, result: buildResult({ branch: context.branch }) };
 
   const loopAnalysisPublication = autoPr && !skipGit && context.branch
     ? createLoopAnalysisPublicationCoordinator(context.branch)
     : undefined;
   const preparedTask = await preparePipelineTaskSpec(cwd, context.execCwd, taskContent);
   try {
+    if (abortSignal?.aborted) return { exitCode: EXIT_SIGINT, result: buildResult({ branch: context.branch }) };
     log.info('Pipeline workflow execution starting', { workflow, branch: context.branch, skipGit, issueNumber: options.issueNumber });
     const workflowResult = await runWorkflow(
       cwd,
@@ -121,8 +128,11 @@ async function runPipeline(options: PipelineExecutionOptions): Promise<PipelineO
       loopAnalysisPublication,
       preparedTask.taskSpec,
       workflowSystemCommandsPolicy,
+      abortSignal,
     );
-    if (!workflowResult.success) return { exitCode: EXIT_WORKFLOW_FAILED, result: buildResult({ branch: context.branch }) };
+    if (!workflowResult.success) {
+      return { exitCode: abortSignal?.aborted ? EXIT_SIGINT : EXIT_WORKFLOW_FAILED, result: buildResult({ branch: context.branch }) };
+    }
 
     if (!skipGit && context.branch) {
       const commitMessage = buildCommitMessage(pipelineConfig, taskContent.issue, options.task);
@@ -141,8 +151,10 @@ async function runPipeline(options: PipelineExecutionOptions): Promise<PipelineO
         taskColorIndex: options.taskColorIndex,
         taskDisplayLabel: options.taskDisplayLabel,
       };
-      await runLinkedCacciaSafely(cwd, prUrl, workflowResult.workflowHasCaccia, undefined, display);
-      await runLinkedMergeSafely(cwd, prUrl, undefined, display);
+      await runLinkedCacciaSafely(cwd, prUrl, workflowResult.workflowHasCaccia, abortSignal, display);
+      if (abortSignal?.aborted) return { exitCode: EXIT_SIGINT, result: buildResult({ branch: context.branch, prUrl }) };
+      await runLinkedMergeSafely(cwd, prUrl, abortSignal, display);
+      if (abortSignal?.aborted) return { exitCode: EXIT_SIGINT, result: buildResult({ branch: context.branch, prUrl }) };
     } else if (autoPr && skipGit) {
       info('--auto-pr is ignored when --skip-git is specified (no push was performed)');
     }
@@ -171,13 +183,19 @@ export async function executePipeline(options: PipelineExecutionOptions): Promis
   const startTime = Date.now();
   const runId = generateRunId();
   let pipelineResult: PipelineResult = { success: false, workflow: options.workflow, issueNumber: options.issueNumber };
+  let lockAcquired = false;
 
   try {
-    const outcome = await runPipeline(options);
+    const outcome = await withProjectExecution(options.cwd, 'pipeline', async (shutdownSignals) => {
+      lockAcquired = true;
+      return runPipeline(options, shutdownSignals.taskAbortSignal);
+    });
     pipelineResult = outcome.result;
     return outcome.exitCode;
   } finally {
-    await notifySlack(runId, startTime, pipelineResult);
+    if (lockAcquired) {
+      await notifySlack(runId, startTime, pipelineResult);
+    }
   }
 }
 

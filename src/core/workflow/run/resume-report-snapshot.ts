@@ -59,6 +59,7 @@ import {
   RESUME_ARTIFACTS_FILE_NAME,
   REPORT_INTERNAL_NAMESPACE,
   REPORT_EXECUTIONS_DIRECTORY,
+  RESUME_REPORTS_STAGING_PREFIX,
 } from '../../models/reserved-report-names.js';
 
 export interface ResumeReportSnapshotFileEntry {
@@ -577,7 +578,7 @@ export function inheritResumeReportSnapshot(
   createDirectoryChain(trustedRoot, targetPaths.runRootAbs, 'target run path');
   assertDirectoryChain(trustedRoot, targetPaths.runRootAbs, 'target run path');
   const uniqueSuffix = `${process.pid}-${Date.now().toString(36)}`;
-  const stagingRootAbs = join(targetPaths.runRootAbs, `.reports-inherit-tmp-${uniqueSuffix}`);
+  const stagingRootAbs = join(targetPaths.runRootAbs, `${RESUME_REPORTS_STAGING_PREFIX}${uniqueSuffix}`);
   const targetRunStat = lstatSync(targetPaths.runRootAbs) as Stats;
   // 公開は単一 rename に集約する（atomic publication requirement）。一時領域で reports コピーと
   // manifest（staged reports の内側の予約名）の両方を完成させてから rename する。
