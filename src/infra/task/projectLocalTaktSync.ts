@@ -427,28 +427,27 @@ function syncedResourceExclusions(excludePath: string): Set<string> {
 }
 
 /**
- * Paths under the synced `.takt` resources (relative to `.takt`) that hold work the sync does not own:
- * changes against HEAD and untracked files that no earlier sync copied. Overlays the sync wrote are
- * skip-worktree or listed in its exclude block, so Git reports neither. `undefined` means Git could not
- * tell, and every item the sync would change is then treated as unsaved.
+ * Paths under the synced `.takt` resources (relative to `.takt`) proven to hold no unsaved work: tracked
+ * files without changes against HEAD (skip-worktree overlays the sync wrote count as unchanged) and
+ * untracked copies an earlier sync listed in its exclude block. Everything else is backed up, so a path Git
+ * reports in another shape is never dropped. `undefined` means Git could not tell, and nothing is proven clean.
  */
-function listUnsavedSyncedPaths(worktreePath: string): Set<string> | undefined {
+function listCleanSyncedPaths(worktreePath: string): Set<string> | undefined {
   if (getPathKind(path.join(worktreePath, '.git')) === 'missing') return undefined;
   const gitOptions = { cwd: worktreePath, encoding: 'utf-8' as const, stdio: 'pipe' as const };
   const resourcePaths = SYNCED_TAKT_RESOURCES.map((resource) => `.takt/${resource}`);
   try {
-    const changed = execFileSync('git', [
+    const changed = new Set(execFileSync('git', [
       'diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--name-only', '-z', 'HEAD', '--', ...resourcePaths,
-    ], gitOptions).split('\0');
-    const untracked = execFileSync('git', ['ls-files', '--others', '-z', '--', ...resourcePaths], gitOptions).split('\0');
+    ], gitOptions).split('\0'));
+    const tracked = execFileSync('git', ['ls-files', '-z', '--', ...resourcePaths], gitOptions).split('\0');
     const excludePath = resolveGitExcludePath(worktreePath);
     if (excludePath === undefined) return undefined;
-    const owned = syncedResourceExclusions(excludePath);
-    const unsaved = new Set<string>();
-    for (const filePath of [...changed, ...untracked.filter((candidate) => !owned.has(candidate))]) {
-      if (filePath.startsWith('.takt/')) unsaved.add(filePath.slice('.takt/'.length));
+    const clean = new Set<string>();
+    for (const filePath of [...tracked.filter((candidate) => !changed.has(candidate)), ...syncedResourceExclusions(excludePath)]) {
+      if (filePath.startsWith('.takt/')) clean.add(filePath.slice('.takt/'.length));
     }
-    return unsaved;
+    return clean;
   } catch (error) {
     log.warn('Treating every changed .takt item as unsaved: Git could not list the clone changes', {
       worktreePath, error: String(error),
@@ -495,9 +494,9 @@ function backupUnsavedSyncedItems(projectDir: string, worktreePath: string): Ret
   const targetTaktDir = path.join(worktreePath, '.takt');
   if (getPathKind(targetTaktDir) !== 'directory') return undefined;
   const sourceTaktDir = path.join(projectDir, '.takt');
-  const unsaved = listUnsavedSyncedPaths(worktreePath);
+  const clean = listCleanSyncedPaths(worktreePath);
   const paths = listExistingSyncedItems(targetTaktDir)
-    .filter((relativePath) => unsaved === undefined || unsaved.has(relativePath))
+    .filter((relativePath) => clean === undefined || !clean.has(relativePath))
     .filter((relativePath) => syncWouldChange(sourceTaktDir, targetTaktDir, relativePath));
   if (paths.length === 0) return undefined;
 
@@ -539,7 +538,7 @@ export function syncProjectLocalTaktForReusedWorktree(projectDir: string, worktr
   }
   const backup = backupUnsavedSyncedItems(projectDir, worktreePath);
   if (backup !== undefined) {
-    const message = `TAKT copied ${backup.paths.length} .takt item(s) with uncommitted work to ${backup.directory} before replacing them with the project .takt for the retry: ${backup.paths.join(', ')}. Copy back what the retry needs.`;
+    const message = `TAKT copied ${backup.paths.length} .takt item(s) with uncommitted work to ${backup.directory} before replacing them with the project .takt for the retry: ${backup.paths.join(', ')}. The project .takt still wins on every retry sync, so commit a change in the clone or put it in the project .takt to keep it.`;
     log.warn('Backed up uncommitted .takt items before the retry sync', { directory: backup.directory, paths: backup.paths });
     process.emitWarning(message, { code: 'TAKT_RETRY_SYNC_BACKUP' });
   }

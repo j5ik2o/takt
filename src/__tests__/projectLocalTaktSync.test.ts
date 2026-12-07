@@ -23,6 +23,10 @@ import {
 import { autoCommitAndPush } from '../infra/task/autoCommit.js';
 import { resolveReusedWorktreeExecution } from '../features/tasks/execute/reusedWorktree.js';
 import type { TaskInfo } from '../infra/task/index.js';
+import { stringify } from 'yaml';
+import { TaskRunner } from '../infra/task/runner.js';
+import { TaskRecordSchema } from '../infra/task/schema.js';
+import { deleteTaskResourcesWithRetirement } from '../features/tasks/list/taskDeleteActions.js';
 
 const tempDirs: string[] = [];
 
@@ -1030,6 +1034,51 @@ describe('#417: retry preparation backs up unsaved .takt work before syncing an 
     expect(readFileSync(join(backup!, 'workflows', 'local.yaml'), 'utf-8')).toBe('name: staged\n');
     expect(readFileSync(join(worktreePath, '.takt', 'config.yaml'), 'utf-8')).toBe('provider: mock\nlanguage: ja\n');
     expect(readFileSync(join(worktreePath, '.takt', 'workflows', 'local.yaml'), 'utf-8')).toBe('name: copied\n');
+  });
+
+  it('backs up once when the retry entry runs twice without new changes', () => {
+    const { projectDir, worktreePath, failedTask } = createFailedTaskClone();
+    writeIn(worktreePath, '.takt/workflows/agent-made.yaml', 'name: agent-made\n');
+
+    const first = prepareRetry(projectDir, failedTask);
+    const second = prepareRetry(projectDir, failedTask);
+
+    expect(backupDirectories(worktreePath)).toHaveLength(1);
+    expect([...first, ...second]).toHaveLength(1);
+  });
+
+  it('backs up files inside an untracked nested repository', () => {
+    const { projectDir, worktreePath, failedTask } = createFailedTaskClone();
+    const nested = join(worktreePath, '.takt', 'workflows', 'nested');
+    mkdirSync(nested, { recursive: true });
+    git(nested, ['init', '--quiet']);
+    writeFileSync(join(nested, 'note.yaml'), 'name: nested\n');
+
+    prepareRetry(projectDir, failedTask);
+
+    const [backup] = backupDirectories(worktreePath);
+    expect(backup, 'a backup directory is created').toBeDefined();
+    expect(readFileSync(join(backup!, 'workflows', 'nested', 'note.yaml'), 'utf-8')).toBe('name: nested\n');
+  });
+
+  it('keeps the backup when the task record is removed through the local deletion entry', () => {
+    const { projectDir, worktreePath, failedTask } = createFailedTaskClone();
+    writeIn(worktreePath, '.takt/workflows/agent-made.yaml', 'name: agent-made\n');
+    prepareRetry(projectDir, failedTask);
+    const [backup] = backupDirectories(worktreePath);
+    expect(backup, 'a backup directory is created').toBeDefined();
+    writeFileSync(join(projectDir, '.takt', 'tasks.yaml'), stringify({ tasks: [TaskRecordSchema.parse({
+      name: 'retry-task', status: 'failed', content: 'Author a project workflow',
+      created_at: '2026-12-07T00:00:00Z', started_at: '2026-12-07T00:01:00Z', completed_at: '2026-12-07T00:02:00Z',
+      failure: { error: 'failed' }, worktree: true, worktree_path: worktreePath, branch: 'takt/retry-task',
+    })] }));
+    const item = new TaskRunner(projectDir).listAllTaskItems().find((task) => task.name === 'retry-task');
+    expect(item).toBeDefined();
+
+    expect(deleteTaskResourcesWithRetirement(item!, { quiet: true }).success).toBe(true);
+
+    expect(new TaskRunner(projectDir).listAllTaskItems()).toEqual([]);
+    expect(readFileSync(join(backup!, 'workflows', 'agent-made.yaml'), 'utf-8')).toBe('name: agent-made\n');
   });
 
   it('removes a committed, unchanged stale file without a backup or a warning', () => {
