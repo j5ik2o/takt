@@ -1,0 +1,81 @@
+/**
+ * The checks of P3 and of the transition of P9 (docs/design/redaction-rewrite.md 9), apart from the
+ * tests so that they run against hand-made fakes before the rewrite exists. Each returns the first
+ * violation, or undefined.
+ */
+import * as e626 from './e626-sensitive-text.js';
+import type { Scan } from './sensitive-rewrite-mouths.js';
+import type { StreamLike } from './sensitive-stream-harness.js';
+import type { BoundedSensitiveValues, SensitiveValueBoundView } from '../../shared/utils/sensitive-value.js';
+
+export interface DerivationCase {
+  readonly text: string;
+  /** Values 3.3 derives from the secrets of `text`. */
+  readonly derived: readonly string[];
+  /** Words 3.5 hides by position only. */
+  readonly hiddenOnly: readonly string[];
+}
+
+/** P3 (S2): the values and the findings of the scanner are the same thing. */
+export function checkValuesMatchFindings(scan: Scan, { text, derived, hiddenOnly }: DerivationCase): string | undefined {
+  const { findings, values } = scan(text);
+  for (const finding of findings) {
+    if (finding.raw !== text.slice(finding.hidden.start, finding.hidden.end)) {
+      return `raw ${JSON.stringify(finding.raw)} is not the text of hidden`;
+    }
+  }
+  for (const value of values) {
+    if (!findings.some((finding) => finding.raw.includes(value))) return `value ${JSON.stringify(value)} comes from no finding`;
+  }
+  for (const value of derived) {
+    if (!findings.some((finding) => finding.raw.includes(value))) return `no finding holds ${JSON.stringify(value)}`;
+    if (!values.has(value)) return `values lack ${JSON.stringify(value)}`;
+  }
+  for (const word of hiddenOnly) {
+    const collected = [...values].find((value) => value.includes(word));
+    if (collected !== undefined) return `the next word of 3.5 became a value: ${JSON.stringify(collected)}`;
+  }
+  return undefined;
+}
+
+type WithStreamBound = BoundedSensitiveValues & { readonly streamBound?: SensitiveValueBoundView };
+
+export interface UntrackedResult {
+  readonly violation: string | undefined;
+  /** The first write after which a found value was not held. */
+  readonly firstLeftOut: number | undefined;
+}
+
+/**
+ * P9: `streamBound.hasUntrackedValues` is false after every write before the first one that could not
+ * hold a found value, and true (with the overall flag) from that write on. A found value is one the
+ * frozen e626 or the scanner reads in a committed segment (5.7).
+ */
+export function checkUntrackedTransition(
+  stream: StreamLike<BoundedSensitiveValues>,
+  scan: Scan,
+  writes: readonly string[],
+): UntrackedResult {
+  let firstLeftOut: number | undefined;
+  const seen = new Set<string>();
+  for (const [index, text] of writes.entries()) {
+    const commit = stream.write(text, undefined);
+    const found = new Set<string>(scan(commit.text).values);
+    e626.collectEmbeddedSensitiveValues(commit.text, found);
+    const values = stream.sensitiveValues as WithStreamBound;
+    const bound = values.streamBound;
+    if (bound === undefined) return { violation: 'sensitiveValues.streamBound is missing (design 5.7)', firstLeftOut };
+    const held = values.values;
+    for (const value of found) {
+      if (seen.has(value)) continue;
+      seen.add(value);
+      if (!held.has(value)) firstLeftOut ??= index;
+    }
+    if (firstLeftOut === undefined) {
+      if (bound.hasUntrackedValues) return { violation: `the flag is true after write ${index}, with every found value held`, firstLeftOut };
+    } else if (!bound.hasUntrackedValues || !values.hasUntrackedValues) {
+      return { violation: `the flag is false after write ${index}, but write ${firstLeftOut} left a value out`, firstLeftOut };
+    }
+  }
+  return { violation: undefined, firstLeftOut };
+}
