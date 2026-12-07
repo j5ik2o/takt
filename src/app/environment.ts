@@ -1,5 +1,11 @@
 /* eslint-disable @typescript-eslint/no-restricted-imports, no-restricted-syntax -- React のビルド選択は daemon 起動前に同期で固定する必要がある。 */
 import { createRequire } from 'node:module';
+import { setFlagsFromString } from 'node:v8';
+
+// Node 24 の process.exit() は、主スレッドの GC を待つ V8 の並行コンパイルのスレッドを待ち続けて
+// 終わらないことがある（https://github.com/nodejs/node/issues/67596）。その待ちを作る2つを止める。
+setFlagsFromString('--no-maglev');
+setFlagsFromString('--no-concurrent-sparkplug');
 
 // ビルド選択だけに production を使い、ユーザーのコマンドへ継承させない。
 if (process.env.NODE_ENV === undefined) {
