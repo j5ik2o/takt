@@ -9,6 +9,7 @@ describe('remote worker protocol', () => {
       'context/subworkflows/child/task/attachments/data.lock',
       'context/task/attachments/meta.json.123.12345678-1234-1234-1234-123456789abc.tmp',
       'reports/requested.tmp',
+      'reports/.reports-inherit-tmp-summary.md',
       'reports/.takt-report-internal/executions/versions/result.md']) {
       expect(isRemoteRunArtifactPath(path)).toBe(true);
     }
