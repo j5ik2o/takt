@@ -155,6 +155,11 @@ export async function runAllTasks(
 
       const totalCount = result.success + result.fail;
       if (totalCount === 0) {
+        if (taskRunner.listPendingTaskItems().length > 0) {
+          info('Pending tasks in .takt/tasks.yaml could not start now (for example, another run is working on the same PR or branch).');
+          info('Run takt run again once the cause is resolved.');
+          return;
+        }
         info('No pending tasks in .takt/tasks.yaml');
         info('Use takt add to append tasks.');
         return;

@@ -45,6 +45,8 @@ const stageTaskChanges = [
   'add', '-A', '--',
   ':(top,exclude,glob)[.]takt/quality-gates/logs',
   ':(top,exclude,glob)[.]takt/quality-gates/logs/**',
+  ':(top,exclude,glob)[.]takt/retry-sync-backups',
+  ':(top,exclude,glob)[.]takt/retry-sync-backups/**',
 ];
 
 function includesCommand(args: readonly string[], command: string): boolean {

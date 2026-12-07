@@ -152,6 +152,7 @@ vi.mock('../infra/task/index.js', async (importOriginal) => ({
       failInterruptedRunningTasks: mockFailInterruptedRunningTasks,
       listTasks: vi.fn(() => []),
       listTasksForProviderPreflight: mockListTasksForProviderPreflight,
+      listPendingTaskItems: vi.fn(() => []),
       listFailedTasks: mockListFailedTasks,
       isAutoRequeueEligible: mockIsAutoRequeueEligible,
       listAllTaskItems: mockListAllTaskItems,

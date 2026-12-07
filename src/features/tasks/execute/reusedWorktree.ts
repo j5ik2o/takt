@@ -6,7 +6,7 @@ import {
   type TaskInfo,
   type TaskListItem,
 } from '../../../infra/task/index.js';
-import { syncProjectLocalTaktForRetry } from '../../../infra/task/projectLocalTaktSync.js';
+import { syncProjectLocalTaktForReusedWorktree } from '../../../infra/task/projectLocalTaktSync.js';
 import {
   assertPathSegmentsAreSafe,
   isPathInside,
@@ -197,7 +197,7 @@ export function resolveReusedWorktreeExecution(
   if (reused
     && shouldSyncProjectLocalTaktOnReuse(task)
     && resolveConfigValue(projectDir, 'syncProjectLocalTaktOnRetry')) {
-    syncProjectLocalTaktForRetry(projectDir, reused.worktreePath);
+    syncProjectLocalTaktForReusedWorktree(projectDir, reused.worktreePath);
   }
   return reused;
 }

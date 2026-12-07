@@ -10,7 +10,7 @@ import { StandaloneInquiryStore, type InquiryOwner } from '../infra/goals/standa
 import { ensureManagerRun } from '../features/manager/autoRun.js';
 import { fsListeners, fsProbe } from './helpers/mcp-scope-fs-probe.js';
 import {
-  connectInMemory, createObservedTaktServer, createScopeSandbox, loadScopeModule, resultText,
+  connectInMemory, createObservedTaktServer, createScopeSandbox, git, loadScopeModule, resultText,
   type ObservedApproval, type ScopeSandbox,
 } from './helpers/mcp-scope-fixtures.js';
 
@@ -426,5 +426,244 @@ describe('Issue #260: 単一関所 authorizeStandaloneInquiry と承認束縛・
       await expect(withdrawStandaloneInquiry({}, 'forged')).rejects.toThrow();
     });
     expect(touched).toEqual([]);
+  });
+});
+
+describe('Issue #278: メンバー根起動の非 manager takt-mcp で入れ子 cwd の 3 ツールを範囲内で扱う', () => {
+  type Connection = Awaited<ReturnType<typeof connectInMemory>>;
+  type ToolResult = Awaited<ReturnType<Client['callTool']>>;
+  const STANDALONE_TOOLS = ['takt_ask_standalone_question', 'takt_list_standalone_inquiries', 'takt_withdraw_standalone_inquiry'] as const;
+
+  let outsideSandbox: ScopeSandbox;
+  beforeEach(() => { outsideSandbox = createScopeSandbox(); });
+  afterEach(() => { outsideSandbox.dispose(); });
+
+  function nestedRepository(parent: string, name: string): string {
+    const directory = join(parent, name);
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(join(directory, '.gitignore'), '.takt/\n');
+    git(directory, 'init', '--quiet', '--initial-branch=main');
+    git(directory, 'add', '--', '.gitignore');
+    git(directory, '-c', 'user.name=TAKT test', '-c', 'user.email=takt-test@example.invalid', 'commit', '--quiet', '-m', 'fixture');
+    return directory;
+  }
+
+  function subdirectory(parent: string, name: string): string {
+    const directory = join(parent, name);
+    mkdirSync(directory, { recursive: true });
+    return directory;
+  }
+
+  /** 起動根 memberRoot の中に別メンバー repoA があり、範囲外メンバー outside も同じ workspace にある。 */
+  async function nestedWorkspace() {
+    const memberRoot = sandbox.repository('member-root');
+    const repoA = nestedRepository(memberRoot, 'repo-a');
+    const outside = outsideSandbox.repository('outside');
+    const workspace = await createWorkspace({
+      globalConfigDirectory: configDirectory,
+      name: 'nested-ws',
+      repositoryDirectories: [memberRoot, repoA, outside],
+    });
+    const fromOutside = await askViaMcp(outside, outside, 'from outside');
+    const fromMemberRoot = await askViaMcp(memberRoot, memberRoot, 'from member root');
+    const brokenOutsideConfig = writeBrokenProjectConfig(outside);
+    const store = new StandaloneInquiryStore(configDirectory, { kind: 'workspace', workspaceId: workspace.id });
+    const outsideFile = join(configDirectory, 'workspaces', workspace.id, 'inquiries', `${fromOutside}.json`);
+    return { memberRoot, repoA, outside, workspace, store, fromOutside, fromMemberRoot, brokenOutsideConfig, outsideFile };
+  }
+
+  function readOrigin(workspaceId: string, questionId: string): string | undefined {
+    const index = JSON.parse(readFileSync(join(configDirectory, 'workspaces', workspaceId, 'inquiry-origin-index.json'), 'utf8')) as {
+      entries: Record<string, { originRepository: string }>;
+    };
+    return index.entries[questionId]?.originRepository;
+  }
+
+  function recordTouches(paths: readonly string[]): string[] {
+    const watched = new Set(paths);
+    const touched: string[] = [];
+    fsListeners.add((operation, target) => {
+      if (typeof target === 'string' && watched.has(target)) touched.push(`${operation} ${target}`);
+    });
+    return touched;
+  }
+
+  async function listIds(connection: Connection, cwd: string): Promise<{ ids: string[]; totalCount: number }> {
+    const page = parseJsonResult<{ inquiries: Array<{ id: string }>; totalCount: number }>(
+      await connection.client.callTool({ name: 'takt_list_standalone_inquiries', arguments: { cwd } }));
+    return { ids: page.inquiries.map(({ id }) => id).sort(), totalCount: page.totalCount };
+  }
+
+  function withdraw(connection: Connection, cwd: string, id: string): Promise<ToolResult> {
+    return connection.client.callTool({ name: 'takt_withdraw_standalone_inquiry', arguments: { cwd, id, reason: 'resolved' } });
+  }
+
+  async function expectAllToolsRefused(connection: Connection, cwd: string): Promise<void> {
+    const argumentsByTool = {
+      takt_ask_standalone_question: { cwd, body: 'should be refused' },
+      takt_list_standalone_inquiries: { cwd },
+      takt_withdraw_standalone_inquiry: { cwd, id: randomUUID(), reason: 'probe' },
+    };
+    for (const name of STANDALONE_TOOLS) {
+      const result = await connection.client.callTool({ name, arguments: argumentsByTool[name] });
+      expect(result.isError, `${name}: ${resultText(result)}`).toBe(true);
+    }
+  }
+
+  it('入れ子メンバーとそのサブディレクトリから登録でき、登録元は入れ子メンバーで、起動根内の 4 つの cwd から同じ集合が見える', async () => {
+    const { memberRoot, repoA, workspace, fromOutside, fromMemberRoot, brokenOutsideConfig, outsideFile } = await nestedWorkspace();
+    const repoASub = subdirectory(repoA, 'sub');
+    const memberRootSub = subdirectory(memberRoot, 'sub');
+
+    const connection = await connectInMemory(createObservedTaktServer({ toolSet: 'all', allowedProjectRoot: memberRoot }, () => {}));
+    try {
+      const touched = recordTouches([brokenOutsideConfig, outsideFile]);
+      const { questionId: fromRepoA } = parseJsonResult<{ questionId: string }>(await connection.client.callTool({
+        name: 'takt_ask_standalone_question', arguments: { cwd: repoASub, body: 'from nested member' },
+      }));
+      const pages = [];
+      for (const cwd of [memberRoot, memberRootSub, repoA, repoASub]) pages.push(await listIds(connection, cwd));
+      fsListeners.clear();
+
+      expect(readOrigin(workspace.id, fromRepoA)).toBe(repoA);
+      const expected = { ids: [fromMemberRoot, fromRepoA].sort(), totalCount: 2 };
+      expect(pages).toEqual([expected, expected, expected, expected]);
+      expect(pages[0]!.ids).not.toContain(fromOutside);
+      expect(touched).toEqual([]);
+    } finally {
+      await connection.close();
+    }
+  });
+
+  it('入れ子メンバーの cwd から起動根メンバーの質問を取り下げ、範囲外メンバーの質問は未知 ID と同じ拒否で触らない', async () => {
+    const { memberRoot, repoA, store, fromOutside, fromMemberRoot, outsideFile } = await nestedWorkspace();
+    const before = await store.get(fromOutside);
+
+    const connection = await connectInMemory(createObservedTaktServer({ toolSet: 'all', allowedProjectRoot: memberRoot }, () => {}));
+    try {
+      const unknown = await withdraw(connection, repoA, randomUUID());
+      expect(unknown.isError).toBe(true);
+      const touched = recordTouches([outsideFile]);
+      const outsideResult = await withdraw(connection, repoA, fromOutside);
+      fsListeners.clear();
+      expect(outsideResult.isError).toBe(true);
+      expect(resultText(outsideResult)).toBe(resultText(unknown));
+      expect(touched).toEqual([]);
+      expect(await store.get(fromOutside)).toEqual(before);
+
+      const withdrawn = await withdraw(connection, repoA, fromMemberRoot);
+      expect(withdrawn.isError ?? false, resultText(withdrawn)).toBe(false);
+      expect(await listIds(connection, memberRoot)).toEqual({ ids: [], totalCount: 0 });
+    } finally {
+      await connection.close();
+    }
+  });
+
+  it('入れ子メンバーの .takt/config.yaml が起動根の外を指すと登録を拒み、承認も autoRun も保存もしない', async () => {
+    const { memberRoot, repoA, store } = await nestedWorkspace();
+    const outsideConfig = join(outsideSandbox.root, 'outside-config.yaml');
+    writeFileSync(outsideConfig, 'language: ja\n', 'utf8');
+    mkdirSync(join(repoA, '.takt'), { recursive: true });
+    symlinkSync(outsideConfig, join(repoA, '.takt', 'config.yaml'));
+    const before = await store.list();
+
+    const events: ObservedApproval[] = [];
+    const connection = await connectInMemory(createObservedTaktServer(
+      { toolSet: 'all', allowedProjectRoot: memberRoot }, (event) => { events.push(event); }));
+    try {
+      const asked = await connection.client.callTool({
+        name: 'takt_ask_standalone_question', arguments: { cwd: repoA, body: 'should be refused' },
+      });
+      expect(asked.isError).toBe(true);
+      expect(events).toEqual([]);
+      expect(ensureManagerRun).not.toHaveBeenCalled();
+      expect(await store.list()).toEqual(before);
+    } finally {
+      await connection.close();
+    }
+  });
+
+  it('起動根内の workspace に属さない入れ子リポジトリは、自分の質問だけを扱い workspace とは互いに見えない', async () => {
+    const memberRoot = sandbox.repository('member-root');
+    const independent = nestedRepository(memberRoot, 'independent');
+    const outside = outsideSandbox.repository('outside');
+    await createWorkspace({ globalConfigDirectory: configDirectory, name: 'outer-ws', repositoryDirectories: [memberRoot, outside] });
+    const fromMemberRoot = await askViaMcp(memberRoot, memberRoot, 'from member root');
+    const fromOutside = await askViaMcp(outside, outside, 'from outside');
+
+    const connection = await connectInMemory(createObservedTaktServer({ toolSet: 'all', allowedProjectRoot: memberRoot }, () => {}));
+    try {
+      const { questionId: fromIndependent } = parseJsonResult<{ questionId: string }>(await connection.client.callTool({
+        name: 'takt_ask_standalone_question', arguments: { cwd: independent, body: 'from independent' },
+      }));
+      expect(await listIds(connection, independent)).toEqual({ ids: [fromIndependent], totalCount: 1 });
+      expect(await listIds(connection, memberRoot)).toEqual({ ids: [fromMemberRoot], totalCount: 1 });
+
+      const unknown = await withdraw(connection, independent, randomUUID());
+      for (const id of [fromMemberRoot, fromOutside]) {
+        const result = await withdraw(connection, independent, id);
+        expect(result.isError).toBe(true);
+        expect(resultText(result)).toBe(resultText(unknown));
+      }
+      const fromWorkspace = await withdraw(connection, memberRoot, fromIndependent);
+      expect(fromWorkspace.isError).toBe(true);
+      const own = await withdraw(connection, independent, fromIndependent);
+      expect(own.isError ?? false, resultText(own)).toBe(false);
+    } finally {
+      await connection.close();
+    }
+  });
+
+  it.each([
+    ['リポジトリの下位ディレクトリで起動したとき', 'subdirectory-launch'],
+    ['起動根内の symlink が範囲外メンバーを指すとき', 'symlink-escape'],
+    ['Git でない親で起動し、どのリポジトリにも属さない cwd のとき', 'unregistered-directory'],
+  ] as const)('%s 3 ツールすべてを承認前に拒む', async (_label, shape) => {
+    const memberRoot = sandbox.repository('member-root');
+    const outside = outsideSandbox.repository('outside');
+    await createWorkspace({ globalConfigDirectory: configDirectory, name: 'refused-ws', repositoryDirectories: [memberRoot, outside] });
+    const { allowedProjectRoot, cwd } = (() => {
+      switch (shape) {
+        case 'subdirectory-launch': {
+          const sub = subdirectory(memberRoot, 'sub');
+          return { allowedProjectRoot: sub, cwd: sub };
+        }
+        case 'symlink-escape': {
+          const escape = join(memberRoot, 'escape');
+          symlinkSync(outside, escape);
+          return { allowedProjectRoot: memberRoot, cwd: escape };
+        }
+        case 'unregistered-directory':
+          return { allowedProjectRoot: sandbox.root, cwd: subdirectory(sandbox.root, 'unregistered-dir') };
+      }
+    })();
+
+    const events: ObservedApproval[] = [];
+    const connection = await connectInMemory(createObservedTaktServer(
+      { toolSet: 'all', allowedProjectRoot }, (event) => { events.push(event); }));
+    try {
+      await expectAllToolsRefused(connection, cwd);
+      expect(events).toEqual([]);
+      expect(ensureManagerRun).not.toHaveBeenCalled();
+    } finally {
+      await connection.close();
+    }
+  });
+
+  it('明示委任の manager は入れ子メンバーの cwd でも範囲外メンバーを含む workspace 全件を扱う', async () => {
+    const { memberRoot, repoA, workspace, fromOutside, fromMemberRoot } = await nestedWorkspace();
+
+    const connection = await connectInMemory(createObservedTaktServer({
+      toolSet: 'manager',
+      allowedProjectRoot: memberRoot,
+      managerAssignment: { kind: 'workspace', workspaceId: workspace.id },
+    }, () => {}));
+    try {
+      expect(await listIds(connection, repoA)).toEqual({ ids: [fromMemberRoot, fromOutside].sort(), totalCount: 2 });
+      const withdrawn = await withdraw(connection, repoA, fromOutside);
+      expect(withdrawn.isError ?? false, resultText(withdrawn)).toBe(false);
+    } finally {
+      await connection.close();
+    }
   });
 });
