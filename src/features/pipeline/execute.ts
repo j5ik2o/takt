@@ -130,7 +130,9 @@ async function runPipeline(options: PipelineExecutionOptions, abortSignal?: Abor
       workflowSystemCommandsPolicy,
       abortSignal,
     );
-    if (!workflowResult.success) return { exitCode: EXIT_WORKFLOW_FAILED, result: buildResult({ branch: context.branch }) };
+    if (!workflowResult.success) {
+      return { exitCode: abortSignal?.aborted ? EXIT_SIGINT : EXIT_WORKFLOW_FAILED, result: buildResult({ branch: context.branch }) };
+    }
 
     if (!skipGit && context.branch) {
       const commitMessage = buildCommitMessage(pipelineConfig, taskContent.issue, options.task);
@@ -149,8 +151,10 @@ async function runPipeline(options: PipelineExecutionOptions, abortSignal?: Abor
         taskColorIndex: options.taskColorIndex,
         taskDisplayLabel: options.taskDisplayLabel,
       };
-      await runLinkedCacciaSafely(cwd, prUrl, workflowResult.workflowHasCaccia, undefined, display);
-      await runLinkedMergeSafely(cwd, prUrl, undefined, display);
+      await runLinkedCacciaSafely(cwd, prUrl, workflowResult.workflowHasCaccia, abortSignal, display);
+      if (abortSignal?.aborted) return { exitCode: EXIT_SIGINT, result: buildResult({ branch: context.branch, prUrl }) };
+      await runLinkedMergeSafely(cwd, prUrl, abortSignal, display);
+      if (abortSignal?.aborted) return { exitCode: EXIT_SIGINT, result: buildResult({ branch: context.branch, prUrl }) };
     } else if (autoPr && skipGit) {
       info('--auto-pr is ignored when --skip-git is specified (no push was performed)');
     }
