@@ -15,15 +15,15 @@ vi.mock('../shared/ui/index.js', () => ({
   error: (...args: unknown[]) => mockLogError(...args),
 }));
 
-vi.mock('../shared/utils/index.js', async (importOriginal) => ({
-  ...(await importOriginal<Record<string, unknown>>()),
-  createLogger: vi.fn(() => ({
-    info: vi.fn(),
-    error: vi.fn(),
-    debug: vi.fn(),
-  })),
-  getErrorMessage: vi.fn((err) => String(err)),
-}));
+const { loggerCalls } = vi.hoisted(() => ({ loggerCalls: [] as unknown[][] }));
+vi.mock('../shared/utils/index.js', async (importOriginal) => {
+  const record = (...args: unknown[]) => { loggerCalls.push(args); };
+  return {
+    ...(await importOriginal<Record<string, unknown>>()),
+    createLogger: vi.fn(() => ({ info: record, error: record, debug: record })),
+    getErrorMessage: vi.fn((err) => String(err)),
+  };
+});
 
 const mockRelayPushCloneToOrigin = vi.fn();
 vi.mock('../infra/task/index.js', async (importOriginal) => ({
@@ -33,6 +33,7 @@ vi.mock('../infra/task/index.js', async (importOriginal) => ({
 
 import * as fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
+import { join } from 'node:path';
 import { pullFromRemote } from '../features/tasks/list/taskPullAction.js';
 import type { TaskListItem } from '../infra/task/index.js';
 
@@ -67,9 +68,10 @@ function gitWith(originUrl: string, fail: { readonly on: string; readonly error:
 describe('pullFromRemote', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    loggerCalls.length = 0;
     mockExistsSync.mockReturnValue(true);
     mockExecFileSync.mockReturnValue('' as never);
-    mockRelayPushCloneToOrigin.mockReturnValue(undefined);
+    mockRelayPushCloneToOrigin.mockImplementation(() => undefined);
   });
 
   it('should throw when called with a non-task BranchActionTarget', () => {
@@ -175,6 +177,71 @@ describe('pullFromRemote', () => {
     expect(result).toBe(false);
     expect(mockLogError).toHaveBeenCalledWith(expect.stringContaining('git.example.test'));
     expect(JSON.stringify(mockLogError.mock.calls)).not.toContain(token);
+  });
+
+  const FICTIONAL_TOKEN = ['Zq', '24', 'Fake', '95'].join('');
+  it.each([
+    ['fetch', `https://pull-user:${FICTIONAL_TOKEN}@git.example.test/repo.git`],
+    ['fetch', `https://pull-user:${FICTIONAL_TOKEN}@git.example.test:bad/repo.git`],
+    ['merge', `https://pull-user:${FICTIONAL_TOKEN}@git.example.test/repo.git`],
+    ['merge', `https://${FICTIONAL_TOKEN}@git.example.test:bad/repo.git`],
+    ['push', `https://pull-user:${FICTIONAL_TOKEN}@git.example.test/repo.git`],
+    ['push', `https://${FICTIONAL_TOKEN}@git.example.test:bad/repo.git`],
+  ])('should keep the token out of error text and logs when %s fails for %s', (failingStep, originUrl) => {
+    const echo = () => new Error(`Command failed against ${originUrl}\nfatal: token ${FICTIONAL_TOKEN} rejected`);
+    if (failingStep === 'push') {
+      gitWith(originUrl);
+      mockRelayPushCloneToOrigin.mockImplementation(() => { throw echo(); });
+    } else {
+      gitWith(originUrl, { on: failingStep, error: echo });
+    }
+
+    const result = pullFromRemote(PROJECT_DIR, makeTask());
+
+    expect(result).toBe(false);
+    expect(mockLogError).toHaveBeenCalledWith(expect.stringContaining('git.example.test'));
+    expect(JSON.stringify([mockLogError.mock.calls, loggerCalls])).not.toContain(FICTIONAL_TOKEN);
+  });
+
+  it('should hide the token of an HTTPS origin URL that URL parsing rejects', () => {
+    const token = ['Zq', '24', 'Fake', '98'].join('');
+    gitWith(`https://${token}@host.invalid:bad/repo.git`, {
+      on: 'fetch',
+      error: (args) => new Error(`Command failed: git ${args.join(' ')}`),
+    });
+
+    pullFromRemote(PROJECT_DIR, makeTask());
+
+    expect(mockLogError).toHaveBeenCalledWith(expect.stringContaining('host.invalid'));
+    expect(JSON.stringify(mockLogError.mock.calls)).not.toContain(token);
+  });
+
+  it('should hide a percent-encoded password in both its raw and decoded forms', () => {
+    const decoded = ['pa', '@', 'ss', 'Fake', '77'].join('');
+    const encoded = encodeURIComponent(decoded);
+    gitWith(`ssh://user:${encoded}@git.example.test/repo.git`, {
+      on: 'fetch',
+      error: (args) => new Error(`Command failed: git ${args.join(' ')}\nfatal: auth as ${decoded} failed`),
+    });
+
+    pullFromRemote(PROJECT_DIR, makeTask());
+
+    const shown = JSON.stringify(mockLogError.mock.calls);
+    expect(shown).toContain('git.example.test');
+    expect(shown).not.toContain(encoded);
+    expect(shown).not.toContain(decoded);
+  });
+
+  it('should fetch a relative origin path from the project, not from the clone', () => {
+    const task = makeTask();
+    gitWith('upstream.git');
+
+    pullFromRemote(PROJECT_DIR, task);
+
+    expect(mockExecFileSync).toHaveBeenCalledWith(
+      'git', ['fetch', '--', join(PROJECT_DIR, 'upstream.git'), 'refs/heads/task/test-task'],
+      expect.objectContaining({ cwd: task.worktreePath }),
+    );
   });
 
   it('should keep the SSH user of the origin URL readable in a failed fetch message', () => {

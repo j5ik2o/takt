@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -13,6 +13,15 @@ vi.mock('../shared/ui/index.js', () => ({
   info: vi.fn(),
   warn: vi.fn(),
 }));
+
+const { loggerCalls } = vi.hoisted(() => ({ loggerCalls: [] as unknown[][] }));
+vi.mock('../shared/utils/index.js', async (importOriginal) => {
+  const record = (...args: unknown[]) => { loggerCalls.push(args); };
+  return {
+    ...(await importOriginal<Record<string, unknown>>()),
+    createLogger: () => ({ info: record, warn: record, error: record, debug: record }),
+  };
+});
 
 import { pullFromRemote } from '../features/tasks/list/taskPullAction.js';
 import type { TaskListItem } from '../infra/task/index.js';
@@ -127,6 +136,7 @@ describe('pullFromRemote with real git (#296)', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    loggerCalls.length = 0;
   });
 
   afterEach(() => {
@@ -187,6 +197,43 @@ describe('pullFromRemote with real git (#296)', () => {
     expect(result).toBe(true);
     expect(runGit(f.worktreePath, ['rev-parse', 'HEAD'])).toBe(latest);
     expect(readCloneRemoteState(f.worktreePath)).toEqual({ remoteConfig: '', remoteRefs: '', trackingReflog: '' });
+  });
+
+  it('fetches a relative project origin from the project even when the clone has a remote of that name', () => {
+    const f = fixture();
+    const projectLocalOrigin = join(f.projectDir, 'upstream.git');
+    runGit(f.root, ['clone', '--bare', f.projectOrigin, projectLocalOrigin]);
+    runGit(f.projectDir, ['remote', 'set-url', 'origin', 'upstream.git']);
+    runGit(f.worktreePath, ['remote', 'add', 'upstream.git', join(f.root, 'clone-origin.git')]);
+    runGit(f.seed, ['checkout', '-B', BRANCH, `refs/heads/${BRANCH}`]);
+    const latest = commitFile(f.seed, 'work.txt', 'v2\n', 'advance on the project-local origin');
+    runGit(f.seed, ['push', projectLocalOrigin, `refs/heads/${BRANCH}:refs/heads/${BRANCH}`]);
+
+    const result = pullFromRemote(f.projectDir, makeTask(f.projectDir, f.worktreePath));
+
+    expect(result).toBe(true);
+    expect(runGit(f.worktreePath, ['rev-parse', 'HEAD'])).toBe(latest);
+  });
+
+  // A fictional token; port 1 refuses the connection, and port `bad` fails URL parsing in both git and `new URL`.
+  const TOKEN = ['Zq', '24', 'Fake', '96'].join('');
+  it.each([
+    ['user and token', `https://pull-user:${TOKEN}@127.0.0.1:1/missing.git`],
+    ['token as the user', `https://${TOKEN}@127.0.0.1:1/missing.git`],
+    ['user and token, unparsable', `https://pull-user:${TOKEN}@127.0.0.1:bad/missing.git`],
+    ['token as the user, unparsable', `https://${TOKEN}@127.0.0.1:bad/missing.git`],
+  ])('leaves no credential (%s) in error text, logs, or the clone config when the fetch fails', (_label, originUrl) => {
+    const f = fixture();
+    runGit(f.projectDir, ['remote', 'set-url', 'origin', originUrl]);
+    const before = readCloneRemoteState(f.worktreePath);
+
+    const result = pullFromRemote(f.projectDir, makeTask(f.projectDir, f.worktreePath));
+
+    expect(result).toBe(false);
+    expect(uiError).toHaveBeenCalledWith(expect.stringContaining('Fetch from origin failed'));
+    expect(JSON.stringify([uiError.mock.calls, uiSuccess.mock.calls, loggerCalls])).not.toContain(TOKEN);
+    expect(readFileSync(join(f.worktreePath, '.git', 'config'), 'utf-8')).not.toContain(TOKEN);
+    expect(readCloneRemoteState(f.worktreePath)).toEqual(before);
   });
 
   it('pulls the branch, not a tag of the same name on the project origin', () => {
