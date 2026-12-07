@@ -4,6 +4,7 @@
  * it, and the rewritten stream. Each check returns the first violation, or undefined.
  */
 import { responseBoundaryRanges } from '../../infra/deepseek-harness/client.js';
+import { setExecutionSecrets } from '../../shared/utils/execution-secrets.js';
 import { SensitiveTextStreamBuffer, type SensitiveTextCommit } from '../../shared/utils/sensitive-stream.js';
 import { maskSensitiveRanges, type SensitiveRange } from '../../shared/utils/sensitive-text.js';
 import { createBoundedSensitiveValues, type BoundedSensitiveValues } from '../../shared/utils/sensitive-value.js';
@@ -23,6 +24,8 @@ export interface WriteStep {
   readonly text: string;
   readonly source: SourceSpec;
   readonly substrings: readonly string[];
+  /** Replaces the execution secrets before this write; absent leaves them as they are. */
+  readonly executionSecrets?: readonly string[];
 }
 
 export interface Scenario {
@@ -217,7 +220,7 @@ export function checkPreviewCoversFlush(subject: StreamSubject, scenario: Scenar
  * P8 (S7 and S-skip): the candidate and a reference that reads the whole window on every write give
  * the same commits and previews. The reference needs the new scanner, so PR 4 supplies it.
  */
-export function checkSameAsReference(
+function compareStreams(
   candidate: StreamSubject,
   reference: StreamSubject,
   scenario: Scenario,
@@ -226,6 +229,7 @@ export function checkSameAsReference(
   const right = reference.create();
   const { writes } = scenario;
   for (const [index, step] of writes.entries()) {
+    if (step.executionSecrets !== undefined) setExecutionSecrets(step.executionSecrets);
     const mine = left.write(step.text, candidate.source(step.source), step.substrings);
     const theirs = right.write(step.text, reference.source(step.source), step.substrings);
     if (mine.text !== theirs.text || masked(mine) !== masked(theirs)) return `commit of write ${index} differs`;
@@ -236,6 +240,14 @@ export function checkSameAsReference(
   const mine = left.flush(candidate.source(scenario.flushSource), scenario.flushSubstrings);
   const theirs = right.flush(reference.source(scenario.flushSource), scenario.flushSubstrings);
   return mine.text !== theirs.text || masked(mine) !== masked(theirs) ? 'flush differs' : undefined;
+}
+
+export function checkSameAsReference(candidate: StreamSubject, reference: StreamSubject, scenario: Scenario): string | undefined {
+  try {
+    return compareStreams(candidate, reference, scenario);
+  } finally {
+    setExecutionSecrets([]);
+  }
 }
 
 type Override = (inner: StreamLike<BoundedSensitiveValues>) => Partial<StreamLike<BoundedSensitiveValues>>;

@@ -6,7 +6,7 @@ import type { SensitiveTextCommit } from '../shared/utils/sensitive-stream.js';
 import { createBoundedSensitiveValues } from '../shared/utils/sensitive-value.js';
 import { legacyResponseBoundaryRanges } from './helpers/legacy-deepseek-boundary.js';
 import * as legacyValue from './helpers/legacy-sensitive-value.js';
-import { STREAM_SHAPES, streamScenario, type NamedScenario, type ShapeName } from './helpers/sensitive-stream-arbitraries.js';
+import { SKIP_SHAPES, skipScenario, STREAM_SHAPES, streamScenario, type NamedScenario, type ShapeName, type SkipShapeName } from './helpers/sensitive-stream-arbitraries.js';
 import {
   checkBoundarySuperset,
   checkPreviewCoversFlush,
@@ -80,6 +80,13 @@ describe('the generator draws every shape of design 9 often enough', () => {
     }));
     expect(shares.filter(({ share }) => share < 0.05)).toEqual([]);
   }, TIMEOUT);
+
+  it('each shape of the P8 row is in at least 5% of the scenarios', () => {
+    const samples = fc.sample(skipScenario, { numRuns: 2_000, seed: 283 });
+    const rare = (Object.keys(SKIP_SHAPES) as SkipShapeName[])
+      .filter((name) => samples.filter((sample) => sample.names.includes(name)).length / samples.length < 0.05);
+    expect(rare).toEqual([]);
+  }, TIMEOUT);
 });
 
 // The checks must be able to fail: each mutant takes one piece out of a copy of the current stream,
@@ -144,6 +151,12 @@ describe('the checks fail when one piece of masking is taken out', () => {
     ['gives an empty preview', mutantSubject(() => ({ preview: () => '' }))],
   ] satisfies Array<[string, StreamSubject]>)('P8 fails when the candidate %s', (_name, mutant) => {
     expect(findsCounterexample(fc.property(streamScenario, (scenario) => checkSameAsReference(mutant, currentSubject, scenario) === undefined))).toBe(true);
+  }, TIMEOUT);
+
+  it('P8 holds for a stream compared with itself, on the shapes of its row', () => {
+    fc.assert(fc.property(skipScenario, (scenario) => {
+      expect(checkSameAsReference(currentSubject, currentSubject, scenario)).toBeUndefined();
+    }), { ...runs, numRuns: Math.min(NUM_RUNS, 100) });
   }, TIMEOUT);
 
   it('P8 holds for a stream compared with itself', () => {

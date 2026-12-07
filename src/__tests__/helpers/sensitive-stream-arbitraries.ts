@@ -75,7 +75,12 @@ const shadowAheadOpen = secret.map((s) => [`${'x '.repeat(4_000)}password="${'v'
 /** Design 5.5: a line end the previous reading closes, after an open construct. */
 const shadowAheadClosed = secret.map((s) => [`${'x '.repeat(5_100)}password='a'"${NL}${'y '.repeat(10)}`, `${s}"${NL}`]);
 
+/** A write that leaves more than 1,024 characters pending, so a preview does not read again (P7). */
+const midWrite = fc.tuple(secret, fc.integer({ min: 2_000, max: 6_000 }), fc.constantFrom('password="', 'token=', 'Authorization: Bearer '))
+  .map(([s, length, head]) => [`${head}${'v'.repeat(length)}`, `${s}${NL}`]);
+
 export const STREAM_SHAPES = {
+  midWrite,
   m1, f7, j6, d9, nextWord, longWrite, openThenLong, pem, shadowAheadOpen, shadowAheadClosed,
 } as const;
 
@@ -119,4 +124,50 @@ export const streamScenario: fc.Arbitrary<NamedScenario> = fc
     }),
     flushSource,
     flushSubstrings,
+  }));
+
+type ReadWrite = { readonly text: string; readonly substrings?: readonly string[]; readonly executionSecrets?: readonly string[] };
+const texts = (writes: readonly string[]): ReadWrite[] => writes.map((text) => ({ text }));
+const LONG_PEM = `${PEM_BEGIN}${NL}${`${'k'.repeat(64)}${NL}`.repeat(50)}${PEM_END}`;
+
+/** The shapes of the P8 row of design 9: where a stream that skips reading could drift. */
+export const SKIP_SHAPES = {
+  openQuoteLines: secret.chain((s) => fc.constantFrom('password="', "token='", 'password=\\"', 'request body {"cmd":"login token=\\"a')
+    .map((head) => texts([`${head}${NL}`, `it's \\ x${NL}`, `"}${NL}`, '"', `${s}${NL}`]))),
+  backslashRuns: secret.map((s) => texts([`{"body":"{\\"password\\":\\"a`, '\\', '\\', '\\', `"${NL}`, `${s}${NL}`])),
+  /** `abc⏎sec` holds a cut back; `X` breaks the prefix without a line end. */
+  heldPrefix: fc.constantFrom('X', 'Xyz').map((broken) => [
+    { text: `abc${NL}sec`, executionSecrets: [`abc${NL}secret`] }, { text: broken },
+  ] as ReadWrite[]),
+  selfOverlap: fc.constantFrom([`a${NL}a${NL}b`, `a${NL}`, 40], [`${`xy${NL}`.repeat(60)}z`, `xy${NL}`, 80])
+    .map(([value, unit, count]) => (unit as string).repeat(count as number).split('')
+      .map((text, index): ReadWrite => (index === 0 ? { text, executionSecrets: [value as string] } : { text }))),
+  longPemPieces: fc.constantFrom(4, 16, 64).map((size) => every(`out ${LONG_PEM} end${NL}`, size)
+    .map((text, index): ReadWrite => (index === 0 ? { text, executionSecrets: [LONG_PEM] } : { text }))),
+  /** The values a write masks change from write to write: fewer, then others. */
+  changingValues: secret.map((s) => [
+    { text: `head${NL}${s}`, substrings: [`${s}${NL}tail`], executionSecrets: [`${s}${NL}tail`] },
+    { text: NL, substrings: [], executionSecrets: [] },
+    { text: `more ${s}`, substrings: [s], executionSecrets: ['other-value'] },
+    { text: `${NL}tail${NL}`, substrings: [], executionSecrets: [] },
+  ] as ReadWrite[]),
+  oddBackslashCut: secret.map((s) => texts([`password="${'v'.repeat(10_050)}\\`, '\\', `"${NL}`, `${s}${NL}`])),
+  escapedQuoteCut: fc.tuple(secret, fc.constantFrom(1, 2, 3), fc.constantFrom('\\"', '\\\\"', '\\\\\\"'))
+    .map(([s, before, after]) => texts([`{"cmd":"login --token=\\"${'v'.repeat(10_050)}${'\\'.repeat(before)}`, `${after} ${s}\\""}${NL}`])),
+  laterQuote: secret.map((s) => texts([`{"cmd":"x password=\\"a\\""}${NL}${s}${NL}`, `more${NL}`, '"', `${NL}`])),
+} as const;
+
+export type SkipShapeName = keyof typeof SKIP_SHAPES;
+
+export const skipScenario: fc.Arbitrary<Scenario & { readonly names: readonly SkipShapeName[] }> = fc
+  .array(
+    fc.constantFrom(...(Object.keys(SKIP_SHAPES) as SkipShapeName[]))
+      .chain((name) => (SKIP_SHAPES[name] as fc.Arbitrary<ReadWrite[]>).map((writes) => ({ name, writes }))),
+    { minLength: 1, maxLength: 2 },
+  )
+  .map((parts) => ({
+    names: [...new Set(parts.map((part) => part.name))],
+    writes: parts.flatMap((part) => part.writes).map((write) => ({ ...write, source: NO_SOURCE, substrings: write.substrings ?? [] })),
+    flushSource: NO_SOURCE,
+    flushSubstrings: [],
   }));
