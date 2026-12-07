@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { getProjectResourcesDir } from '../resources/index.js';
 import { createLogger, isRealPathInside } from '../../shared/utils/index.js';
 import { buildSafeGitEnvironment } from './git-environment.js';
@@ -10,6 +11,7 @@ import { QUALITY_GATE_LOGS_TAKT_PATH } from './runtime-paths.js';
 const log = createLogger('project-local-takt-sync');
 
 const SYNCED_TAKT_RESOURCES = ['config.yaml', 'workflows', 'facets', 'steps', 'quality-gates', 'checks'] as const;
+const RETRY_SYNC_BACKUPS_TAKT_PATH = 'retry-sync-backups';
 const PRESERVED_WORKTREE_TAKT_PATHS: readonly string[] = [QUALITY_GATE_LOGS_TAKT_PATH];
 const TAKT_RUNS_GIT_EXCLUDE_PATTERN = '/.takt/runs/';
 const QUALITY_GATE_LOGS_GIT_EXCLUDE_PATTERN = `/.takt/${QUALITY_GATE_LOGS_TAKT_PATH}/`;
@@ -405,6 +407,145 @@ export async function ensureDirectoryIgnoredByGit(directory: string): Promise<vo
   } catch {
     throw new Error('CI evidence directory is not ignored by Git');
   }
+}
+
+function syncedResourceExclusions(excludePath: string): Set<string> {
+  const owned = new Set<string>();
+  if (getPathKind(excludePath) !== 'file') return owned;
+  let inBlock = false;
+  for (const line of fs.readFileSync(excludePath, 'utf-8').split(/\r?\n/)) {
+    if (line === SYNCED_RESOURCES_IGNORE_START || line === SYNCED_RESOURCES_IGNORE_START_WITH_SEPARATOR) {
+      inBlock = true;
+    } else if (line === SYNCED_RESOURCES_IGNORE_END) {
+      inBlock = false;
+    } else if (inBlock && line.startsWith('/')) {
+      owned.add(line.slice(1).replace(/\\(.)/g, '$1'));
+    }
+  }
+  return owned;
+}
+
+/**
+ * Paths under the synced `.takt` resources (relative to `.takt`) that hold work the sync does not own:
+ * changes against HEAD and untracked files that no earlier sync copied. Overlays the sync wrote are
+ * skip-worktree or listed in its exclude block, so Git reports neither. `undefined` means Git could not
+ * tell, and every item the sync would change is then treated as unsaved.
+ */
+function listUnsavedSyncedPaths(worktreePath: string): Set<string> | undefined {
+  if (getPathKind(path.join(worktreePath, '.git')) === 'missing') return undefined;
+  const gitOptions = { cwd: worktreePath, encoding: 'utf-8' as const, stdio: 'pipe' as const };
+  const resourcePaths = SYNCED_TAKT_RESOURCES.map((resource) => `.takt/${resource}`);
+  try {
+    const changed = execFileSync('git', [
+      'diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--name-only', '-z', 'HEAD', '--', ...resourcePaths,
+    ], gitOptions).split('\0');
+    const untracked = execFileSync('git', ['ls-files', '--others', '-z', '--', ...resourcePaths], gitOptions).split('\0');
+    const excludePath = resolveGitExcludePath(worktreePath);
+    if (excludePath === undefined) return undefined;
+    const owned = syncedResourceExclusions(excludePath);
+    const unsaved = new Set<string>();
+    for (const filePath of [...changed, ...untracked.filter((candidate) => !owned.has(candidate))]) {
+      if (filePath.startsWith('.takt/')) unsaved.add(filePath.slice('.takt/'.length));
+    }
+    return unsaved;
+  } catch (error) {
+    log.warn('Treating every changed .takt item as unsaved: Git could not list the clone changes', {
+      worktreePath, error: String(error),
+    });
+    return undefined;
+  }
+}
+
+function listExistingSyncedItems(targetTaktDir: string): string[] {
+  const items: string[] = [];
+  const visit = (relativePath: string): void => {
+    if (isPreservedWorktreeTaktPath(relativePath)) return;
+    const kind = getPathKind(path.join(targetTaktDir, relativePath));
+    if (kind === 'directory') {
+      for (const entry of fs.readdirSync(path.join(targetTaktDir, relativePath))) visit(`${relativePath}/${entry}`);
+    } else if (kind !== 'missing') {
+      items.push(relativePath);
+    }
+  };
+  for (const resource of SYNCED_TAKT_RESOURCES) visit(resource);
+  return items;
+}
+
+function syncWouldChange(sourceTaktDir: string, targetTaktDir: string, relativePath: string): boolean {
+  const targetPath = path.join(targetTaktDir, relativePath);
+  if (getPathKind(targetPath) !== 'file') return true;
+  try {
+    const sourcePath = path.join(sourceTaktDir, relativePath);
+    if (!fs.lstatSync(sourcePath).isFile()) return true;
+    return !fs.readFileSync(sourcePath).equals(fs.readFileSync(targetPath));
+  } catch {
+    return true;
+  }
+}
+
+export interface RetrySyncBackup {
+  /** Directory that holds the copies, keeping each item's path relative to `.takt`. */
+  readonly directory: string;
+  /** Backed-up paths relative to `.takt`. */
+  readonly paths: readonly string[];
+}
+
+function backupUnsavedSyncedItems(projectDir: string, worktreePath: string): RetrySyncBackup | undefined {
+  const targetTaktDir = path.join(worktreePath, '.takt');
+  if (getPathKind(targetTaktDir) !== 'directory') return undefined;
+  const sourceTaktDir = path.join(projectDir, '.takt');
+  const unsaved = listUnsavedSyncedPaths(worktreePath);
+  const paths = listExistingSyncedItems(targetTaktDir)
+    .filter((relativePath) => unsaved === undefined || unsaved.has(relativePath))
+    .filter((relativePath) => syncWouldChange(sourceTaktDir, targetTaktDir, relativePath));
+  if (paths.length === 0) return undefined;
+
+  const stamp = `${new Date().toISOString().replace(/[-:.]/g, '')}-${randomBytes(4).toString('hex')}`;
+  const backupsDir = path.join(targetTaktDir, RETRY_SYNC_BACKUPS_TAKT_PATH);
+  const directory = path.join(backupsDir, stamp);
+  try {
+    fs.mkdirSync(backupsDir, { recursive: true });
+    if (getPathKind(backupsDir) !== 'directory') {
+      throw new Error(`${backupsDir} is not a directory`);
+    }
+    assertTargetPathInside(targetTaktDir, backupsDir);
+    fs.mkdirSync(directory);
+    for (const relativePath of paths) {
+      const sourcePath = path.join(targetTaktDir, relativePath);
+      const copyPath = path.join(directory, relativePath);
+      fs.mkdirSync(path.dirname(copyPath), { recursive: true });
+      if (getPathKind(sourcePath) === 'symlink') {
+        fs.symlinkSync(fs.readlinkSync(sourcePath), copyPath);
+      } else {
+        fs.copyFileSync(sourcePath, copyPath, fs.constants.COPYFILE_EXCL);
+      }
+    }
+  } catch (error) {
+    throw new Error(
+      `Retry preparation stopped before syncing the project .takt: could not back up uncommitted .takt items (${paths.join(', ')}) to ${directory}. Nothing in the clone .takt was changed.`,
+      { cause: error },
+    );
+  }
+  return { directory, paths };
+}
+
+/**
+ * #417: the retry sync of an existing clone. Items the sync would remove or overwrite while they hold
+ * unsaved work are copied first to `.takt/retry-sync-backups/<stamp>/`, outside the synced resources;
+ * the project `.takt` still wins afterwards. A failed backup stops before anything is synced.
+ */
+export function syncProjectLocalTaktForReusedWorktree(projectDir: string, worktreePath: string): RetrySyncBackup | undefined {
+  if (getPathKind(worktreePath) !== 'directory') {
+    throw new Error(`Worktree path must be an existing directory: ${worktreePath}`);
+  }
+  const backup = backupUnsavedSyncedItems(projectDir, worktreePath);
+  if (backup !== undefined) {
+    const message = `TAKT copied ${backup.paths.length} .takt item(s) with uncommitted work to ${backup.directory} before replacing them with the project .takt for the retry: ${backup.paths.join(', ')}. Copy back what the retry needs.`;
+    log.warn('Backed up uncommitted .takt items before the retry sync', { directory: backup.directory, paths: backup.paths });
+    process.emitWarning(message, { code: 'TAKT_RETRY_SYNC_BACKUP' });
+  }
+  syncProjectLocalTaktForRetry(projectDir, worktreePath);
+  return backup;
 }
 
 export function syncProjectLocalTaktForRetry(projectDir: string, worktreePath: string): void {
