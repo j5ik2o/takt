@@ -6,6 +6,7 @@ const mocks = vi.hoisted(() => ({
   commit: vi.fn(), pipelineCommit: vi.fn(), push: vi.fn(), createPr: vi.fn(), findPr: vi.fn(),
   caccia: vi.fn(), merge: vi.fn(), runWorkflow: vi.fn(), submitPr: vi.fn(),
   config: vi.fn(), loadWorkflow: vi.fn(), resolveCall: vi.fn(), comment: vi.fn(),
+  pipelineAbort: new AbortController(),
 }));
 vi.mock('../features/caccia/index.js', async (original) => ({
   ...await original<typeof import('../features/caccia/index.js')>(), runCaccia: mocks.caccia,
@@ -40,6 +41,16 @@ vi.mock('../features/pipeline/prSubmission.js', () => ({ submitPullRequest: mock
 vi.mock('../features/tasks/execute/loopAnalysisPublication.js', () => ({
   createLoopAnalysisPublicationCoordinator: vi.fn(), settleLoopAnalysisPublication: vi.fn(),
 }));
+vi.mock('../features/tasks/execute/projectExecution.js', () => ({
+  withProjectExecution: async (
+    _cwd: string,
+    _kind: string,
+    execute: (signals: { schedulingSignal: AbortSignal; taskAbortSignal: AbortSignal }) => Promise<unknown>,
+  ) => execute({
+    schedulingSignal: new AbortController().signal,
+    taskAbortSignal: mocks.pipelineAbort.signal,
+  }),
+}));
 vi.mock('../shared/ui/index.js', () => ({ info: vi.fn(), error: vi.fn(), success: vi.fn(), status: vi.fn(), blankLine: vi.fn() }));
 vi.mock('../shared/utils/index.js', async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
@@ -70,6 +81,7 @@ describe('Merge launch after PR creation', () => {
 
   beforeEach(() => {
     vi.resetAllMocks();
+    mocks.pipelineAbort = new AbortController();
     mocks.commit.mockResolvedValue({ success: true, commitHash: 'a'.repeat(40), publishedHead: 'a'.repeat(40) });
     mocks.pipelineCommit.mockResolvedValue(true);
     mocks.createPr.mockReturnValue({ success: true, url: prUrl });
@@ -111,7 +123,7 @@ describe('Merge launch after PR creation', () => {
 
     mocks.merge.mockClear();
     await executePipeline({ cwd: '/project', task: 'Implement task', workflow: 'takt-default', autoPr: true, ...display });
-    expect(mocks.merge).toHaveBeenCalledWith('/project', prUrl, undefined, display);
+    expect(mocks.merge).toHaveBeenCalledWith('/project', prUrl, mocks.pipelineAbort.signal, display);
   });
 
   describe('Caccia enabled after PR publication', () => {
@@ -323,6 +335,39 @@ describe('Merge launch after PR creation', () => {
       mocks.loadWorkflow.mockImplementation(() => { throw new Error('Merge definition unavailable'); });
       expect(await postExecutionFlow(postOptions)).toEqual({ prUrl });
       expect(mocks.caccia).not.toHaveBeenCalled();
+    });
+
+    it('pipeline は実行ロックの中断 signal を linked Caccia へ渡す', async () => {
+      expect(await entries[1][1]()).toBe(0);
+      expect(mocks.caccia).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        prUrl, abortSignal: mocks.pipelineAbort.signal,
+      }));
+    });
+
+    it('pipeline は linked Caccia の間に SIGINT を受けると merge を始めず 130 で終わる', async () => {
+      mocks.caccia.mockImplementation(async () => {
+        mocks.pipelineAbort.abort();
+        return { outcome: 'success', unresolvedCount: 0 };
+      });
+      expect(await entries[1][1]()).toBe(130);
+      expect(mocks.merge).not.toHaveBeenCalled();
+    });
+
+    it('pipeline は linked merge の間に SIGINT を受けると成功で終わらず 130 で終わる', async () => {
+      mocks.merge.mockImplementation(async () => { mocks.pipelineAbort.abort(); });
+      expect(await entries[1][1]()).toBe(130);
+      expect(mocks.merge).toHaveBeenCalledOnce();
+    });
+
+    it('pipeline はワークフローが SIGINT で止まったとき 130 で終わり、後の処理をしない', async () => {
+      mocks.runWorkflow.mockImplementation(async () => {
+        mocks.pipelineAbort.abort();
+        return { success: false, workflowHasCaccia: false };
+      });
+      expect(await entries[1][1]()).toBe(130);
+      expect(mocks.pipelineCommit).not.toHaveBeenCalled();
+      expect(mocks.caccia).not.toHaveBeenCalled();
+      expect(mocks.merge).not.toHaveBeenCalled();
     });
   });
 });

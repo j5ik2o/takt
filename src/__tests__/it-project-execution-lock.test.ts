@@ -36,7 +36,7 @@ interface OwnerRecord {
   ownerId: string;
   pid: number;
   processIdentity: ProcessIdentity;
-  kind: 'run' | 'watch';
+  kind: 'run' | 'watch' | 'pipeline';
   state: 'starting' | 'running' | 'stopping';
 }
 
@@ -118,6 +118,22 @@ describe('プロジェクト実行ロックの保存と所有権', () => {
     expect(readOwner(projectDir)).toEqual({ ...starting, state: 'stopping' });
     lock.release();
     const next = acquireProjectExecutionLock(projectDir, 'run');
+    next.release();
+  });
+
+  it('pipeline ロック保持中は run / watch / pipeline の後発を拒否し、解放後に取得できる', () => {
+    const lock = acquireProjectExecutionLock(projectDir, 'pipeline');
+    const starting = readOwner(projectDir);
+    expect(starting).toMatchObject({ pid: process.pid, processIdentity: selfIdentity(), kind: 'pipeline', state: 'starting' });
+    lock.updateState('running');
+    expect(readOwner(projectDir)).toEqual({ ...starting, state: 'running' });
+    for (const contender of ['run', 'watch', 'pipeline'] as const) {
+      expect(() => acquireProjectExecutionLock(projectDir, contender)).toThrow(new RegExp(`pipeline.*${process.pid}`));
+    }
+    lock.updateState('stopping');
+    lock.release();
+    const next = acquireProjectExecutionLock(projectDir, 'run');
+    expect(next.owner.kind).toBe('run');
     next.release();
   });
 

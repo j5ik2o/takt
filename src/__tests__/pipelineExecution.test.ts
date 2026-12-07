@@ -87,6 +87,17 @@ vi.mock('../features/tasks/execute/taskExecution.js', () => ({
   }),
 }));
 
+vi.mock('../features/tasks/execute/projectExecution.js', () => ({
+  withProjectExecution: async (
+    _cwd: string,
+    _kind: string,
+    execute: (signals: { schedulingSignal: AbortSignal; taskAbortSignal: AbortSignal }) => Promise<unknown>,
+  ) => execute({
+    schedulingSignal: new AbortController().signal,
+    taskAbortSignal: new AbortController().signal,
+  }),
+}));
+
 const mockResolveConfigValues = vi.fn();
 const mockResolveConfigValue = vi.fn();
 vi.mock('../infra/config/index.js', () => ({
@@ -1379,7 +1390,7 @@ describe('executePipeline', () => {
       expect(mockRunLinkedMergeSafely).toHaveBeenCalledWith(
         '/tmp/test',
         'https://github.com/test/pr/99',
-        undefined,
+        expect.any(AbortSignal),
         expect.objectContaining({ outputMode: 'terminal' }),
       );
       expect(mockRunCaccia).not.toHaveBeenCalled();
@@ -1414,7 +1425,7 @@ describe('executePipeline', () => {
         expect(completed).toBe(false);
         expect(mockStatus).not.toHaveBeenCalledWith('Result', 'Success', 'green');
         expect(mockExecuteTask).toHaveBeenCalledWith(expect.objectContaining(display));
-        expect(mockRunLinkedMergeSafely).toHaveBeenCalledWith('/tmp/test', url, undefined, expect.objectContaining(display));
+        expect(mockRunLinkedMergeSafely).toHaveBeenCalledWith('/tmp/test', url, expect.any(AbortSignal), expect.objectContaining(display));
         expect(mockRunCaccia).not.toHaveBeenCalled();
         expect(mockSettleLoopAnalysisPublication).not.toHaveBeenCalled();
       } finally { completion.resolve(); await pending; }

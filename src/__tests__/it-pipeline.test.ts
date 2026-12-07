@@ -33,19 +33,24 @@ function selectSemanticLabelFromTag(step: WorkflowStep, context: { lastResponse?
   return { label: candidate.label, method: 'phase3_tag' as const };
 }
 
-const { mockWorkflowWarn, mockUiError, mockConfirm } = vi.hoisted(() => ({
+const { mockWorkflowWarn, mockUiError, mockConfirm, mockActualExecFileSync } = vi.hoisted(() => ({
   mockWorkflowWarn: vi.fn(),
   mockUiError: vi.fn(),
   mockConfirm: vi.fn().mockResolvedValue(false),
+  mockActualExecFileSync: { fn: undefined as typeof execFileSync | undefined },
 }));
 
 // --- Mocks ---
 
 // Git operations (even with --skip-git, some imports need to be available)
-vi.mock('node:child_process', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('node:child_process')>()),
-  execFileSync: vi.fn(),
-}));
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  mockActualExecFileSync.fn = actual.execFileSync;
+  return {
+    ...actual,
+    execFileSync: vi.fn(),
+  };
+});
 
 vi.mock('../infra/github/issue.js', () => ({
   fetchIssue: vi.fn(),
@@ -166,6 +171,12 @@ vi.mock('../core/workflow/quality-gates/commandGateRunner.js', () => ({
 // --- Imports (after mocks) ---
 
 import { executePipeline } from '../features/pipeline/index.js';
+import {
+  acquireProjectExecutionLock,
+  getProjectExecutionOwner,
+  ProjectExecutionAlreadyRunningError,
+} from '../infra/task/project-execution-lock.js';
+import * as sharedUtils from '../shared/utils/index.js';
 import { loadGlobalConfig } from '../infra/config/global/globalConfig.js';
 import { checkGhCli, fetchIssue } from '../infra/github/issue.js';
 import { fetchPrReviewComments } from '../infra/github/pr.js';
@@ -336,7 +347,10 @@ describe('Pipeline Integration Tests', () => {
       enableBuiltinWorkflows: true,
       disabledBuiltins: [],
     });
-    mockExecFileSync.mockImplementation((_cmd, args) => {
+    mockExecFileSync.mockImplementation((cmd, args, options) => {
+      if (cmd !== 'git' && mockActualExecFileSync.fn !== undefined) {
+        return mockActualExecFileSync.fn(cmd, args as readonly string[], options as never);
+      }
       if (Array.isArray(args) && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
         return 'test/current\n' as never;
       }
@@ -1142,6 +1156,161 @@ steps:
     expect(mockWorkflowWarn).not.toHaveBeenCalledWith(
       expect.stringMatching(/auto-strategy.*ignored/i),
     );
+  });
+
+  describe('Project execution lock integration', () => {
+    it.each([false, true])('rejects executePipeline when a live project lock is held (skipGit=%s)', async (skipGit) => {
+      const held = acquireProjectExecutionLock(testDir, 'run');
+      held.updateState('running');
+      const runWorkflowSpy = vi.spyOn(pipelineSteps, 'runWorkflow');
+      const slackSpy = vi.spyOn(sharedUtils, 'sendSlackNotification');
+      vi.stubEnv('TAKT_NOTIFY_WEBHOOK', 'https://hooks.example.test/services/T/B/X');
+
+      try {
+        await expect(executePipeline({
+          task: 'Blocked by active run',
+          workflow: workflowPath,
+          autoPr: false,
+          skipGit,
+          cwd: testDir,
+          provider: 'mock',
+        })).rejects.toThrow(ProjectExecutionAlreadyRunningError);
+        expect(runWorkflowSpy).not.toHaveBeenCalled();
+        expect(slackSpy).not.toHaveBeenCalled();
+        expect(getProjectExecutionOwner(testDir)?.ownerId).toBe(held.owner.ownerId);
+      } finally {
+        held.release();
+      }
+    });
+
+    it('holds pipeline lock during execution, rejects nested/competing lock, and releases before notifySlack', async () => {
+      setMockScenario([
+        { persona: 'planner', status: 'done', content: '[PLAN:1]\n\nDone.' },
+        { persona: 'coder', status: 'done', content: '[IMPLEMENT:1]\n\nDone.' },
+        { persona: 'reviewer', status: 'done', content: '[REVIEW:1]\n\nAll checks passed.' },
+      ]);
+      let ownerDuringWorkflow: ReturnType<typeof getProjectExecutionOwner>;
+      let nestedError: unknown;
+      let ownerDuringSlack: ReturnType<typeof getProjectExecutionOwner> | 'not-called' = 'not-called';
+
+      const originalRunWorkflow = pipelineSteps.runWorkflow;
+      vi.spyOn(pipelineSteps, 'runWorkflow').mockImplementationOnce(async (...args) => {
+        ownerDuringWorkflow = getProjectExecutionOwner(testDir);
+        try {
+          await executePipeline({
+            task: 'Nested pipeline',
+            workflow: workflowPath,
+            autoPr: false,
+            skipGit: true,
+            cwd: testDir,
+            provider: 'mock',
+          });
+        } catch (err) {
+          nestedError = err;
+        }
+        return originalRunWorkflow(...args);
+      });
+      vi.stubEnv('TAKT_NOTIFY_WEBHOOK', 'https://hooks.example.test/services/T/B/X');
+      vi.spyOn(sharedUtils, 'sendSlackNotification').mockImplementationOnce(async () => {
+        ownerDuringSlack = getProjectExecutionOwner(testDir);
+      });
+
+      const exitCode = await executePipeline({
+        task: 'Verify pipeline lock lifecycle',
+        workflow: workflowPath,
+        autoPr: false,
+        skipGit: true,
+        cwd: testDir,
+        provider: 'mock',
+      });
+
+      expect(exitCode).toBe(0);
+      expect(ownerDuringWorkflow).toMatchObject({ kind: 'pipeline', state: 'running', pid: process.pid });
+      expect(nestedError).toBeInstanceOf(ProjectExecutionAlreadyRunningError);
+      expect(ownerDuringSlack).toBeUndefined();
+      expect(getProjectExecutionOwner(testDir)).toBeUndefined();
+    });
+
+    it('releases pipeline lock on workflow failure and thrown exception', async () => {
+      setMockScenario([
+        { persona: 'planner', status: 'done', content: '[PLAN:2]\n\nBlocked.' },
+      ]);
+
+      const failedExit = await executePipeline({
+        task: 'Fail workflow',
+        workflow: workflowPath,
+        autoPr: false,
+        skipGit: true,
+        cwd: testDir,
+        provider: 'mock',
+      });
+      expect(failedExit).not.toBe(0);
+      expect(getProjectExecutionOwner(testDir)).toBeUndefined();
+
+      vi.spyOn(pipelineSteps, 'runWorkflow').mockRejectedValueOnce(new Error('unexpected pipeline crash'));
+      await expect(executePipeline({
+        task: 'Throw in workflow',
+        workflow: workflowPath,
+        autoPr: false,
+        skipGit: true,
+        cwd: testDir,
+        provider: 'mock',
+      })).rejects.toThrow('unexpected pipeline crash');
+      expect(getProjectExecutionOwner(testDir)).toBeUndefined();
+    });
+
+    it('recovers a stale pipeline lock left by a dead PID', async () => {
+      const lockDir = join(testDir, '.takt', 'execution.lock');
+      mkdirSync(lockDir, { recursive: true });
+      const staleId = '11111111-2222-4333-8444-555555555555';
+      writeFileSync(join(lockDir, `owner-${staleId}.json`), JSON.stringify({
+        ownerId: staleId,
+        pid: 999_999_999,
+        kind: 'pipeline',
+        state: 'running',
+        processIdentity: { startTime: 'darwin-start-v2:1' },
+      }));
+      setMockScenario([
+        { persona: 'planner', status: 'done', content: '[PLAN:1]\n\nDone.' },
+        { persona: 'coder', status: 'done', content: '[IMPLEMENT:1]\n\nDone.' },
+        { persona: 'reviewer', status: 'done', content: '[REVIEW:1]\n\nAll checks passed.' },
+      ]);
+
+      const exitCode = await executePipeline({
+        task: 'Recover stale pipeline lock',
+        workflow: workflowPath,
+        autoPr: false,
+        skipGit: true,
+        cwd: testDir,
+        provider: 'mock',
+      });
+      expect(exitCode).toBe(0);
+      expect(getProjectExecutionOwner(testDir)).toBeUndefined();
+    });
+
+    it('aborts before workflow execution when SIGINT arrives during resolve phase', async () => {
+      const listenersBefore = process.rawListeners('SIGINT');
+      const runWorkflowSpy = vi.spyOn(pipelineSteps, 'runWorkflow');
+      vi.spyOn(pipelineSteps, 'resolveTaskContent').mockImplementationOnce(() => {
+        const handler = process.rawListeners('SIGINT').find((listener) => !listenersBefore.includes(listener));
+        handler?.call(process, 'SIGINT');
+        return { task: 'Interrupted during resolve' };
+      });
+
+      const exitCode = await executePipeline({
+        task: 'Interrupt resolve',
+        workflow: workflowPath,
+        autoPr: false,
+        skipGit: true,
+        cwd: testDir,
+        provider: 'mock',
+      });
+
+      expect(exitCode).toBe(130);
+      expect(runWorkflowSpy).not.toHaveBeenCalled();
+      expect(getProjectExecutionOwner(testDir)).toBeUndefined();
+      expect(process.rawListeners('SIGINT')).toEqual(listenersBefore);
+    });
   });
 
 });
