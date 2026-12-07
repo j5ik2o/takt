@@ -281,14 +281,16 @@ export function ManagerView({ cwd, lang, client, initialDiagnostics, onExit, ass
     }
     if (result.kind === 'error' && result.answerSaved) append(getLabel('manager.conversation.answer_saved', lang));
   };
+  const releaseFailedDismissal = (result: OperationResult, operationId: string): void => {
+    if (result.kind !== 'error' || dismissing.current?.operationId !== operationId) return;
+    dismissing.current = null;
+    setPending(client.getSnapshot().state?.pending ?? null);
+  };
   const showResult = (result: OperationResult, operationId: string): void => {
     // 保存済みの結果がスナップショットから先に表示されていても、ライブの結果を受けた後処理は省かない。
     if (handledResults.current.has(operationId)) return;
     handledResults.current.add(operationId);
-    if (result.kind === 'error' && dismissing.current?.operationId === operationId) {
-      dismissing.current = null;
-      setPending(latest.current.state?.pending ?? null);
-    }
+    releaseFailedDismissal(result, operationId);
     const goalOperation = goalOperations.current.get(operationId);
     appendResult(result, operationId, goalOperation?.goal);
     goalOperations.current.delete(operationId);
@@ -320,7 +322,10 @@ export function ManagerView({ cwd, lang, client, initialDiagnostics, onExit, ass
             if (!item.pending || current.state?.running?.operationId === item.operationId) appendUserMessage(item);
           } else if (item.kind === 'tool_history') {
             for (const entry of item.history.history.entries) appendTool(entry);
-          } else if (item.kind === 'turn_result') appendResult(item.result, item.operationId);
+          } else if (item.kind === 'turn_result') {
+            releaseFailedDismissal(item.result, item.operationId);
+            appendResult(item.result, item.operationId);
+          }
         }
       }
       const state = current.state;

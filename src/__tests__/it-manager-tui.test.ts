@@ -365,6 +365,22 @@ it('restores the proposal when its accepted dismissal fails', async () => {
   });
 });
 
+it('restores the proposal when its dismissal failure arrives only in the reconnected snapshot', async () => {
+  const context = mount();
+  await showProposal(context);
+  const operationId = await dismissAndStart(context);
+  context.client.change({ connection: 'disconnected', readStatus: 'incomplete' });
+  await waitFor(() => expect(context.app.lastFrame()).toContain(getLabel('manager.conversation.disconnected', 'en')));
+  const { items, state } = context.client.getSnapshot();
+  context.client.change({ connection: 'connected', readStatus: 'complete', state: { ...state!, running: null },
+    items: [...items, { kind: 'turn_result', operationId, acceptedSequence: 1,
+      result: { kind: 'error', code: 'internal_error', message: 'Dismissal failed' } }] });
+  await waitFor(() => {
+    expect(context.app.lastFrame()).toContain('Dismissal failed');
+    expect(context.app.lastFrame()).toContain('Register goal');
+  });
+});
+
 it('keeps a newer proposal hidden while it is dismissed when an older dismissal fails late', async () => {
   const context = mount();
   await showProposal(context);
