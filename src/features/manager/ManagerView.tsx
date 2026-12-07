@@ -51,6 +51,8 @@ const CLEAR_TERMINAL = '\x1b[2J\x1b[3J\x1b[H';
 
 const DEFAULT_MANAGER_REFRESH_INTERVAL_MS = 500;
 
+type SummaryDismissal = { conversationId: string; revision: number; operationId?: string };
+
 export function ManagerView({ cwd, lang, client, initialDiagnostics, onExit, assignment, refreshIntervalMs = DEFAULT_MANAGER_REFRESH_INTERVAL_MS }: {
   assignment: ManagerExecutionContext['assignment'];
   cwd: string; lang: 'en' | 'ja';
@@ -78,6 +80,8 @@ export function ManagerView({ cwd, lang, client, initialDiagnostics, onExit, ass
   const messageQueue = useRef(Promise.resolve());
   const [summarizing, setSummarizing] = useState(false);
   const summaryOperation = useRef<string | null>(null);
+  // A proposal this view dismissed stays hidden while snapshots taken before the dismissal still carry it.
+  const dismissing = useRef<SummaryDismissal | null>(null);
   const clearOperation = useRef<string | null>(null);
   const active = useRef(false);
   const registering = useRef(false);
@@ -179,7 +183,12 @@ export function ManagerView({ cwd, lang, client, initialDiagnostics, onExit, ass
     dismissSummary: async (revision) => {
       const conversationId = client.getSnapshot().state?.conversationId;
       if (conversationId === undefined) return;
-      if (await send({ kind: 'dismiss_summary', revision, conversationId }) === null) {
+      if (dismissing.current?.conversationId === conversationId && dismissing.current.revision === revision) return;
+      const attempt: SummaryDismissal = { conversationId, revision };
+      dismissing.current = attempt;
+      const accepted = await send({ kind: 'dismiss_summary', revision, conversationId }, (operationId) => { attempt.operationId = operationId; });
+      if (accepted === null && dismissing.current === attempt) {
+        dismissing.current = null;
         setPending(client.getSnapshot().state?.pending ?? null);
       }
     } });
@@ -223,9 +232,14 @@ export function ManagerView({ cwd, lang, client, initialDiagnostics, onExit, ass
     }
   }, [snapshot.connection, snapshot.readStatus, snapshot.items, discussion]);
   useEffect(() => {
-    setPending(state?.pending ?? null);
+    const held = dismissing.current;
+    const heldProposal = held !== null && state?.conversationId === held.conversationId && state.pending?.revision === held.revision;
+    if (held !== null && !heldProposal && state != null && snapshot.connection === 'connected' && snapshot.readStatus === 'complete') {
+      dismissing.current = null;
+    }
+    setPending(heldProposal ? null : state?.pending ?? null);
     resetChoice();
-  }, [state?.revision, state?.pending]);
+  }, [state?.conversationId, state?.revision, state?.pending]);
   useEffect(() => {
     if (state?.pending == null) return;
     const key = `${state.conversationId}:${state.pending.revision}`;
@@ -271,6 +285,10 @@ export function ManagerView({ cwd, lang, client, initialDiagnostics, onExit, ass
     // 保存済みの結果がスナップショットから先に表示されていても、ライブの結果を受けた後処理は省かない。
     if (handledResults.current.has(operationId)) return;
     handledResults.current.add(operationId);
+    if (result.kind === 'error' && dismissing.current?.operationId === operationId) {
+      dismissing.current = null;
+      setPending(latest.current.state?.pending ?? null);
+    }
     const goalOperation = goalOperations.current.get(operationId);
     appendResult(result, operationId, goalOperation?.goal);
     goalOperations.current.delete(operationId);
