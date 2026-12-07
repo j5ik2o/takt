@@ -5,15 +5,22 @@ FROM node:24-alpine
 
 WORKDIR /app
 
+# コンテナ内のファイルはすべて node ユーザーが持つようにする
+RUN chown node:node /app
+USER node
+
 # 依存関係のインストール（キャッシュ活用のため先にコピー）
-COPY package.json package-lock.json ./
+COPY --chown=node:node package.json package-lock.json ./
 RUN npm ci
 
 # ソースコードをコピー
-COPY . .
+COPY --chown=node:node . .
 
 # ビルド
 RUN npm run build
+
+# テストを流して終わるコンテナで、見張るサービスがない
+HEALTHCHECK NONE
 
 # テスト実行
 CMD ["npm", "run", "test"]
