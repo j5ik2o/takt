@@ -317,12 +317,14 @@ describe('manager MCP connection confirmation', () => {
   it('resolves a blocked notification left on an aborted goal', async () => {
     const blocked = { id: '650e8400-e29b-41d4-a716-446655440097', kind: 'blocked' as const, body: '作業が停止', recordedAt: '2026-11-17T06:37:45.508Z' };
     await store.update(goalId, (goal) => ({ ...goal, executionStatus: 'aborted', notifications: [blocked] }));
-    const connection = await connectManagerMcp(cwd, { kind: 'repository', repositoryDirectory: cwd }, undefined, {});
+    const turnScope = new TurnToolScope();
+    turnScope.begin(new AbortController().signal);
+    const connection = await connectManagerMcp(cwd, { kind: 'repository', repositoryDirectory: cwd }, undefined, { turnScope });
     try {
       const result = await connection.client.callTool({ name: 'takt_resolve_goal_notification', arguments: { cwd, goalId, notificationId: blocked.id } });
       expect(result.isError, firstTextContent(result.content)).not.toBe(true);
       expect((await store.get(goalId)).notifications).toEqual([{ ...blocked, resolvedAt: expect.any(String) }]);
-    } finally { await connection.dispose(); }
+    } finally { await turnScope.end(); await connection.dispose(); }
   });
 
   const operations = [
