@@ -316,6 +316,53 @@ it('restores the authoritative proposal when immediate withdrawal is refused', a
   });
 });
 
+function refuseRepeatedDismissal(client: ManagerClientDouble): string {
+  const accept = client.submit.getMockImplementation()!;
+  const stale = getLabel('manager.conversation.stale_summary', 'en');
+  client.submit.mockImplementation(async (command, onAccepted) =>
+    command.kind === 'dismiss_summary' && client.commands().filter((sent) => sent.kind === 'dismiss_summary').length > 1
+      ? { kind: 'error', code: 'stale_summary', message: stale } : accept(command, onAccepted));
+  return stale.replace(/\s+/gu, '');
+}
+
+it('does not dismiss the same proposal twice when typing after Escape', async () => {
+  const context = mount();
+  const { client, app } = context;
+  const stale = refuseRepeatedDismissal(client);
+  const dismissal = { kind: 'dismiss_summary', revision: 4, conversationId: managerConversationId } as const;
+  await showProposal(context);
+  app.stdin.write(ESC);
+  await waitFor(() => {
+    expect(client.commands()).toEqual([dismissal]);
+    expect(app.lastFrame()).not.toContain('Register goal');
+  });
+  const operationId = await client.operation();
+  const state = client.getSnapshot().state!;
+  client.output({ kind: 'running', state: { ...state, pending: { ...state.pending! },
+    running: { operationId, kind: 'turn', generation: 1 } } });
+  await waitFor(() => expect(app.lastFrame()).toContain(getLabel('tui.ui.thinking', 'en')));
+  app.stdin.write('Next message');
+  await waitFor(() => expect(promptFrame(context)).toContain('Next message'));
+  app.stdin.write(ENTER);
+  await waitFor(() => expect(client.commands().at(-1)?.kind).toBe('message'));
+  expect(client.commands()).toEqual([dismissal, { kind: 'message', text: 'Next message' }]);
+  expect(app.lastFrame()?.replace(/\s+/gu, '')).not.toContain(stale);
+});
+
+it('does not dismiss the same proposal twice when a character follows Escape in one input chunk', async () => {
+  const context = mount();
+  const { client, app } = context;
+  refuseRepeatedDismissal(client);
+  await showProposal(context);
+  app.stdin.write(ESC + 'a');
+  await waitFor(() => expect(promptFrame(context)).toContain('a'));
+  app.stdin.write(ENTER);
+  await waitFor(() => expect(client.commands().at(-1)?.kind).toBe('message'));
+  expect(client.commands()).toEqual([
+    { kind: 'dismiss_summary', revision: 4, conversationId: managerConversationId }, { kind: 'message', text: 'a' },
+  ]);
+});
+
 it('displays a stale approval error and requires review of the refreshed revision', async () => {
   const context = mount();
   await showProposal(context);
