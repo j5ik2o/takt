@@ -959,6 +959,53 @@ describe('Merge PR persistent clone ownership', () => {
       expect(await synchronizeGoalBranch(project, goal.branch, undefined)).toEqual({ status: 'local_ahead', localSha: localHead, remoteSha: prHead });
       expect(git(project, 'rev-parse', 'feature/pr')).toBe(localHead);
     });
+
+    it('guards against unintegrated task completion until integrateGoalTask advances the goal branch (#328)', async () => {
+      mkdirSync(join(project, '.takt'), { recursive: true });
+      writeFileSync(join(project, '.takt', 'config.yaml'), 'provider: mock\nbranch_name_strategy: romaji\nmanager:\n  auto_run: false\n');
+      const mainSha = git(project, 'rev-parse', 'main');
+      const goalBranch = 'takt/20261115T1650-goal-328test1';
+      git(project, 'branch', goalBranch, mainSha);
+      const goal = { ...goalRecord(), branch: goalBranch, startBranch: 'main', integrationBranch: 'main', status: 'created' as const };
+      await new GoalStore(project).create(goal);
+
+      const taskWorktree = join(root, 'task-328');
+      git(project, 'worktree', 'add', '-b', 'takt/ch18-work', taskWorktree, goalBranch);
+      writeFileSync(join(taskWorktree, 'chapter18.txt'), 'chapter 18 draft\n');
+      git(taskWorktree, 'config', 'user.name', 'Task Worker');
+      git(taskWorktree, 'config', 'user.email', 'task@example.com');
+      git(taskWorktree, 'add', 'chapter18.txt');
+      git(taskWorktree, 'commit', '-m', 'feat: add chapter 18 draft');
+      const taskSha = git(taskWorktree, 'rev-parse', 'HEAD');
+      git(project, 'worktree', 'remove', taskWorktree);
+
+      const runner = new TaskRunner(project, { goalTasksOnly: true });
+      const task = runner.addTask('chapter 18 ingest', { goal_id: goal.id, goal_purpose: 'ingest chapter 18', branch: 'takt/ch18-work' });
+      new TaskStore(project).update((current) => ({
+        tasks: current.tasks.map((item) => item.name === task.name
+          ? {
+            ...item, status: 'completed', started_at: new Date().toISOString(), completed_at: new Date().toISOString(),
+            completion: { success: true, interrupted: false, branch: 'takt/ch18-work', sha: taskSha },
+          }
+          : item),
+      }));
+
+      const policy = { question: true, awaiting_merge: true, completed: true, progress: true, blocked: true, custom: true };
+      await expect(completeGoal(project, goal.id, taskSha, 'verified', 'approve', undefined, policy, 'Check', 'en'))
+        .rejects.toThrow(new RegExp(`Reviewed SHA changed.*${task.name}.*takt_merge_goal_task`, 'i'));
+      await expect(completeGoal(project, goal.id, mainSha, 'verified', 'approve', undefined, policy, 'Check', 'en'))
+        .rejects.toThrow(new RegExp(`${task.name}.*takt_merge_goal_task`, 'i'));
+      expect((await new GoalStore(project).get(goal.id)).status).toBe('created');
+
+      const integrated = await integrateGoalTask(project, goal.id, task.name, taskSha, undefined, policy, 'en', false);
+      expect(integrated).toMatchObject({ status: 'merged' });
+      const mergedGoalSha = git(project, 'rev-parse', goalBranch);
+      expect(mergedGoalSha).not.toBe(mainSha);
+
+      const completed = await completeGoal(project, goal.id, mergedGoalSha, 'verified', 'approve', undefined, policy, 'Check', 'en');
+      expect(completed).toMatchObject({ status: 'awaiting_merge' });
+      expect((await new GoalStore(project).get(goal.id)).status).toBe('awaiting_merge');
+    });
   });
 
 
