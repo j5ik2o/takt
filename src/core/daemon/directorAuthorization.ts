@@ -10,3 +10,9 @@ export function assertDirectorManagerHumanMessage(event: TurnEvent): void {
     throw new Error('Manager preparation requires a human message turn');
   }
 }
+
+export function assertDirectorFireManagerHumanMessage(event: TurnEvent): void {
+  if (event.kind !== 'human_command' || event.command.kind !== 'message') {
+    throw new Error('Manager changes require a human message turn');
+  }
+}

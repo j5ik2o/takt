@@ -198,6 +198,7 @@
     "src/__tests__/cursor-mcp-settings.test.ts",
     "src/__tests__/cursor-native-config.test.ts",
     "src/__tests__/cycle-detector.test.ts",
+    "src/__tests__/daemon-bounded-stdio.integration.test.ts",
     "src/__tests__/daemon-configuration-fifo.integration.test.ts",
     "src/__tests__/daemon-configuration.integration.test.ts",
     "src/__tests__/daemon-conversation-delivery.integration.test.ts",

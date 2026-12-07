@@ -3,8 +3,9 @@ import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readDaemonProjectRoutes } from '../features/daemon/projects.js';
+import { DaemonRouting } from '../features/daemon/routing.js';
 import { iterateWatchEntries, listWatchEntries, MAX_WATCH_ENTRIES, MAX_WATCH_FILE_BYTES, readSmallText } from '../features/daemon/watchers/files.js';
 import { readWatchTasks } from '../features/daemon/watchers/state.js';
 import { registerProject, readProjectRegistry } from '../infra/config/global/projectRegistry.js';
@@ -148,4 +149,42 @@ it('rejects YAML aliases without expanding them into a large observation payload
   await mkdir(join(cwd, '.takt'));
   await writeFile(join(cwd, '.takt', 'tasks.yaml'), 'shared: &shared []\ntasks: *shared\n');
   await expect(readWatchTasks(cwd)).rejects.toThrow();
+});
+
+describe('repeated project read errors on the daemon stderr (#220)', () => {
+  const readErrorLines = (write: { mock: { calls: unknown[][] } }) => write.mock.calls
+    .map(([chunk]) => String(chunk)).filter((line) => line.startsWith('Cannot read daemon project state:'));
+
+  it('reports a vanished project once across scans and again after it recovers and vanishes', async () => {
+    const globalConfigDirectory = getGlobalConfigDir();
+    const gone = join(root, 'gone');
+    mkdirSync(gone);
+    await registerProject({ globalConfigDirectory, projectDirectory: cwd, command: 'manager', managerUsed: true });
+    await registerProject({ globalConfigDirectory, projectDirectory: gone, command: 'manager', managerUsed: true });
+    rmSync(gone, { recursive: true });
+    const write = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const routing = new DaemonRouting(globalConfigDirectory);
+      for (let scan = 0; scan < 5; scan++) expect(await routing.routes()).toEqual([{ repositoryDirectory: cwd, workspaceId: null }]);
+      expect(readErrorLines(write)).toEqual([expect.stringContaining(gone)]);
+
+      mkdirSync(gone);
+      await routing.routes();
+      rmSync(gone, { recursive: true });
+      await routing.routes();
+      await routing.routes();
+      expect(readErrorLines(write)).toEqual([expect.stringContaining(gone), expect.stringContaining(gone)]);
+    } finally { write.mockRestore(); }
+  });
+
+  it('still hands every read error to an explicit collector', async () => {
+    const globalConfigDirectory = getGlobalConfigDir();
+    await registerProject({ globalConfigDirectory, projectDirectory: cwd, command: 'manager', managerUsed: true });
+    rmSync(cwd, { recursive: true });
+    const routing = new DaemonRouting(globalConfigDirectory);
+    const errors: unknown[] = [];
+    await routing.routes((error) => errors.push(error));
+    await routing.routes((error) => errors.push(error));
+    expect(errors).toHaveLength(2);
+  });
 });
