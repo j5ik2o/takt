@@ -457,6 +457,7 @@ export const lightContractIntegrationTestFiles = Object.freeze([
   'src/__tests__/daemon-manager-patrol.integration.test.ts',
   'src/__tests__/daemon-reachability.integration.test.ts',
   'src/__tests__/daemon-slack-ports.test.ts',
+  'src/__tests__/daemon-turn-ipc-loss-settlement.integration.test.ts',
   'src/__tests__/director-goal-registration-storage.integration.test.ts',
   'src/__tests__/manager-conversation-transfer.test.ts',
   'src/__tests__/manager-image-attachments.integration.test.ts',

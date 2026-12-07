@@ -223,6 +223,7 @@
     "src/__tests__/daemon-storage.integration.test.ts",
     "src/__tests__/daemon-tool-turn.test.ts",
     "src/__tests__/daemon-turn-fire-lifecycle.test.ts",
+    "src/__tests__/daemon-turn-ipc-loss-settlement.integration.test.ts",
     "src/__tests__/daemon-turn-legacy-events.test.ts",
     "src/__tests__/daemon-turn-process-host.test.ts",
     "src/__tests__/daemon-turn-process-runtime.test.ts",

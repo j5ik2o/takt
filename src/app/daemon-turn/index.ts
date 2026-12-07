@@ -3,11 +3,16 @@ import { createTurnProcessRuntime } from '../../features/daemonTurn/processRunti
 import { createTurnBusiness } from '../../features/daemonTurn/turnBusiness.js';
 import { TURN_SHUTDOWN_GRACE_MS } from '../../core/daemon/processProtocol.js';
 import { startWindowsTurnJob, stopWindowsTurn } from '../../features/daemonTurn/windowsTurnJob.js';
+import { DaemonLogger } from '../../infra/daemon/logger.js';
+import { getGlobalConfigDir } from '../../infra/config/paths.js';
 
 if (process.send === undefined) throw new Error('Turn process requires Node IPC');
 // 子孫がジョブに入るよう、ジョブの用意ができるまでメッセージを処理しない。用意できなくても、ターンは今までどおり動く。
-const windowsJob = process.platform === 'win32' ? startWindowsTurnJob().catch((error: unknown) => {
-  process.stderr.write(`Windows turn job unavailable: ${error instanceof Error ? error.message : 'Error'}\n`);
+// ホストはターン用プロセスの標準エラーを捨てるので、daemon のログにも残す。
+const windowsJob = process.platform === 'win32' ? startWindowsTurnJob().catch(async (error: unknown) => {
+  const message = `Windows turn job unavailable: ${error instanceof Error ? error.message : 'Error'}`;
+  process.stderr.write(`${message}\n`);
+  await new DaemonLogger(getGlobalConfigDir()).write('error', message).catch(() => {});
   return undefined;
 }) : undefined;
 let failing = false;
