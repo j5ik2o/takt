@@ -331,6 +331,7 @@ describe('deterministic stdio MCP server fixture (MCP-INTEGRATION-TESTS)', () =>
         'takt_list_standalone_inquiries',
         'takt_withdraw_standalone_inquiry',
         'takt_notify_goal',
+        'takt_resolve_goal_notification',
         'takt_record_goal_work_log',
         'takt_list_goal_work_log',
         'takt_enqueue_task',

@@ -156,17 +156,25 @@ export class DaemonConversations implements ConversationOwner {
       if (event.kind !== 'manager_result') void this.sendResult(result, current.state.revision);
       return { current };
     });
-    if (result.outcome.kind === 'failed' && current.state.assignment.kind !== 'daemon') {
+    const turnOutcome = result.outcome;
+    // A turn that handled the goal's event again means an earlier turn failure no longer blocks the goal.
+    const recovered = turnOutcome.kind === 'completed' && turnOutcome.result.kind !== 'error' && turnOutcome.result.kind !== 'notice';
+    if ((turnOutcome.kind === 'failed' || recovered) && current.state.assignment.kind !== 'daemon') {
       try {
         const reference = eventGoalReference(result.event.event);
         if (reference?.goalId !== undefined && reference.goalId !== null) {
           const assignment = await this.routing.display(current.state.assignment);
-          if (!assignment.repositoryDirectories.includes(reference.repositoryDirectory)) throw new Error('Failed turn goal is outside assignment');
-          const global = await globalDaemonConfiguration(this.routing.directory);
-          const project = await readDaemonConfiguration(join(reference.repositoryDirectory, '.takt', 'config.yaml'));
-          if (project.manager?.notifications?.blocked ?? global.manager?.notifications?.blocked ?? true) {
-            await new DaemonPersistedFiles(this.routing.directory).saveTurnFailure(reference.repositoryDirectory, reference.goalId,
-              result.operationId, result.outcome.message, project.language ?? global.language ?? 'en');
+          if (!assignment.repositoryDirectories.includes(reference.repositoryDirectory)) throw new Error('Turn goal is outside assignment');
+          const files = new DaemonPersistedFiles(this.routing.directory);
+          if (turnOutcome.kind !== 'failed') {
+            await files.resolveTurnFailures(reference.repositoryDirectory, reference.goalId);
+          } else {
+            const global = await globalDaemonConfiguration(this.routing.directory);
+            const project = await readDaemonConfiguration(join(reference.repositoryDirectory, '.takt', 'config.yaml'));
+            if (project.manager?.notifications?.blocked ?? global.manager?.notifications?.blocked ?? true) {
+              await files.saveTurnFailure(reference.repositoryDirectory, reference.goalId,
+                result.operationId, turnOutcome.message, project.language ?? global.language ?? 'en');
+            }
           }
         }
       } catch (error) { this.onError(error); }

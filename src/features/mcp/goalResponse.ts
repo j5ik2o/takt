@@ -1,4 +1,5 @@
 import type { Goal, GoalQuestion } from '../../infra/goals/schema.js';
+import { isActiveBlockedNotification } from '../../infra/goals/notifications.js';
 import { truncateUtf8, sliceUtf8 } from '../../shared/utils/utf8.js';
 import { MCP_TEXT_PAGE_BYTES } from './response.js';
 
@@ -56,6 +57,7 @@ export function goalSummary(goal: Goal, pullRequestState?: GoalPullRequestState)
     workLog: goal.workLog.slice(-3).reverse().map(({ summary, ...entry }) => ({ ...entry, summary: preview(summary),
       summaryTotalBytes: Buffer.byteLength(summary) })),
     workLogCount: goal.workLog.length, notificationCount: goal.notifications?.length ?? 0,
+    activeBlockedNotificationCount: (goal.notifications ?? []).filter(isActiveBlockedNotification).length,
     truncated: true,
     omissions: { objective: { totalBytes: Buffer.byteLength(goal.objective) },
       questions: { totalCount: questions.length },

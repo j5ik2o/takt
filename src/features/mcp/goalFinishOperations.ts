@@ -4,6 +4,7 @@ import {
 } from '../../infra/goals/git-command.js';
 import { GoalStore } from '../../infra/goals/store.js';
 import { appendGoalWorkLog } from '../../infra/goals/workLog.js';
+import { resolveActiveBlockedNotifications } from '../../infra/goals/notifications.js';
 import { TaskRunner } from '../../infra/task/runner.js';
 import type { TaskState } from '../../infra/task/types.js';
 import { assertCwdAllowedByMcpRoot, errorResult, type McpOperationDependencies } from './operations.js';
@@ -108,7 +109,9 @@ export async function finishTaktAbortedGoal(input: FinishGoalInput, deps: McpOpe
     const saved = await store.update(input.goalId, (current) => {
       signal.throwIfAborted();
       assertAbortedGoalFinishable(current, runner.listTaskStateItems());
-      return appendGoalWorkLog(nextFinishedGoal(current, input.reason, targetSha), { summary: input.reason });
+      const finished = resolveActiveBlockedNotifications(nextFinishedGoal(current, input.reason, targetSha), 'Goal was finished',
+        new Date().toISOString());
+      return appendGoalWorkLog(finished, { summary: input.reason });
     });
       return integrationSummary({ goal: saved, workLogEntryId: saved.workLog.at(-1)!.id, targetSha });
     }, 'Goal finish failed', 'finish_aborted'));

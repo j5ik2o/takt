@@ -1,5 +1,6 @@
 import type { z } from 'zod/v4';
 import { GoalStore } from '../../infra/goals/store.js';
+import { isActiveBlockedNotification } from '../../infra/goals/notifications.js';
 import { StandaloneInquiryStore } from '../../infra/goals/standalone-inquiries.js';
 import { DirectorNotificationTargetSchema, type DirectorNotificationSubject } from '../../infra/daemon/notifications.js';
 import { resolveDirectorManager } from './managers.js';
@@ -37,7 +38,7 @@ export async function resolveDirectorNotificationSubject(
       status: goal.status,
       executionStatus: goal.executionStatus,
       pullRequest: goal.pullRequest,
-      blocked: (goal.notifications ?? []).filter((entry) => entry.kind === 'blocked').map(({ id, body }) => ({ id, body })),
+      blocked: (goal.notifications ?? []).filter(isActiveBlockedNotification).map(({ id, body }) => ({ id, body })),
       ...(goal.status === 'created' && goal.executionStatus === 'active' ? { lastProgressAt: progress } : {}),
     }),
   };

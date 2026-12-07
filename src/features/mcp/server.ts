@@ -40,7 +40,7 @@ import {
   createGoalProposalInputSchema,
   listStandaloneInquiriesInputSchema,
   withdrawStandaloneInquiryInputSchema,
-  notifyGoalInputSchema,
+  notifyGoalInputSchema, resolveGoalNotificationInputSchema,
   goalWriteInputSchema, withdrawGoalQuestionInputSchema, recordGoalWorkLogInputSchema, listGoalRecordsInputSchema,
   goalSpecificationVerificationInputSchema,
 } from './schemas.js';
@@ -76,7 +76,7 @@ import { approveTaktGoalProposal, createTaktGoalProposal, getTaktGoalProposal, l
 import { askTaktStandaloneQuestion, listTaktStandaloneInquiries, withdrawTaktStandaloneInquiry } from './standaloneInquiryOperations.js';
 import { authorizeStandaloneInquiry, type StandaloneInquiryAuthorizationRequest } from './standaloneInquiryScope.js';
 import type { ManagerAssignment } from '../manager/startupResolution.js';
-import { notifyTaktGoal } from './goalNotificationOperations.js';
+import { notifyTaktGoal, resolveTaktGoalNotification } from './goalNotificationOperations.js';
 import { recordTaktGoalWorkLog, listTaktGoalRecords } from './goalWorkLogOperations.js';
 import { verifyTaktGoalSpecification } from './goalSpecificationVerificationOperations.js';
 import { pauseTaktGoal, resumeTaktGoal, abortTaktGoal } from './goalExecutionOperations.js';
@@ -176,7 +176,7 @@ export const TAKT_MCP_MANAGER_TOOL_NAMES = [
   'takt_tell_run',
   'takt_get_goal_diff', 'takt_get_goal_history', 'takt_get_goal_relation',
   'takt_ask_goal_question', 'takt_list_goal_questions', 'takt_get_goal_question',
-  'takt_withdraw_goal_question', 'takt_notify_goal',
+  'takt_withdraw_goal_question', 'takt_notify_goal', 'takt_resolve_goal_notification',
   'takt_ask_standalone_question', 'takt_list_standalone_inquiries', 'takt_withdraw_standalone_inquiry',
   'takt_record_goal_work_log', 'takt_list_goal_work_log',
   'takt_verify_goal_specification',
@@ -637,6 +637,10 @@ export function createTaktMcpServer(
       title: 'Notify a goal event', description: 'Save and deliver a blocked or custom event that a human should know, with optional severity. Returns saved state and notificationId within 64 KiB, with explicit truncation. Read saved text with takt_get_goal path notifications.body, recordId and textOffset/maxBytes.',
       inputSchema: notifyGoalInputSchema,
     }, (input, extra) => operation(input.cwd, 'Goal notification failed', (deps) => notifyTaktGoal(projectInput(input, deps), deps, turnSignal(extra.signal))));
+    registerTool('takt_resolve_goal_notification', {
+      title: 'Resolve a blocked goal notification', description: 'Mark a saved blocked notification as resolved once its cause is gone, saving the resolution time and an optional reason. The record stays in the goal; resolved notifications are no longer reported to the director as current blockers. Completing, aborting or finishing a goal resolves its blocked notifications, and a later successful turn for the same goal event resolves manager turn failures; call this tool for the rest, for example after a human message confirms the fix. Works on paused, aborted and completed goals. Resolving again is a no-op. Read resolvedAt and resolutionReason with takt_get_goal path notifications and recordId.',
+      inputSchema: resolveGoalNotificationInputSchema,
+    }, (input, extra) => operation(input.cwd, 'Goal notification resolution failed', (deps) => resolveTaktGoalNotification(projectInput(input, deps), deps, turnSignal(extra.signal))));
     registerTool('takt_enqueue_goal_task', {
       title: 'Enqueue goal work', description: 'Enqueue ready work locally from the goal branch. Instructions must be self-contained. Workflow names, scope references and paths are accepted. runtimeAssignment is optional and must be a name from takt_list_runtime_assignments. autoPr and shouldPublishBranchToOrigin default to false and may be specified on submission. Responses fit 64 KiB, with explicit truncation. Read saved work with takt_list_tasks offset/limit.',
       inputSchema: enqueueGoalTaskInputSchema,

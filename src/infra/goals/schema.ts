@@ -113,6 +113,19 @@ export type GoalQuestion = Omit<z.infer<typeof GoalQuestionSchema>, 'kind' | 'qu
 };
 export type GoalQuestionInput = z.input<typeof GoalInquiryInputSchema>;
 export type GoalNotificationInput = z.infer<typeof GoalNotificationInputSchema>;
+export const GoalNotificationSchema = GoalNotificationInputSchema.extend({
+  id: z.uuid(), recordedAt: z.iso.datetime(),
+  resolvedAt: z.iso.datetime().optional(),
+  resolutionReason: goalText.optional(),
+}).superRefine((notification, ctx) => {
+  if (notification.resolvedAt !== undefined && notification.kind !== 'blocked') {
+    ctx.addIssue({ code: 'custom', path: ['resolvedAt'], message: 'Only blocked notifications can be resolved' });
+  }
+  if (notification.resolutionReason !== undefined && notification.resolvedAt === undefined) {
+    ctx.addIssue({ code: 'custom', path: ['resolutionReason'], message: 'Resolution reason requires resolvedAt' });
+  }
+});
+export type GoalNotification = z.infer<typeof GoalNotificationSchema>;
 
 export const GoalBranchSyncSchema = z.object({
   status: z.enum(['no_origin', 'unpublished', 'unchanged', 'local_ahead', 'fast_forward', 'diverged', 'checked_out']),
@@ -224,9 +237,7 @@ export const GoalRecordObjectSchema = z.object({
     z.object({ status: z.literal('completed'), workLogId: z.uuid(), verdict: z.enum(['passed', 'failed', 'error']).optional() }).strict(),
   ]).optional(),
   questions: z.array(GoalQuestionSchema).optional(),
-  notifications: z.array(GoalNotificationInputSchema.extend({
-    id: z.uuid(), recordedAt: z.iso.datetime(),
-  })).optional(),
+  notifications: z.array(GoalNotificationSchema).optional(),
   completion: GoalCompletionSchema.optional(),
   pullRequest: z.object({ number: z.number().int().safe().positive(), url: z.url() }).strict().optional(),
 }).strict();

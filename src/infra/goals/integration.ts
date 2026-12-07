@@ -10,7 +10,7 @@ import {
   fetchGoalIntegrationBranchSha, resolveGoalRemoteBranchShaSync,
 } from './git-command.js';
 import { GOAL_DIFF_MAX_FILES, readGoalDiffSummary } from './diff-summary.js';
-import { appendGoalNotification, formatIntegratedWorkNotification, type GoalNotificationPolicy, type IntegratedKeptCloneNotice } from './notifications.js';
+import { appendGoalNotification, formatIntegratedWorkNotification, resolveActiveBlockedNotifications, type GoalNotificationPolicy, type IntegratedKeptCloneNotice } from './notifications.js';
 import { appendGoalWorkLog } from './workLog.js';
 import { withdrawPendingGoalQuestions } from './questions.js';
 import type { Language } from '../../core/models/types.js';
@@ -214,6 +214,11 @@ function recordPullRequestFailure(
   }, notifications, saved.workLog.at(-1)!.id);
 }
 
+function settleCompletedGoal(goal: Goal): Goal {
+  const now = new Date().toISOString();
+  return resolveActiveBlockedNotifications(withdrawPendingGoalQuestions(goal, 'Goal was completed', now), 'Goal was completed', now);
+}
+
 export async function completeGoal(
   cwd: string, goalId: string, expectedSha: string, summary: string,
   _mainMerge: 'auto' | 'approve', signal: AbortSignal | undefined,
@@ -271,9 +276,9 @@ export async function completeGoal(
   if (result?.status === 'merged') {
     const saved = await store.update(goalId, (current) => {
       assertCompletionAllowed(current, goal);
-      return appendGoalNotification(withdrawPendingGoalQuestions({
+      return appendGoalNotification(settleCompletedGoal({
         ...current, status: 'completed', completion: { ...completion, targetSha: result.sha },
-      }, 'Goal was completed', new Date().toISOString()), { kind: 'completed', body: summary }, notifications);
+      }), { kind: 'completed', body: summary }, notifications);
     });
     return { ...result, completion: saved.completion, goal: saved };
   }
@@ -402,9 +407,9 @@ export async function checkGoalCompletion(
       throw new Error('Goal PR changed during the completion check. Use takt_check_goal_completion.');
     }
     const completion = { ...current.completion!, targetBranch: current.integrationBranch, targetSha };
-    return appendGoalNotification(withdrawPendingGoalQuestions({
+    return appendGoalNotification(settleCompletedGoal({
       ...current, status: 'completed', completion,
-    }, 'Goal was completed', new Date().toISOString()), { kind: 'completed', body: completion.summary }, notifications);
+    }), { kind: 'completed', body: completion.summary }, notifications);
   });
   return { included: true, targetSha, goal: saved };
 }

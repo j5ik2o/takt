@@ -57,6 +57,20 @@ describe('goal execution inquiry lifecycle', () => {
     expect(doubles.saveEvent).not.toHaveBeenCalled();
   });
 
+  it('resolves only active blocked notifications in the same saved abort', async () => {
+    const blocked = { id: '650e8400-e29b-41d4-a716-446655440010', kind: 'blocked' as const, body: 'Provider is missing', recordedAt: now };
+    const progress = { id: '650e8400-e29b-41d4-a716-446655440011', kind: 'progress' as const, body: 'Working', recordedAt: now };
+    stored = GoalSchema.parse({ ...stored, notifications: [blocked, progress] });
+    vi.setSystemTime(later);
+
+    const result = await setGoalExecutionStatus('/project', goalId, 'aborted', signal);
+
+    expect(result.notifications).toEqual([
+      { ...blocked, resolvedAt: later, resolutionReason: expect.stringMatching(/\babort/i) }, progress,
+    ]);
+    expect(doubles.update).toHaveBeenCalledOnce();
+  });
+
   it('closes inquiries added after the preliminary read and preserves answers from the current update record', async () => {
     const previous = structuredClone(stored);
     doubles.get.mockImplementationOnce(async () => {
