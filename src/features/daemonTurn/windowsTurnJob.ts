@@ -15,6 +15,7 @@ const DEFAULT_TIMEOUTS: WindowsTurnJobTimeouts = { startMs: 20_000, drainMs: 9_0
 // 監視はターンの libuv のジョブに入るので、ターンが終わると監視も終わる。
 const bootstrap = String.raw`
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 Add-Type -TypeDefinition @'
 using System;
 using System.ComponentModel;
@@ -117,7 +118,7 @@ public static class TaktTurnJob {
       Console.WriteLine("ready");
       if (Console.ReadLine() != "drain") return 0;
       Stopwatch clock = Stopwatch.StartNew();
-      try { Console.Error.WriteLine("Turn job members at drain: " + string.Join(",", Members(job))); } catch (Exception) { }
+      try { Console.WriteLine("log Turn job members at drain: " + string.Join(",", Members(job))); } catch (Exception) { }
       for (int pass = 0; pass < 2; pass++) {
         try {
           if (Drain(job, root, clock, (pass + 1) * PASS_MS)) {
@@ -129,7 +130,7 @@ public static class TaktTurnJob {
         } catch (InvalidOperationException) {
         }
       }
-      Console.Error.WriteLine("Turn process child tree required whole-job termination");
+      Console.WriteLine("log Turn process child tree required whole-job termination");
       Check(TerminateJobObject(job, EXIT_FAILURE), "TerminateJobObject");
       return 1;
     } finally { CloseHandle(job); }
@@ -141,9 +142,14 @@ exit [TaktTurnJob]::Run([uint32][Console]::ReadLine())
 
 type Supervisor = ChildProcessByStdio<Writable, Readable, null>;
 
-/** 監視との行のやり取り。`failed <API> <Windows のエラー値>` を受けたら、その値を理由にして失敗する。 */
-export function connectWindowsTurnJob(supervisor: Supervisor, pid: number, timeouts: WindowsTurnJobTimeouts = DEFAULT_TIMEOUTS): Promise<WindowsTurnJob> {
+/**
+ * 監視との行のやり取り。`failed <API> <Windows のエラー値>` を受けたら、その値を理由にして失敗する。
+ * `log ` で始まる行は診断として report に渡す。監視の標準エラーは PowerShell の CLIXML が混ざるので使わない。
+ */
+export function connectWindowsTurnJob(supervisor: Supervisor, options: { pid: number; report(message: string): void; timeouts?: WindowsTurnJobTimeouts }): Promise<WindowsTurnJob> {
+  const timeouts = options.timeouts ?? DEFAULT_TIMEOUTS;
   const lines = createInterface({ input: supervisor.stdout });
+  lines.on('line', (line) => { if (line.startsWith('log ')) options.report(line.slice('log '.length)); });
   supervisor.on('error', () => { supervisor.stdin.destroy(); });
   supervisor.stdin.on('error', () => {});
   const exchange = (input: string, expected: string, timeoutMs: number, onTimeout: () => void): Promise<void> => new Promise<void>((resolve, reject) => {
@@ -161,7 +167,7 @@ export function connectWindowsTurnJob(supervisor: Supervisor, pid: number, timeo
       if (failure !== null) complete(new Error(`${failure[1]} failed (${failure[2]})`));
     };
     const failed = (): void => { complete(new Error('Windows turn job supervisor could not start')); };
-    const exited = (): void => { complete(new Error('Windows turn job supervisor exited')); };
+    const exited = (code: number | null): void => { complete(new Error(`Windows turn job supervisor exited (${code ?? 'signal'})`)); };
     const timer = setTimeout(() => { complete(new Error('Windows turn job supervisor timed out')); onTimeout(); }, timeoutMs);
     lines.on('line', onLine);
     supervisor.once('error', failed);
@@ -169,21 +175,19 @@ export function connectWindowsTurnJob(supervisor: Supervisor, pid: number, timeo
     supervisor.stdin.write(`${input}\n`);
   });
   // 監視の起動が間に合わなくても、ターンは今までどおり動く。ジョブに入った後で止めると、ターンも巻き込まれる。
-  return exchange(String(pid), 'ready', timeouts.startMs, () => { supervisor.kill(); }).then(() => {
-    // 監視は、ターンのイベントループが空になるのを妨げない。
-    supervisor.unref();
-    (supervisor.stdout as Readable & { unref?(): void }).unref?.();
-    (supervisor.stdin as Writable & { unref?(): void }).unref?.();
+  // 監視はターンのイベントループを生かし続ける。ターンが自然に終わると、終わる途中で監視がジョブを閉じ、終了コード 0 で止められる。
+  // 終わるときは必ず exit(1) を呼ぶ。
+  return exchange(String(options.pid), 'ready', timeouts.startMs, () => { supervisor.kill(); }).then(() => ({
     // 応答がなくても監視は止めない。ターンが終わると監視も終わり、最後のハンドルが閉じてジョブ全体が止まる。
-    return { drain: () => exchange('drain', 'drained', timeouts.drainMs, () => {}) };
-  });
+    drain: () => exchange('drain', 'drained', timeouts.drainMs, () => {}),
+  }));
 }
 
 export async function startWindowsTurnJob(): Promise<WindowsTurnJob> {
   const supervisor = spawn(await resolveWindowsPowerShellExecutablePathAsync(), [
     '-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(bootstrap, 'utf16le').toString('base64'),
-  ], { stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true });
-  return connectWindowsTurnJob(supervisor, process.pid);
+  ], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+  return connectWindowsTurnJob(supervisor, { pid: process.pid, report: (message) => { process.stderr.write(`${message}\n`); } });
 }
 
 /**

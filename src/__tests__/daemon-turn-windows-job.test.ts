@@ -25,7 +25,7 @@ function fakeSupervisor() {
 describe('the Windows turn job supervisor protocol', () => {
   it('assigns the turn by PID and drains on request', async () => {
     const fake = fakeSupervisor();
-    const starting = connectWindowsTurnJob(fake.supervisor, 4242, timeouts);
+    const starting = connectWindowsTurnJob(fake.supervisor, { pid: 4242, report: () => {}, timeouts });
     await vi.waitFor(() => { expect(fake.received).toEqual(['4242']); });
     fake.say('ready');
     const job = await starting;
@@ -36,30 +36,42 @@ describe('the Windows turn job supervisor protocol', () => {
     expect(fake.kill).not.toHaveBeenCalled();
   });
 
+  it('reports the supervisor diagnostics while it waits for the drain', async () => {
+    const fake = fakeSupervisor();
+    const reports: string[] = [];
+    const starting = connectWindowsTurnJob(fake.supervisor, { pid: 1, report: (message) => { reports.push(message); }, timeouts });
+    fake.say('ready');
+    const draining = (await starting).drain();
+    fake.say('log Turn job members at drain: 1,2,3');
+    fake.say('drained');
+    await draining;
+    expect(reports).toEqual(['Turn job members at drain: 1,2,3']);
+  });
+
   it('fails the start with the API and Windows error the supervisor reports', async () => {
     const fake = fakeSupervisor();
-    const starting = connectWindowsTurnJob(fake.supervisor, 1, timeouts);
+    const starting = connectWindowsTurnJob(fake.supervisor, { pid: 1, report: () => {}, timeouts });
     fake.say('failed AssignProcessToJobObject 5');
     await expect(starting).rejects.toThrow('AssignProcessToJobObject failed (5)');
   });
 
   it('fails the start when the supervisor exits first', async () => {
     const fake = fakeSupervisor();
-    const starting = connectWindowsTurnJob(fake.supervisor, 1, timeouts);
+    const starting = connectWindowsTurnJob(fake.supervisor, { pid: 1, report: () => {}, timeouts });
     fake.exit();
-    await expect(starting).rejects.toThrow('Windows turn job supervisor exited');
+    await expect(starting).rejects.toThrow('Windows turn job supervisor exited (1)');
   });
 
   it('stops a supervisor that does not answer the start in time', async () => {
     const fake = fakeSupervisor();
-    await expect(connectWindowsTurnJob(fake.supervisor, 1, { startMs: 20, drainMs: 20 })).rejects.toThrow('timed out');
+    await expect(connectWindowsTurnJob(fake.supervisor, { pid: 1, report: () => {}, timeouts: { startMs: 20, drainMs: 20 } })).rejects.toThrow('timed out');
     expect(fake.kill).toHaveBeenCalledOnce();
   });
 
   // ジョブに入った後で監視を止めると、KILL_ON_JOB_CLOSE でターンも止まり、終了コードを選べない。
   it('leaves a supervisor that does not answer the drain in time to the job close', async () => {
     const fake = fakeSupervisor();
-    const starting = connectWindowsTurnJob(fake.supervisor, 1, { startMs: 1_000, drainMs: 20 });
+    const starting = connectWindowsTurnJob(fake.supervisor, { pid: 1, report: () => {}, timeouts: { startMs: 1_000, drainMs: 20 } });
     fake.say('ready');
     await expect((await starting).drain()).rejects.toThrow('timed out');
     expect(fake.kill).not.toHaveBeenCalled();
