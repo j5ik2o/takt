@@ -3,12 +3,12 @@ import { readFile, readdir, realpath } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { z } from 'zod/v4';
 import { parseYaml, parseYamlDocument, type SafeYamlDocument } from '../../shared/utils/yaml.js';
-import { GoalAnswerSchema, GoalExecutionOriginSchema, GoalIdSchema, StandaloneInquirySchema, GoalSchema, GoalTaskResultSchema, type Goal, type GoalQuestion } from '../goals/schema.js';
+import { GoalAnswerSchema, GoalExecutionOriginSchema, GoalIdSchema, StandaloneInquirySchema, GoalSchema, GoalTaskResultSchema, type Goal, type GoalNotification, type GoalQuestion } from '../goals/schema.js';
 import { projectIdForCanonicalDirectory } from '../config/global/projectRegistry.js';
 import type { ConversationAssignment } from '../conversations/schema.js';
 import type { IoOptions } from '../../core/daemon/io.js';
 import type { Language } from '../../core/models/types.js';
-import { managerTurnFailureNotification } from '../goals/notifications.js';
+import { isActiveBlockedNotification, managerTurnFailureNotification, resolveActiveBlockedNotifications } from '../goals/notifications.js';
 import { FileAsyncLock } from './lock.js';
 import { sqliteLocksEnabled } from '../../shared/utils/sqlite-lock-activation.js';
 import { withSqliteLocks } from '../locks/acquireAsync.js';
@@ -159,6 +159,19 @@ export class DaemonPersistedFiles {
       const notification = { ...managerTurnFailureNotification(goalId, message, language), id: operationId, recordedAt: new Date().toISOString() };
       return { ...goal, notifications: [...(goal.notifications ?? []), notification] };
     }, { signal: new AbortController().signal, timeoutMs: 5000 });
+  }
+
+  async resolveTurnFailures(repositoryDirectory: string, goalId: string): Promise<void> {
+    const turnFailure = (notification: GoalNotification) => notification.source === 'manager_turn_failure';
+    // Every successful goal turn comes here, so skip the locks unless a failure is still open; a removed goal has none.
+    const path = this.goalPath(repositoryDirectory, goalId);
+    let goal: Goal;
+    try { goal = await this.readStoredGoal(path, goalId); }
+    catch (error) { if (hasCode(error, 'ENOENT')) return; throw error; }
+    if (!goal.notifications?.some((notification) => turnFailure(notification) && isActiveBlockedNotification(notification))) return;
+    const resolvedAt = new Date().toISOString();
+    await this.updateGoal(repositoryDirectory, goalId, (current) => resolveActiveBlockedNotifications(current, 'Manager turn succeeded', resolvedAt,
+      turnFailure), { signal: new AbortController().signal, timeoutMs: 5000 });
   }
 
   // GoalStore.update と同じ 2 つのロックファイル（goal.json.lock と goal-execution.lock）を同じ順で取る。

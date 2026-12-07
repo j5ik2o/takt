@@ -2,6 +2,7 @@ import { GoalStore } from './store.js';
 import { GoalIdSchema, type Goal, type GoalExecutionOrigin } from './schema.js';
 import { transitionGoalExecution } from './state.js';
 import { withdrawPendingGoalQuestions } from './questions.js';
+import { resolveActiveBlockedNotifications } from './notifications.js';
 import { deleteGoalEvents, saveManagerEvent } from './events.js';
 import { GoalExecutionSavedError } from './goalExecutionSavedError.js';
 
@@ -20,8 +21,10 @@ export async function setGoalExecutionStatus(
   try {
     goal = await store.update(goalId, (current) => {
       const transitioned = transitionGoalExecution(current, executionStatus);
+      const now = new Date().toISOString();
       const next = executionStatus === 'aborted'
-        ? withdrawPendingGoalQuestions(transitioned, 'Goal was aborted', new Date().toISOString()) : transitioned;
+        ? resolveActiveBlockedNotifications(withdrawPendingGoalQuestions(transitioned, 'Goal was aborted', now), 'Goal was aborted', now)
+        : transitioned;
       savedGoal = next;
       return next;
     }, () => { saved = true; });

@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
 import { GoalStore } from '../../infra/goals/store.js';
-import { appendGoalNotification } from '../../infra/goals/notifications.js';
+import { appendGoalNotification, resolveGoalNotification } from '../../infra/goals/notifications.js';
 import type { McpOperationDependencies } from './operations.js';
-import type { NotifyGoalInput } from './schemas.js';
+import type { NotifyGoalInput, ResolveGoalNotificationInput } from './schemas.js';
 import { goalWrite } from './goalWrite.js';
 import { goalWriteSummary } from './goalResponse.js';
 
@@ -30,4 +30,14 @@ export function notifyTaktGoal(input: NotifyGoalInput, deps: McpOperationDepende
       : goal.notifications?.find((saved) => saved.id === id);
     return { goal: goalWriteSummary(goal), notificationId: policy[input.kind] ? notification?.id ?? null : null };
   }, 'Goal notification failed', 'notify');
+}
+
+export function resolveTaktGoalNotification(input: ResolveGoalNotificationInput, deps: McpOperationDependencies, signal: AbortSignal) {
+  return goalWrite(input, deps, signal, async () => {
+    const goal = await new GoalStore(input.cwd).update(input.goalId, (current) =>
+      resolveGoalNotification(current, input.notificationId, input.reason, new Date().toISOString()));
+    const { id, resolvedAt, resolutionReason } = goal.notifications!.find((saved) => saved.id === input.notificationId)!;
+    return { goal: goalWriteSummary(goal), notificationId: id, resolvedAt,
+      ...(resolutionReason === undefined ? {} : { resolutionReason }) };
+  }, 'Goal notification resolution failed', 'resolve_notification');
 }

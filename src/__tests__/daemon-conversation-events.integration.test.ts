@@ -42,6 +42,7 @@ import { ControlledTurnRunner, deferred, input, accepted } from './helpers/contr
 import { conversationRecord } from './helpers/conversation-fixtures.js';
 import { goalRecord } from './helpers/goal-fixtures.js';
 import type { Goal } from '../infra/goals/schema.js';
+import { setGoalExecutionStatus } from '../infra/goals/execution.js';
 import * as registrationVerification from '../infra/formal-spec/formalSpecVerifier.js';
 import type { PortOutput } from '../features/manager/conversationPort.js';
 import { createTurnProcessRuntime } from '../features/daemonTurn/processRuntime.js';
@@ -2288,6 +2289,57 @@ it('admits a director event for each new blocked notification and deduplicates i
     await source().inquiries();
     expect(f.runner.calls).toHaveLength(index + 2);
   }
+});
+
+it('stops reporting a blocked notification to the director once its goal is aborted', async () => {
+  const f = await fixture();
+  const blocked = randomUUID();
+  const goal: Goal = { ...goalRecord(), notifications: [{ id: blocked, kind: 'blocked', body: '作業が停止', recordedAt: '2026-11-03T00:00:00Z' }] };
+  const path = join(f.repository, '.takt', 'goals', goal.id, 'goal.json');
+  await mkdir(join(path, '..'), { recursive: true }); await writeFile(path, JSON.stringify(goal));
+  const source = () => createWatchSource(f.conversations, async () => {}, (error) => { throw error; },
+    new WatchObservations(new FileWatchRecords(f.directory), f.dispatcher, Date.now));
+  const observed = (call: Awaited<ReturnType<typeof f.runner.started>>) => {
+    const event = call.input.event.event;
+    if (event.kind !== 'watch_observation' || event.observation.kind !== 'director_state_changed') throw new Error('Unexpected event');
+    return JSON.parse(event.observation.state) as unknown;
+  };
+  await source().inquiries();
+  const first = await f.runner.started(1);
+  expect(observed(first)).toMatchObject({ blockedNotifications: [blocked] });
+  await f.runner.finish(first);
+  await setGoalExecutionStatus(f.repository, goal.id, 'aborted', new AbortController().signal);
+  await source().inquiries();
+  const aborted = await f.runner.started(2);
+  expect(observed(aborted)).toMatchObject({ executionStatus: 'aborted', blockedNotifications: [] });
+  await f.runner.finish(aborted);
+  await source().inquiries();
+  expect(f.runner.calls).toHaveLength(2);
+});
+
+it('resolves a turn failure notification when a later turn for the same goal succeeds', async () => {
+  const f = await fixture();
+  vi.spyOn(workspaceRegistry, 'findWorkspaceForRepository').mockResolvedValue(undefined);
+  const goal = goalRecord();
+  const path = join(f.repository, '.takt', 'goals', goal.id, 'goal.json');
+  await mkdir(join(path, '..'), { recursive: true }); await writeFile(path, JSON.stringify(goal));
+  const completion = (id: string) => ({ ...input(id, f.id, 'other'), event: { kind: 'task_completed' as const,
+    task: { repositoryDirectory: f.repository, goalId: goal.id, taskName: 'task' }, result: { success: true, interrupted: false } } });
+  accepted(await f.dispatcher.accept(completion('failed-completion')));
+  const failed = await f.runner.started(1);
+  await f.runner.finish(failed, { kind: 'failed', message: 'process exited' });
+  const blocked = JSON.parse(await readFile(path, 'utf8')) as Goal;
+  expect(blocked.notifications).toEqual([expect.objectContaining({ id: failed.turn.operationId, source: 'manager_turn_failure' })]);
+  expect(blocked.notifications?.[0]).not.toHaveProperty('resolvedAt');
+  const manual = { id: randomUUID(), kind: 'blocked' as const, body: 'Waiting for credentials', recordedAt: '2026-11-03T00:00:00Z' };
+  await writeFile(path, JSON.stringify({ ...blocked, notifications: [...blocked.notifications!, manual] }));
+  accepted(await f.dispatcher.accept(completion('recovered-completion')));
+  await f.runner.finish(await f.runner.started(2));
+  const saved = JSON.parse(await readFile(path, 'utf8')) as Goal;
+  expect(saved.notifications).toEqual([expect.objectContaining({ id: failed.turn.operationId, kind: 'blocked',
+    source: 'manager_turn_failure', resolvedAt: expect.any(String) }), manual]);
+  await new DaemonPersistedFiles(f.directory).saveTurnFailure(f.repository, goal.id, failed.turn.operationId, 'process exited', 'en');
+  expect(JSON.parse(await readFile(path, 'utf8'))).toEqual(saved);
 });
 
 it.each(['run', undefined])('watches a running PID without a start time and accepts its loss and completion (slug: %s)', async (runSlug) => {

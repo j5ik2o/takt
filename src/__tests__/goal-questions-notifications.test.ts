@@ -1,9 +1,9 @@
 import * as crypto from 'node:crypto';
 import { afterEach,describe,expect,it,vi } from 'vitest';
 import { MANAGER_NOTIFICATION_KINDS } from '../core/models/config-types.js';
-import { appendGoalNotification,formatGoalNotification,formatGoalQuestionNotification,formatIntegratedWorkNotification } from '../infra/goals/notifications.js';
+import { appendGoalNotification,formatGoalNotification,formatGoalQuestionNotification,formatIntegratedWorkNotification,isActiveBlockedNotification,resolveActiveBlockedNotifications,resolveGoalNotification } from '../infra/goals/notifications.js';
 import { addGoalQuestion,answerGoalQuestion,withdrawGoalQuestion } from '../infra/goals/questions.js';
-import { GoalSchema,type Goal,type GoalQuestion } from '../infra/goals/schema.js';
+import { GoalNotificationSchema,GoalSchema,type Goal,type GoalNotification,type GoalQuestion } from '../infra/goals/schema.js';
 import { getLabel } from '../shared/i18n/index.js';
 import { goalRecord } from './helpers/goal-fixtures.js';
 
@@ -60,6 +60,57 @@ describe('saved goal notifications', () => {
     const saved = appendGoalNotification(goalRecord(), input, policy);
     expect(() => appendGoalNotification(saved, input, policy)).toThrow();
     expect(saved.notifications).toEqual([{ ...input, id: expect.any(String), recordedAt: expect.any(String) }]);
+  });
+});
+
+describe('resolving blocked goal notifications', () => {
+  const recordedAt = '2026-10-19T01:00:00.000Z';
+  const resolvedAt = '2026-10-19T02:00:00.000Z';
+  const later = '2026-10-19T03:00:00.000Z';
+  const notice = (id: string, fields: Partial<GoalNotification> = {}): GoalNotification =>
+    ({ id: `650e8400-e29b-41d4-a716-44665544000${id}`, kind: 'blocked', body: 'The provider is missing', recordedAt, ...fields });
+  const turnFailure = notice('1', { severity: 'error', source: 'manager_turn_failure' });
+  const manual = notice('2', { severity: 'warning' });
+  const custom = notice('3', { kind: 'custom' });
+  const resolved = notice('4', { resolvedAt: recordedAt, resolutionReason: 'Already fixed' });
+  const goal = (): Goal => ({ ...goalRecord(), notifications: [turnFailure, manual, custom, resolved] });
+
+  it('accepts saved notifications without a resolution and rejects inconsistent resolution fields', () => {
+    expect(GoalSchema.parse(goal()).notifications).toEqual([turnFailure, manual, custom, resolved]);
+    expect(() => GoalNotificationSchema.parse({ ...custom, resolvedAt })).toThrow('Only blocked notifications can be resolved');
+    expect(() => GoalNotificationSchema.parse({ ...manual, resolutionReason: 'Fixed' })).toThrow('Resolution reason requires resolvedAt');
+  });
+
+  it('treats only unresolved blocked notifications as current blockers', () => {
+    expect(goal().notifications!.filter(isActiveBlockedNotification)).toEqual([turnFailure, manual]);
+  });
+
+  it('resolves one blocked notification in place, keeps its saved fields and ignores a second resolution', () => {
+    const once = resolveGoalNotification(goal(), manual.id, 'The provider was reinstalled', resolvedAt);
+    expect(once.notifications).toEqual([turnFailure,
+      { ...manual, resolvedAt, resolutionReason: 'The provider was reinstalled' }, custom, resolved]);
+    expect(resolveGoalNotification(once, manual.id, 'Another reason', later)).toBe(once);
+    expect(resolveGoalNotification(goal(), turnFailure.id, undefined, resolvedAt).notifications![0]).toEqual({ ...turnFailure, resolvedAt });
+  });
+
+  it.each([
+    { id: '650e8400-e29b-41d4-a716-446655440009', reason: undefined, error: 'Notification does not exist' },
+    { id: custom.id, reason: undefined, error: 'Only blocked notifications can be resolved' },
+    { id: manual.id, reason: ' \n', error: 'resolutionReason' },
+  ])('rejects resolving $id with reason $reason', ({ id, reason, error }) => {
+    expect(() => resolveGoalNotification(goal(), id, reason, resolvedAt)).toThrow(error);
+  });
+
+  it('resolves every active blocked notification the filter selects and returns the same goal when none remain', () => {
+    const turnOnly = resolveActiveBlockedNotifications(goal(), 'Manager turn succeeded', resolvedAt,
+      (notification) => notification.source === 'manager_turn_failure');
+    expect(turnOnly.notifications).toEqual([
+      { ...turnFailure, resolvedAt, resolutionReason: 'Manager turn succeeded' }, manual, custom, resolved]);
+    const all = resolveActiveBlockedNotifications(turnOnly, 'Goal was completed', later);
+    expect(all.notifications).toEqual([turnOnly.notifications![0], { ...manual, resolvedAt: later, resolutionReason: 'Goal was completed' }, custom, resolved]);
+    expect(resolveActiveBlockedNotifications(all, 'Goal was aborted', later)).toBe(all);
+    const quiet = goalRecord();
+    expect(resolveActiveBlockedNotifications(quiet, 'Goal was completed', later)).toBe(quiet);
   });
 });
 
