@@ -4,7 +4,7 @@ import { resolveManagerNotificationOptions, sendSavedGoalNotifications } from '.
 import { assertCwdAllowedByMcpRoot, errorResult, jsonResult, type McpOperationDependencies } from './operations.js';
 import {
   askGoalQuestionInputSchema, completeGoalInputSchema, enqueueGoalTaskInputSchema, goalWriteInputSchema,
-  mergeGoalTaskInputSchema, mergeGoalPrInputSchema, notifyGoalInputSchema, reopenGoalInputSchema, tellGoalRunInputSchema, updateGoalBranchesInputSchema, withdrawGoalQuestionInputSchema, type GoalIdentityInput,
+  mergeGoalTaskInputSchema, mergeGoalPrInputSchema, notifyGoalInputSchema, reopenGoalInputSchema, resolveGoalNotificationInputSchema, tellGoalRunInputSchema, updateGoalBranchesInputSchema, withdrawGoalQuestionInputSchema, type GoalIdentityInput,
 } from './schemas.js';
 import { requeueGoalTaskInputSchema, retryGoalTaskInputSchema } from './goalTaskRetrySchemas.js';
 import { publishPrFailedGoalTaskInputSchema } from './goalTaskPrRetrySchemas.js';
@@ -15,11 +15,11 @@ import { recoverGoalTaskInputSchema } from './goalTaskRecoverySchemas.js';
 import { finishGoalInputSchema } from './goalFinishSchemas.js';
 
 // 中止したゴールでも後片付けは必要なので、状態を書き換えずに終了・整理できる操作だけを通す。
-const ABORTED_GOAL_ALLOWED_TOOLS = ['withdraw_question', 'remove', 'finish_aborted', 'recover'] as const;
+const ABORTED_GOAL_ALLOWED_TOOLS = ['withdraw_question', 'resolve_notification', 'remove', 'finish_aborted', 'recover'] as const;
 
 const inputSchemas = {
   enqueue: enqueueGoalTaskInputSchema, integrate: mergeGoalTaskInputSchema, complete: completeGoalInputSchema,
-  question: askGoalQuestionInputSchema, notify: notifyGoalInputSchema,
+  question: askGoalQuestionInputSchema, notify: notifyGoalInputSchema, resolve_notification: resolveGoalNotificationInputSchema,
   withdraw_question: withdrawGoalQuestionInputSchema, check_completion: goalWriteInputSchema,
   requeue: requeueGoalTaskInputSchema, retry: retryGoalTaskInputSchema, remove: removeGoalTaskInputSchema,
   reopen: reopenGoalInputSchema, tell: tellGoalRunInputSchema,

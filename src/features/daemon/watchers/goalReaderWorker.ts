@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { GoalSchema, type Goal } from '../../../infra/goals/schema.js';
+import { isActiveBlockedNotification } from '../../../infra/goals/notifications.js';
 import { isMissing } from './files.js';
 import type { WatchReadReply, WatchReadRequest, WatchGoal } from './goalReader.js';
 import { watchGoalDirectory } from './goalPaths.js';
@@ -46,7 +47,7 @@ async function readGoal(cwd: string, goalId: string): Promise<WatchGoal> {
   const goal = await readStoredGoal(cwd, goalId);
   const value: WatchGoal = { id: goal.id, questionRoute: goal.questionRoute, status: goal.status, executionStatus: goal.executionStatus,
     questions: goal.questions, pullRequest: goal.pullRequest, branch: goal.branch, integrationBranch: goal.integrationBranch,
-    blockedNotifications: (goal.notifications ?? []).filter((entry) => entry.kind === 'blocked').map((entry) => entry.id).sort() };
+    blockedNotifications: (goal.notifications ?? []).filter(isActiveBlockedNotification).map((entry) => entry.id).sort() };
 
   return value;
 }

@@ -286,6 +286,45 @@ describe('manager MCP connection confirmation', () => {
     } finally { await turnScope.end(); await connection.dispose(); }
   });
 
+  it('resolves a blocked notification once, keeps it through a replay of the same turn and reads the resolution back', async () => {
+    const turnScope = new TurnToolScope();
+    turnScope.begin(new AbortController().signal, '650e8400-e29b-41d4-a716-446655440098');
+    const connection = await connectManagerMcp(cwd, { kind: 'repository', repositoryDirectory: cwd }, undefined, { turnScope });
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const result = await connection.client.callTool({ name, arguments: { cwd, goalId, ...args } });
+      return { isError: result.isError === true, body: JSON.parse(firstTextContent(result.content)) as Record<string, unknown> };
+    };
+    try {
+      const notice = { kind: 'blocked', body: '作業が停止', severity: 'error' };
+      const { notificationId } = (await call('takt_notify_goal', notice)).body;
+      const resolved = await call('takt_resolve_goal_notification', { notificationId, reason: '原因は解消した' });
+      expect(resolved).toMatchObject({ isError: false, body: { notificationId, resolvedAt: expect.any(String), resolutionReason: '原因は解消した' } });
+      expect(await call('takt_resolve_goal_notification', { notificationId })).toEqual(resolved);
+      expect((await call('takt_notify_goal', notice)).isError).toBe(false);
+      const saved = (await store.get(goalId)).notifications;
+      expect(saved).toEqual([expect.objectContaining({ id: notificationId, resolvedAt: resolved.body.resolvedAt, resolutionReason: '原因は解消した' })]);
+      expect(JSON.stringify((await call('takt_get_goal', { path: 'notifications.resolutionReason', recordId: notificationId })).body))
+        .toContain('原因は解消した');
+      const listed = await connection.client.callTool({ name: 'takt_list_goals', arguments: { cwd } });
+      expect(JSON.parse(firstTextContent(listed.content))).toMatchObject({ goals: [expect.objectContaining({ id: goalId, activeBlockedNotificationCount: 0 })] });
+      const { notificationId: custom } = (await call('takt_notify_goal', { kind: 'custom', body: '共有だけ' })).body;
+      const refused = await connection.client.callTool({ name: 'takt_resolve_goal_notification', arguments: { cwd, goalId, notificationId: custom } });
+      expect(refused.isError).toBe(true);
+      expect(firstTextContent(refused.content)).toContain('Only blocked notifications can be resolved');
+    } finally { await turnScope.end(); await connection.dispose(); }
+  });
+
+  it('resolves a blocked notification left on an aborted goal', async () => {
+    const blocked = { id: '650e8400-e29b-41d4-a716-446655440097', kind: 'blocked' as const, body: '作業が停止', recordedAt: '2026-11-17T06:37:45.508Z' };
+    await store.update(goalId, (goal) => ({ ...goal, executionStatus: 'aborted', notifications: [blocked] }));
+    const connection = await connectManagerMcp(cwd, { kind: 'repository', repositoryDirectory: cwd }, undefined, {});
+    try {
+      const result = await connection.client.callTool({ name: 'takt_resolve_goal_notification', arguments: { cwd, goalId, notificationId: blocked.id } });
+      expect(result.isError, firstTextContent(result.content)).not.toBe(true);
+      expect((await store.get(goalId)).notifications).toEqual([{ ...blocked, resolvedAt: expect.any(String) }]);
+    } finally { await connection.dispose(); }
+  });
+
   const operations = [
     { name: 'takt_pause_goal', executionStatus: 'active', expected: 'paused' },
     { name: 'takt_resume_goal', executionStatus: 'paused', expected: 'active' },

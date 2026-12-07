@@ -8,7 +8,7 @@ import { projectIdForCanonicalDirectory } from '../config/global/projectRegistry
 import type { ConversationAssignment } from '../conversations/schema.js';
 import type { IoOptions } from '../../core/daemon/io.js';
 import type { Language } from '../../core/models/types.js';
-import { managerTurnFailureNotification } from '../goals/notifications.js';
+import { managerTurnFailureNotification, resolveActiveBlockedNotifications } from '../goals/notifications.js';
 import { FileAsyncLock } from './lock.js';
 import { sqliteLocksEnabled } from '../../shared/utils/sqlite-lock-activation.js';
 import { withSqliteLocks } from '../locks/acquireAsync.js';
@@ -159,6 +159,12 @@ export class DaemonPersistedFiles {
       const notification = { ...managerTurnFailureNotification(goalId, message, language), id: operationId, recordedAt: new Date().toISOString() };
       return { ...goal, notifications: [...(goal.notifications ?? []), notification] };
     }, { signal: new AbortController().signal, timeoutMs: 5000 });
+  }
+
+  async resolveTurnFailures(repositoryDirectory: string, goalId: string): Promise<void> {
+    const resolvedAt = new Date().toISOString();
+    await this.updateGoal(repositoryDirectory, goalId, (goal) => resolveActiveBlockedNotifications(goal, 'Manager turn succeeded', resolvedAt,
+      (notification) => notification.source === 'manager_turn_failure'), { signal: new AbortController().signal, timeoutMs: 5000 });
   }
 
   // GoalStore.update と同じ 2 つのロックファイル（goal.json.lock と goal-execution.lock）を同じ順で取る。

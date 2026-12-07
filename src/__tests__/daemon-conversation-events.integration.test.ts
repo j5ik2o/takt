@@ -2331,11 +2331,15 @@ it('resolves a turn failure notification when a later turn for the same goal suc
   const blocked = JSON.parse(await readFile(path, 'utf8')) as Goal;
   expect(blocked.notifications).toEqual([expect.objectContaining({ id: failed.turn.operationId, source: 'manager_turn_failure' })]);
   expect(blocked.notifications?.[0]).not.toHaveProperty('resolvedAt');
+  const manual = { id: randomUUID(), kind: 'blocked' as const, body: 'Waiting for credentials', recordedAt: '2026-11-03T00:00:00Z' };
+  await writeFile(path, JSON.stringify({ ...blocked, notifications: [...blocked.notifications!, manual] }));
   accepted(await f.dispatcher.accept(completion('recovered-completion')));
   await f.runner.finish(await f.runner.started(2));
   const saved = JSON.parse(await readFile(path, 'utf8')) as Goal;
   expect(saved.notifications).toEqual([expect.objectContaining({ id: failed.turn.operationId, kind: 'blocked',
-    source: 'manager_turn_failure', resolvedAt: expect.any(String) })]);
+    source: 'manager_turn_failure', resolvedAt: expect.any(String) }), manual]);
+  await new DaemonPersistedFiles(f.directory).saveTurnFailure(f.repository, goal.id, failed.turn.operationId, 'process exited', 'en');
+  expect(JSON.parse(await readFile(path, 'utf8'))).toEqual(saved);
 });
 
 it.each(['run', undefined])('watches a running PID without a start time and accepts its loss and completion (slug: %s)', async (runSlug) => {
