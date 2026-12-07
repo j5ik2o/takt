@@ -533,6 +533,28 @@ it('replaces same-size reports after in-place writes and atomic renames', async 
   expect(readFileSync(join(f.destination, 'reports/result.md'), 'utf8')).toBe('third');
 });
 
+it('keeps flushing when resume publishes its inherited reports staging directory during a flush', async () => {
+  const f = fixture(); mkdirSync(join(f.source, 'logs'));
+  writeFileSync(join(f.source, 'logs/session.jsonl'), 'first\n');
+  const staging = join(f.source, '.reports-inherit-tmp-4242-mxczrmrv');
+  mkdirSync(staging);
+  writeFileSync(join(staging, 'phase-1.md'), 'remote report 1\n');
+  writeFileSync(join(staging, 'phase-2.md'), 'remote report 2\n');
+  const paths: string[] = [];
+  const sender = new RemoteRunSender(f.source, 'test-run', { async request(command) {
+    if (command.kind !== 'record') throw new Error('Unexpected request');
+    paths.push(command.record.path);
+    if (existsSync(staging)) renameSync(staging, join(f.source, 'reports'));
+    return { kind: 'record', acknowledgedSequence: await f.store.receiveRecord(command.record) };
+  } });
+
+  await sender.flush();
+  await sender.flush();
+
+  expect(paths).toEqual(['logs/session.jsonl', 'reports/phase-1.md', 'reports/phase-2.md']);
+  expect(readFileSync(join(f.destination, 'reports/phase-2.md'), 'utf8')).toBe('remote report 2\n');
+});
+
 it('rejects different bytes at the same sequence and preserves the saved content and acknowledgement', async () => {
   const f = fixture(); await f.store.receiveRecord(record(1, 'first\n'));
   await expect(f.store.receiveRecord(record(1, 'changed\n'))).rejects.toThrow(/different content/);
