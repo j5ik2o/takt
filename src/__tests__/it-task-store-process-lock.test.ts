@@ -406,8 +406,13 @@ describe('TaskStore process lock', () => {
       runClaimWorker(1, readyFiles[0]!),
       runClaimWorker(2, readyFiles[1]!),
     ] as const;
-    await waitUntilAllWorkersReady(readyFiles);
-    writeFileSync(releaseFile, 'go', 'utf-8');
+    const settled = Promise.allSettled(workers);
+    try {
+      await waitUntilAllWorkersReady(readyFiles);
+    } finally {
+      writeFileSync(releaseFile, 'go', 'utf-8');
+      await settled;
+    }
 
     const [claimed1, claimed2] = await Promise.all(workers);
     const allClaimed = [...claimed1, ...claimed2];
