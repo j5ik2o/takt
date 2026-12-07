@@ -12,6 +12,7 @@ const log = createLogger('project-local-takt-sync');
 
 const SYNCED_TAKT_RESOURCES = ['config.yaml', 'workflows', 'facets', 'steps', 'quality-gates', 'checks'] as const;
 const RETRY_SYNC_BACKUPS_TAKT_PATH = 'retry-sync-backups';
+const RETRY_SYNC_BACKUPS_GIT_EXCLUDE_PATTERN = `/.takt/${RETRY_SYNC_BACKUPS_TAKT_PATH}/`;
 const PRESERVED_WORKTREE_TAKT_PATHS: readonly string[] = [QUALITY_GATE_LOGS_TAKT_PATH];
 const TAKT_RUNS_GIT_EXCLUDE_PATTERN = '/.takt/runs/';
 const QUALITY_GATE_LOGS_GIT_EXCLUDE_PATTERN = `/.takt/${QUALITY_GATE_LOGS_TAKT_PATH}/`;
@@ -504,6 +505,8 @@ function backupUnsavedSyncedItems(projectDir: string, worktreePath: string): Ret
   const backupsDir = path.join(targetTaktDir, RETRY_SYNC_BACKUPS_TAKT_PATH);
   const directory = path.join(backupsDir, stamp);
   try {
+    // A project .takt/.gitignore that does not ignore everything would let the success auto-commit add the copies.
+    appendWorktreeGitExcludes(worktreePath, [RETRY_SYNC_BACKUPS_GIT_EXCLUDE_PATTERN]);
     fs.mkdirSync(backupsDir, { recursive: true });
     if (getPathKind(backupsDir) !== 'directory') {
       throw new Error(`${backupsDir} is not a directory`);
@@ -514,11 +517,7 @@ function backupUnsavedSyncedItems(projectDir: string, worktreePath: string): Ret
       const sourcePath = path.join(targetTaktDir, relativePath);
       const copyPath = path.join(directory, relativePath);
       fs.mkdirSync(path.dirname(copyPath), { recursive: true });
-      if (getPathKind(sourcePath) === 'symlink') {
-        fs.symlinkSync(fs.readlinkSync(sourcePath), copyPath);
-      } else {
-        fs.copyFileSync(sourcePath, copyPath, fs.constants.COPYFILE_EXCL);
-      }
+      fs.cpSync(sourcePath, copyPath, { verbatimSymlinks: true, errorOnExist: true, force: false });
     }
   } catch (error) {
     throw new Error(

@@ -7,6 +7,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -985,6 +986,20 @@ describe('#417: retry preparation backs up unsaved .takt work before syncing an 
     expect(warnings[0]).toContain(backup!);
     expect(warnings[0]).toContain('workflows/agent-made.yaml');
     expect(warnings[0]).toContain('facets/knowledge/note.md');
+  });
+
+  it('backs up an untracked symbolic link as a link', () => {
+    const { projectDir, worktreePath, failedTask } = createFailedTaskClone();
+    mkdirSync(join(worktreePath, '.takt', 'workflows'), { recursive: true });
+    symlinkSync('../../README.md', join(worktreePath, '.takt', 'workflows', 'linked.yaml'));
+
+    prepareRetry(projectDir, failedTask);
+
+    const [backup] = backupDirectories(worktreePath);
+    expect(backup, 'a backup directory is created').toBeDefined();
+    const copy = join(backup!, 'workflows', 'linked.yaml');
+    expect(lstatSync(copy).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(copy)).toBe('../../README.md');
   });
 
   it('backs up an unstaged edit of a tracked file before the project content replaces it', () => {
