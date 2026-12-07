@@ -781,6 +781,26 @@ it.each(['auto merge', 'included content', 'completion check'] as const)(
   },
 );
 
+it.each(['auto merge', 'included content', 'completion check'] as const)(
+  'resolves only active blocked notifications in one saved completion via %s', async (path) => {
+    const blocked = { id: '650e8400-e29b-41d4-a716-446655440010', kind: 'blocked' as const, severity: 'error' as const,
+      source: 'manager_turn_failure' as const, body: 'The manager failed', recordedAt: earlier };
+    const custom = { id: '650e8400-e29b-41d4-a716-446655440011', kind: 'custom' as const, body: 'FYI', recordedAt: earlier };
+    goal = { ...goal, notifications: [blocked, custom] };
+    if (path === 'completion check') await completeGoal('/project', goal.id, sourceSha, 'evidence', 'approve', undefined, policy, 'Check the result', 'ja');
+    doubles.update.mockClear();
+    doubles.sha.mockImplementation(async (_cwd: string, branch: string) => branch === goal.branch ? sourceSha : targetSha);
+    doubles.contentIncluded.mockResolvedValue(true);
+
+    const result = path === 'completion check' ? await checkGoalCompletion('/project', goal.id, undefined, policy)
+      : await completeGoal('/project', goal.id, sourceSha, 'evidence', path === 'auto merge' ? 'auto' : 'approve', undefined, policy, 'Check the result', 'ja');
+
+    expect(result).toMatchObject({ goal: { status: 'completed' } });
+    expect(doubles.update).toHaveBeenCalledOnce();
+    expect(goal.notifications?.slice(0, 2)).toEqual([{ ...blocked, resolvedAt: now, resolutionReason: completionReason }, custom]);
+  },
+);
+
 it.each(['completeGoal', 'checkGoalCompletion'] as const)(
   'closes pending inquiries even when completion notifications are disabled in %s', async (path) => {
     goal = { ...goal, questions: completionInquiries() };

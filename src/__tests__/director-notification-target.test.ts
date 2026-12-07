@@ -54,6 +54,14 @@ it('keeps missing and empty blocked notifications equivalent when unrelated noti
   expect((await resolveDirectorNotificationSubject('/config', target)).state).not.toBe(first.state);
 });
 
+it('drops a resolved blocked notification from the state the director deduplicates', async () => {
+  const blocked = { id: '22222222-2222-4222-8222-222222222222', kind: 'blocked' as const, body: 'A blocker', recordedAt: '2026-10-29T01:00:00Z' };
+  goal.notifications = [blocked];
+  expect(JSON.parse((await resolveDirectorNotificationSubject('/config', target)).state).blocked).toEqual([{ id: blocked.id, body: blocked.body }]);
+  goal.notifications = [{ ...blocked, resolvedAt: '2026-10-29T02:00:00Z' }];
+  expect(JSON.parse((await resolveDirectorNotificationSubject('/config', target)).state).blocked).toEqual([]);
+});
+
 it('rejects a repository outside the manager before reading the goal', async () => {
   await expect(resolveDirectorNotificationSubject('/config', { ...target, cwd: '/outside' })).rejects.toThrow('outside');
   expect(doubles.goal).not.toHaveBeenCalled();

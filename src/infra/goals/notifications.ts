@@ -4,7 +4,7 @@ import type { Language } from '../../core/models/types.js';
 import { normalizeErrorReason } from '../../shared/utils/errorReason.js';
 import { containsSlackPrBodyCommand } from '../../shared/utils/slackText.js';
 import { getLabel } from '../../shared/i18n/index.js';
-import { GoalNotificationInputSchema, type Goal, type GoalNotificationInput, type GoalQuestion } from './schema.js';
+import { GoalNotificationInputSchema, GoalNotificationSchema, type Goal, type GoalNotification, type GoalNotificationInput, type GoalQuestion } from './schema.js';
 
 export type GoalNotificationPolicy = Record<ManagerNotificationKind, boolean>;
 
@@ -15,6 +15,28 @@ export function appendGoalNotification(goal: Goal, input: GoalNotificationInput,
   };
   if (goal.notifications?.some((saved) => saved.id === notification.id)) throw new Error('Notification ID already exists');
   return { ...goal, notifications: [...(goal.notifications ?? []), notification] };
+}
+
+export function isActiveBlockedNotification(notification: Pick<GoalNotification, 'kind' | 'resolvedAt'>): boolean {
+  return notification.kind === 'blocked' && notification.resolvedAt === undefined;
+}
+
+// The record stays in the goal so that a retry with the same notification ID remains a no-op instead of reviving it.
+export function resolveGoalNotification(goal: Goal, notificationId: string, reason: string | undefined, resolvedAt: string): Goal {
+  const target = goal.notifications?.find((saved) => saved.id === notificationId);
+  if (target === undefined) throw new Error('Notification does not exist');
+  if (target.kind !== 'blocked') throw new Error('Only blocked notifications can be resolved');
+  if (target.resolvedAt !== undefined) return goal;
+  const resolved = GoalNotificationSchema.parse({ ...target, resolvedAt, ...(reason === undefined ? {} : { resolutionReason: reason }) });
+  return { ...goal, notifications: goal.notifications!.map((saved) => saved.id === notificationId ? resolved : saved) };
+}
+
+export function resolveActiveBlockedNotifications(
+  goal: Goal, reason: string, resolvedAt: string, filter: (notification: GoalNotification) => boolean = () => true,
+): Goal {
+  if (!goal.notifications?.some((saved) => isActiveBlockedNotification(saved) && filter(saved))) return goal;
+  return { ...goal, notifications: goal.notifications.map((saved) => isActiveBlockedNotification(saved) && filter(saved)
+    ? GoalNotificationSchema.parse({ ...saved, resolvedAt, resolutionReason: reason }) : saved) };
 }
 
 export function managerTurnFailureNotification(goalId: string, error: unknown, language: Language): GoalNotificationInput {

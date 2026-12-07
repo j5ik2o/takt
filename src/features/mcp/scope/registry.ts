@@ -75,6 +75,7 @@ const NORMAL_TOOL_NAMES = [
   'takt_reopen_goal',
   'takt_replace_epic_member',
   'takt_requeue_goal_task',
+  'takt_resolve_goal_notification',
   'takt_resume_goal',
   'takt_retry_goal_task',
   'takt_start_epic_verification',
