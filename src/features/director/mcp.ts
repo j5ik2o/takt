@@ -213,29 +213,29 @@ export function createDirectorMcpServer(configDirectory: string, actions: Direct
       throw new Error('Retry inquiry withdrawal in a separate MCP request because a manager or repository assignment lock is held');
     }
   });
-  server.registerTool('takt_list_director_history', {
+  registerGuarded('takt_list_director_history', {
     description: 'List previous requests sent to managers by this director, in acceptance order unless order is newest_first, or saved director notifications in newest-first order, ordered by ID when saved at the same time. Set managerResultsOnly for notices about manager results. Use delegations to find manager results whether or not any notice exists. Read the full result with takt_get_director_history using kind notification and the notification id. managerResultOperationId is for correlation and can refer to a turn without a delegation record. Use offset, limit and nextOffset to page through every entry. Previews can be incomplete. Use takt_get_director_history with a delegation operationId or notification id for full text. These are historical records; check current goal and question state separately.',
     inputSchema: listDirectorHistorySchema,
-  }, guarded('takt_list_director_history', (input: z.infer<typeof listDirectorHistorySchema>, _active, _requestId, issuer) => {
+  }, (input: z.infer<typeof listDirectorHistorySchema>, _active, _requestId, issuer) => {
     // 既往の記録の列挙を読む前に承認を発行する（用途は登録名から list になる）。
     issuer.issueForTool();
     return history.list(input, _active);
-  }));
-  server.registerTool('takt_get_director_history', {
+  });
+  registerGuarded('takt_get_director_history', {
     description: 'Read a saved director record by ID. For a delegation use its operationId as id and field request (default) or reply. Read reply for the saved result even when the result event has not been processed. reply has a null page when no result text has been saved. Its notificationId identifies a human-facing notice if one has been recorded. For a notification use its id and read any saved goal or question target. Follow page.nextOffset to retrieve complete UTF-8 text. A watch_observation target describes the event that triggered the turn. It may only be a candidate for the notification target. Historical bodies and observed question IDs describe the past.',
     inputSchema: getDirectorHistorySchema,
-  }, guarded('takt_get_director_history', (input: z.infer<typeof getDirectorHistorySchema>, _active, _requestId, issuer) => {
+  }, (input: z.infer<typeof getDirectorHistorySchema>, _active, _requestId, issuer) => {
     // 既往の記録の取得を読む前に承認を発行する（用途は登録名から get になる）。
     issuer.issueForTool();
     return history.get(input, _active);
-  }));
-  server.registerTool('takt_get_github_item', {
+  });
+  registerGuarded('takt_get_github_item', {
     description: 'Read details for one GitHub.com Issue or pull request, or review and CI status for one pull request. If the repository has an assigned manager, returns assigned and its manager IDs. Use takt_tell_manager for an assigned repository. This tool performs no GitHub writes and does not create a manager.',
     inputSchema: githubLookupInput,
-  }, guarded('takt_get_github_item', async (input: z.infer<typeof githubLookupInput>, active, _requestId, issuer) => {
+  }, async (input: z.infer<typeof githubLookupInput>, active, _requestId, issuer) => {
     // 承認は「割当なしと確定した直後」に readUnassignedGitHubItem 側から発行する（読めない対象のために承認を出さない）。
     return jsonResult(await readUnassignedGitHubItem(configDirectory, input, active, issuer.issueForTool));
-  }));
+  });
   registerGuarded('takt_notify_human', { description: 'Save a director notification and show it in the director conversation. The saved flag reports whether a new notification was recorded. New notifications from this turn are grouped into one post when director Slack is configured.',
     inputSchema: z.object({ message: z.string().min(1).describe('Notification body. The application displays the speaker.'),
       target: targetSchema.optional() }).strict() },
