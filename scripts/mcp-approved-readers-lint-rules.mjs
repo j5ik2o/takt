@@ -598,20 +598,6 @@ const mcpApprovedReadersOnly = {
       }
     }
 
-    /**
-     * 束縛のパターン（宣言・引数）の分割代入の元が持つ registerTool が、McpServer の宣言でないと型から確かめられるか。
-     * 承認の登録アダプターを持つ依存からの取り出しだけを通す。型が引けないときと代入式の分割代入は確かめられないとする。
-     */
-    function destructuresNonServerRegisterTool(patternNode) {
-      const services = context.sourceCode.parserServices;
-      const checker = services?.program?.getTypeChecker();
-      const tsNode = services?.esTreeNodeToTSNodeMap?.get(patternNode);
-      if (checker === undefined || tsNode === undefined || !ts.isObjectBindingPattern(tsNode)) return false;
-      const declarations = checker.getTypeAtLocation(tsNode).getProperty(RAW_TOOL_REGISTRATION)?.declarations ?? [];
-      return declarations.length > 0 && declarations.every((declaration) =>
-        !(ts.isClassDeclaration(declaration.parent) && declaration.parent.name?.text === 'McpServer'));
-    }
-
     function checkRawToolRegistration(node, propertyName) {
       if (propertyName !== RAW_TOOL_REGISTRATION) return;
       if (TOOL_REGISTRATION_ADAPTERS.has(`${callerOf(context)}\0${enclosingFunctionName(node)}`)) return;
@@ -756,10 +742,10 @@ const mcpApprovedReadersOnly = {
         }
       },
       ObjectPattern(node) {
-        // 宣言・代入式・引数・入れ子の分割代入。登録アダプターを持つ依存から取り出す形だけを型で見分けて通す。
+        // 宣言・代入式・引数・入れ子のどの分割代入も、元の型を問わず落とす。McpServer は registerTool だけの型へ広げられる。
+        // 承認の登録アダプターは、分割代入せずに関数として引数で受け取る。
         for (const prop of node.properties) {
-          if (prop.type !== 'Property' || keyName(prop.key, prop.computed) !== RAW_TOOL_REGISTRATION) continue;
-          if (!destructuresNonServerRegisterTool(node)) checkRawToolRegistration(prop, RAW_TOOL_REGISTRATION);
+          if (prop.type === 'Property') checkRawToolRegistration(prop, keyName(prop.key, prop.computed));
         }
       },
       VariableDeclarator(node) {
