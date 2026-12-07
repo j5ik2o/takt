@@ -1,4 +1,5 @@
 import { TaskRunner } from '../task/runner.js';
+import type { TaskState } from '../task/types.js';
 import { retireClone, type CloneRetirement } from '../task/clone.js';
 import { buildSafeGitEnvironment } from '../task/git-environment.js';
 import { GoalStore } from './store.js';
@@ -43,6 +44,53 @@ export async function assertReviewedGoalSha(
 ): Promise<void> {
   const actual = await resolveGoalBranchSha(cwd, branch, signal);
   if (actual !== expectedSha) throw new Error(`Reviewed SHA changed: expected ${expectedSha}, current ${actual}`);
+}
+
+function hasCompletedTaskResult(task: TaskState): boolean {
+  return task.status === 'completed' || task.status === 'pr_failed'
+    || task.completion?.sha !== undefined || task.completion?.workflowResult === 'completed';
+}
+
+// Unlike assertNoUnintegratedResult (which treats missing completion.sha as unintegrated),
+// completion checks require a saved SHA to compare Git content and avoid flagging records without a SHA.
+async function findUnintegratedCompletedTasks(
+  cwd: string, goal: Goal, referenceSha: string, signal: AbortSignal | undefined,
+): Promise<TaskState[]> {
+  const candidates = new TaskRunner(cwd).listTaskStateItems().filter((task) =>
+    task.goalId === goal.id
+    && task.mergeTask !== true
+    && task.status !== 'pending' && task.status !== 'running'
+    && hasCompletedTaskResult(task)
+    && task.completion?.sha !== undefined,
+  );
+  const unintegrated: TaskState[] = [];
+  for (const task of candidates) {
+    if (!await isGoalContentIncluded(cwd, task.completion!.sha!, referenceSha, signal)) {
+      unintegrated.push(task);
+    }
+  }
+  return unintegrated;
+}
+
+async function assertGoalCompletionTip(
+  cwd: string, goal: Goal, expectedSha: string, signal: AbortSignal | undefined,
+): Promise<void> {
+  const actual = await resolveGoalBranchSha(cwd, goal.branch, signal);
+  if (actual === expectedSha) return;
+  const unintegrated = await findUnintegratedCompletedTasks(cwd, goal, actual, signal);
+  const matched = unintegrated.find((task) => task.completion?.sha === expectedSha);
+  if (matched !== undefined) {
+    throw new Error(
+      `Reviewed SHA changed: expected ${expectedSha}, current ${actual}. Expected SHA matches task "${matched.name}" (${matched.completion?.branch ?? 'unknown branch'}) which has not been integrated into goal branch "${goal.branch}". Run takt_merge_goal_task first, then retry takt_complete_goal with the updated goal branch tip.`,
+    );
+  }
+  if (unintegrated.length > 0) {
+    const names = unintegrated.map((task) => task.name).join(', ');
+    throw new Error(
+      `Reviewed SHA changed: expected ${expectedSha}, current ${actual}. Goal branch "${goal.branch}" does not include completed task(s): ${names}. Integrate them with takt_merge_goal_task first, then retry takt_complete_goal with the goal branch tip.`,
+    );
+  }
+  throw new Error(`Reviewed SHA changed: expected ${expectedSha}, current ${actual}`);
 }
 
 interface KeptCloneOutcome {
@@ -228,7 +276,7 @@ export async function completeGoal(
   const store = new GoalStore(cwd);
   const goal = await store.get(goalId);
   await synchronizeGoalBranch(cwd, goal.branch, signal);
-  await assertReviewedGoalSha(cwd, goal.branch, expectedSha, signal);
+  await assertGoalCompletionTip(cwd, goal, expectedSha, signal);
   if (goal.status === 'completed') return { goal };
   assertCompletionAllowed(goal, goal);
   const targetBranch = goal.integrationBranch;
@@ -274,6 +322,15 @@ export async function completeGoal(
   const completion = completionRecord(goal, expectedSha, targetBranch, summary, changeSummary, []);
   const result = included ? { status: 'merged' as const, sha: targetSha } : undefined;
   if (result?.status === 'merged') {
+    if (goal.status === 'created') {
+      const unintegrated = await findUnintegratedCompletedTasks(cwd, goal, targetSha, signal);
+      if (unintegrated.length > 0) {
+        const names = unintegrated.map((task) => task.name).join(', ');
+        throw new Error(
+          `Cannot complete goal while completed task(s) are not integrated into "${goal.branch}" or "${targetBranch}": ${names}. Integrate them with takt_merge_goal_task (or remove discarded tasks with takt_remove_goal_task) before calling takt_complete_goal.`,
+        );
+      }
+    }
     const saved = await store.update(goalId, (current) => {
       assertCompletionAllowed(current, goal);
       return appendGoalNotification(settleCompletedGoal({
