@@ -17,7 +17,7 @@ import {
   matchesRunningTaskExecution,
 } from './taskRecordMutations.js';
 import { resolveCompletionAttemptRef, sameCompletionAttemptRef } from './goalCompletionContract.js';
-import { findActiveTaskTargetConflict } from './activeTaskTarget.js';
+import { findActiveTaskTargetConflict, findRunningTaskTargetConflict } from './activeTaskTarget.js';
 import { TASK_RESTART_POINT_KEY, MERGE_CLONE_OPERATION_ID_PATTERN } from './taskExecutionSchemas.js';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
@@ -554,6 +554,7 @@ export class TaskLifecycleService {
       saved = withGoalExecutionLock(this.projectDir, () => this.store.update((current) => {
         const goalStore = new GoalStore(this.projectDir);
         const blockedByGoal = new Map<string, boolean>();
+        const runningTasks: TaskRecord[] = current.tasks.filter((task) => task.status === 'running');
         let changed = false;
         const tasks = current.tasks.map((task) => {
           if (maxCount !== undefined && claimed.length >= maxCount) return task;
@@ -577,6 +578,7 @@ export class TaskLifecycleService {
               return task;
             }
           }
+          if (findRunningTaskTargetConflict(runningTasks, task) !== undefined) return task;
           const next = selection === undefined
             ? buildClaimedTaskRecord(task)
             : { ...buildClaimedTaskRecord(task), worker_name: selection.workerName, waiting_reason: undefined };
@@ -603,6 +605,7 @@ export class TaskLifecycleService {
             }
           }
           claimed.push(info);
+          runningTasks.push(next);
           changed = true;
           return next;
         });
@@ -721,6 +724,7 @@ export class TaskLifecycleService {
         let remaining = count;
         const goalStore = new GoalStore(this.projectDir);
         const blockedByGoal = new Map<string, boolean>();
+        const runningTasks: TaskRecord[] = current.tasks.filter((task) => task.status === 'running');
         const tasks = current.tasks.map((task) => {
           if (remaining > 0 && task.status === 'pending' && task.deletion === undefined && task.remote_assignment === undefined
             && !excludeTaskNames?.has(task.name)
@@ -740,6 +744,7 @@ export class TaskLifecycleService {
                 return task;
               }
             }
+            if (findRunningTaskTargetConflict(runningTasks, task) !== undefined) return task;
             const next = selection === undefined
               ? buildClaimedTaskRecord(task)
               : { ...buildClaimedTaskRecord(task), worker_name: selection.workerName, waiting_reason: undefined };
@@ -760,6 +765,7 @@ export class TaskLifecycleService {
               }
             }
             claimed.push(info);
+            runningTasks.push(next);
             remaining--;
             return next;
           }
