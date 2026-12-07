@@ -10,6 +10,8 @@ import { MCP_APPROVED_READER_ALLOWLIST } from './mcp-approved-readers-allowlist.
 // 動的 import、fs の直接読取りを診断する。
 // 承認モジュールの外での Approved への型アサーションと、承認の発行関数の import・再 export、
 // 承認モジュールを名前空間・既定・動的 import で丸ごと持ち出すことも落とす。
+// createRequire の require と process.getBuiltinModule での読み込みは動的 import と同じに扱い、
+// 指定子が静的に決まらない読み込みと、登録アダプターの外の生の McpServer.registerTool も落とす。
 // 既存の呼出辺は、許可一覧（mcp-approved-readers-allowlist.mjs）の
 // 呼出元・呼出先・symbol の完全一致でだけ通す。ディレクトリ単位の例外は無い。
 
@@ -25,6 +27,16 @@ const APPROVAL_ISSUER_CALLERS = new Set([
 // issueApproval は発行の内部関数、runApprovalRequest は発行関数をコールバックへ渡す公開口。
 // どちらも承認モジュールと登録アダプターの外からの import を落とす。
 const ISSUE_FUNCTIONS = new Set(['issueApproval', 'runApprovalRequest']);
+// 生の McpServer.registerTool に触れてよいのは、登録アダプターの本体（呼出元と、それを囲む関数の名前の完全一致）だけ。
+// 読み取りだけの道具も承認を発行するので、例外にせずアダプターで登録する。
+const TOOL_REGISTRATION_ADAPTERS = new Set([
+  'src/features/mcp/server.ts\0registerTool',
+  'src/features/mcp/epicOperations.ts\0registerEpicTools',
+  'src/features/director/mcp.ts\0registerGuarded',
+]);
+const RAW_TOOL_REGISTRATION = 'registerTool';
+const CREATE_REQUIRE_MODULES = new Set(['node:module', 'module']);
+const TS_EXPRESSION_WRAPPERS = new Set(['TSAsExpression', 'TSSatisfiesExpression', 'TSNonNullExpression', 'TSTypeAssertion']);
 
 const PROTECTED_READER_TARGETS = [
   {
@@ -136,9 +148,13 @@ const FS_MODULES = new Map([
 const FS_READERS = new Set([
   'readFile', 'readFileSync', 'createReadStream', 'readdir', 'readdirSync',
   'opendir', 'opendirSync', 'readlink', 'readlinkSync', 'realpath', 'realpathSync',
+  // 開いた記述子・FileHandle から読めるので、open も読取りとして扱う。flag が書込みだけかは見ない。
+  'open', 'openSync',
 ]);
 const FS_PROMISES_BINDING = { callee: 'node:fs/promises', readers: FS_READERS, messageId: 'fsRead' };
 const DYNAMIC_IMPORT_SYMBOL = '(dynamic import)';
+// 指定子が静的に決まらない読み込み（補間のあるテンプレートリテラル・変数・式）の許可一覧の呼出先。
+const NON_STATIC_SPECIFIER = '(non-static specifier)';
 
 const allowlist = new Set(MCP_APPROVED_READER_ALLOWLIST.map(
   ({ caller, callee, symbol }) => `${caller}\0${callee}\0${symbol}`,
@@ -155,6 +171,25 @@ function staticString(node) {
 function keyName(key, computed) {
   if (computed) return staticString(key);
   return key.type === 'Identifier' ? key.name : staticString(key);
+}
+
+function unwrapTypeAssertions(node) {
+  let current = node;
+  while (current !== undefined && current !== null && TS_EXPRESSION_WRAPPERS.has(current.type)) current = current.expression;
+  return current;
+}
+
+/** 囲む関数の名前。無名の関数は、型アサーションを外して代入先の変数の名前を使う。 */
+function enclosingFunctionName(node) {
+  for (let current = node.parent; current !== undefined && current !== null; current = current.parent) {
+    if (current.type === 'FunctionDeclaration') return current.id?.name;
+    if (current.type !== 'FunctionExpression' && current.type !== 'ArrowFunctionExpression') continue;
+    let holder = current.parent;
+    while (holder !== undefined && holder !== null && TS_EXPRESSION_WRAPPERS.has(holder.type)) holder = holder.parent;
+    if (holder?.type === 'VariableDeclarator' && holder.id.type === 'Identifier') return holder.id.name;
+    return current.id?.name;
+  }
+  return undefined;
 }
 
 function callerOf(context) {
@@ -368,6 +403,8 @@ const mcpApprovedReadersOnly = {
       approvalImport: 'Do not import the approval issuance function outside the approval module and the registration adapters.',
       approvalModuleObject: 'Do not take the approval module as a namespace, default, or dynamic import outside the approval module and the registration adapters, because it carries the issuance function. Import only the names you need.',
       approvalReexport: 'Do not re-export the approval issuance function outside the approval module and the registration adapters.',
+      rawToolRegistration: 'Do not register an MCP tool with the raw McpServer.registerTool. Register it through the approval registration adapter (registerTool in mcp/server.ts or registerGuarded in director/mcp.ts) and list it in scope/registry.ts.',
+      nonStaticModuleLoad: 'Do not load a module from a non-static specifier. The lint cannot check what it loads; use a string literal specifier.',
     },
     schema: [],
   },
@@ -390,16 +427,65 @@ const mcpApprovedReadersOnly = {
     }
 
     /** fs・保護された reader の名前空間に届く式の束縛。`fs.promises` は node:fs/promises として扱う。 */
-    function memberBindingOf(objectNode) {
+    function memberBindingOf(expression) {
+      const objectNode = unwrapTypeAssertions(expression);
       if (objectNode.type === 'Identifier') return memberBindings.get(bindingKeyOf(objectNode));
       if (objectNode.type !== 'MemberExpression' || keyName(objectNode.property, objectNode.computed) !== 'promises') return undefined;
       return memberBindingOf(objectNode.object)?.callee === 'node:fs' ? FS_PROMISES_BINDING : undefined;
     }
 
-    /** 宣言の後に再代入されない変数にだけ束縛を移す。再代入された変数の参照先は静的に決まらない。 */
+    /** 宣言の後に再代入される変数か。再代入された変数の参照先は静的に決まらない。 */
+    function isReassigned(variable) {
+      return variable.references.some((reference) => reference.isWrite() && !reference.init);
+    }
+
+    /** 識別子で宣言した変数（分割代入でないもの）の初期値。再代入される変数は別名として追わない。 */
+    function variableInitializers(identifierNode) {
+      const variable = bindingKeyOf(identifierNode);
+      if (typeof variable === 'string' || isReassigned(variable)) return [];
+      return variable.defs
+        .filter((def) => def.type === 'Variable' && def.node.id.type === 'Identifier' && def.node.init !== null)
+        .map((def) => def.node.init);
+    }
+
+    /**
+     * node:module の createRequire を指す式か。名前空間・既定の import 経由のメンバー参照と、
+     * createRequire のキーから分割代入した変数と、別名（4段まで）も含める。
+     */
+    function isCreateRequire(expression, depth = 0) {
+      const calleeNode = unwrapTypeAssertions(expression);
+      if (calleeNode.type === 'MemberExpression') return keyName(calleeNode.property, calleeNode.computed) === 'createRequire';
+      if (calleeNode.type !== 'Identifier' || depth > 4) return false;
+      const variable = bindingKeyOf(calleeNode);
+      if (typeof variable === 'string' || isReassigned(variable)) return false;
+      const definedAsCreateRequire = variable.defs.some((def) => (def.type === 'ImportBinding'
+        && def.node.type === 'ImportSpecifier' && keyName(def.node.imported, false) === 'createRequire'
+        && CREATE_REQUIRE_MODULES.has(def.parent.source.value))
+        || (def.type === 'Variable' && def.name.parent?.type === 'Property' && def.name.parent.value === def.name
+          && keyName(def.name.parent.key, def.name.parent.computed) === 'createRequire'));
+      if (definedAsCreateRequire) return true;
+      return variableInitializers(calleeNode).some((init) => isCreateRequire(init, depth + 1));
+    }
+
+    /** createRequire が作った require 関数を指す式か。変数は宣言の初期値から、別名は4段までたどる。 */
+    function isRequireFunction(expression, depth = 0) {
+      const calleeNode = unwrapTypeAssertions(expression);
+      if (calleeNode?.type === 'CallExpression') return isCreateRequire(calleeNode.callee);
+      if (calleeNode?.type !== 'Identifier' || depth > 4) return false;
+      return variableInitializers(calleeNode).some((init) => isRequireFunction(init, depth + 1));
+    }
+
+    /** 指定子を引数に取ってモジュールを読み込む呼出し（createRequire の require、process.getBuiltinModule）。 */
+    function isModuleLoadCall(callNode) {
+      const calleeNode = unwrapTypeAssertions(callNode.callee);
+      if (calleeNode.type === 'MemberExpression') return keyName(calleeNode.property, calleeNode.computed) === 'getBuiltinModule';
+      return isRequireFunction(calleeNode);
+    }
+
+    /** 宣言の後に再代入されない変数にだけ束縛を移す。 */
     function bindAlias(identifierNode, binding) {
       const key = bindingKeyOf(identifierNode);
-      if (typeof key !== 'string' && key.references.some((reference) => reference.isWrite() && !reference.init)) return;
+      if (typeof key !== 'string' && isReassigned(key)) return;
       memberBindings.set(key, binding);
     }
 
@@ -459,6 +545,63 @@ const mcpApprovedReadersOnly = {
           }
         }
       }
+    }
+
+    /**
+     * import()・require()・process.getBuiltinModule() の指定子を調べる。静的に決まらない指定子は許可一覧の外で落とす。
+     * fs は、読み込んだ値がどこへ渡るかを追わず、読み込みの時点で落とす。
+     */
+    function checkModuleLoad(node, specifierNode, isImportExpression) {
+      if (specifierNode === undefined) return;
+      const source = staticString(specifierNode);
+      if (source === undefined) {
+        if (!isAllowed(context, NON_STATIC_SPECIFIER, DYNAMIC_IMPORT_SYMBOL)) context.report({ node, messageId: 'nonStaticModuleLoad' });
+        return;
+      }
+      const callee = resolveCallee(context, source);
+      if (callee === APPROVAL_MODULE) {
+        if (!isApprovalIssuerCaller()) context.report({ node, messageId: 'approvalModuleObject' });
+        return;
+      }
+      const directTarget = callee !== undefined ? MODULE_TO_TARGET.get(callee) : undefined;
+      if (directTarget !== undefined && !isAllowed(context, callee, DYNAMIC_IMPORT_SYMBOL)) {
+        context.report({ node, messageId: directTarget.messages.dynamicImport });
+        return;
+      }
+      const fsCallee = FS_MODULES.get(source);
+      if (fsCallee !== undefined && !isAllowed(context, fsCallee, DYNAMIC_IMPORT_SYMBOL)) {
+        context.report({ node, messageId: 'fsRead' });
+        return;
+      }
+      if (!source.startsWith('.')) return;
+      let valueNode = node;
+      while (valueNode.parent?.type === 'AwaitExpression' || TS_EXPRESSION_WRAPPERS.has(valueNode.parent?.type)) valueNode = valueNode.parent;
+      if (valueNode.parent?.type === 'VariableDeclarator' && valueNode.parent.init === valueNode) {
+        bindDynamicImportTarget(valueNode.parent.id, source);
+      } else if (valueNode.parent?.type === 'AssignmentExpression' && valueNode.parent.right === valueNode) {
+        bindDynamicImportTarget(valueNode.parent.left, source);
+      } else if (
+        isImportExpression
+        && node.parent?.type === 'MemberExpression'
+        && node.parent.object === node
+        && !node.parent.computed
+        && node.parent.property.type === 'Identifier'
+        && node.parent.property.name === 'then'
+        && node.parent.parent?.type === 'CallExpression'
+        && node.parent.parent.callee === node.parent
+      ) {
+        const callback = node.parent.parent.arguments[0];
+        if ((callback?.type === 'ArrowFunctionExpression' || callback?.type === 'FunctionExpression')
+          && callback.params[0] !== undefined) {
+          bindDynamicImportTarget(callback.params[0], source);
+        }
+      }
+    }
+
+    function checkRawToolRegistration(node, propertyName) {
+      if (propertyName !== RAW_TOOL_REGISTRATION) return;
+      if (TOOL_REGISTRATION_ADAPTERS.has(`${callerOf(context)}\0${enclosingFunctionName(node)}`)) return;
+      context.report({ node, messageId: 'rawToolRegistration' });
     }
 
     return {
@@ -556,6 +699,7 @@ const mcpApprovedReadersOnly = {
 
         const property = propertyNameOf(node);
         if (property === undefined) return;
+        checkRawToolRegistration(node, property);
         const binding = memberBindingOf(node.object);
         if (binding !== undefined) {
           if (binding.readers.has(property) && !isAllowed(context, binding.callee, property)) {
@@ -597,6 +741,13 @@ const mcpApprovedReadersOnly = {
           context.report({ node, messageId: 'brandAssertion' });
         }
       },
+      ObjectPattern(node) {
+        // 宣言・代入式・引数・入れ子のどの分割代入も、元の型を問わず落とす。McpServer は registerTool だけの型へ広げられる。
+        // 承認の登録アダプターは、分割代入せずに関数として引数で受け取る。
+        for (const prop of node.properties) {
+          if (prop.type === 'Property') checkRawToolRegistration(prop, keyName(prop.key, prop.computed));
+        }
+      },
       VariableDeclarator(node) {
         if (node.init === null || node.init === undefined) return;
         const binding = memberBindingOf(node.init);
@@ -623,44 +774,10 @@ const mcpApprovedReadersOnly = {
       ExportNamedDeclaration: checkApprovalReexport,
       ExportAllDeclaration: checkApprovalReexport,
       ImportExpression(node) {
-        const source = staticString(node.source);
-        if (source === undefined) return;
-        const callee = resolveCallee(context, source);
-        if (callee === APPROVAL_MODULE) {
-          if (!isApprovalIssuerCaller()) context.report({ node, messageId: 'approvalModuleObject' });
-          return;
-        }
-        const directTarget = callee !== undefined ? MODULE_TO_TARGET.get(callee) : undefined;
-        if (directTarget !== undefined && !isAllowed(context, callee, DYNAMIC_IMPORT_SYMBOL)) {
-          context.report({ node, messageId: directTarget.messages.dynamicImport });
-          return;
-        }
-        const fsCallee = FS_MODULES.get(source);
-        if (fsCallee !== undefined && !isAllowed(context, fsCallee, DYNAMIC_IMPORT_SYMBOL)) {
-          context.report({ node, messageId: 'fsRead' });
-          return;
-        }
-        if (!source.startsWith('.')) return;
-        const valueNode = node.parent?.type === 'AwaitExpression' ? node.parent : node;
-        if (valueNode.parent?.type === 'VariableDeclarator' && valueNode.parent.init === valueNode) {
-          bindDynamicImportTarget(valueNode.parent.id, source);
-        } else if (valueNode.parent?.type === 'AssignmentExpression' && valueNode.parent.right === valueNode) {
-          bindDynamicImportTarget(valueNode.parent.left, source);
-        } else if (
-          node.parent?.type === 'MemberExpression'
-          && node.parent.object === node
-          && !node.parent.computed
-          && node.parent.property.type === 'Identifier'
-          && node.parent.property.name === 'then'
-          && node.parent.parent?.type === 'CallExpression'
-          && node.parent.parent.callee === node.parent
-        ) {
-          const callback = node.parent.parent.arguments[0];
-          if ((callback?.type === 'ArrowFunctionExpression' || callback?.type === 'FunctionExpression')
-            && callback.params[0] !== undefined) {
-            bindDynamicImportTarget(callback.params[0], source);
-          }
-        }
+        checkModuleLoad(node, node.source, true);
+      },
+      CallExpression(node) {
+        if (isModuleLoadCall(node)) checkModuleLoad(node, node.arguments[0], false);
       },
     };
   },

@@ -84,7 +84,43 @@ describe('生の reader に届く新しい依存を lint で拒む', () => {
     expect(outcome.reported).toEqual([expect.stringContaining(message)]);
   }, 60_000);
 
+  // 承認の登録アダプターの外の道具の登録と、#302 で範囲の外にした読取りの経路（#402）。
+  const rawToolRegistration = 'Do not register an MCP tool with the raw McpServer.registerTool.';
+  const nonStaticModuleLoad = 'Do not load a module from a non-static specifier.';
+  const ledgerDynamicImport = 'Do not dynamically import the raw ledger module.';
   it.each([
+    ['生の McpServer.registerTool での道具の登録', 'raw-register-tool.ts', rawToolRegistration],
+    ['テンプレートリテラルの計算キーで届く生の registerTool', 'raw-register-tool-computed.ts', rawToolRegistration],
+    ['分割代入で取り出した生の registerTool', 'raw-register-tool-destructure.ts', rawToolRegistration],
+    ['代入式の分割代入で取り出した生の registerTool', 'raw-register-tool-assignment.ts', rawToolRegistration],
+    ['node:fs/promises の open で得た FileHandle からの読取り', 'fs-promises-open-read.ts', fsRead],
+    ['fs の名前空間の promises.open で得た FileHandle からの読取り', 'fs-promises-member-open-read.ts', fsRead],
+    ['createRequire の require で読み込んだ node:fs の読取り', 'create-require-fs-read.ts', fsRead],
+    ['createRequire の別名で作った require で読み込んだ node:fs の読取り', 'create-require-alias-read.ts', fsRead],
+    ['createRequire の戻り値をその場で呼んで取り出した読取りの関数', 'create-require-direct-call-read.ts', fsRead],
+    ['createRequire の require での台帳のモジュールの読み込み', 'create-require-ledger.ts', ledgerDynamicImport],
+    ['createRequire の require への静的に決まらない指定子', 'create-require-non-static.ts', nonStaticModuleLoad],
+    ['補間のあるテンプレートリテラルでの動的 import', 'dynamic-import-interpolated-template.ts', nonStaticModuleLoad],
+    ['変数の指定子での動的 import', 'dynamic-import-identifier.ts', nonStaticModuleLoad],
+    ['process.getBuiltinModule で取り出した node:fs の読取り', 'builtin-module-fs-read.ts', fsRead],
+    ['createRequire の require で読み込んで関数から返した node:fs の読取り', 'create-require-escape-read.ts', fsRead],
+    ['process.getBuiltinModule で取り出してオブジェクトに入れた node:fs の読取り', 'builtin-module-object-read.ts', fsRead],
+    ['node:module の名前空間から分割代入で別名にした createRequire で読み込んだ node:fs の読取り', 'create-require-namespace-destructure-read.ts', fsRead],
+    ['McpServer を渡して引数の分割代入で取り出した生の registerTool', 'raw-register-tool-parameter-destructure.ts', rawToolRegistration],
+    ['McpServer を依存の型へ広げてから分割代入で取り出した生の registerTool', 'raw-register-tool-widened-destructure.ts', rawToolRegistration],
+    ['McpServer を依存の型の引数へ渡して分割代入で取り出した生の registerTool', 'raw-register-tool-widened-parameter-destructure.ts', rawToolRegistration],
+    ['node:module の名前空間から省略記法の分割代入で取り出した createRequire で読み込んだ node:fs の読取り', 'create-require-namespace-shorthand-read.ts', fsRead],
+  ])('%s を takt/mcp-approved-readers-only が診断する', async (_name, file, message) => {
+    const outcome = await applyRule(file);
+    expect(outcome).toMatchObject({ failure: undefined, linted: true, fatal: [] });
+    expect(outcome.reported).toEqual([expect.stringContaining(message)]);
+  }, 60_000);
+
+  it.each([
+    ['引数で受け取った承認の登録アダプターでの読み取りだけの道具の登録', 'register-tool-through-adapter.ts'],
+    ['createRequire の require での対象外の組み込み・JSON の読み込みと resolve', 'create-require-safe.ts'],
+    ['createRequire の戻り値から分割代入した resolve での場所の解決', 'create-require-destructured-resolve-safe.ts'],
+    ['createRequire で初期化してから別の関数へ再代入した変数の呼出し', 'create-require-reassigned-alias-safe.ts'],
     ['承認モジュールの型だけの参照、照合の関数、対象外のテンプレートリテラル、読取りでない fs.promises', 'approval-types-and-unrelated-template.ts'],
     ['fs の名前空間からの読取りでない関数の分割代入と別名', 'namespace-fs-destructure-safe.ts'],
     ['別の実装へ再代入した後の fs.promises の別名の呼出し', 'fs-promises-reassigned-alias-safe.ts'],
