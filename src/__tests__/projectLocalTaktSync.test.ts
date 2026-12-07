@@ -12,7 +12,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import {
@@ -992,18 +992,25 @@ describe('#417: retry preparation backs up unsaved .takt work before syncing an 
     expect(warnings[0]).toContain('facets/knowledge/note.md');
   });
 
-  it('backs up an untracked symbolic link as a link', () => {
+  it.each([
+    ['workflows/linked.yaml', 'an existing file', '../../README.md'],
+    ['workflows/linked.yaml', 'a missing file', 'missing.yaml'],
+    ['config.yaml', 'a missing file', 'missing.yaml'],
+  ])('backs up an untracked symbolic link %s to %s as a link', (item, _target, linkTarget) => {
     const { projectDir, worktreePath, failedTask } = createFailedTaskClone();
-    mkdirSync(join(worktreePath, '.takt', 'workflows'), { recursive: true });
-    symlinkSync('../../README.md', join(worktreePath, '.takt', 'workflows', 'linked.yaml'));
+    const linkPath = join(worktreePath, '.takt', item);
+    mkdirSync(dirname(linkPath), { recursive: true });
+    rmSync(linkPath, { force: true });
+    symlinkSync(linkTarget, linkPath);
 
     prepareRetry(projectDir, failedTask);
 
     const [backup] = backupDirectories(worktreePath);
     expect(backup, 'a backup directory is created').toBeDefined();
-    const copy = join(backup!, 'workflows', 'linked.yaml');
+    const copy = join(backup!, item);
     expect(lstatSync(copy).isSymbolicLink()).toBe(true);
-    expect(readlinkSync(copy)).toBe('../../README.md');
+    expect(readlinkSync(copy)).toBe(linkTarget);
+    expect(lstatSync(linkPath, { throwIfNoEntry: false })?.isSymbolicLink() ?? false, 'the sync replaces the link').toBe(false);
   });
 
   it('backs up an unstaged edit of a tracked file before the project content replaces it', () => {

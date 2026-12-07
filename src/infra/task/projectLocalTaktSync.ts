@@ -511,11 +511,27 @@ function backupUnsavedSyncedItems(projectDir: string, worktreePath: string): Ret
     }
     assertTargetPathInside(targetTaktDir, backupsDir);
     fs.mkdirSync(directory);
+    const links: Array<{ sourcePath: string; copyPath: string }> = [];
     for (const relativePath of paths) {
       const sourcePath = path.join(targetTaktDir, relativePath);
       const copyPath = path.join(directory, relativePath);
       fs.mkdirSync(path.dirname(copyPath), { recursive: true });
-      fs.cpSync(sourcePath, copyPath, { recursive: true, verbatimSymlinks: true, errorOnExist: true, force: false });
+      if (getPathKind(sourcePath) === 'symlink') {
+        links.push({ sourcePath, copyPath });
+        continue;
+      }
+      fs.cpSync(sourcePath, copyPath, { recursive: true, errorOnExist: true, force: false });
+    }
+    // cpSync rejects a dangling link as its source, so links move instead; the sync replaces them anyway.
+    const moved: typeof links = [];
+    try {
+      for (const link of links) {
+        fs.renameSync(link.sourcePath, link.copyPath);
+        moved.push(link);
+      }
+    } catch (error) {
+      for (const link of moved.reverse()) fs.renameSync(link.copyPath, link.sourcePath);
+      throw error;
     }
   } catch (error) {
     throw new Error(
