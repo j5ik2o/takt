@@ -13,6 +13,7 @@ describe('remote worker protocol', () => {
       expect(isRemoteRunArtifactPath(path)).toBe(true);
     }
     for (const path of ['interventions.jsonl', 'reports/.takt-report-internal/locks/report.lock', '.meta.json.write.tmp',
+      '.reports-inherit-tmp-4242-mxczrmrv/phase-2.md',
       'meta.json.123.12345678-1234-1234-1234-123456789abc.tmp',
       'context/subworkflows/child/workflow-results.json.456.12345678-1234-1234-1234-123456789abc.tmp']) {
       expect(isRemoteRunArtifactPath(path)).toBe(false);
