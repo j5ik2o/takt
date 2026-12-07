@@ -2,7 +2,7 @@ import fc from 'fast-check';
 import { afterEach, describe, expect, it } from 'vitest';
 import { scaledMs } from '../../scripts/test-time-factor.mjs';
 import { setExecutionSecrets } from '../shared/utils/execution-secrets.js';
-import { createSensitiveTextStreamRedactor } from '../shared/utils/sensitive-stream.js';
+import { createSensitiveTextStreamRedactor, type SensitiveTextCommit } from '../shared/utils/sensitive-stream.js';
 import { maskSensitiveRanges, sanitizeSensitiveText, sensitiveTextRanges } from '../shared/utils/sensitive-text.js';
 import {
   MAX_TRACKED_SENSITIVE_SINGLE_VALUE_BYTES,
@@ -52,18 +52,24 @@ describe('P4: a value of 4 or more characters is hidden wherever it appears agai
   }, TIMEOUT);
 });
 
-// Without a forced cut the window of a commit is the committed text itself.
+// Below the forced cut, so no commit carries text over to the next window.
 const shortScenario = streamScenario.filter((scenario) => scenario.writes.reduce((sum, step) => sum + step.text.length, 0) < MAX_PENDING);
 
+// A commit that leaves nothing pending: its window is the committed text itself.
 describe('P6: S-window', () => {
-  it('each commit hides what the display of its window hides', () => {
+  it('a commit that empties the window hides what the display of that window hides', () => {
     fc.assert(fc.property(shortScenario, (scenario) => {
       const stream = currentSubject.create();
-      const commits = scenario.writes.map((step) => stream.write(step.text, currentSubject.source(step.source), step.substrings));
-      commits.push(stream.flush(currentSubject.source(scenario.flushSource), scenario.flushSubstrings));
-      for (const commit of commits) {
-        expect(shownMore(masked(commit), sanitizeSensitiveText(commit.text))).toBeUndefined();
+      let pending = 0;
+      const check = (commit: SensitiveTextCommit): void => {
+        pending -= commit.text.length;
+        if (pending === 0) expect(shownMore(masked(commit), sanitizeSensitiveText(commit.text))).toBeUndefined();
+      };
+      for (const step of scenario.writes) {
+        pending += step.text.length;
+        check(stream.write(step.text, currentSubject.source(step.source), step.substrings));
       }
+      check(stream.flush(currentSubject.source(scenario.flushSource), scenario.flushSubstrings));
     }), runs);
   }, TIMEOUT);
 });

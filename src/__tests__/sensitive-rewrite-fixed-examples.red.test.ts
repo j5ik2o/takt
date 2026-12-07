@@ -38,6 +38,13 @@ describeHidden('an unclosed quote hides the following lines (#213)', [
   ['B-7', [`password='a'"${NL}`, `${S}${NL}`]],
 ]);
 
+// Without a line end: the flush of the stream takes the trailing `@` that the display keeps.
+describe('URL userinfo without a host: the display and the stream give the same text (#212)', () => {
+  it.each([`https://u:@@${S}@`, 'https://u:@pa55@'])('%s', (text) => {
+    expect(streamed([text])).toBe(display([text]));
+  });
+});
+
 describe('a value repeated elsewhere (#214)', () => {
   it.each<Example>([
     ['after the assignment', [`password=${S} echo ${S}`]],
