@@ -1,5 +1,5 @@
 import { z } from 'zod/v4';
-import { REPORT_INTERNAL_NAMESPACE } from '../models/reserved-report-names.js';
+import { REPORT_INTERNAL_NAMESPACE, RESUME_REPORTS_STAGING_PREFIX } from '../models/reserved-report-names.js';
 
 export const REMOTE_CHUNK_BYTES = 64 * 1024;
 const REMOTE_INPUT_MAX_BYTES = 64 * 1024 * 1024;
@@ -11,7 +11,8 @@ export function isRemoteRunArtifactPath(path: string): boolean {
   if (contextIndex >= 0 && parts.some((part, index) => index > contextIndex
     && part === 'task' && parts[index + 1] === 'attachments')) return true;
   return !parts.some((part, index) => part.endsWith('.lock') || part.startsWith('.workflow-bundle-')
-    || part.startsWith('.task-restage-') || part.startsWith('.') && part.endsWith('.tmp')
+    || part.startsWith('.task-restage-') || part.startsWith(RESUME_REPORTS_STAGING_PREFIX)
+    || part.startsWith('.') && part.endsWith('.tmp')
     || /\.\d+\.[a-f0-9-]{36}\.tmp$/.test(part)
     || part === 'locks' && parts[index - 1] === REPORT_INTERNAL_NAMESPACE);
 }
