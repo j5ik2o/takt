@@ -333,12 +333,12 @@ it('the real host stops the turn and its descendants on shutdown', async () => {
   } });
   const originalNodeOptions = process.env.NODE_OPTIONS;
   const originalAbort = process.env.TAKT_TEST_TURN_ABORT;
-  const originalGrandchild = process.env.TAKT_TEST_TURN_SPAWNS_GRANDCHILD;
+  const originalGrandchild = process.env.TAKT_TEST_TURN_GRANDCHILD;
   const originalDelayedChildShutdown = process.env.TAKT_TEST_TURN_DELAYED_CHILD_SHUTDOWN;
   try {
     process.env.NODE_OPTIONS = `--import=${tsxLoader} --import=${replaceWithDescendantSpawningBusiness}`;
     process.env.TAKT_TEST_TURN_ABORT = 'honor';
-    process.env.TAKT_TEST_TURN_SPAWNS_GRANDCHILD = windows ? '1' : '0';
+    process.env.TAKT_TEST_TURN_GRANDCHILD = windows ? 'node' : '';
     process.env.TAKT_TEST_TURN_DELAYED_CHILD_SHUTDOWN = windows ? '0' : '1';
     host.start(turnStart(), new AbortController().signal);
     const timer = new AbortController();
@@ -381,7 +381,7 @@ it('the real host stops the turn and its descendants on shutdown', async () => {
   } finally {
     for (const [key, value] of [
       ['NODE_OPTIONS', originalNodeOptions], ['TAKT_TEST_TURN_ABORT', originalAbort],
-      ['TAKT_TEST_TURN_SPAWNS_GRANDCHILD', originalGrandchild],
+      ['TAKT_TEST_TURN_GRANDCHILD', originalGrandchild],
       ['TAKT_TEST_TURN_DELAYED_CHILD_SHUTDOWN', originalDelayedChildShutdown],
     ]) {
       if (value === undefined) delete process.env[key!];
