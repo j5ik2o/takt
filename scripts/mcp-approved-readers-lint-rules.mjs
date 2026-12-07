@@ -8,7 +8,8 @@ import { MCP_APPROVED_READER_ALLOWLIST } from './mcp-approved-readers-allowlist.
 // 台帳・ワークフロー・runtimeConfig・configSnapshot・単独質問の生の reader への直接 import、
 // barrel・別名の再 export・名前空間再 export を経た呼出し（TypeChecker 優先 + 4 段静的フォールバック）、
 // 動的 import、fs の直接読取りを診断する。
-// 承認モジュールの外での Approved への型アサーションと、承認の発行関数の import も落とす。
+// 承認モジュールの外での Approved への型アサーションと、承認の発行関数の import・再 export、
+// 承認モジュールを名前空間・既定・動的 import で丸ごと持ち出すことも落とす。
 // 既存の呼出辺は、許可一覧（mcp-approved-readers-allowlist.mjs）の
 // 呼出元・呼出先・symbol の完全一致でだけ通す。ディレクトリ単位の例外は無い。
 
@@ -136,11 +137,25 @@ const FS_READERS = new Set([
   'readFile', 'readFileSync', 'createReadStream', 'readdir', 'readdirSync',
   'opendir', 'opendirSync', 'readlink', 'readlinkSync', 'realpath', 'realpathSync',
 ]);
+const FS_PROMISES_BINDING = { callee: 'node:fs/promises', readers: FS_READERS, messageId: 'fsRead' };
 const DYNAMIC_IMPORT_SYMBOL = '(dynamic import)';
 
 const allowlist = new Set(MCP_APPROVED_READER_ALLOWLIST.map(
   ({ caller, callee, symbol }) => `${caller}\0${callee}\0${symbol}`,
 ));
+
+/** 文字列リテラルと補間の無いテンプレートリテラルの値。それ以外は undefined。 */
+function staticString(node) {
+  if (node?.type === 'Literal') return typeof node.value === 'string' ? node.value : undefined;
+  if (node?.type === 'TemplateLiteral' && node.expressions.length === 0) return node.quasis[0]?.value.cooked ?? undefined;
+  return undefined;
+}
+
+/** import・export・分割代入のキーの名前。計算キーは静的な文字列のときだけ。 */
+function keyName(key, computed) {
+  if (computed) return staticString(key);
+  return key.type === 'Identifier' ? key.name : staticString(key);
+}
 
 function callerOf(context) {
   return relative(repositoryRoot, context.filename).replaceAll('\\', '/');
@@ -351,6 +366,8 @@ const mcpApprovedReadersOnly = {
       fsRead: 'Do not read files directly with fs from MCP code. Read through the approved scope readers.',
       brandAssertion: 'Do not forge an Approved target with a type assertion outside the approval module (scope/approval.ts).',
       approvalImport: 'Do not import the approval issuance function outside the approval module and the registration adapters.',
+      approvalModuleObject: 'Do not take the approval module as a namespace, default, or dynamic import outside the approval module and the registration adapters, because it carries the issuance function. Import only the names you need.',
+      approvalReexport: 'Do not re-export the approval issuance function outside the approval module and the registration adapters.',
     },
     schema: [],
   },
@@ -370,6 +387,32 @@ const mcpApprovedReadersOnly = {
         scope = scope.upper;
       }
       return identifierNode.name;
+    }
+
+    /** fs・保護された reader の名前空間に届く式の束縛。`fs.promises` は node:fs/promises として扱う。 */
+    function memberBindingOf(objectNode) {
+      if (objectNode.type === 'Identifier') return memberBindings.get(bindingKeyOf(objectNode));
+      if (objectNode.type !== 'MemberExpression' || keyName(objectNode.property, objectNode.computed) !== 'promises') return undefined;
+      return memberBindingOf(objectNode.object)?.callee === 'node:fs' ? FS_PROMISES_BINDING : undefined;
+    }
+
+    /** 宣言の後に再代入されない変数にだけ束縛を移す。再代入された変数の参照先は静的に決まらない。 */
+    function bindAlias(identifierNode, binding) {
+      const key = bindingKeyOf(identifierNode);
+      if (typeof key !== 'string' && key.references.some((reference) => reference.isWrite() && !reference.init)) return;
+      memberBindings.set(key, binding);
+    }
+
+    function isApprovalIssuerCaller() {
+      return APPROVAL_ISSUER_CALLERS.has(callerOf(context));
+    }
+
+    function checkApprovalReexport(node) {
+      if (node.source === null || node.source === undefined || node.exportKind === 'type') return;
+      if (resolveCallee(context, node.source.value) !== APPROVAL_MODULE || isApprovalIssuerCaller()) return;
+      const exposesIssuer = node.type === 'ExportAllDeclaration' || node.specifiers.some((specifier) =>
+        specifier.exportKind !== 'type' && ISSUE_FUNCTIONS.has(keyName(specifier.local, false)));
+      if (exposesIssuer) context.report({ node, messageId: 'approvalReexport' });
     }
 
     function registerReexportedNamespace(localNode, targetFromFile, targetSource) {
@@ -397,11 +440,7 @@ const mcpApprovedReadersOnly = {
       const callee = resolveCallee(context, source);
       for (const prop of pattern.properties) {
         if (prop.type !== 'Property') continue;
-        const importedName = prop.computed
-          ? (prop.key.type === 'Literal' ? String(prop.key.value) : undefined)
-          : (prop.key.type === 'Identifier'
-            ? prop.key.name
-            : (prop.key.type === 'Literal' ? String(prop.key.value) : undefined));
+        const importedName = keyName(prop.key, prop.computed);
         if (importedName === undefined) continue;
         const matched = (!prop.computed ? resolveViaTypeChecker(context, prop.key) : undefined)
           ?? resolveViaStaticReexports(context.filename, source, importedName);
@@ -428,11 +467,12 @@ const mcpApprovedReadersOnly = {
         const source = node.source.value;
         const callee = resolveCallee(context, source);
         if (callee === APPROVAL_MODULE) {
-          if (!APPROVAL_ISSUER_CALLERS.has(callerOf(context))) {
-            for (const specifier of node.specifiers) {
-              if (specifier.type === 'ImportSpecifier' && specifier.importKind !== 'type' && ISSUE_FUNCTIONS.has(specifier.imported.name)) {
-                context.report({ node, messageId: 'approvalImport' });
-              }
+          if (isApprovalIssuerCaller()) return;
+          for (const specifier of node.specifiers) {
+            if (specifier.type !== 'ImportSpecifier') {
+              context.report({ node: specifier, messageId: 'approvalModuleObject' });
+            } else if (specifier.importKind !== 'type' && ISSUE_FUNCTIONS.has(keyName(specifier.imported, false))) {
+              context.report({ node, messageId: 'approvalImport' });
             }
           }
           return;
@@ -461,9 +501,11 @@ const mcpApprovedReadersOnly = {
           for (const specifier of node.specifiers) {
             if (specifier.type === 'ImportSpecifier') {
               if (specifier.importKind === 'type') continue;
-              const name = specifier.imported.name;
+              const name = keyName(specifier.imported, false);
               if (FS_READERS.has(name) && !isAllowed(context, fsCallee, name)) {
                 context.report({ node, messageId: 'fsRead' });
+              } else if (name === 'promises' && fsCallee === 'node:fs') {
+                memberBindings.set(bindingKeyOf(specifier.local), FS_PROMISES_BINDING);
               }
             } else {
               memberBindings.set(bindingKeyOf(specifier.local), { callee: fsCallee, readers: FS_READERS, messageId: 'fsRead' });
@@ -496,11 +538,7 @@ const mcpApprovedReadersOnly = {
         }
       },
       MemberExpression(node) {
-        const propertyNameOf = (memberNode) => (
-          memberNode.computed
-            ? (memberNode.property.type === 'Literal' ? String(memberNode.property.value) : undefined)
-            : (memberNode.property.type === 'Identifier' ? memberNode.property.name : undefined)
-        );
+        const propertyNameOf = (memberNode) => keyName(memberNode.property, memberNode.computed);
         const resolveNamespaceChain = (targetNode, depth = 0) => {
           if (depth > 4) return undefined;
           if (targetNode.type === 'Identifier') {
@@ -518,14 +556,12 @@ const mcpApprovedReadersOnly = {
 
         const property = propertyNameOf(node);
         if (property === undefined) return;
-        if (node.object.type === 'Identifier') {
-          const binding = memberBindings.get(bindingKeyOf(node.object));
-          if (binding !== undefined) {
-            if (binding.readers.has(property) && !isAllowed(context, binding.callee, property)) {
-              context.report({ node, messageId: binding.messageId });
-            }
-            return;
+        const binding = memberBindingOf(node.object);
+        if (binding !== undefined) {
+          if (binding.readers.has(property) && !isAllowed(context, binding.callee, property)) {
+            context.report({ node, messageId: binding.messageId });
           }
+          return;
         }
         const reexportBinding = resolveNamespaceChain(node.object);
         if (reexportBinding !== undefined) {
@@ -539,8 +575,8 @@ const mcpApprovedReadersOnly = {
         const awaitedImport = node.object.type === 'AwaitExpression' && node.object.argument.type === 'ImportExpression'
           ? node.object.argument
           : undefined;
-        if (awaitedImport !== undefined && awaitedImport.source.type === 'Literal' && typeof awaitedImport.source.value === 'string') {
-          const source = awaitedImport.source.value;
+        const source = staticString(awaitedImport?.source);
+        if (source !== undefined) {
           if (!source.startsWith('.')) return;
           const matched = (!node.computed ? resolveViaTypeChecker(context, node.property) : undefined)
             ?? resolveViaStaticReexports(context.filename, source, property);
@@ -561,10 +597,39 @@ const mcpApprovedReadersOnly = {
           context.report({ node, messageId: 'brandAssertion' });
         }
       },
+      VariableDeclarator(node) {
+        if (node.init === null || node.init === undefined) return;
+        const binding = memberBindingOf(node.init);
+        if (binding === undefined) return;
+        if (node.id.type === 'Identifier') {
+          bindAlias(node.id, binding);
+          return;
+        }
+        if (node.id.type !== 'ObjectPattern') return;
+        for (const prop of node.id.properties) {
+          if (prop.type === 'RestElement') {
+            if (prop.argument.type === 'Identifier') bindAlias(prop.argument, binding);
+            continue;
+          }
+          const name = keyName(prop.key, prop.computed);
+          if (name === undefined) continue;
+          if (binding.readers.has(name) && !isAllowed(context, binding.callee, name)) {
+            context.report({ node: prop, messageId: binding.messageId });
+          } else if (name === 'promises' && binding.callee === 'node:fs' && prop.value.type === 'Identifier') {
+            bindAlias(prop.value, FS_PROMISES_BINDING);
+          }
+        }
+      },
+      ExportNamedDeclaration: checkApprovalReexport,
+      ExportAllDeclaration: checkApprovalReexport,
       ImportExpression(node) {
-        if (node.source.type !== 'Literal' || typeof node.source.value !== 'string') return;
-        const source = node.source.value;
+        const source = staticString(node.source);
+        if (source === undefined) return;
         const callee = resolveCallee(context, source);
+        if (callee === APPROVAL_MODULE) {
+          if (!isApprovalIssuerCaller()) context.report({ node, messageId: 'approvalModuleObject' });
+          return;
+        }
         const directTarget = callee !== undefined ? MODULE_TO_TARGET.get(callee) : undefined;
         if (directTarget !== undefined && !isAllowed(context, callee, DYNAMIC_IMPORT_SYMBOL)) {
           context.report({ node, messageId: directTarget.messages.dynamicImport });

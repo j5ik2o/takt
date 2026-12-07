@@ -589,6 +589,8 @@ export const heavyParallelIntegrationTestFiles = Object.freeze([
   'src/__tests__/tool-activity-runner-exit.integration.test.ts',
   'src/__tests__/tool-activity-workflow.integration.test.ts',
   'src/__tests__/daemon-wait-command.integration.test.ts',
+  // Starts a real Node child process whose stdout and stderr point at one file (#220).
+  'src/__tests__/daemon-bounded-stdio.integration.test.ts',
   'src/__tests__/workflow-resume-results.integration.test.ts',
   'src/__tests__/runtime-assignment-missing-goal-task.integration.test.ts',
   'src/__tests__/it-cli-react-production.test.ts',

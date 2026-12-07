@@ -58,6 +58,40 @@ describe('生の reader に届く新しい依存を lint で拒む', () => {
     expect(outcome.reported.length).toBeGreaterThan(0);
   }, 60_000);
 
+  // 承認の発行の口と、テンプレートリテラルや fs.promises を経た読取り（#302）。どの規則で落ちたかまで確かめる。
+  const approvalModuleObject = 'Do not take the approval module as a namespace, default, or dynamic import';
+  const approvalReexport = 'Do not re-export the approval issuance function';
+  const fsRead = 'Do not read files directly with fs from MCP code.';
+  it.each([
+    ['名前空間の import を経た runApprovalRequest の参照', 'namespace-run-approval-request.ts', approvalModuleObject],
+    ['名前空間からの分割代入で取り出した runApprovalRequest', 'namespace-run-approval-destructure.ts', approvalModuleObject],
+    ['承認モジュールの動的 import', 'dynamic-import-approval.ts', approvalModuleObject],
+    ['runApprovalRequest の別名の再 export', 'reexport-approval-source.ts', approvalReexport],
+    ['承認モジュールの export *', 'reexport-star-approval-source.ts', approvalReexport],
+    ['承認モジュールの export * as', 'reexport-star-as-approval-source.ts', approvalReexport],
+    ['補間の無いテンプレートリテラルでの node:fs の動的 import', 'dynamic-import-fs-template.ts', fsRead],
+    ['補間の無いテンプレートリテラルでの台帳の動的 import', 'dynamic-import-ledger-template.ts', 'Do not dynamically import the raw ledger module.'],
+    ['テンプレートリテラルの計算キーでの fs の読取り', 'namespace-fs-template-key.ts', fsRead],
+    ['fs の名前空間の promises を経た読取り', 'fs-promises-member-read.ts', fsRead],
+    ['fs から名前付きで import した promises の読取り', 'fs-promises-named-read.ts', fsRead],
+    ['fs の名前空間の promises の別名を経た読取り', 'fs-promises-alias-read.ts', fsRead],
+    ['fs の名前空間の promises の、再代入しない let の別名を経た読取り', 'fs-promises-let-alias-read.ts', fsRead],
+    ['fs の名前空間から分割代入で取り出した読取りの関数', 'namespace-fs-destructure-read.ts', fsRead],
+    ['fs の名前空間から分割代入で取り出した promises の読取り', 'namespace-fs-destructure-promises-read.ts', fsRead],
+  ])('%s を takt/mcp-approved-readers-only が診断する', async (_name, file, message) => {
+    const outcome = await applyRule(file);
+    expect(outcome).toMatchObject({ failure: undefined, linted: true, fatal: [] });
+    expect(outcome.reported).toEqual([expect.stringContaining(message)]);
+  }, 60_000);
+
+  it.each([
+    ['承認モジュールの型だけの参照、照合の関数、対象外のテンプレートリテラル、読取りでない fs.promises', 'approval-types-and-unrelated-template.ts'],
+    ['fs の名前空間からの読取りでない関数の分割代入と別名', 'namespace-fs-destructure-safe.ts'],
+    ['別の実装へ再代入した後の fs.promises の別名の呼出し', 'fs-promises-reassigned-alias-safe.ts'],
+  ])('%s は診断しない', async (_name, file) => {
+    expect(await applyRule(file)).toEqual({ failure: undefined, linted: true, fatal: [], reported: [] });
+  }, 60_000);
+
   it('承認済みの reader だけを呼ぶ正例は診断しない', async () => {
     expect(await applyRule('approved-reader.ts')).toEqual({ failure: undefined, linted: true, fatal: [], reported: [] });
   }, 60_000);

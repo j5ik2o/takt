@@ -5,7 +5,7 @@ import type { ConversationAssignment } from '../../infra/conversations/schema.js
 import { conversationId } from '../../infra/conversations/identity.js';
 import { ConversationError } from '../manager/conversationErrors.js';
 import type { ConversationDisplayAssignment } from '../manager/conversationPort.js';
-import { readDaemonProjectRoutes, type DaemonProjectRoute } from './projects.js';
+import { projectReadErrorLine, readDaemonProjectRoutes, type DaemonProjectRoute } from './projects.js';
 import { listWatchEntries, readSmallJson } from './watchers/files.js';
 import { z } from 'zod/v4';
 
@@ -14,9 +14,27 @@ export const routeAssignment = (route: { repositoryDirectory: string; workspaceI
   route.workspaceId === null ? { kind: 'repository', repositoryDirectory: route.repositoryDirectory } : { kind: 'workspace', workspaceId: route.workspaceId };
 
 export class DaemonRouting {
+  private reportedReadErrors = new Set<string>();
+
   constructor(readonly directory: string) {}
 
-  routes(onReadError?: (error: unknown) => void) { return readDaemonProjectRoutes(this.directory, onReadError); }
+  /**
+   * Without a collector, each read error line reaches stderr once and stays quiet while every scan
+   * repeats it; a line that a completed scan no longer sees is forgotten and reported again if it returns (#220).
+   */
+  async routes(onReadError?: (error: unknown) => void): Promise<readonly DaemonProjectRoute[]> {
+    if (onReadError !== undefined) return readDaemonProjectRoutes(this.directory, onReadError);
+    const seen = new Set<string>();
+    const routes = await readDaemonProjectRoutes(this.directory, (error) => {
+      const line = projectReadErrorLine(error);
+      seen.add(line);
+      if (this.reportedReadErrors.has(line)) return;
+      this.reportedReadErrors.add(line);
+      process.stderr.write(line);
+    });
+    this.reportedReadErrors = seen;
+    return routes;
+  }
 
   async assignments(routes?: readonly DaemonProjectRoute[]): Promise<readonly ConversationAssignment[]> {
     const assignments = new Map<string, ConversationAssignment>();
