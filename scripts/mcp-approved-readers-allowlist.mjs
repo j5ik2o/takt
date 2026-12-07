@@ -460,8 +460,9 @@ export const MCP_APPROVED_READER_ALLOWLIST = [
   { caller: "src/infra/task/remoteExecutionStore.ts", callee: "node:fs/promises", symbol: "open" },
   { caller: "src/shared/utils/private-file.ts", callee: "node:fs", symbol: "openSync" },
 // 試験のプロセスでだけ動く守り。試験が node:fs を mock しても届かないよう、createRequire で読み込む。
-  { caller: "src/infra/config/testConfigDirGuard.ts", callee: "node:fs", symbol: "readlinkSync" },
-  { caller: "src/infra/config/testConfigDirGuard.ts", callee: "node:fs", symbol: "realpathSync" },
+  { caller: "src/infra/config/testConfigDirGuard.ts", callee: "node:fs", symbol: "(dynamic import)" },
+// clone の入れ替えで、ディレクトリの fsync に使う fsyncSync だけを process.getBuiltinModule で取り出す。
+  { caller: "src/features/merge/pr-merge-clone-swap.ts", callee: "node:fs", symbol: "(dynamic import)" },
 // 利用者が workflow に書いた arpeggio の自作モジュールと、takt が入れた SDK の解決済みのパスを読み込む。指定子は実行時にしか決まらない。
   { caller: "src/core/workflow/arpeggio/data-source-factory.ts", callee: "(non-static specifier)", symbol: "(dynamic import)" },
   { caller: "src/core/workflow/arpeggio/merge.ts", callee: "(non-static specifier)", symbol: "(dynamic import)" },

@@ -430,12 +430,6 @@ const mcpApprovedReadersOnly = {
     function memberBindingOf(expression) {
       const objectNode = unwrapTypeAssertions(expression);
       if (objectNode.type === 'Identifier') return memberBindings.get(bindingKeyOf(objectNode));
-      if (objectNode.type === 'CallExpression') {
-        // require('node:fs') と process.getBuiltinModule('node:fs') は、fs の名前空間の import と同じに扱う。
-        const fsCallee = isModuleLoadCall(objectNode) ? FS_MODULES.get(staticString(objectNode.arguments[0])) : undefined;
-        if (fsCallee === 'node:fs/promises') return FS_PROMISES_BINDING;
-        return fsCallee === undefined ? undefined : { callee: fsCallee, readers: FS_READERS, messageId: 'fsRead' };
-      }
       if (objectNode.type !== 'MemberExpression' || keyName(objectNode.property, objectNode.computed) !== 'promises') return undefined;
       return memberBindingOf(objectNode.object)?.callee === 'node:fs' ? FS_PROMISES_BINDING : undefined;
     }
@@ -535,7 +529,7 @@ const mcpApprovedReadersOnly = {
 
     /**
      * import()・require()・process.getBuiltinModule() の指定子を調べる。静的に決まらない指定子は許可一覧の外で落とす。
-     * fs は、import() では読み込みの時点で落とし、require() などでは読み込んだ値の読取りの関数を memberBindingOf で落とす。
+     * fs は、読み込んだ値がどこへ渡るかを追わず、読み込みの時点で落とす。
      */
     function checkModuleLoad(node, specifierNode, isImportExpression) {
       if (specifierNode === undefined) return;
@@ -555,7 +549,7 @@ const mcpApprovedReadersOnly = {
         return;
       }
       const fsCallee = FS_MODULES.get(source);
-      if (isImportExpression && fsCallee !== undefined && !isAllowed(context, fsCallee, DYNAMIC_IMPORT_SYMBOL)) {
+      if (fsCallee !== undefined && !isAllowed(context, fsCallee, DYNAMIC_IMPORT_SYMBOL)) {
         context.report({ node, messageId: 'fsRead' });
         return;
       }
