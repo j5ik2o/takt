@@ -434,15 +434,25 @@ const mcpApprovedReadersOnly = {
       return memberBindingOf(objectNode.object)?.callee === 'node:fs' ? FS_PROMISES_BINDING : undefined;
     }
 
-    /** node:module の createRequire を指す式か。名前空間・既定の import 経由のメンバー参照も含める。 */
-    function isCreateRequire(expression) {
+    /** 識別子で宣言した変数（分割代入でないもの）の初期値。 */
+    function variableInitializers(identifierNode) {
+      const variable = bindingKeyOf(identifierNode);
+      if (typeof variable === 'string') return [];
+      return variable.defs
+        .filter((def) => def.type === 'Variable' && def.node.id.type === 'Identifier' && def.node.init !== null)
+        .map((def) => def.node.init);
+    }
+
+    /** node:module の createRequire を指す式か。名前空間・既定の import 経由のメンバー参照と、別名（4段まで）も含める。 */
+    function isCreateRequire(expression, depth = 0) {
       const calleeNode = unwrapTypeAssertions(expression);
       if (calleeNode.type === 'MemberExpression') return keyName(calleeNode.property, calleeNode.computed) === 'createRequire';
-      if (calleeNode.type !== 'Identifier') return false;
+      if (calleeNode.type !== 'Identifier' || depth > 4) return false;
       const variable = bindingKeyOf(calleeNode);
-      return typeof variable !== 'string' && variable.defs.some((def) => def.type === 'ImportBinding'
+      if (typeof variable !== 'string' && variable.defs.some((def) => def.type === 'ImportBinding'
         && def.node.type === 'ImportSpecifier' && keyName(def.node.imported, false) === 'createRequire'
-        && CREATE_REQUIRE_MODULES.has(def.parent.source.value));
+        && CREATE_REQUIRE_MODULES.has(def.parent.source.value))) return true;
+      return variableInitializers(calleeNode).some((init) => isCreateRequire(init, depth + 1));
     }
 
     /** createRequire が作った require 関数を指す式か。変数は宣言の初期値から、別名は4段までたどる。 */
@@ -450,9 +460,7 @@ const mcpApprovedReadersOnly = {
       const calleeNode = unwrapTypeAssertions(expression);
       if (calleeNode?.type === 'CallExpression') return isCreateRequire(calleeNode.callee);
       if (calleeNode?.type !== 'Identifier' || depth > 4) return false;
-      const variable = bindingKeyOf(calleeNode);
-      return typeof variable !== 'string' && variable.defs.some((def) => def.type === 'Variable'
-        && def.node.init !== null && isRequireFunction(def.node.init, depth + 1));
+      return variableInitializers(calleeNode).some((init) => isRequireFunction(init, depth + 1));
     }
 
     /** 指定子を引数に取ってモジュールを読み込む呼出し（createRequire の require、process.getBuiltinModule）。 */
@@ -721,13 +729,16 @@ const mcpApprovedReadersOnly = {
           context.report({ node, messageId: 'brandAssertion' });
         }
       },
+      ObjectPattern(node) {
+        // 宣言と代入式の分割代入。関数の引数の分割代入は、受け取ったアダプターを取り出す形なので除く。
+        const holder = node.parent;
+        if (holder?.type !== 'VariableDeclarator' && holder?.type !== 'AssignmentExpression') return;
+        for (const prop of node.properties) {
+          if (prop.type === 'Property') checkRawToolRegistration(prop, keyName(prop.key, prop.computed));
+        }
+      },
       VariableDeclarator(node) {
         if (node.init === null || node.init === undefined) return;
-        if (node.id.type === 'ObjectPattern') {
-          for (const prop of node.id.properties) {
-            if (prop.type === 'Property') checkRawToolRegistration(prop, keyName(prop.key, prop.computed));
-          }
-        }
         const binding = memberBindingOf(node.init);
         if (binding === undefined) return;
         if (node.id.type === 'Identifier') {
