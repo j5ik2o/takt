@@ -47,7 +47,7 @@ export async function withProjectExecution<Result>(
             });
           } finally {
             scheduling.abort();
-            if (kind === 'run') task.abort();
+            if (kind === 'run' || kind === 'pipeline') task.abort();
           }
         },
         onForceKill: () => {

@@ -349,6 +349,7 @@ export async function runWorkflow(
   loopAnalysisPublication?: LoopAnalysisPublicationCoordinator,
   taskSpec?: ResolvedTaskSpec,
   workflowSystemCommandsPolicy?: ExecuteTaskOptions['workflowSystemCommandsPolicy'],
+  abortSignal?: AbortSignal,
 ): Promise<WorkflowExecutionResult> {
   const safeWorkflow = sanitizeTerminalText(workflow);
   if (options.outputMode !== 'silent') {
@@ -380,6 +381,7 @@ export async function runWorkflow(
     ...(loopAnalysisPublication === undefined
       ? {}
       : { loopAnalysisPublication }),
+    ...(abortSignal === undefined ? {} : { abortSignal }),
   });
 
   if (!result.success) {
