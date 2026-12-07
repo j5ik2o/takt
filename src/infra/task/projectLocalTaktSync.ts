@@ -516,7 +516,7 @@ function backupUnsavedSyncedItems(projectDir: string, worktreePath: string): Ret
       const sourcePath = path.join(targetTaktDir, relativePath);
       const copyPath = path.join(directory, relativePath);
       fs.mkdirSync(path.dirname(copyPath), { recursive: true });
-      fs.cpSync(sourcePath, copyPath, { verbatimSymlinks: true, errorOnExist: true, force: false });
+      fs.cpSync(sourcePath, copyPath, { recursive: true, verbatimSymlinks: true, errorOnExist: true, force: false });
     }
   } catch (error) {
     throw new Error(
