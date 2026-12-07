@@ -174,11 +174,11 @@ export function connectWindowsTurnJob(supervisor: Supervisor, options: { pid: nu
     supervisor.once('exit', exited);
     supervisor.stdin.write(`${input}\n`);
   });
-  // 監視の起動が間に合わなくても、ターンは今までどおり動く。ジョブに入った後で止めると、ターンも巻き込まれる。
-  // 監視はターンのイベントループを生かし続ける。ターンが自然に終わると、終わる途中で監視がジョブを閉じ、終了コード 0 で止められる。
-  // 終わるときは必ず exit(1) を呼ぶ。
+  // 起動の応答がなければ監視を止め、ターンはジョブなしで動く。
+  // 起動後の監視はターンのイベントループを生かし続ける。ターンが自然に終わると、終わる途中で監視がジョブを閉じ、ターンが終了コード 0 で止められるため。
   return exchange(String(options.pid), 'ready', timeouts.startMs, () => { supervisor.kill(); }).then(() => ({
-    // 応答がなくても監視は止めない。ターンが終わると監視も終わり、最後のハンドルが閉じてジョブ全体が止まる。
+    // 止める応答がなくても監視は止めない。止めるとジョブが閉じ、ターンが終了コード 0 で止められる。
+    // ターンが exit(1) すると監視もターンの libuv のジョブで止まり、最後のハンドルが閉じてジョブ全体が止まる。
     drain: () => exchange('drain', 'drained', timeouts.drainMs, () => {}),
   }));
 }
@@ -191,8 +191,8 @@ export async function startWindowsTurnJob(): Promise<WindowsTurnJob> {
 }
 
 /**
- * IPC が切れた後や SIGTERM の後の Windows の終わり方。ホストがツリーを止めるとは限らないので、自分で子孫を止めてから失敗として終わる。
- * 後片付けは猶予まで待つ。ジョブがなければ、子孫を止めずに終わる（ホストが止める）。
+ * IPC が切れた後の Windows の終わり方。ホストがツリーを止めるとは限らないので、自分で子孫を止めてから失敗として終わる。
+ * 後片付けは猶予まで待つ。ジョブがなければ子孫を止めずに終わり、Node のジョブとホストの停止に任せる。
  */
 export function stopWindowsTurn(input: {
   job: Promise<WindowsTurnJob | undefined>;
