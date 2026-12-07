@@ -7,7 +7,7 @@ import * as e626 from './e626-sensitive-text.js';
 import type { KnownValueRanges, Scan } from './sensitive-rewrite-mouths.js';
 import type { SensitiveRange } from '../../shared/utils/sensitive-text.js';
 import type { StreamLike } from './sensitive-stream-harness.js';
-import type { BoundedSensitiveValues, SensitiveValueBoundView } from '../../shared/utils/sensitive-value.js';
+import { createBoundedSensitiveValues, type BoundedSensitiveValues, type SensitiveValueBoundView } from '../../shared/utils/sensitive-value.js';
 
 export interface DerivationCase {
   readonly text: string;
@@ -51,6 +51,14 @@ export function checkKnownValueRanges(ranges: KnownValueRanges, text: string, va
 
 type WithStreamBound = BoundedSensitiveValues & { readonly streamBound?: SensitiveValueBoundView };
 
+/** A bound stores a value as `collect` normalizes it (quotes and spaces stripped, split by line). */
+function holds(held: ReadonlySet<string>, value: string): boolean {
+  if (held.has(value)) return true;
+  const stored = createBoundedSensitiveValues();
+  stored.collect({ token: [value] });
+  return stored.values.size > 0 && [...stored.values].every((form) => held.has(form));
+}
+
 export interface UntrackedResult {
   readonly violation: string | undefined;
   /** The first write after which a found value was not held. */
@@ -80,7 +88,7 @@ export function checkUntrackedTransition(
     for (const value of found) {
       if (seen.has(value)) continue;
       seen.add(value);
-      if (!held.has(value)) firstLeftOut ??= index;
+      if (!holds(held, value)) firstLeftOut ??= index;
     }
     if (firstLeftOut === undefined) {
       if (bound.hasUntrackedValues) return { violation: `the flag is true after write ${index}, with every found value held`, firstLeftOut };

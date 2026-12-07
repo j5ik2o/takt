@@ -44,9 +44,7 @@ function measure(patch) {
     return Object.fromEntries(PROPERTIES.map((property) => {
       const test = tests.find(({ title }) => title === property);
       if (test?.status === 'passed') return [property, 'pass'];
-      const message = test?.status === 'failed' ? test.failureMessages.join('\n') : '';
-      // A mutant that only crashes proves nothing about the property.
-      const counterexample = message.includes('Property failed') && !/\b(?:Reference|Type|Syntax|Range)Error\b/u.test(message);
+      const counterexample = test?.status === 'failed' && test.failureMessages[0].startsWith('Error: PROBE_VIOLATION');
       return [property, counterexample ? 'fail' : 'error'];
     }));
   } finally {
