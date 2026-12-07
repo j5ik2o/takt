@@ -57,18 +57,14 @@ function runColumn(column: ValueColumn) {
 }
 
 describe('P10-cap and P10-cap\' on sequences that fill the bounds', () => {
-  it('holds for the seven line forms and the repeated-value columns', () => {
-    const results = valueColumns().map(runColumn);
-    if (PRINT_TABLE) {
-      for (const { row, capViolation, leakViolation } of results) {
-        console.log(JSON.stringify({ ...row, cap: capViolation ?? 'ok', capPrime: leakViolation ?? 'ok' }));
-      }
-    }
-    expect(results.filter((result) => result.capViolation !== undefined).map(({ row }) => row.column)).toEqual([]);
-    expect(results.filter((result) => result.leakViolation !== undefined).map(({ row }) => row.column)).toEqual([]);
-    // The sequences must reach the limit, or the two properties say nothing.
-    expect(results.filter(({ row }) => row.full).length).toBeGreaterThan(0);
-  }, scaledMs(600_000));
+  // One test per sequence: a single synchronous test over all of them starves the Vitest worker.
+  it.each(valueColumns())('$name', (column) => {
+    const { row, capViolation, leakViolation } = runColumn(column);
+    if (PRINT_TABLE) console.log(JSON.stringify({ ...row, cap: capViolation ?? 'ok', capPrime: leakViolation ?? 'ok' }));
+    expect({ capViolation, leakViolation }).toEqual({ capViolation: undefined, leakViolation: undefined });
+    // The sequence must reach the limit, or the two properties say nothing.
+    expect(row.full).toBe(true);
+  }, scaledMs(120_000));
 });
 
 // P10 on `newBound` and `values`: after the columns filled the stream's bounds, values that only the

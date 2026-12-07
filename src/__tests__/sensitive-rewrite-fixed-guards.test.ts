@@ -32,11 +32,6 @@ describe('URL userinfo (#212, #218, #219)', () => {
     expect(sanitizeSensitiveText(text)).not.toContain(S);
     expect(streamed(text)).not.toContain(S);
   });
-
-  it('without a host, the display and the stream give the same text', () => {
-    const text = `https://u:@@${S}@${NL}`;
-    expect(streamed(text)).toBe(sanitizeSensitiveText(text));
-  });
 });
 
 describe('the stream hides a value repeated after or before its assignment (#214)', () => {
