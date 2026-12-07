@@ -1566,3 +1566,102 @@ describe('goal branch correction', () => {
     expect(goal.completion).toBeUndefined();
   });
 });
+
+describe('unintegrated task guard during goal completion (#328)', () => {
+  const mainSha = '7'.repeat(40);
+  const taskSha = '8'.repeat(40);
+  const otherSha = '9'.repeat(40);
+  const goalTipSha = 'a'.repeat(40);
+
+  it('diagnoses expectedSha matching an unintegrated task SHA instead of the goal branch tip', async () => {
+    doubles.sha.mockResolvedValue(mainSha);
+    doubles.contentIncluded.mockResolvedValue(false);
+    doubles.tasks.mockReturnValue([{
+      name: 'ch18-ingest', goalId: goal.id, goalPurpose: '第18章を取り込む', status: 'completed',
+      branch: 'takt/ch18-ingest', completion: { branch: 'takt/ch18-ingest', sha: taskSha },
+    }]);
+
+    await expect(completeGoal('/project', goal.id, taskSha, 'evidence', 'approve', undefined, policy, 'Check', 'ja'))
+      .rejects.toThrow(/Reviewed SHA changed.*ch18-ingest.*takt_merge_goal_task/i);
+    expect(goal.status).toBe('created');
+    expect(doubles.update).not.toHaveBeenCalled();
+  });
+
+  it('lists unintegrated completed tasks when expectedSha differs from the goal branch tip', async () => {
+    doubles.sha.mockResolvedValue(mainSha);
+    doubles.contentIncluded.mockResolvedValue(false);
+    doubles.tasks.mockReturnValue([{
+      name: 'ch18-ingest', goalId: goal.id, goalPurpose: '第18章を取り込む', status: 'completed',
+      branch: 'takt/ch18-ingest', completion: { branch: 'takt/ch18-ingest', sha: taskSha },
+    }]);
+
+    await expect(completeGoal('/project', goal.id, otherSha, 'evidence', 'approve', undefined, policy, 'Check', 'ja'))
+      .rejects.toThrow(/Reviewed SHA changed.*ch18-ingest.*takt_merge_goal_task/i);
+    expect(goal.status).toBe('created');
+    expect(doubles.update).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { label: 'completed status', status: 'completed' as const, workflowResult: 'completed' as const },
+    { label: 'workflowResult completed before status transition', status: 'failed' as const, workflowResult: 'completed' as const },
+  ])('blocks empty completion of a created goal when an unintegrated task ($label) exists', async ({ status, workflowResult }) => {
+    doubles.sha.mockResolvedValue(mainSha);
+    doubles.contentIncluded.mockImplementation(async (_cwd: string, source: string, target: string) => source === target);
+    doubles.tasks.mockReturnValue([{
+      name: 'ch18-ingest', goalId: goal.id, goalPurpose: '第18章を取り込む', status,
+      branch: 'takt/ch18-ingest', completion: { branch: 'takt/ch18-ingest', sha: taskSha, workflowResult },
+    }]);
+
+    await expect(completeGoal('/project', goal.id, mainSha, 'evidence', 'approve', undefined, policy, 'Check', 'ja'))
+      .rejects.toThrow(/ch18-ingest.*takt_merge_goal_task/i);
+    expect(goal.status).toBe('created');
+    expect(doubles.update).not.toHaveBeenCalled();
+  });
+
+  it('allows created -> awaiting_merge when goal branch is ahead even if a superseded completed task remains unintegrated', async () => {
+    doubles.sha.mockImplementation(async (_cwd: string, branch: string) => branch === goal.branch ? goalTipSha : mainSha);
+    doubles.contentIncluded.mockResolvedValue(false);
+    doubles.tasks.mockReturnValue([{
+      name: 'superseded-task', goalId: goal.id, goalPurpose: '旧案', status: 'completed',
+      branch: 'takt/superseded', completion: { branch: 'takt/superseded', sha: taskSha },
+    }]);
+
+    const result = await completeGoal('/project', goal.id, goalTipSha, 'evidence', 'approve', undefined, policy, 'Check', 'ja');
+    expect(result).toMatchObject({ status: 'awaiting_merge' });
+    expect(goal.status).toBe('awaiting_merge');
+  });
+
+  it('allows completing a created goal with included content when all completed tasks are content-included', async () => {
+    doubles.sha.mockResolvedValue(mainSha);
+    doubles.contentIncluded.mockResolvedValue(true);
+    doubles.tasks.mockReturnValue([{
+      name: 'squashed-task', goalId: goal.id, goalPurpose: '取り込み済み', status: 'completed',
+      branch: 'takt/squashed', completion: { branch: 'takt/squashed', sha: taskSha },
+    }]);
+
+    const result = await completeGoal('/project', goal.id, mainSha, 'evidence', 'approve', undefined, policy, 'Check', 'ja');
+    expect(result).toMatchObject({ status: 'merged', sha: mainSha });
+    expect(goal.status).toBe('completed');
+  });
+
+  it('allows correcting evidence on an awaiting_merge goal with included content even if another unintegrated task record exists', async () => {
+    goal = {
+      ...goal, status: 'awaiting_merge',
+      completion: {
+        goalBranch: goal.branch, goalSha: goalTipSha, targetBranch: 'main', summary: 'old evidence',
+        changeSummary: { filesChanged: 1, additions: 1, deletions: 0, files: [], truncated: false, totalsTruncated: false },
+        instructions: [],
+      },
+    };
+    doubles.sha.mockImplementation(async (_cwd: string, branch: string) => branch === goal.branch ? goalTipSha : mainSha);
+    doubles.contentIncluded.mockImplementation(async (_cwd: string, source: string) => source === goalTipSha);
+    doubles.tasks.mockReturnValue([{
+      name: 'superseded-task', goalId: goal.id, goalPurpose: '旧案', status: 'completed',
+      branch: 'takt/superseded', completion: { branch: 'takt/superseded', sha: taskSha },
+    }]);
+
+    const result = await completeGoal('/project', goal.id, goalTipSha, 'corrected evidence', 'approve', undefined, policy, 'Check', 'ja');
+    expect(result).toMatchObject({ status: 'merged', sha: mainSha });
+    expect(goal.status).toBe('completed');
+  });
+});
