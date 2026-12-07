@@ -1,10 +1,11 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import {
   chmodSync,
   existsSync,
   lstatSync,
   mkdtempSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -19,6 +20,8 @@ import {
   syncProjectLocalTaktForRetry,
 } from '../infra/task/projectLocalTaktSync.js';
 import { autoCommitAndPush } from '../infra/task/autoCommit.js';
+import { resolveReusedWorktreeExecution } from '../features/tasks/execute/reusedWorktree.js';
+import type { TaskInfo } from '../infra/task/index.js';
 
 const tempDirs: string[] = [];
 
@@ -899,5 +902,203 @@ describe('ensureWorktreeTaktGitignore', () => {
 
     expect((thrown as NodeJS.ErrnoException).code).toMatch(/^(EACCES|EPERM)$/);
     expect(existsSync(gitignorePath)).toBe(false);
+  });
+});
+
+describe('#417: retry preparation backs up unsaved .takt work before syncing an existing clone', () => {
+  const BACKUPS = ['.takt', 'retry-sync-backups'] as const;
+
+  function createFailedTaskClone(options: { git?: boolean; projectGitignore?: string } = {}) {
+    const projectDir = createTempDir('takt-417-project-');
+    git(projectDir, ['init', '--quiet']);
+    git(projectDir, ['config', 'user.name', 'TAKT Test']);
+    git(projectDir, ['config', 'user.email', 'takt@example.com']);
+    mkdirSync(join(projectDir, '.takt', 'steps'), { recursive: true });
+    writeFileSync(join(projectDir, '.takt', '.gitignore'), options.projectGitignore ?? readBuiltinProjectDotgitignore());
+    writeFileSync(join(projectDir, '.takt', 'config.yaml'), 'provider: mock\n');
+    writeFileSync(join(projectDir, '.takt', 'steps', 'review.yaml'), 'instruction: base\n');
+    writeFileSync(join(projectDir, 'README.md'), 'base\n');
+    git(projectDir, ['add', '-A']);
+    git(projectDir, ['commit', '--quiet', '-m', 'base']);
+    const worktreePath = join(projectDir, '.takt', 'worktrees', '20261207T0000-retry-task');
+    mkdirSync(join(projectDir, '.takt', 'worktrees'), { recursive: true });
+    if (options.git === false) {
+      mkdirSync(join(worktreePath, '.takt', 'steps'), { recursive: true });
+      writeFileSync(join(worktreePath, '.takt', 'steps', 'review.yaml'), 'instruction: base\n');
+    } else {
+      git(projectDir, ['clone', '--quiet', '--shared', projectDir, worktreePath]);
+      git(worktreePath, ['config', 'user.name', 'TAKT Test']);
+      git(worktreePath, ['config', 'user.email', 'takt@example.com']);
+      git(worktreePath, ['switch', '--quiet', '-c', 'takt/retry-task']);
+      syncProjectLocalTaktForRetry(projectDir, worktreePath);
+    }
+    const failedTask: TaskInfo = {
+      filePath: join(projectDir, '.takt', 'tasks.yaml'),
+      name: 'retry-task',
+      content: 'Author a project workflow',
+      createdAt: '2026-12-07T00:00:00.000Z',
+      status: 'failed',
+      worktreePath,
+      resumeMode: 'retry',
+      data: { worktree: true, task: 'Author a project workflow', workflow: 'default' },
+    };
+    return { projectDir, worktreePath, failedTask };
+  }
+
+  function writeIn(root: string, relativePath: string, content: string): void {
+    mkdirSync(join(root, relativePath, '..'), { recursive: true });
+    writeFileSync(join(root, relativePath), content);
+  }
+
+  function backupDirectories(worktreePath: string): string[] {
+    const root = join(worktreePath, ...BACKUPS);
+    return existsSync(root) ? readdirSync(root).map((name) => join(root, name)) : [];
+  }
+
+  function prepareRetry(projectDir: string, task: TaskInfo): string[] {
+    const warnings: string[] = [];
+    const spy = vi.spyOn(process, 'emitWarning').mockImplementation(((warning: string | Error, options?: unknown) => {
+      const code = typeof options === 'object' && options !== null ? (options as { code?: string }).code : undefined;
+      if (code === 'TAKT_RETRY_SYNC_BACKUP') warnings.push(String(warning));
+    }) as typeof process.emitWarning);
+    try {
+      resolveReusedWorktreeExecution(projectDir, task);
+    } finally {
+      spy.mockRestore();
+    }
+    return warnings;
+  }
+
+  it('backs up untracked files the failed attempt wrote, then syncs the project .takt', () => {
+    const { projectDir, worktreePath, failedTask } = createFailedTaskClone();
+    writeIn(worktreePath, '.takt/workflows/agent-made.yaml', 'name: agent-made\n');
+    writeIn(worktreePath, '.takt/facets/knowledge/note.md', '# agent note\n');
+
+    const warnings = prepareRetry(projectDir, failedTask);
+
+    const [backup] = backupDirectories(worktreePath);
+    expect(backup, 'a backup directory is created').toBeDefined();
+    expect(readFileSync(join(backup!, 'workflows', 'agent-made.yaml'), 'utf-8')).toBe('name: agent-made\n');
+    expect(readFileSync(join(backup!, 'facets', 'knowledge', 'note.md'), 'utf-8')).toBe('# agent note\n');
+    expect(existsSync(join(worktreePath, '.takt', 'workflows', 'agent-made.yaml')), 'the project .takt still wins').toBe(false);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain(backup!);
+    expect(warnings[0]).toContain('workflows/agent-made.yaml');
+    expect(warnings[0]).toContain('facets/knowledge/note.md');
+  });
+
+  it('backs up an unstaged edit of a tracked file before the project content replaces it', () => {
+    const { projectDir, worktreePath, failedTask } = createFailedTaskClone();
+    writeFileSync(join(worktreePath, '.takt', 'steps', 'review.yaml'), 'instruction: edited by the task\n');
+
+    prepareRetry(projectDir, failedTask);
+
+    const [backup] = backupDirectories(worktreePath);
+    expect(backup, 'a backup directory is created').toBeDefined();
+    expect(readFileSync(join(backup!, 'steps', 'review.yaml'), 'utf-8')).toBe('instruction: edited by the task\n');
+    expect(readFileSync(join(worktreePath, '.takt', 'steps', 'review.yaml'), 'utf-8')).toBe('instruction: base\n');
+  });
+
+  it('backs up staged edits and staged new files that the project overrides', () => {
+    const { projectDir, worktreePath, failedTask } = createFailedTaskClone();
+    writeFileSync(join(worktreePath, '.takt', 'config.yaml'), 'provider: mock\nlanguage: en\n');
+    writeIn(worktreePath, '.takt/workflows/local.yaml', 'name: staged\n');
+    git(worktreePath, ['add', '-A']);
+    writeFileSync(join(projectDir, '.takt', 'config.yaml'), 'provider: mock\nlanguage: ja\n');
+    writeIn(projectDir, '.takt/workflows/local.yaml', 'name: copied\n');
+
+    prepareRetry(projectDir, failedTask);
+
+    const [backup] = backupDirectories(worktreePath);
+    expect(backup, 'a backup directory is created').toBeDefined();
+    expect(readFileSync(join(backup!, 'config.yaml'), 'utf-8')).toBe('provider: mock\nlanguage: en\n');
+    expect(readFileSync(join(backup!, 'workflows', 'local.yaml'), 'utf-8')).toBe('name: staged\n');
+    expect(readFileSync(join(worktreePath, '.takt', 'config.yaml'), 'utf-8')).toBe('provider: mock\nlanguage: ja\n');
+    expect(readFileSync(join(worktreePath, '.takt', 'workflows', 'local.yaml'), 'utf-8')).toBe('name: copied\n');
+  });
+
+  it('removes a committed, unchanged stale file without a backup or a warning', () => {
+    const { projectDir, worktreePath, failedTask } = createFailedTaskClone();
+    writeIn(worktreePath, '.takt/workflows/committed.yaml', 'name: committed\n');
+    git(worktreePath, ['add', '.takt/workflows/committed.yaml']);
+    git(worktreePath, ['commit', '--quiet', '-m', 'task output']);
+
+    const warnings = prepareRetry(projectDir, failedTask);
+
+    expect(existsSync(join(worktreePath, '.takt', 'workflows', 'committed.yaml'))).toBe(false);
+    expect(git(worktreePath, ['show', 'HEAD:.takt/workflows/committed.yaml'])).toBe('name: committed\n');
+    expect(backupDirectories(worktreePath)).toEqual([]);
+    expect(warnings).toEqual([]);
+  });
+
+  it('does not back up copies and overlays that an earlier sync wrote', () => {
+    const { projectDir, worktreePath, failedTask } = createFailedTaskClone();
+    writeIn(projectDir, '.takt/workflows/shared.yaml', 'name: first copy\n');
+    writeFileSync(join(projectDir, '.takt', 'steps', 'review.yaml'), 'instruction: first overlay\n');
+    syncProjectLocalTaktForRetry(projectDir, worktreePath);
+    writeFileSync(join(projectDir, '.takt', 'workflows', 'shared.yaml'), 'name: second copy\n');
+    writeFileSync(join(projectDir, '.takt', 'steps', 'review.yaml'), 'instruction: second overlay\n');
+
+    const warnings = prepareRetry(projectDir, failedTask);
+
+    expect(readFileSync(join(worktreePath, '.takt', 'workflows', 'shared.yaml'), 'utf-8')).toBe('name: second copy\n');
+    expect(readFileSync(join(worktreePath, '.takt', 'steps', 'review.yaml'), 'utf-8')).toBe('instruction: second overlay\n');
+    expect(backupDirectories(worktreePath)).toEqual([]);
+    expect(warnings).toEqual([]);
+  });
+
+  it('backs up every item the sync changes when the clone is not a Git repository', () => {
+    const { projectDir, worktreePath, failedTask } = createFailedTaskClone({ git: false });
+    writeFileSync(join(projectDir, '.takt', 'steps', 'review.yaml'), 'instruction: current\n');
+    writeFileSync(join(worktreePath, '.takt', 'steps', 'review.yaml'), 'instruction: stale\n');
+    writeIn(worktreePath, '.takt/steps/removed.yaml', 'instruction: removed\n');
+    writeIn(worktreePath, '.takt/config.yaml', 'provider: mock\n');
+
+    prepareRetry(projectDir, failedTask);
+
+    const [backup] = backupDirectories(worktreePath);
+    expect(backup, 'a backup directory is created').toBeDefined();
+    expect(readFileSync(join(backup!, 'steps', 'review.yaml'), 'utf-8')).toBe('instruction: stale\n');
+    expect(readFileSync(join(backup!, 'steps', 'removed.yaml'), 'utf-8')).toBe('instruction: removed\n');
+    expect(existsSync(join(backup!, 'config.yaml')), 'an identical item is not copied').toBe(false);
+    expect(readFileSync(join(worktreePath, '.takt', 'steps', 'review.yaml'), 'utf-8')).toBe('instruction: current\n');
+    expect(existsSync(join(worktreePath, '.takt', 'steps', 'removed.yaml'))).toBe(false);
+  });
+
+  it('stops before syncing and keeps every item when the backup fails', () => {
+    const { projectDir, worktreePath, failedTask } = createFailedTaskClone();
+    writeIn(worktreePath, '.takt/workflows/agent-made.yaml', 'name: agent-made\n');
+    writeFileSync(join(worktreePath, '.takt', 'steps', 'review.yaml'), 'instruction: edited by the task\n');
+    writeFileSync(join(worktreePath, ...BACKUPS), 'not a directory\n');
+    writeFileSync(join(projectDir, '.takt', 'config.yaml'), 'provider: mock\nlanguage: ja\n');
+
+    expect(() => prepareRetry(projectDir, failedTask)).toThrow(/could not back up/);
+
+    expect(readFileSync(join(worktreePath, '.takt', 'workflows', 'agent-made.yaml'), 'utf-8')).toBe('name: agent-made\n');
+    expect(readFileSync(join(worktreePath, '.takt', 'steps', 'review.yaml'), 'utf-8')).toBe('instruction: edited by the task\n');
+    expect(readFileSync(join(worktreePath, '.takt', 'config.yaml'), 'utf-8')).toBe('provider: mock\n');
+  });
+
+  it.each([
+    ['the built-in .takt/.gitignore', undefined],
+    ['a custom .takt/.gitignore', '# user rules\n/user-only.txt\n'],
+  ])('keeps the backup out of the success auto-commit and across the next retry with %s', async (_label, projectGitignore) => {
+    const { projectDir, worktreePath, failedTask } = createFailedTaskClone(
+      projectGitignore === undefined ? {} : { projectGitignore },
+    );
+    writeIn(worktreePath, '.takt/workflows/agent-made.yaml', 'name: agent-made\n');
+    prepareRetry(projectDir, failedTask);
+    const [backup] = backupDirectories(worktreePath);
+    expect(backup, 'a backup directory is created').toBeDefined();
+    writeFileSync(join(worktreePath, 'README.md'), 'retry result\n');
+
+    const result = await autoCommitAndPush(worktreePath, 'retry-task', projectDir, 'takt/retry-task');
+
+    expect(result.success).toBe(true);
+    expect(git(worktreePath, ['diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD'])).toBe('README.md\n');
+    writeIn(worktreePath, '.takt/workflows/second.yaml', 'name: second\n');
+    prepareRetry(projectDir, failedTask);
+    expect(readFileSync(join(backup!, 'workflows', 'agent-made.yaml'), 'utf-8')).toBe('name: agent-made\n');
+    expect(backupDirectories(worktreePath)).toHaveLength(2);
   });
 });
