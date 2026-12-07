@@ -28,7 +28,14 @@ export async function mergeTaktGoalPr(input: MergeGoalPrInput, deps: McpOperatio
     return await goalWrite(input, deps, signal, async () => {
       const store = new GoalStore(input.cwd);
       const goal = await store.get(input.goalId);
-      if (goal.status !== 'awaiting_merge' || goal.completion === undefined) throw new Error('Goal is not awaiting a merge');
+      if (goal.status !== 'awaiting_merge' || goal.completion === undefined) {
+        if (goal.status === 'created') {
+          throw new Error(
+            'Goal is not awaiting a merge (current status: created). Integrate completed tasks with takt_merge_goal_task and publish the goal PR with takt_complete_goal before calling takt_merge_goal_pr.',
+          );
+        }
+        throw new Error(`Goal is not awaiting a merge (current status: ${goal.status}).`);
+      }
       if (goal.pullRequest?.number !== input.prNumber) throw new Error('PR number does not match the saved goal PR');
       signal.throwIfAborted();
       const result = await mergeGoalPr(input.cwd, goal, input.until, signal);
