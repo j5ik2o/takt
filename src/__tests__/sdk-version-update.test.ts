@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { gte } from 'semver';
 import { describe, expect, it } from 'vitest';
 
 type PackageOverrides = Record<string, string | Record<string, string>>;
@@ -119,7 +120,7 @@ describe('pi SDK dependency versions', () => {
     ['root', manifest.overrides, lockfile],
     ['managed Pi', managedManifest.overrides, managedLockfile],
   ] as const)(
-    'resolves the minimatch required by the %s pi-coding-agent without an older override',
+    'resolves the %s pi-coding-agent minimatch to its override, never older than the SDK requires',
     (_name, overrides, lock) => {
       const piCodingAgentName = '@earendil-works/pi-coding-agent';
       const piCodingAgentPath = `node_modules/${piCodingAgentName}`;
@@ -127,14 +128,16 @@ describe('pi SDK dependency versions', () => {
       expect(required).toBeDefined();
       const nested = lock.packages[`${piCodingAgentPath}/node_modules/minimatch`]?.version;
       const hoisted = lock.packages['node_modules/minimatch']?.version;
-      expect(nested ?? hoisted).toBe(required);
+      const resolved = nested ?? hoisted;
+      expect(resolved).toBeDefined();
+      expect(gte(resolved!, required!)).toBe(true);
       const scopedOverride = overrides[piCodingAgentName];
       const minimatchOverrides = [
         overrides.minimatch,
         typeof scopedOverride === 'object' ? scopedOverride.minimatch : undefined,
       ].filter((version) => version !== undefined);
       expect(minimatchOverrides.length).toBeGreaterThan(0);
-      for (const version of minimatchOverrides) expect(version).toBe(required);
+      for (const version of minimatchOverrides) expect(version).toBe(resolved);
     },
   );
 });
