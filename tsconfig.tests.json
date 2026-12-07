@@ -487,6 +487,7 @@
     "src/__tests__/it-cli-dynamic-import-error.test.ts",
     "src/__tests__/it-cli-entrypoint-lazy-loading.test.ts",
     "src/__tests__/it-cli-error-version.test.ts",
+    "src/__tests__/it-cli-exit-safe-compilers.test.ts",
     "src/__tests__/it-cli-list-selector-overrides.test.ts",
     "src/__tests__/it-cli-react-production.test.ts",
     "src/__tests__/it-clone-isolation.test.ts",

@@ -14,6 +14,8 @@ import { unicodeDefaultCaseFoldNfc } from '../../shared/utils/unicode-default-ca
 export const RESUME_ARTIFACTS_FILE_NAME = 'resume-artifacts.json';
 export const REPORT_INTERNAL_NAMESPACE = '.takt-report-internal';
 export const REPORT_EXECUTIONS_DIRECTORY = `${REPORT_INTERNAL_NAMESPACE}/executions`;
+// resume が run ディレクトリ直下で reports/ を組み立て、rename 1回で公開するための一時ディレクトリ。
+export const RESUME_REPORTS_STAGING_PREFIX = '.reports-inherit-tmp-';
 
 export type ReportRelativePathClassification =
   | {

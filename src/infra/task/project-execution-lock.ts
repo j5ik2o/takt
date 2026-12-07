@@ -10,7 +10,7 @@ import {
   type ProcessIdentity,
 } from './process.js';
 
-export type ProjectExecutionKind = 'run' | 'watch';
+export type ProjectExecutionKind = 'run' | 'watch' | 'pipeline';
 export type ProjectExecutionState = 'starting' | 'running' | 'stopping';
 
 interface ExecutionOwner {
@@ -91,7 +91,7 @@ function parseOwner(value: unknown): ExecutionOwner {
   if (
     typeof raw.ownerId !== 'string' || !UUID.test(raw.ownerId)
     || !Number.isSafeInteger(raw.pid) || (raw.pid as number) <= 0
-    || (raw.kind !== 'run' && raw.kind !== 'watch')
+    || (raw.kind !== 'run' && raw.kind !== 'watch' && raw.kind !== 'pipeline')
     || (raw.state !== 'starting' && raw.state !== 'running' && raw.state !== 'stopping')
     || identity === null || typeof identity !== 'object' || Array.isArray(identity)
     || !('startTime' in identity) || typeof identity.startTime !== 'string'
