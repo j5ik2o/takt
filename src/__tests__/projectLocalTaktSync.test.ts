@@ -1146,6 +1146,7 @@ describe('#417: retry preparation backs up unsaved .takt work before syncing an 
   it.each([
     ['the built-in .takt/.gitignore', undefined],
     ['a custom .takt/.gitignore', '# user rules\n/user-only.txt\n'],
+    ['a .takt/.gitignore that negates the backups', '*\n!.gitignore\n!/retry-sync-backups/\n!/retry-sync-backups/**\n'],
   ])('keeps the backup out of the success auto-commit and across the next retry with %s', async (_label, projectGitignore) => {
     const { projectDir, worktreePath, failedTask } = createFailedTaskClone(
       projectGitignore === undefined ? {} : { projectGitignore },

@@ -6,12 +6,11 @@ import { getProjectResourcesDir } from '../resources/index.js';
 import { createLogger, isRealPathInside } from '../../shared/utils/index.js';
 import { buildSafeGitEnvironment } from './git-environment.js';
 import { isGitRepository, resolveGitRepositoryDirectory } from './repositoryDirectory.js';
-import { QUALITY_GATE_LOGS_TAKT_PATH } from './runtime-paths.js';
+import { QUALITY_GATE_LOGS_TAKT_PATH, RETRY_SYNC_BACKUPS_TAKT_PATH } from './runtime-paths.js';
 
 const log = createLogger('project-local-takt-sync');
 
 const SYNCED_TAKT_RESOURCES = ['config.yaml', 'workflows', 'facets', 'steps', 'quality-gates', 'checks'] as const;
-const RETRY_SYNC_BACKUPS_TAKT_PATH = 'retry-sync-backups';
 const RETRY_SYNC_BACKUPS_GIT_EXCLUDE_PATTERN = `/.takt/${RETRY_SYNC_BACKUPS_TAKT_PATH}/`;
 const PRESERVED_WORKTREE_TAKT_PATHS: readonly string[] = [QUALITY_GATE_LOGS_TAKT_PATH];
 const TAKT_RUNS_GIT_EXCLUDE_PATTERN = '/.takt/runs/';
