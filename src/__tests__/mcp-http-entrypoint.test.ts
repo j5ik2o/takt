@@ -34,6 +34,8 @@ function httpConnection(url = 'http://127.0.0.1:41234/') {
 
 describe('takt-mcp HTTP entrypoint flag', () => {
   const originalArgv = process.argv;
+  const originalMaxSessions = process.env.TAKT_MCP_HTTP_MAX_SESSIONS;
+  const originalIdleTtlMs = process.env.TAKT_MCP_HTTP_SESSION_IDLE_TTL_MS;
 
   beforeEach(() => {
     vi.resetAllMocks();
@@ -43,10 +45,16 @@ describe('takt-mcp HTTP entrypoint flag', () => {
     doubles.resolveRepository.mockResolvedValue('/repository');
     doubles.stdioTransport.mockImplementation(function StdioServerTransport() { return { kind: 'stdio' }; });
     process.argv = ['node', 'takt-mcp'];
+    delete process.env.TAKT_MCP_HTTP_MAX_SESSIONS;
+    delete process.env.TAKT_MCP_HTTP_SESSION_IDLE_TTL_MS;
   });
 
   afterEach(() => {
     process.argv = originalArgv;
+    if (originalMaxSessions === undefined) delete process.env.TAKT_MCP_HTTP_MAX_SESSIONS;
+    else process.env.TAKT_MCP_HTTP_MAX_SESSIONS = originalMaxSessions;
+    if (originalIdleTtlMs === undefined) delete process.env.TAKT_MCP_HTTP_SESSION_IDLE_TTL_MS;
+    else process.env.TAKT_MCP_HTTP_SESSION_IDLE_TTL_MS = originalIdleTtlMs;
   });
 
   it('starts the stdio transport and never the HTTP listener when --http is absent', async () => {
@@ -196,5 +204,49 @@ describe('takt-mcp HTTP entrypoint flag', () => {
     registered!();
     await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(1));
     expect(connection.dispose).toHaveBeenCalledOnce();
+  });
+
+  it('omits session limit options when TAKT_MCP_HTTP_* environment variables are unset', async () => {
+    process.argv.push('--http');
+
+    await connectTaktMcpServerToHttp({ connectStdio: doubles.connectStdio, writeStartup: doubles.writeStdout, onSignal: vi.fn() });
+
+    const options = doubles.http.mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(options).not.toHaveProperty('maxSessions');
+    expect(options).not.toHaveProperty('sessionIdleTtlMs');
+  });
+
+  it('forwards valid TAKT_MCP_HTTP_MAX_SESSIONS and TAKT_MCP_HTTP_SESSION_IDLE_TTL_MS values', async () => {
+    process.argv.push('--http');
+    process.env.TAKT_MCP_HTTP_MAX_SESSIONS = '42';
+    process.env.TAKT_MCP_HTTP_SESSION_IDLE_TTL_MS = '900000';
+
+    await connectTaktMcpServerToHttp({ connectStdio: doubles.connectStdio, writeStartup: doubles.writeStdout, onSignal: vi.fn() });
+
+    expect(doubles.http).toHaveBeenCalledOnce();
+    expect(doubles.http.mock.calls[0]?.[0]).toMatchObject({
+      maxSessions: 42,
+      sessionIdleTtlMs: 900000,
+    });
+  });
+
+  it.each([
+    { env: 'TAKT_MCP_HTTP_MAX_SESSIONS', value: '' },
+    { env: 'TAKT_MCP_HTTP_MAX_SESSIONS', value: '0' },
+    { env: 'TAKT_MCP_HTTP_MAX_SESSIONS', value: '-5' },
+    { env: 'TAKT_MCP_HTTP_MAX_SESSIONS', value: '1.5' },
+    { env: 'TAKT_MCP_HTTP_MAX_SESSIONS', value: 'abc' },
+    { env: 'TAKT_MCP_HTTP_SESSION_IDLE_TTL_MS', value: '' },
+    { env: 'TAKT_MCP_HTTP_SESSION_IDLE_TTL_MS', value: '0' },
+    { env: 'TAKT_MCP_HTTP_SESSION_IDLE_TTL_MS', value: '-100' },
+    { env: 'TAKT_MCP_HTTP_SESSION_IDLE_TTL_MS', value: '10.5' },
+    { env: 'TAKT_MCP_HTTP_SESSION_IDLE_TTL_MS', value: 'NaN' },
+  ])('rejects invalid $env="$value" before starting the HTTP server', async ({ env, value }) => {
+    process.argv.push('--http');
+    process.env[env] = value;
+
+    await expect(connectTaktMcpServerToHttp({ connectStdio: doubles.connectStdio, writeStartup: doubles.writeStdout, onSignal: vi.fn() }))
+      .rejects.toThrow(new RegExp(env, 'u'));
+    expect(doubles.http).not.toHaveBeenCalled();
   });
 });

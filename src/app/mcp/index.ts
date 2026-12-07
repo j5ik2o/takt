@@ -29,6 +29,22 @@ interface TaktMcpServerSettingsOptions {
 interface TaktMcpHttpCliOptions {
   readonly port: number;
   readonly token?: string;
+  readonly maxSessions?: number;
+  readonly sessionIdleTtlMs?: number;
+}
+
+const POSITIVE_INTEGER_ENV_PATTERN = /^[1-9]\d*$/u;
+
+function resolvePositiveIntegerEnv(name: string): number | undefined {
+  const raw = process.env[name];
+  if (raw === undefined) {
+    return undefined;
+  }
+  const parsed = Number(raw);
+  if (!POSITIVE_INTEGER_ENV_PATTERN.test(raw) || !Number.isSafeInteger(parsed)) {
+    throw new Error(`${name} must be a positive integer`);
+  }
+  return parsed;
 }
 
 function resolveToolSet(argv: readonly string[]): TaktMcpToolSet {
@@ -148,6 +164,8 @@ export async function connectTaktMcpServerToHttp(
   const httpOptions: TaktMcpHttpCliOptions = {
     port: resolveHttpPort(argv),
     token: resolveHttpToken(argv),
+    maxSessions: resolvePositiveIntegerEnv('TAKT_MCP_HTTP_MAX_SESSIONS'),
+    sessionIdleTtlMs: resolvePositiveIntegerEnv('TAKT_MCP_HTTP_SESSION_IDLE_TTL_MS'),
   };
   const serverOptions = await createServerOptions({
     toolSet: resolveToolSet(argv),
@@ -158,6 +176,8 @@ export async function connectTaktMcpServerToHttp(
     host: '127.0.0.1',
     port: httpOptions.port,
     ...(httpOptions.token === undefined ? {} : { token: httpOptions.token }),
+    ...(httpOptions.maxSessions === undefined ? {} : { maxSessions: httpOptions.maxSessions }),
+    ...(httpOptions.sessionIdleTtlMs === undefined ? {} : { sessionIdleTtlMs: httpOptions.sessionIdleTtlMs }),
   });
   const writeStartup = input.writeStartup ?? ((line: string) => { process.stderr.write(line); });
   const authorizationForDisplay = httpOptions.token === undefined ? connection.authorization : 'Bearer ********';
