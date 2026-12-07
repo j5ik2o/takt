@@ -62,6 +62,14 @@ export async function requireScanner(): Promise<Scan> {
   return scan as Scan;
 }
 
+export type KnownValueRanges = (text: string, values: ReadonlySet<string>) => SensitiveRange[];
+
+export async function requireKnownValueRanges(): Promise<KnownValueRanges> {
+  const ranges = await exportOf('../../shared/utils/sensitive-scan.js', 'knownValueRanges');
+  expect(ranges, 'knownValueRanges in shared/utils/sensitive-scan.ts (design 4)').toBeDefined();
+  return ranges as KnownValueRanges;
+}
+
 export function requireStreamSubject(): StreamSubject {
   const Stream = (streamModule as Record<string, unknown>).SensitiveTextStream as
     | (new () => StreamLike<BoundedSensitiveValues>)

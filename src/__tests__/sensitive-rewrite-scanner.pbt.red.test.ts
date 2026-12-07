@@ -1,10 +1,12 @@
 import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 import { scaledMs } from '../../scripts/test-time-factor.mjs';
-import { checkValuesMatchFindings, type DerivationCase } from './helpers/sensitive-rewrite-checks.js';
-import { requireScanner, type Finding, type ResumeState, type Scan } from './helpers/sensitive-rewrite-mouths.js';
+import { checkKnownValueRanges, checkValuesMatchFindings, type DerivationCase } from './helpers/sensitive-rewrite-checks.js';
+import * as e626 from './helpers/e626-sensitive-text.js';
+import { requireKnownValueRanges, requireScanner, type KnownValueRanges, type Finding, type ResumeState, type Scan } from './helpers/sensitive-rewrite-mouths.js';
 
-// P3 (docs/design/redaction-rewrite.md 9, S2 of 3.2). It fails before the rewrite: there is no scanner.
+// P3 (S2 of 3.2) and P5 of docs/design/redaction-rewrite.md 9. They fail before the rewrite: there is
+// no scanner and no `knownValueRanges`.
 
 const NUM_RUNS = (() => {
   const parsed = Number.parseInt(process.env.TAKT_PBT_NUM_RUNS ?? '', 10);
@@ -72,5 +74,41 @@ describe('the P3 check can fail', () => {
     ['a raw that is not the hidden text', fake([{ ...finding, raw: 'other' }], [secret])],
   ] satisfies Array<[string, Scan]>)('rejects %s', (_name, scan) => {
     expect(checkValuesMatchFindings(scan, input)).toBeDefined();
+  });
+});
+
+// Short values count as whole words only, so the pieces put them next to letters, digits, `_`,
+// spaces and punctuation; long values overlap themselves.
+const piece = fc.constantFrom('a', 'b', 'ab', 'aba', 'abab', 'x9', '_', ' ', '.', '*', '(', '\\', '"', NL, 'é', '𠀀', marker(1));
+const phrase = (maxLength: number) => fc.array(piece, { minLength: 1, maxLength }).map((pieces) => pieces.join(''));
+const knownCase = fc.tuple(
+  fc.array(fc.oneof(phrase(2), phrase(6), fc.constant('')), { maxLength: 4 }),
+  fc.array(phrase(4), { maxLength: 6 }),
+).chain(([values, filler]) => fc.shuffledSubarray([...filler, ...values, ...values], { minLength: 0 })
+  .map((parts) => ({ text: parts.join(''), values: new Set(values) })));
+
+describe('P5: knownValueRanges are the frozen known-value occurrences', () => {
+  it('for any values and text', async () => {
+    const ranges = await requireKnownValueRanges();
+    fc.assert(fc.property(knownCase, ({ text, values }) => {
+      expect(checkKnownValueRanges(ranges, text, values)).toBeUndefined();
+    }), runs);
+  }, TIMEOUT);
+});
+
+describe('the P5 check can fail', () => {
+  const frozen: KnownValueRanges = (text, values) => e626.knownValueOccurrences(text, values).flatMap((occurrence) => occurrence.ranges);
+  const check = (ranges: KnownValueRanges) =>
+    fc.check(fc.property(knownCase, ({ text, values }) => checkKnownValueRanges(ranges, text, values) === undefined), runs).failed;
+
+  it('accepts the frozen rule', () => {
+    expect(check(frozen)).toBe(false);
+  });
+
+  it.each<[string, KnownValueRanges]>([
+    ['short values found inside words', (text, values) => e626.substringSensitiveRanges(text, values)],
+    ['short values ignored', (text, values) => frozen(text, new Set([...values].filter((value) => value.length >= 4)))],
+  ])('rejects %s', (_name, ranges) => {
+    expect(check(ranges)).toBe(true);
   });
 });

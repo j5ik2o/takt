@@ -4,7 +4,8 @@
  * violation, or undefined.
  */
 import * as e626 from './e626-sensitive-text.js';
-import type { Scan } from './sensitive-rewrite-mouths.js';
+import type { KnownValueRanges, Scan } from './sensitive-rewrite-mouths.js';
+import type { SensitiveRange } from '../../shared/utils/sensitive-text.js';
 import type { StreamLike } from './sensitive-stream-harness.js';
 import type { BoundedSensitiveValues, SensitiveValueBoundView } from '../../shared/utils/sensitive-value.js';
 
@@ -36,6 +37,16 @@ export function checkValuesMatchFindings(scan: Scan, { text, derived, hiddenOnly
     if (collected !== undefined) return `the next word of 3.5 became a value: ${JSON.stringify(collected)}`;
   }
   return undefined;
+}
+
+const positions = (ranges: readonly SensitiveRange[]): string => [...new Set(ranges.flatMap(
+  ({ start, end }) => Array.from({ length: end - start }, (_, at) => start + at)))].sort((a, b) => a - b).join(',');
+
+/** P5: the known-value ranges hide the positions the frozen e626 occurrences hide, and no others. */
+export function checkKnownValueRanges(ranges: KnownValueRanges, text: string, values: ReadonlySet<string>): string | undefined {
+  const mine = positions(ranges(text, values));
+  const theirs = positions(e626.knownValueOccurrences(text, values).flatMap((occurrence) => occurrence.ranges));
+  return mine === theirs ? undefined : `positions [${mine}] are not the frozen [${theirs}]`;
 }
 
 type WithStreamBound = BoundedSensitiveValues & { readonly streamBound?: SensitiveValueBoundView };

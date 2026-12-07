@@ -801,7 +801,7 @@ export function sensitiveTextRanges(text: string, values: ReadonlySet<string>): 
 }
 
 /** Where each known value occurs: long values anywhere, values under 4 characters as whole words. */
-function knownValueOccurrences(text: string, values: ReadonlySet<string>): Array<{ value: string; ranges: SensitiveRange[] }> {
+export function knownValueOccurrences(text: string, values: ReadonlySet<string>): Array<{ value: string; ranges: SensitiveRange[] }> {
   const occurrences: Array<{ value: string; ranges: SensitiveRange[] }> = [];
   for (const value of values) {
     if (value.length === 0) continue;
