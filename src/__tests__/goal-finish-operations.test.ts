@@ -111,6 +111,17 @@ describe('finishing an aborted goal through the manager operation', () => {
     expect(doubles.run).not.toHaveBeenCalled();
   });
 
+  it('resolves a blocked notification left on an aborted goal when it is finished', async () => {
+    const blocked = { id: '650e8400-e29b-41d4-a716-446655440010', kind: 'blocked' as const, body: 'Provider is missing',
+      recordedAt: '2026-10-19T01:00:00.000Z' };
+    await saveGoal({ executionStatus: 'aborted', status: 'created', notifications: [blocked] });
+
+    const result = await finishTaktAbortedGoal({ cwd, goalId, reason }, deps(cwd), signal);
+
+    expect(result.isError, firstTextContent(result.content)).not.toBe(true);
+    expect(storedGoal().notifications).toEqual([expect.objectContaining({ ...blocked, resolvedAt: expect.any(String) })]);
+  });
+
   it('saves the reason text without trimming and keeps the goal identity fields', async () => {
     const before = await saveGoal({ executionStatus: 'aborted', status: 'created' });
     const untrimmed = '  上流 PR で確定  \n';
