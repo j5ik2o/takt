@@ -240,3 +240,15 @@ it.each(['direct human instruction', 'event'])('allows PR merge tool calls from 
   expect(result.isError).toBeUndefined();
   expect(doubles.mergePr).toHaveBeenCalledExactlyOnceWith(input.cwd, waitingGoal, 'merge', signal);
 });
+
+it('returns actionable guidance when mergeTaktGoalPr is called on a created goal (#328)', async () => {
+  doubles.get.mockResolvedValue(goalRecord());
+  const result = await mergeTaktGoalPr({ ...input, prNumber: 1950, until: 'prepare' }, {}, signal);
+  expect(result.isError).toBe(true);
+  expect(doubles.mergePr).not.toHaveBeenCalled();
+  const message = firstTextContent(result.content);
+  expect(message).toContain('Goal is not awaiting a merge');
+  expect(message).toContain('created');
+  expect(message).toContain('takt_merge_goal_task');
+  expect(message).toContain('takt_complete_goal');
+});
