@@ -265,6 +265,8 @@ export const cleanupTasksInputSchema = z.object({
   branch: branchSchema.optional(),
   reason: taskContentSchema.describe('Required reason for cleaning up the selected stopped tasks.'),
   confirm: z.boolean().optional().describe('Omit or pass false to preview. Only true removes the selected stopped task records; local work clone directories are kept.'),
+  cursor: z.string().max(64).regex(/^1\.[pc]\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]{16}\.[1-9]\d{0,14}$/).optional()
+    .describe('Opaque nextCursor from the previous call with the same filters and the same confirm value.'),
 }).strict();
 
 export type CleanupTasksInput = z.infer<typeof cleanupTasksInputSchema>;

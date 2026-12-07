@@ -68,9 +68,11 @@ CLI、TUI 和 MCP 注册允许同一 Issue、PR 或分支已有 pending/running 
 
 MCP 客户端可以使用 `takt-mcp` stdio server 保存待处理任务、读取 task/run 状态，并向正在运行的 worktree clone 任务发送追加指令，无需调用 shell 命令。`takt_enqueue_task` 将待处理记录写入 `.takt/tasks.yaml`；`takt_list_tasks` 返回紧凑摘要，`takt_get_run` 读取一个 run 的详细信息，`takt_tell_run` 重新确认后只向正在运行的 clone 写入。如果创建 Issue 后保存任务失败且已解析到 Issue 编号，Issue 会保持打开，MCP 错误结果会返回编号以便重试；如果无法解析编号，结果可能提供 Issue URL。工具要求 server 允许的项目根目录内的绝对路径 `cwd`；enqueue 和 tell 还要求非空正文。使用 `takt run` 执行，使用 `takt watch` 监视和持续执行。输入字段详见 [CLI 参考](./cli-reference.zh-CN.md#mcp-server)。
 
-`takt_cleanup_tasks` 用于先查看筛选后的任务，再执行删除。必需输入为绝对路径的 `cwd` 和 `reason`。可选输入为 `statuses`（可指定一个或多个 `pending`、`completed`、`failed`、`exceeded`、`pr_failed`，不能指定 `running`）、`goalId`、`branch` 和 `confirm`（默认 `false`）。必须至少指定 `statuses`、`goalId` 或 `branch` 中的一个。
+`takt_cleanup_tasks` 用于先查看筛选后的任务，再执行删除。必需输入为绝对路径的 `cwd` 和 `reason`。可选输入为 `statuses`（可指定一个或多个 `pending`、`completed`、`failed`、`exceeded`、`pr_failed`，不能指定 `running`）、`goalId`、`branch`、`confirm`（默认 `false`）和 `cursor`。必须至少指定 `statuses`、`goalId` 或 `branch` 中的一个。
 
 省略 `confirm` 或设为 `false` 时，只返回匹配列表，不删除任何内容。只有 `confirm: true` 才会删除，删除范围与 `takt list` 相同。此工具仅在 `all` 工具集中提供，不包含在 `read-only` 或 `manager` 中；`manager` 另有 `takt_remove_goal_task` 工具。
+
+每次响应都在 64 KiB 以内。还有剩余任务时，响应会返回 `remainingCount` 和 `nextCursor`；即使因部分任务无法删除而 `isError` 为 `true`，也会返回。使用相同的筛选条件和相同的 `confirm` 值，并将 `cursor` 设为 `nextCursor` 再次调用，即可从已返回的任务之后继续处理，删除失败而保留的记录不会被重试。重复调用，直到不再返回 `nextCursor`。任务的处理顺序固定，但不是创建顺序。预览返回的游标只能用于继续预览：与 `confirm: true` 一起传入时会被拒绝，且不删除任何内容；预览后要删除这些任务时，请使用 `confirm: true` 且不带游标调用。与当前筛选条件不匹配的游标也会被拒绝。
 
 普通 assistant 对话在 provider 支持 MCP 时只接收只读的 task 状态工具。新任务使用 `/go`，向正在运行的 worktree clone 追加指令时使用 `/tell` 选择目标、查看内容并确认，重新排队失败任务时使用 `/requeue` 或 `/retry`。不支持 MCP 的 provider 仍可继续对话，但无法查询 task 状态。
 
