@@ -301,6 +301,7 @@ describe('プロジェクト実行ロックの入口', () => {
     expect(info).toHaveBeenCalledWith(
       'Pending tasks in .takt/tasks.yaml could not start now (for example, another run is working on the same PR or branch).',
     );
+    expect(info).toHaveBeenCalledWith('Run takt run again once the cause is resolved.');
     expect(info).not.toHaveBeenCalledWith('No pending tasks in .takt/tasks.yaml');
   });
 
