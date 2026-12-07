@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -13,7 +13,7 @@ import { DaemonRouting } from '../features/daemon/routing.js';
 import { ConversationStateStore } from '../infra/daemon/conversationStateStore.js';
 import { DaemonNotifications } from '../infra/daemon/notifications.js';
 import { FileEventStore } from '../infra/daemon/eventStore.js';
-import { createWorkspace, removeWorkspaceRepository } from '../infra/config/global/workspaceRegistry.js';
+import { addWorkspaceRepository, createWorkspace, removeWorkspaceRepository } from '../infra/config/global/workspaceRegistry.js';
 import { getGlobalConfigDir } from '../infra/config/paths.js';
 import { GoalStore } from '../infra/goals/store.js';
 import { EpicStore } from '../infra/epics/store.js';
@@ -22,6 +22,8 @@ import * as boundary from '../infra/goals/registrationBoundary.js';
 import * as lifecycleLocks from '../infra/conversations/managerLifecycleLock.js';
 import { registerReservedGoal } from '../infra/goals/registrationService.js';
 import * as epicService from '../infra/epics/service.js';
+import * as formalSpecVerifier from '../infra/formal-spec/formalSpecVerifier.js';
+import { readManagerEvents } from '../infra/goals/events.js';
 import * as notifications from '../features/manager/notifications.js';
 import * as autoRun from '../features/manager/autoRun.js';
 import { conversationId } from '../infra/conversations/identity.js';
@@ -38,7 +40,8 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-async function fixture() {
+/** `standaloneManager` leaves the first repository out of the workspace and hands the proposal to its repository manager. */
+async function fixture(options: { standaloneManager?: boolean; verifyOnRegister?: boolean } = {}) {
   const directory = getGlobalConfigDir();
   writeFileSync(join(directory, 'config.yaml'), 'provider: mock\nlanguage: en\nmanager:\n  auto_run: false\n');
   const repositories = ['app', 'api'].map((name) => {
@@ -46,11 +49,16 @@ async function fixture() {
     mkdirSync(join(cwd, '.takt'), { recursive: true });
     execFileSync('git', ['init', '-b', 'main'], { cwd, stdio: 'pipe' });
     execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-m', 'fixture'], { cwd, stdio: 'pipe' });
-    writeFileSync(join(cwd, '.takt', 'config.yaml'), 'provider: mock\nmanager:\n  auto_run: false\n');
-    return cwd;
+    writeFileSync(join(cwd, '.takt', 'config.yaml'), options.verifyOnRegister
+      ? 'provider: mock\nassistant:\n  formal_spec: true\nmanager:\n  auto_run: false\n  verify_on_register: true\n'
+      : 'provider: mock\nmanager:\n  auto_run: false\n');
+    return options.standaloneManager ? realpathSync(cwd) : cwd;
   });
-  const workspace = await createWorkspace({ globalConfigDirectory: directory, name: 'Delivery', repositoryDirectories: repositories });
-  const owner = { kind: 'workspace' as const, workspaceId: workspace.id };
+  const workspace = await createWorkspace({ globalConfigDirectory: directory, name: 'Delivery',
+    repositoryDirectories: options.standaloneManager ? repositories.slice(1) : repositories });
+  const owner = options.standaloneManager
+    ? { kind: 'repository' as const, repositoryDirectory: repositories[0]! }
+    : { kind: 'workspace' as const, workspaceId: workspace.id };
   const managerId = conversationId(owner);
   const store = new ConversationStateStore(directory);
   await store.create({ ...conversationRecord(repositories[0]!), id: managerId, assignment: owner, revision: 0, pending: null });
@@ -58,7 +66,8 @@ async function fixture() {
     directorConversationId: conversationId({ kind: 'daemon' }), revision: 4, managerId, repositoryDirectory: repositories[0]!,
     summary: { objective: '記事一覧と取得 API', acceptanceCriteria: ['記事一覧を表示できる', 'API から記事を取得できる'],
       constraints: ['既存 API を維持する'], outOfScope: ['記事編集'],
-      specifications: { gherkin: 'Feature: 記事一覧\n  Scenario: 一覧を取得する\n    Then 公開記事だけを返す' },
+      specifications: { gherkin: 'Feature: 記事一覧\n  Scenario: 一覧を取得する\n    Then 公開記事だけを返す',
+        ...(options.verifyOnRegister ? { quint: 'module articles { val ok = true }' } : {}) },
       startBranch: 'main', integrationBranch: 'main' },
   } };
   const event: AcceptedEvent = { eventId: 'approved-' + randomUUID(), requestId: 'request-' + randomUUID(),
@@ -442,6 +451,60 @@ it('refuses a goal whose repository moved to another workspace while it was prep
   expect(await f.progress()).toMatchObject({ state: 'failed', createdGoalIds: [] });
   expect((await new GoalStore(f.repositories[0]!).list()).goals).toEqual([]);
   expect(execFileSync('git', ['branch', '--list'], { cwd: f.repositories[0]!, encoding: 'utf8' }).trim()).toBe('* main');
+});
+
+it('refuses the approved proposal when its repository joins a workspace while registration is verified (#251)', async () => {
+  const f = await fixture({ standaloneManager: true, verifyOnRegister: true });
+  const repository = f.repositories[0]!;
+  const verifying = deferred<void>();
+  const release = deferred<void>();
+  const verify = vi.spyOn(formalSpecVerifier, 'runFormalSpecVerification').mockImplementation(async () => {
+    verifying.resolve();
+    await release.promise;
+    return { verdict: 'passed', verificationStarted: true, quint: { status: 'passed' }, alloy: { status: 'passed' },
+      artifactRetention: { status: 'passed' } };
+  });
+  const registration = f.register({ kind: 'goal' });
+  cleanups.push(async () => { release.resolve(); await registration.catch(() => {}); });
+  await Promise.race([verifying.promise, registration.then((result) => {
+    throw new Error(`Registration finished before verification: ${firstTextContent(result.content)}`);
+  })]);
+
+  await addWorkspaceRepository(f.directory, f.workspace.id, repository);
+  release.resolve();
+  const refused = await registration;
+
+  expect(refused.isError).toBe(true);
+  expect(firstTextContent(refused.content)).toContain('outside the current manager assignment');
+  expect(await f.progress()).toMatchObject({ state: 'failed', createdGoalIds: [] });
+  expect((await new GoalStore(repository).list()).goals).toEqual([]);
+  expect(readManagerEvents(repository)).toEqual([]);
+  expect(execFileSync('git', ['branch', '--list'], { cwd: repository, encoding: 'utf8' }).trim()).toBe('* main');
+  // Taking the same approval again neither verifies again nor registers under the replaced repository manager.
+  await f.register({ kind: 'goal' });
+  expect(verify).toHaveBeenCalledOnce();
+  expect((await new GoalStore(repository).list()).goals).toEqual([]);
+  expect(await f.settle()).toContainEqual(expect.objectContaining({ kind: 'notice',
+    message: expect.stringContaining('outside the current manager assignment') }));
+});
+
+it('refuses at commit under the assignment lock when the repository joins a workspace after the lifecycle check (#251)', async () => {
+  const f = await fixture({ standaloneManager: true });
+  const repository = f.repositories[0]!;
+  const originalCommit = boundary.commitGoalRegistrationUnderLifecycleLock;
+  vi.spyOn(boundary, 'commitGoalRegistrationUnderLifecycleLock').mockImplementation(async (prepared, context, signal) => {
+    await addWorkspaceRepository(f.directory, f.workspace.id, repository);
+    return originalCommit(prepared, context, signal);
+  });
+
+  const refused = await f.register({ kind: 'goal' });
+
+  expect(refused.isError).toBe(true);
+  expect(firstTextContent(refused.content)).toContain('Repository manager changed');
+  expect(await f.progress()).toMatchObject({ state: 'failed', createdGoalIds: [] });
+  expect((await new GoalStore(repository).list()).goals).toEqual([]);
+  expect(readManagerEvents(repository)).toEqual([]);
+  expect(execFileSync('git', ['branch', '--list'], { cwd: repository, encoding: 'utf8' }).trim()).toBe('* main');
 });
 
 it('retains partial registration results and stops after an operation fails', async () => {
