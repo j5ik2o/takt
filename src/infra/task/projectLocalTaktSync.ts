@@ -484,7 +484,7 @@ function syncWouldChange(sourceTaktDir: string, targetTaktDir: string, relativeP
   }
 }
 
-export interface RetrySyncBackup {
+interface RetrySyncBackup {
   /** Directory that holds the copies, keeping each item's path relative to `.takt`. */
   readonly directory: string;
   /** Backed-up paths relative to `.takt`. */
@@ -521,7 +521,7 @@ function backupUnsavedSyncedItems(projectDir: string, worktreePath: string): Ret
     }
   } catch (error) {
     throw new Error(
-      `Retry preparation stopped before syncing the project .takt: could not back up uncommitted .takt items (${paths.join(', ')}) to ${directory}. Nothing in the clone .takt was changed.`,
+      `Retry preparation stopped before syncing the project .takt: could not back up uncommitted .takt items (${paths.join(', ')}) to ${directory}. No synced .takt item was changed.`,
       { cause: error },
     );
   }
@@ -533,7 +533,7 @@ function backupUnsavedSyncedItems(projectDir: string, worktreePath: string): Ret
  * unsaved work are copied first to `.takt/retry-sync-backups/<stamp>/`, outside the synced resources;
  * the project `.takt` still wins afterwards. A failed backup stops before anything is synced.
  */
-export function syncProjectLocalTaktForReusedWorktree(projectDir: string, worktreePath: string): RetrySyncBackup | undefined {
+export function syncProjectLocalTaktForReusedWorktree(projectDir: string, worktreePath: string): void {
   if (getPathKind(worktreePath) !== 'directory') {
     throw new Error(`Worktree path must be an existing directory: ${worktreePath}`);
   }
@@ -544,7 +544,6 @@ export function syncProjectLocalTaktForReusedWorktree(projectDir: string, worktr
     process.emitWarning(message, { code: 'TAKT_RETRY_SYNC_BACKUP' });
   }
   syncProjectLocalTaktForRetry(projectDir, worktreePath);
-  return backup;
 }
 
 export function syncProjectLocalTaktForRetry(projectDir: string, worktreePath: string): void {
