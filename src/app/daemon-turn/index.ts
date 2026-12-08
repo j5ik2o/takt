@@ -2,8 +2,19 @@ import '../environment.js';
 import { createTurnProcessRuntime } from '../../features/daemonTurn/processRuntime.js';
 import { createTurnBusiness } from '../../features/daemonTurn/turnBusiness.js';
 import { TURN_SHUTDOWN_GRACE_MS } from '../../core/daemon/processProtocol.js';
+import { startWindowsTurnJob, stopWindowsTurn } from '../../features/daemonTurn/windowsTurnJob.js';
+import { DaemonLogger } from '../../infra/daemon/logger.js';
+import { getGlobalConfigDir } from '../../infra/config/paths.js';
 
 if (process.send === undefined) throw new Error('Turn process requires Node IPC');
+// 子孫がジョブに入るよう、ジョブの用意ができるまでメッセージを処理しない。用意できなくても、ターンは今までどおり動く。
+// ホストはターン用プロセスの標準エラーを捨てるので、daemon のログにも残す。書込みの完了は待たない。
+const windowsJob = process.platform === 'win32' ? startWindowsTurnJob().catch((error: unknown) => {
+  const message = `Windows turn job unavailable: ${error instanceof Error ? error.message : 'Error'}`;
+  process.stderr.write(`${message}\n`);
+  void new DaemonLogger(getGlobalConfigDir()).write('error', message).catch(() => {});
+  return undefined;
+}) : undefined;
 let failing = false;
 const fatal = (error: unknown): void => {
   if (failing) return;
@@ -19,7 +30,8 @@ const runtime = createTurnProcessRuntime({ createBusiness: createTurnBusiness, o
   }) },
 });
 process.on('message', (message: unknown) => {
-  void runtime.receive(message).then(() => {
+  const received = windowsJob === undefined ? runtime.receive(message) : windowsJob.then(() => runtime.receive(message));
+  void received.then(() => {
     if (typeof message === 'object' && message !== null && 'kind' in message && message.kind === 'shutdown'
       && process.connected && process.platform !== 'win32') process.disconnect();
   }).catch(fatal);
@@ -32,11 +44,11 @@ const exitAfter = (cleanup: Promise<void>): void => {
   const completed = cleanup.catch(fatal);
   if (stopping) return;
   stopping = true;
-  if (process.platform === 'win32') {
-    // The host owns tree termination on Windows. An interrupted turn must not exit successfully.
+  if (windowsJob !== undefined) {
+    // An interrupted turn must not exit successfully.
     process.exitCode = 1;
-    // Without a host, nobody ends a turn whose handles stay open.
-    setTimeout(() => { process.stderr.write('Turn process cleanup timed out\n'); process.exit(1); }, TURN_SHUTDOWN_GRACE_MS).unref();
+    stopWindowsTurn({ job: windowsJob, cleanup: completed, graceMs: TURN_SHUTDOWN_GRACE_MS,
+      report: (message) => { process.stderr.write(`${message}\n`); }, exit: (code) => { process.exit(code); } });
     return;
   }
   let groupSignaled = false;

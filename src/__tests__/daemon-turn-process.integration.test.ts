@@ -83,10 +83,10 @@ it('executes the real IPC entry without a provider and acknowledges shutdown', a
 // SDK などが閉じ忘れたハンドルの代わり。これだけでイベントループは空にならない。
 const strayHandle = 'data:text/javascript,import{createServer}from"node:http";createServer(()=>{}).listen(0,"127.0.0.1");';
 
-// Windows では SIGTERM が強制終了になり、切断後に残ったハンドルの処理は #353 で扱う。
+// Windows では SIGTERM が強制終了になり、ハンドラーが動かない。
 for (const trigger of ['SIGTERM', 'disconnect'] as const) {
-  const reason = trigger === 'SIGTERM' ? 'Windows sends a forced termination' : 'Windows IPC loss with a retained handle, j5ik2o/takt#353';
-  it.skipIf(windows)(`${windows ? `[${reason}] ` : ''}exits after ${trigger} even with a stray handle`, async () => {
+  const skip = windows && trigger === 'SIGTERM';
+  it.skipIf(skip)(`${skip ? '[Windows sends a forced termination] ' : ''}exits after ${trigger} even with a stray handle`, async () => {
     const configDirectory = await mkdtemp(join(tmpdir(), 'takt-turn-child-'));
     const child = spawn(process.execPath, ['--import', 'tsx', '--import', strayHandle,
       fileURLToPath(new URL('../app/daemon-turn/index.ts', import.meta.url))], {
@@ -126,9 +126,8 @@ for (const { trigger, holdsHandle } of [
   { trigger: 'disconnect', holdsHandle: true },
   { trigger: 'disconnect', holdsHandle: false },
 ] as const) {
-  const skip = windows && holdsHandle;
-  const reason = trigger === 'SIGTERM' ? 'Windows sends a forced termination' : 'Windows IPC loss with a retained handle, j5ik2o/takt#353';
-  it.skipIf(skip)(`${skip ? `[${reason}] ` : ''}exits with failure after ${trigger} while the turn ignores abort (holds handle: ${holdsHandle})`, async () => {
+  const skip = windows && trigger === 'SIGTERM';
+  it.skipIf(skip)(`${skip ? '[Windows sends a forced termination] ' : ''}exits with failure after ${trigger} while the turn ignores abort (holds handle: ${holdsHandle})`, async () => {
     const configDirectory = await mkdtemp(join(tmpdir(), 'takt-turn-child-'));
     const child = spawn(process.execPath, ['--import', 'tsx', '--import', replaceTurnBusiness,
       fileURLToPath(new URL('../app/daemon-turn/index.ts', import.meta.url))], {
@@ -291,6 +290,110 @@ it.skipIf(windows).each([
   }
 }, scaledMs(30_000));
 
+// #353: Windows では、Node が普通に起こした子は親の libuv のジョブ（KILL_ON_JOB_CLOSE）に入り、親と一緒に終わる。
+// シェル経由や detached で起こされた孫はそのジョブの外に出るので、ターン用プロセスかホストが終わっても残る。
+interface WindowsTree { child: ChildProcess; turn: number; descendants: number[]; exit: Promise<{ code: number | null; signal: NodeJS.Signals | null }>; stderr(): string }
+
+/** ホストと同じく detached なしでターン用プロセスを起こす。relay のときは、間に Node のホストを挟む。 */
+async function startWindowsTree(configDirectory: string, options: { abort: 'ignore' | 'honor'; grandchild: 'shell' | 'detached'; relay: boolean }): Promise<WindowsTree> {
+  const entry = fileURLToPath(new URL('../app/daemon-turn/index.ts', import.meta.url));
+  const env = { ...process.env, HOME: configDirectory, TAKT_CONFIG_DIR: configDirectory, TAKT_SLACK_APP_TOKEN: undefined, TAKT_SLACK_BOT_TOKEN: undefined,
+    NODE_OPTIONS: `--import=${tsxLoader} --import=${replaceWithDescendantSpawningBusiness}`,
+    TAKT_TEST_TURN_ABORT: options.abort, TAKT_TEST_TURN_GRANDCHILD: options.grandchild };
+  const relay = `const turn = require('node:child_process').spawn(process.execPath, [${JSON.stringify(entry)}], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
+    turn.on('message', (message) => { process.send(message); });
+    process.on('message', (message) => { turn.send(message); });
+    process.send({ relay: turn.pid });`;
+  const child = options.relay
+    ? spawn(process.execPath, ['-e', relay], { cwd: configDirectory, stdio: ['ignore', 'ignore', 'pipe', 'ipc'], env })
+    : spawn(process.execPath, [entry], { cwd: configDirectory, stdio: ['ignore', 'ignore', 'pipe', 'ipc'], env });
+  let stderr = '';
+  child.stderr?.on('data', (chunk: Buffer) => { if (stderr.length < 8192) stderr += chunk.toString(); });
+  const exit = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => { child.once('exit', (code, signal) => { resolve({ code, signal }); }); });
+  const envelope = { protocolVersion: 1 as const, launchId: 'windows-tree' };
+  const turnPid = deferred<number>();
+  const ready = deferred<void>();
+  const descendants = deferred<number[]>();
+  if (!options.relay) turnPid.resolve(child.pid!);
+  child.on('message', (value: unknown) => {
+    if (typeof value === 'object' && value !== null && 'relay' in value) { turnPid.resolve(Number(value.relay)); return; }
+    const message = parseTurnProcessMessage(value, envelope.launchId);
+    if (message.kind === 'ready') ready.resolve();
+    if (message.kind === 'turn_progress' && typeof message.message === 'string' && /^descendants:\d+(,\d+)*$/.test(message.message)) {
+      descendants.resolve(message.message.slice('descendants:'.length).split(',').map(Number));
+    }
+  });
+  const reach = <T>(kind: string, promise: Promise<T>): Promise<T> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    return Promise.race([
+      promise,
+      exit.then(() => { throw new Error(`Exited before ${kind}: ${stderr}`); }),
+      new Promise<never>((_resolve, reject) => { timer = setTimeout(() => { reject(new Error(`Timed out waiting for ${kind}: ${stderr}`)); }, startupTimeout); }),
+    ]).finally(() => { clearTimeout(timer); });
+  };
+  const start = turnStart();
+  try {
+    child.send({ ...envelope, kind: 'initialize', conversationId: start.turn.conversationId, assignment: start.state.assignment, configDirectory } satisfies DaemonProcessMessage);
+    await reach('ready', ready.promise);
+    child.send({ ...envelope, kind: 'start_turn', input: start } satisfies DaemonProcessMessage);
+    return { child, turn: await reach('turn', turnPid.promise), descendants: await reach('descendants', descendants.promise), exit, stderr: () => stderr };
+  } catch (error) {
+    // 呼出側は tree を受け取れないので、ここで止める。relay のときは、ターン用プロセスも Node のジョブで止まる。
+    if (child.exitCode === null && child.signalCode === null) { child.kill('SIGKILL'); await exit; }
+    throw error;
+  }
+}
+
+async function settle<T>(promise: Promise<T>, timeout: number): Promise<T | 'still running'> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([promise, new Promise<'still running'>((resolve) => { timer = setTimeout(() => { resolve('still running'); }, timeout); })])
+    .finally(() => { clearTimeout(timer); });
+}
+
+it.runIf(windows).each([
+  { abort: 'ignore', grandchild: 'shell' },
+  { abort: 'honor', grandchild: 'detached' },
+] as const)('stops a child and a $grandchild grandchild after IPC loss without a host (abort: $abort)', async ({ abort, grandchild }) => {
+  const configDirectory = await mkdtemp(join(tmpdir(), 'takt-test-global-'));
+  let tree: WindowsTree | undefined;
+  try {
+    tree = await startWindowsTree(configDirectory, { abort, grandchild, relay: false });
+    expect(tree.descendants).toHaveLength(2);
+    expect(tree.descendants.every(isProcessRunning)).toBe(true);
+    // ホストの代わりのこの試験は、切断の後にツリーを止めない。
+    tree.child.disconnect();
+    expect(await settle(tree.exit, exitTimeout)).toEqual({ code: 1, signal: null });
+    const descendants = tree.descendants;
+    await vi.waitFor(() => { expect(descendants.filter(isProcessRunning)).toEqual([]); }, { timeout: 1_000, interval: 50 });
+  } finally {
+    if (tree !== undefined) {
+      if (tree.child.exitCode === null && tree.child.signalCode === null) { tree.child.kill('SIGKILL'); await tree.exit; }
+      for (const descendant of tree.descendants.reverse()) killQuietly(descendant);
+    }
+    // 止めた直後の孫が作業ディレクトリをまだ掴んでいることがある。
+    await rm(configDirectory, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  }
+}, scaledMs(50_000));
+
+it.runIf(windows)('stops the turn, a child and a shell grandchild when the host process is killed', async () => {
+  const configDirectory = await mkdtemp(join(tmpdir(), 'takt-test-global-'));
+  let tree: WindowsTree | undefined;
+  try {
+    tree = await startWindowsTree(configDirectory, { abort: 'ignore', grandchild: 'shell', relay: true });
+    const processes = [tree.turn, ...tree.descendants];
+    expect(processes.every(isProcessRunning)).toBe(true);
+    tree.child.kill('SIGKILL');
+    await tree.exit;
+    await vi.waitFor(() => { expect(processes.filter(isProcessRunning)).toEqual([]); }, { timeout: exitTimeout, interval: 50 });
+  } finally {
+    if (tree !== undefined) {
+      if (tree.child.exitCode === null && tree.child.signalCode === null) { tree.child.kill('SIGKILL'); await tree.exit; }
+      for (const pid of [tree.turn, ...tree.descendants].reverse()) killQuietly(pid);
+    }
+    await rm(configDirectory, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  }
+}, scaledMs(50_000));
+
 it('the real host stops the turn and its descendants on shutdown', async () => {
   const configDirectory = await mkdtemp(join(tmpdir(), 'takt-turn-host-'));
   const started = deferred<void>();
@@ -333,12 +436,12 @@ it('the real host stops the turn and its descendants on shutdown', async () => {
   } });
   const originalNodeOptions = process.env.NODE_OPTIONS;
   const originalAbort = process.env.TAKT_TEST_TURN_ABORT;
-  const originalGrandchild = process.env.TAKT_TEST_TURN_SPAWNS_GRANDCHILD;
+  const originalGrandchild = process.env.TAKT_TEST_TURN_GRANDCHILD;
   const originalDelayedChildShutdown = process.env.TAKT_TEST_TURN_DELAYED_CHILD_SHUTDOWN;
   try {
     process.env.NODE_OPTIONS = `--import=${tsxLoader} --import=${replaceWithDescendantSpawningBusiness}`;
     process.env.TAKT_TEST_TURN_ABORT = 'honor';
-    process.env.TAKT_TEST_TURN_SPAWNS_GRANDCHILD = windows ? '1' : '0';
+    process.env.TAKT_TEST_TURN_GRANDCHILD = windows ? 'node' : '';
     process.env.TAKT_TEST_TURN_DELAYED_CHILD_SHUTDOWN = windows ? '0' : '1';
     host.start(turnStart(), new AbortController().signal);
     const timer = new AbortController();
@@ -381,7 +484,7 @@ it('the real host stops the turn and its descendants on shutdown', async () => {
   } finally {
     for (const [key, value] of [
       ['NODE_OPTIONS', originalNodeOptions], ['TAKT_TEST_TURN_ABORT', originalAbort],
-      ['TAKT_TEST_TURN_SPAWNS_GRANDCHILD', originalGrandchild],
+      ['TAKT_TEST_TURN_GRANDCHILD', originalGrandchild],
       ['TAKT_TEST_TURN_DELAYED_CHILD_SHUTDOWN', originalDelayedChildShutdown],
     ]) {
       if (value === undefined) delete process.env[key!];
