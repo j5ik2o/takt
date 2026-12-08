@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   assertPathSegmentsAreSafe,
@@ -137,7 +137,7 @@ describe('canonicalizeExistingPath missing-vs-error contract', () => {
       throw Object.assign(new Error('missing'), { code: 'ENOENT' });
     });
     try {
-      expect(canonicalizeExistingPath('/does/not/exist/anywhere')).toBe('/does/not/exist/anywhere');
+      expect(canonicalizeExistingPath('/does/not/exist/anywhere')).toBe(resolve('/does/not/exist/anywhere'));
     } finally {
       spy.mockRestore();
     }
