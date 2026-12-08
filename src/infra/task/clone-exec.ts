@@ -3,7 +3,6 @@ import * as path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { createLogger, getErrorMessage, guardChildProcessStreams } from '../../shared/utils/index.js';
 import {
-  toCloneBaseRef,
   toLocalBranchRef,
   toPullRequestBaseRef,
   toRemoteTrackingBranchRef,
@@ -220,33 +219,31 @@ export async function fetchRemoteBranchIntoIsolatedCloneAbortable(
   }
 }
 
-export function fetchBaseBranchIntoIsolatedClone(projectDir: string, clonePath: string, branch: string): void {
+export function fetchCommitIntoIsolatedClone(projectDir: string, clonePath: string, commit: string): void {
   try {
     runIsolatedGitCommandSync(clonePath, [
       'fetch',
-      '--force',
       '--no-write-fetch-head',
       projectDir,
-      `${toRemoteTrackingBranchRef(branch)}:${toCloneBaseRef(branch)}`,
+      commit,
     ]);
   } catch {
     throw new Error(REMOTE_BRANCH_FETCH_FAILED_MESSAGE);
   }
 }
 
-export async function fetchBaseBranchIntoIsolatedCloneAbortable(
+export async function fetchCommitIntoIsolatedCloneAbortable(
   projectDir: string,
   clonePath: string,
-  branch: string,
+  commit: string,
   abortSignal?: AbortSignal,
 ): Promise<void> {
   try {
     await runIsolatedGitCommandAbortable(clonePath, [
       'fetch',
-      '--force',
       '--no-write-fetch-head',
       projectDir,
-      `${toRemoteTrackingBranchRef(branch)}:${toCloneBaseRef(branch)}`,
+      commit,
     ], abortSignal);
   } catch (err) {
     if (isTaskAbortError(err)) {

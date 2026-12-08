@@ -1,30 +1,10 @@
 import { describe, expect, it } from 'vitest';
-
-type PathPlatform = 'win32' | 'posix';
-
-interface ParsedCanonicalPath {
-  readonly platform: PathPlatform;
-  readonly rootKey: string;
-  readonly segments: readonly string[];
-}
-
-interface CanonicalizePathOptions {
-  readonly platform?: PathPlatform;
-  readonly realpathNative?: (targetPath: string) => string;
-}
-
-interface CanonicalPathBoundaryModule {
-  parseCanonicalPath(canonicalPath: string, platform?: PathPlatform): ParsedCanonicalPath | null;
-  isCanonicalPathInside(canonicalTarget: string, canonicalRoot: string, platform?: PathPlatform): boolean;
-  isSameCanonicalPath(canonicalLeft: string, canonicalRight: string, platform?: PathPlatform): boolean;
-  canonicalizePathWithExistingAncestor(targetPath: string, options?: CanonicalizePathOptions): string | null;
-}
-
-const pathBoundaryModulePath: string = '../shared/utils/pathBoundary.js';
-
-async function loadCanonicalPathBoundary(): Promise<CanonicalPathBoundaryModule> {
-  return await import(/* @vite-ignore */ pathBoundaryModulePath) as CanonicalPathBoundaryModule;
-}
+import {
+  canonicalizePathWithExistingAncestor,
+  isCanonicalPathInside,
+  isSameCanonicalPath,
+  parseCanonicalPath,
+} from '../shared/utils/pathBoundary.js';
 
 function createEnoentError(targetPath: string): NodeJS.ErrnoException {
   const error = new Error(`ENOENT: no such file or directory, realpath '${targetPath}'`) as NodeJS.ErrnoException;
@@ -32,7 +12,7 @@ function createEnoentError(targetPath: string): NodeJS.ErrnoException {
   return error;
 }
 
-describe('canonical path boundary (Issue #262 Tier 1: Windows win32)', () => {
+describe('canonical path boundary (Windows win32)', () => {
   it.each([
     { id: 'W-01', target: 'C:\\cs\\repo\\secret', root: 'C:\\cs\\Repo', expected: false, note: 'NTFS case-sensitive descendant mismatch' },
     { id: 'W-02', target: 'C:\\cs\\repo', root: 'C:\\cs\\Repo', expected: false, note: 'NTFS case-sensitive same-level mismatch' },
@@ -56,15 +36,11 @@ describe('canonical path boundary (Issue #262 Tier 1: Windows win32)', () => {
     { id: 'W-19', target: '\\\\host\\b\\x', root: '\\\\host\\a', expected: false, note: 'different UNC share rejected' },
     { id: 'W-20a', target: 'C:\\cs\\Repo\\sub\n', root: 'C:\\cs\\Repo', expected: false, note: 'newline control character rejected' },
     { id: 'W-20b', target: 'C:\\cs\\Repo\0', root: 'C:\\cs\\Repo', expected: false, note: 'NUL character rejected' },
-  ])('$id: $note', async ({ target, root, expected }) => {
-    const { isCanonicalPathInside } = await loadCanonicalPathBoundary();
-
+  ])('$id: $note', ({ target, root, expected }) => {
     expect(isCanonicalPathInside(target, root, 'win32')).toBe(expected);
   });
 
-  it('W-02 / W-05: isSameCanonicalPath normalizes drive letter and extended-length prefix without folding segment case', async () => {
-    const { isSameCanonicalPath } = await loadCanonicalPathBoundary();
-
+  it('normalizes drive letter and extended-length prefix without folding segment case in isSameCanonicalPath', () => {
     expect(isSameCanonicalPath('c:\\cs\\Repo', 'C:\\cs\\Repo', 'win32')).toBe(true);
     expect(isSameCanonicalPath('\\\\?\\C:\\cs\\Repo', 'C:\\cs\\Repo', 'win32')).toBe(true);
     expect(isSameCanonicalPath('\\\\HOST\\Share\\Repo', '\\\\host\\share\\Repo', 'win32')).toBe(true);
@@ -73,7 +49,7 @@ describe('canonical path boundary (Issue #262 Tier 1: Windows win32)', () => {
   });
 });
 
-describe('canonical path boundary (Issue #262 Tier 1: POSIX)', () => {
+describe('canonical path boundary (POSIX)', () => {
   it.each([
     { id: 'P-01a', target: '/work/root', root: '/work/root', expected: true, note: 'same path' },
     { id: 'P-01b', target: '/foo', root: '/', expected: true, note: 'direct child under POSIX root' },
@@ -84,17 +60,13 @@ describe('canonical path boundary (Issue #262 Tier 1: POSIX)', () => {
     { id: 'P-02b', target: '/work/root-other', root: '/work/root', expected: false, note: 'sibling prefix mismatch' },
     { id: 'P-02c', target: '/work', root: '/work/root', expected: false, note: 'parent directory' },
     { id: 'P-02d', target: '/work/root\0/sub', root: '/work/root', expected: false, note: 'NUL character rejected on POSIX' },
-  ])('$id: $note', async ({ target, root, expected }) => {
-    const { isCanonicalPathInside } = await loadCanonicalPathBoundary();
-
+  ])('$id: $note', ({ target, root, expected }) => {
     expect(isCanonicalPathInside(target, root, 'posix')).toBe(expected);
   });
 });
 
-describe('parseCanonicalPath contract (m-1)', () => {
-  it('returns ParsedCanonicalPath for valid canonical Windows and POSIX paths', async () => {
-    const { parseCanonicalPath } = await loadCanonicalPathBoundary();
-
+describe('parseCanonicalPath contract', () => {
+  it('returns ParsedCanonicalPath for valid canonical Windows and POSIX paths', () => {
     expect(parseCanonicalPath('c:\\cs\\Repo\\sub', 'win32')).toEqual({
       platform: 'win32',
       rootKey: 'C:',
@@ -126,17 +98,13 @@ describe('parseCanonicalPath contract (m-1)', () => {
     { label: 'relative POSIX path', input: 'work/root', platform: 'posix' as const },
     { label: 'POSIX dot-dot segment', input: '/work/../etc', platform: 'posix' as const },
     { label: 'POSIX NUL character', input: '/work/root\0', platform: 'posix' as const },
-  ])('returns null for invalid path: $label', async ({ input, platform }) => {
-    const { parseCanonicalPath } = await loadCanonicalPathBoundary();
-
+  ])('returns null for invalid path: $label', ({ input, platform }) => {
     expect(parseCanonicalPath(input, platform)).toBeNull();
   });
 });
 
-describe('canonicalizePathWithExistingAncestor (m-2)', () => {
-  it('resolves longest existing ancestor and appends safe missing segments on win32', async () => {
-    const { canonicalizePathWithExistingAncestor, isCanonicalPathInside } = await loadCanonicalPathBoundary();
-
+describe('canonicalizePathWithExistingAncestor', () => {
+  it('resolves longest existing ancestor and appends safe missing segments on win32', () => {
     const realpathNative = (targetPath: string): string => {
       if (targetPath === 'C:\\cs\\repo') return 'C:\\cs\\repo';
       if (targetPath === 'c:\\work\\repo') return 'C:\\Work\\Repo';
@@ -158,9 +126,7 @@ describe('canonicalizePathWithExistingAncestor (m-2)', () => {
     expect(isCanonicalPathInside(normalMissing!, 'C:\\Work\\Repo', 'win32')).toBe(true);
   });
 
-  it('returns null when no ancestor exists', async () => {
-    const { canonicalizePathWithExistingAncestor } = await loadCanonicalPathBoundary();
-
+  it('returns null when no ancestor exists', () => {
     const result = canonicalizePathWithExistingAncestor('Z:\\nonexistent\\dir', {
       platform: 'win32',
       realpathNative: (targetPath) => {
@@ -187,9 +153,7 @@ describe('canonicalizePathWithExistingAncestor (m-2)', () => {
     { label: 'invalid char |', target: 'C:\\cs\\Repo\\bad|name' },
     { label: 'invalid char ?', target: 'C:\\cs\\Repo\\bad?name' },
     { label: 'invalid char *', target: 'C:\\cs\\Repo\\bad*name' },
-  ])('rejects invalid non-existent trailing segment on win32: $label', async ({ target }) => {
-    const { canonicalizePathWithExistingAncestor } = await loadCanonicalPathBoundary();
-
+  ])('rejects invalid non-existent trailing segment on win32: $label', ({ target }) => {
     const result = canonicalizePathWithExistingAncestor(target, {
       platform: 'win32',
       realpathNative: (targetPath) => {
@@ -201,9 +165,7 @@ describe('canonicalizePathWithExistingAncestor (m-2)', () => {
     expect(result).toBeNull();
   });
 
-  it('allows non-NUL control characters in POSIX paths and missing segments while rejecting NUL', async () => {
-    const { canonicalizePathWithExistingAncestor, isCanonicalPathInside } = await loadCanonicalPathBoundary();
-
+  it('allows non-NUL control characters in POSIX paths and missing segments while rejecting NUL', () => {
     const realpathNative = (targetPath: string): string => {
       if (targetPath === '/work/unsafe\x07project') return '/work/unsafe\x07project';
       if (targetPath === '/work/line\nbreak') return '/work/line\nbreak';
