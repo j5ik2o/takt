@@ -27,10 +27,10 @@ function displayRanges(text: string): SensitiveRange[] {
 }
 
 let cachedSecrets: readonly string[] | undefined;
-let cachedSpellings: string[] = [];
+let cachedSpellings: readonly string[] = [];
 
 /** The three spellings of an execution secret, as `redactExecutionSecrets` writes them (5.10). */
-export function executionSecretSpellings(secrets: readonly string[]): string[] {
+export function executionSecretSpellings(secrets: readonly string[]): readonly string[] {
   if (secrets.length === 0) return [];
   if (cachedSecrets !== undefined && cachedSecrets.length === secrets.length
     && cachedSecrets.every((s, i) => s === secrets[i])) return cachedSpellings;

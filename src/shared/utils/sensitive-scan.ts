@@ -1,13 +1,3 @@
-// Prototype (proto/redaction-proto-rewrite, not for merge): one scan that reads credentials.
-//
-// The text is read once from the left. Each reader starts at its own trigger (a key-character run,
-// `://`, `?`/`&`, `Bearer`, a known token prefix, a PEM header) and reads its value with a small
-// grammar. Every reader adds ranges to one union: no reader skips, clips or reorders another, so
-// reading more can only hide more (a key that is the user of a URL is read as a key as well).
-//
-// What each value-bearing reader found is collected, and every later or earlier occurrence of a
-// collected value (4 characters or more) is hidden as well (#214).
-
 // The new reading of docs/design/redaction-rewrite.md 3: one scan that reads credentials.
 //
 // The text is read once from the left. Each reader starts at its own trigger (a key-character run,

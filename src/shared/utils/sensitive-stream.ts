@@ -161,6 +161,8 @@ interface LastRead {
   readonly open: OpenConstruct | undefined;
   /** A line end was kept only because the window ended with the start of a value that holds a line end (5.3, 4). */
   readonly heldByPrefix: boolean;
+  /** A line end was kept because an `any`-closer open construct started before it (non-newline writes can resolve it). */
+  readonly heldByAnyOpen: boolean;
   /** The substring values and the execution secrets of that read (`holdValues`). */
   readonly holdKey: string;
   /** The open quote of the glued word the open construct waits in. */
@@ -224,11 +226,7 @@ export class SensitiveTextStream {
 
   private read(prefix: boolean): ScanResult {
     const key = prefix ? 'prefix' : 'whole';
-    if (this.reads[key] !== undefined) return this.reads[key];
-    if (!prefix && this.reads.prefix !== undefined && this.reads.prefix.open === undefined) {
-      return (this.reads.whole = this.reads.prefix);
-    }
-    this.reads[key] = scanSensitiveText(this.pending, { ...(prefix ? { prefix } : {}), ...(this.start === undefined ? {} : { from: this.start }) });
+    this.reads[key] ??= scanSensitiveText(this.pending, { ...(prefix ? { prefix } : {}), ...(this.start === undefined ? {} : { from: this.start }) });
     return this.reads[key];
   }
 
@@ -313,18 +311,42 @@ export class SensitiveTextStream {
     const carry = this.committed - this.head;
     const pending = this.pending;
     const read = this.read(true);
-    const held = [...this.known, ...read.values, ...substrings, ...executionSecretSpellings(getExecutionSecrets())]
-      .filter((value) => LINE_END_IN_VALUE.test(value));
     let heldByPrefix = false;
+    let heldByAnyOpen = false;
     let found: number | undefined;
+    let uniqueHeld: string[] | undefined;
+    let heldOccurrences: SensitiveRange[] | undefined;
+    let minPrefixStart = Number.POSITIVE_INFINITY;
+    const initHeld = (): void => {
+      if (uniqueHeld !== undefined) return;
+      const seen = new Set<string>();
+      const push = (values: Iterable<string>): void => {
+        for (const value of values) if (LINE_END_IN_VALUE.test(value)) seen.add(value);
+      };
+      push(this.known);
+      push(read.values);
+      push(substrings);
+      push(executionSecretSpellings(getExecutionSecrets()));
+      uniqueHeld = [...seen];
+      heldOccurrences = [];
+      for (const value of uniqueHeld) {
+        for (const range of occurrences(window, value)) heldOccurrences.push(range);
+        const longest = prefixLengthsAtEnd(window, value)[0];
+        if (longest !== undefined) minPrefixStart = Math.min(minPrefixStart, window.length - longest);
+      }
+    };
     for (let at = pending.lastIndexOf('\n'); at >= 0; at = at === 0 ? -1 : pending.lastIndexOf('\n', at - 1)) {
       const length = at + 1;
       const cut = carry + length;
-      if (read.open !== undefined && length > read.open.start) continue;
+      if (read.open !== undefined && length > read.open.start) {
+        if (read.open.closer.kind === 'any') heldByAnyOpen = true;
+        continue;
+      }
       if (read.findings.some(({ span }) => span.start < length && length < span.end)) continue;
       if (!this.cuts.has(this.head + cut)) continue;
-      if (held.some((value) => occurrences(window, value).some((range) => range.start < cut && cut < range.end))) continue;
-      if (held.some((value) => prefixLengthsAtEnd(window, value).some((size) => window.length - size < cut))) {
+      initHeld();
+      if (heldOccurrences!.some((range) => range.start < cut && cut < range.end)) continue;
+      if (minPrefixStart < cut) {
         heldByPrefix = true;
         continue;
       }
@@ -333,8 +355,7 @@ export class SensitiveTextStream {
     }
     const quote = read.open === undefined ? undefined : openQuoteOf(read.open);
     let prefixMatch: PrefixMatch | undefined;
-    if (heldByPrefix && found === undefined && carry === 0 && held.length > 0) {
-      const uniqueHeld = [...new Set(held)];
+    if (heldByPrefix && found === undefined && carry === 0 && uniqueHeld !== undefined && uniqueHeld.length > 0) {
       prefixMatch = {
         matchers: uniqueHeld.map((value) => ({ value, failure: buildFailure(value), matched: 0 })),
         cuts: [],
@@ -343,7 +364,7 @@ export class SensitiveTextStream {
       };
       feedPrefixMatch(prefixMatch, pending, 0);
     }
-    this.last = { scanned: pending.length, open: read.open, heldByPrefix, holdKey, quote, prefixMatch };
+    this.last = { scanned: pending.length, open: read.open, heldByPrefix, heldByAnyOpen, holdKey, quote, prefixMatch };
     this.cutsSinceRead = [];
     return found;
   }
@@ -361,6 +382,7 @@ export class SensitiveTextStream {
     const fresh = this.slice(this.committed + last.scanned);
     const open = last.open;
     if (open?.closer.kind === 'laterQuote' && fresh.includes(open.closer.quote)) return true;
+    if (last.heldByAnyOpen) return true;
     if (last.heldByPrefix) {
       const pm = last.prefixMatch;
       if (pm === undefined) return true;
