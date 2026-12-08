@@ -82,7 +82,12 @@ interface TreeModules {
   };
   value: { sanitizeSensitiveTextWithKnownValues(text: string, source: unknown): string };
   stream: {
-    SensitiveTextStreamBuffer: new () => {
+    SensitiveTextStream?: new () => {
+      write(text: string, source: unknown, substringValues?: readonly string[]): Commit;
+      flush(source: unknown, substringValues?: readonly string[]): Commit;
+      preview(source: unknown): string;
+    };
+    SensitiveTextStreamBuffer?: new () => {
       write(text: string, source: unknown, substringValues?: readonly string[]): Commit;
       flush(source: unknown, substringValues?: readonly string[]): Commit;
       preview(source: unknown): string;
@@ -113,9 +118,11 @@ export function previewTail(masked: string): string {
   return bytes.subarray(start).toString('utf8');
 }
 
-/** The current stream (the frozen copy of 337062193's stream): `SensitiveTextStreamBuffer` commits and previews. */
+/** `SensitiveTextStream` commits and previews (falling back to the frozen `SensitiveTextStreamBuffer` for e626). */
 function bufferStream(m: TreeModules): GateStream {
-  const buffer = new m.stream.SensitiveTextStreamBuffer();
+  const Stream = m.stream.SensitiveTextStream ?? m.stream.SensitiveTextStreamBuffer;
+  if (Stream === undefined) throw new RigError('sensitive-stream.ts exports neither SensitiveTextStream nor SensitiveTextStreamBuffer');
+  const buffer = new Stream();
   let pending = '';
   const commit = (c: Commit): Commit => {
     if (!pending.startsWith(c.text)) throw new RigError('a commit is not the head of the pending text');

@@ -2,7 +2,7 @@ import fc from 'fast-check';
 import { scaledMs } from '../../scripts/test-time-factor.mjs';
 import { describe, expect, it } from 'vitest';
 import { normalizeToolResultText, toolResultSensitiveValues } from '../shared/tool-activity/sanitize.js';
-import { SensitiveTextStreamBuffer } from '../shared/utils/sensitive-stream.js';
+import { SensitiveTextStream } from '../shared/utils/sensitive-stream.js';
 import {
   BoundedSensitiveValues,
   MAX_TRACKED_SENSITIVE_SINGLE_VALUE_BYTES,
@@ -156,7 +156,7 @@ describe('bounded sensitive values: the legacy bound is the previous bound (#151
 
   it('repacks the stream values by origin', () => {
     fc.assert(fc.property(leakText.chain((text) => chunksOf(text)), (chunks) => {
-      const current = new SensitiveTextStreamBuffer();
+      const current = new SensitiveTextStream();
       const previous = new legacyStream.SensitiveTextStreamBuffer();
       for (const chunk of chunks) {
         current.write(chunk, undefined);

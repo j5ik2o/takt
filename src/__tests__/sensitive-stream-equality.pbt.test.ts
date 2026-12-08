@@ -2,7 +2,7 @@ import fc from 'fast-check';
 import { scaledMs } from '../../scripts/test-time-factor.mjs';
 import { describe, expect, it } from 'vitest';
 import { responseBoundaryRanges } from '../infra/deepseek-harness/client.js';
-import { createSensitiveTextStreamRedactor, SensitiveTextStreamBuffer } from '../shared/utils/sensitive-stream.js';
+import { createSensitiveTextStreamRedactor, SensitiveTextStream } from '../shared/utils/sensitive-stream.js';
 import { createBoundedSensitiveValues, type BoundedSensitiveValues } from '../shared/utils/sensitive-value.js';
 import { legacyResponseBoundaryRanges } from './helpers/legacy-deepseek-boundary.js';
 import * as legacyStream from './helpers/legacy-sensitive-stream.js';
@@ -86,9 +86,9 @@ function expectSameTracking(current: BoundedSensitiveValues, previous: legacyVal
 }
 
 describe('the stream is the previous stream (#151, first PR)', () => {
-  it('SensitiveTextStreamBuffer: the same commits, previews and tracked values', () => {
+  it('SensitiveTextStream: the same commits, previews and tracked values', () => {
     fc.assert(fc.property(operations, (steps) => {
-      const current = new SensitiveTextStreamBuffer();
+      const current = new SensitiveTextStream();
       const previous = new legacyStream.SensitiveTextStreamBuffer();
       for (const step of steps) {
         if (step.kind === 'write') {

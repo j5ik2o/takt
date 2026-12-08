@@ -4,7 +4,7 @@ import {
   MAX_TRACKED_SENSITIVE_VALUES, MAX_TRACKED_SENSITIVE_VALUE_BYTES, sanitizeSensitiveText,
   sanitizeSensitiveTextWithKnownValues, sanitizeSensitiveValue, sanitizeSensitiveValueWithKnownValues,
 } from '../shared/utils/sensitiveText.js';
-import { SensitiveTextStreamBuffer, maskSensitiveTextChunks } from '../shared/utils/sensitive-stream.js';
+import { SensitiveTextStream, maskSensitiveTextChunks } from '../shared/utils/sensitive-stream.js';
 import { maskSensitiveRanges } from '../shared/utils/sensitive-text.js';
 import { scenarioText, secretFragmentsIn, splitSecretScenarios } from './helpers/split-secret-scenarios.js';
 
@@ -64,7 +64,7 @@ describe('sensitiveText', () => {
   });
 
   it('masks every line of a held quoted value in its provisional preview before the closing quote arrives', () => {
-    const buffer = new SensitiveTextStreamBuffer();
+    const buffer = new SensitiveTextStream();
     expect(buffer.write('token="first-private\nsecond-private', {}).text).toBe('');
     expect(buffer.preview({})).toBe('token="[REDACTED]');
     expect(buffer.write('\nlast-private', {}).text).toBe('');
@@ -166,7 +166,7 @@ describe('sensitiveText', () => {
   });
 
   it('provides a replacement-only masked preview without registering provisional candidates', () => {
-    const buffer = new SensitiveTextStreamBuffer();
+    const buffer = new SensitiveTextStream();
     const source = { token: 'opaque-value' };
     expect(buffer.write('ready\nopaque-', source).text).toBe('ready\n');
     expect(buffer.preview(source)).toBe('[REDACTED]');
@@ -177,7 +177,7 @@ describe('sensitiveText', () => {
   });
 
   it('masks complete key/value forms and earlier echoes in a provisional line', () => {
-    const buffer = new SensitiveTextStreamBuffer();
+    const buffer = new SensitiveTextStream();
     buffer.write('opaque-value password=opaque-value', {});
     expect(buffer.preview({})).toBe('[REDACTED] password=[REDACTED]');
     expect(buffer.sensitiveValues.values.size).toBe(0);
@@ -191,13 +191,13 @@ describe('sensitiveText', () => {
     [['Bearer private', 'private'], 'Authorization: Bearer private', 'Authorization: [REDACTED]'],
     [['opaque echo private', 'private'], 'token=opaque echo private next', 'token=[REDACTED] next'],
   ] as const)('masks preview matches and proper suffix prefixes for %j', (values, text, expected) => {
-    const buffer = new SensitiveTextStreamBuffer();
+    const buffer = new SensitiveTextStream();
     buffer.write(text, { token: values });
     expect(buffer.preview({})).toBe(expected);
   });
 
   it('bounds the masked preview to the last 8KiB without splitting UTF-8 or consuming the pending line', () => {
-    const buffer = new SensitiveTextStreamBuffer();
+    const buffer = new SensitiveTextStream();
     const text = 'omitted-head ' + 'あ'.repeat(3000) + ' tail opaque-';
     buffer.write(text, { token: 'opaque-value' });
     const preview = buffer.preview({});
@@ -209,7 +209,7 @@ describe('sensitiveText', () => {
   });
 
   it.each(['complete', 'prefix', 'assignment'] as const)('keeps a %s secret masked when it is longer than the preview', (kind) => {
-    const buffer = new SensitiveTextStreamBuffer();
+    const buffer = new SensitiveTextStream();
     const value = 'opaque-' + 'q'.repeat(9500);
     if (kind === 'assignment') buffer.write('password=' + value.slice(0, 9000), {});
     else buffer.write(value.slice(0, 9000), { token: kind === 'complete' ? value.slice(0, 9000) : value });
@@ -217,7 +217,7 @@ describe('sensitiveText', () => {
   });
 
   it('masks a known prefix split inside a UTF-16 surrogate pair before encoding the preview', () => {
-    const buffer = new SensitiveTextStreamBuffer();
+    const buffer = new SensitiveTextStream();
     buffer.write('prefix-\ud83d', { token: 'prefix-😀-private' });
     expect(buffer.preview({})).toBe('[REDACTED]');
     buffer.write('\ude00-private', {});
@@ -225,13 +225,13 @@ describe('sensitiveText', () => {
   });
 
   it('keeps a PEM preview masked when its opening marker is outside the 8KiB window', () => {
-    const buffer = new SensitiveTextStreamBuffer();
+    const buffer = new SensitiveTextStream();
     buffer.write('-----BEGIN PRIVATE KEY-----\n' + 'Q'.repeat(20000), {});
     expect(buffer.preview({})).toBe('[REDACTED]');
   });
 
   it('keeps text and thinking ownership while committing a masked whole line', () => {
-    const buffer = new SensitiveTextStreamBuffer();
+    const buffer = new SensitiveTextStream();
     expect(buffer.write('echo opaque-', {}).text).toBe('');
     const commit = buffer.write('value password=opaque-value\n', {});
     const chunks = maskSensitiveTextChunks(commit, [
@@ -242,7 +242,7 @@ describe('sensitiveText', () => {
   });
 
   it('retains scoped substring matching for configured short values', () => {
-    const buffer = new SensitiveTextStreamBuffer();
+    const buffer = new SensitiveTextStream();
     expect(buffer.write('xab', { token: 'abc' }, ['abc']).text).toBe('');
     const commit = buffer.write('cx\n', {}, ['abc']);
     expect(maskSensitiveRanges(commit.text, commit.ranges)).toBe('x[REDACTED]x\n');
