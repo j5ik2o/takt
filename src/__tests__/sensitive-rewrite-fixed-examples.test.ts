@@ -117,6 +117,8 @@ describe('S-preview covers flush when e626 collects embedded values from pending
   it.each<[string, string]>([
     ['nested quoted key value', `'token': Bearer x{"password":"{"password"`],
     ['partial glued word after escaped quote', `--password ""FAKE_PASS`],
+    ['proxy-auth + bearer prefix derived via shadow collect (rnd-8697 shape)', ` FAKE_PREFIX-Proxy-Authorization: Basic token: Authorization: B`],
+    ['chained auth headers derived via shadow collect (random-20261128#39757 shape)', ` Authorization: Bearer --password=Authorization: Bearer Authorization: B`],
   ])('preview hides at least what an immediate flush hides: %s', (_name, input) => {
     const live = createSensitiveTextStreamRedactor();
     const copy = createSensitiveTextStreamRedactor();

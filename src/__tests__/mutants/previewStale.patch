@@ -10,15 +10,15 @@ index 1111111..2222222 100644
    private last: LastRead | undefined;
    /** Reads of the current pending, dropped whenever pending or the scanner state changes. */
    private reads: { prefix?: ScanResult; whole?: ScanResult } = {};
-@@ -467,6 +468,7 @@ export class SensitiveTextStream {
+@@ -480,6 +481,7 @@ export class SensitiveTextStream {
  
      const end = this.committed + length;
      this.previewRead = undefined;
 +    this.stalePreviewRanges = [];
-     if (forced) {
-       const state = scanSensitiveText(text, { prefix: true, ...(this.start === undefined ? {} : { from: this.start }) }).end;
+     if (forced && !complete) {
+       const state = (all ? this.read(true) : scanSensitiveText(text, { prefix: true, ...(this.start === undefined ? {} : { from: this.start }) })).end;
        this.start = state;
-@@ -546,7 +548,7 @@ export class SensitiveTextStream {
+@@ -565,7 +567,7 @@ export class SensitiveTextStream {
      const text = this.pending;
      this.sensitiveValues.collect(source);
      if (text.length > ALWAYS_PREVIEWED && this.previewRead !== undefined && text.length < 2 * this.previewRead) {
@@ -26,11 +26,12 @@ index 1111111..2222222 100644
 +      return sliceUtf8(maskSensitiveRanges(text, this.stalePreviewRanges), 0, SENSITIVE_PREVIEW_BYTES, true).content;
      }
      this.previewRead = text.length;
-     const carry = this.committed - this.head;
-@@ -572,6 +574,7 @@ export class SensitiveTextStream {
-       ...longestPrefixRanges(text, known),
-       ...clipped(shifted(previous, from), 0, text.length),
-     ];
+     const open = this.last !== undefined && this.last.scanned === text.length && !this.last.heldByPrefix
+@@ -594,6 +596,7 @@ export class SensitiveTextStream {
+         ...(carry > 0 ? longestPrefixRanges(text, known) : []),
+         ...clipped(shifted(previous, from), 0, text.length),
+       ];
+     }
 +    this.stalePreviewRanges = ranges;
      return sliceUtf8(maskSensitiveRanges(text, ranges), 0, SENSITIVE_PREVIEW_BYTES, true).content;
    }

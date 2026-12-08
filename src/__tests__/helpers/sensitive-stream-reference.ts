@@ -7,7 +7,7 @@
 import { getExecutionSecrets } from '../../shared/utils/execution-secrets.js';
 import type { SensitiveTextCommit } from '../../shared/utils/sensitive-stream.js';
 import { maskSensitiveRanges, type SensitiveRange } from '../../shared/utils/sensitive-text.js';
-import { createBoundedSensitiveValues, type BoundedSensitiveValues } from '../../shared/utils/sensitive-value.js';
+import { collectSensitiveStringValues, createBoundedSensitiveValues, type BoundedSensitiveValues } from '../../shared/utils/sensitive-value.js';
 import { sliceUtf8 } from '../../shared/utils/utf8.js';
 import * as e626 from './e626-sensitive-text.js';
 import * as legacy from './legacy-sensitive-text.js';
@@ -131,11 +131,10 @@ class ReferenceStream implements StreamLike<BoundedSensitiveValues> {
   }
 
   /** The ranges of 5.2 on the window; `atEnd` adds the cut prefixes of a forced cut and of a flush. */
-  private windowRanges(substrings: readonly string[], atEnd: boolean, complete = false, extraKnown?: Iterable<string>): SensitiveRange[] {
+  private windowRanges(substrings: readonly string[], atEnd: boolean, complete = false, knownOverride?: Set<string>): SensitiveRange[] {
     const window = this.window;
     const carry = this.committed - this.head;
-    const known = this.known;
-    if (extraKnown !== undefined) for (const value of extraKnown) known.add(value);
+    const known = knownOverride ?? this.known;
     const read = this.read(false);
     for (const value of read.values) known.add(value);
     const secrets = spellings(getExecutionSecrets());
@@ -278,11 +277,17 @@ class ReferenceStream implements StreamLike<BoundedSensitiveValues> {
     const open = this.read(true).open;
     const shadow = this.written.slice(this.shadowStart);
     const known = this.known;
-    const inText = new Set<string>();
-    e626.collectEmbeddedSensitiveValues(pending, inText);
-    for (const value of inText) known.add(value);
-    const before = new Set(known);
-    legacy.collectEmbeddedSensitiveValues(shadow, before);
+    const inPending = new Set<string>();
+    e626.collectEmbeddedSensitiveValues(pending, inPending);
+    for (const value of inPending) known.add(value);
+    const shadowLegacy = this.shadowStart === this.committed ? inPending : new Set<string>();
+    if (shadow.length > 0) {
+      if (this.shadowStart !== this.committed) legacy.collectEmbeddedSensitiveValues(shadow, shadowLegacy);
+      if (shadowLegacy.size > 0) {
+        for (const value of collectSensitiveStringValues({ token: [...shadowLegacy] }).values) known.add(value);
+      }
+    }
+    const before = this.shadowStart === this.committed ? known : new Set([...known, ...shadowLegacy]);
     const previous = [
       ...legacy.sensitiveTextRanges(shadow, before),
       ...heldRanges(shadow),
@@ -290,7 +295,7 @@ class ReferenceStream implements StreamLike<BoundedSensitiveValues> {
     ];
     const from = this.shadowStart - this.committed;
     const ranges = [
-      ...clipped(this.windowRanges([], true, false, inText), carry, this.window.length),
+      ...clipped(this.windowRanges([], true, false, known), carry, this.window.length),
       ...(open === undefined ? [] : [{ start: open.valueStart, end: pending.length }]),
       ...longestPrefixRanges(pending, known),
       ...clipped(shifted(previous, from), 0, pending.length),

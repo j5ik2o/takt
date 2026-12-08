@@ -204,3 +204,62 @@ describe('P11: execution secrets are hidden on every path (5.10)', () => {
     }), runs);
   }, TIMEOUT);
 });
+
+describe('S-preview (#13.previewCoversFlush and #13.previewChangesCommit)', () => {
+  const headerAndKeyFragments = fc.array(
+    fc.constantFrom(
+      'Authorization: Bearer ',
+      'Proxy-Authorization: Basic ',
+      'Cookie: ',
+      'token: ',
+      '--password=',
+      '--password ""',
+      '{"password":"',
+      'FAKE_VAL ',
+      'B',
+      '"',
+      "'",
+      '\\',
+      NL,
+    ),
+    { minLength: 2, maxLength: 8 },
+  ).map((parts) => parts.join(''));
+
+  it('preview hides every character an immediate flush hides at every char boundary', () => {
+    fc.assert(fc.property(headerAndKeyFragments, (text) => {
+      const live = createSensitiveTextStreamRedactor();
+      const chars = [...text];
+      for (let i = 0; i < chars.length; i++) {
+        live.write(chars[i]!, undefined);
+        const preview = live.preview(undefined);
+        const copy = createSensitiveTextStreamRedactor();
+        for (let j = 0; j <= i; j++) copy.write(chars[j]!, undefined);
+        const flushed = copy.flush(undefined);
+        // After the same prefix of writes, preview must not reveal any character flush hides.
+        if (preview !== '') {
+          expect(shownMore(preview, flushed)).toBeUndefined();
+        }
+      }
+    }), { numRuns: Math.min(NUM_RUNS, 120), seed: runs.seed });
+  }, TIMEOUT);
+
+  it('calling preview after every write does not change commits or final flush', () => {
+    fc.assert(fc.property(shortScenario, (scenario) => {
+      const withPreview = currentSubject.create();
+      const withoutPreview = currentSubject.create();
+      for (const step of scenario.writes) {
+        const srcA = currentSubject.source(step.source);
+        const srcB = currentSubject.source(step.source);
+        const cA = withPreview.write(step.text, srcA, step.substrings);
+        withPreview.preview(srcA);
+        const cB = withoutPreview.write(step.text, srcB, step.substrings);
+        expect(masked(cA)).toBe(masked(cB));
+        expect(cA.text).toBe(cB.text);
+      }
+      const fA = withPreview.flush(currentSubject.source(scenario.flushSource), scenario.flushSubstrings);
+      const fB = withoutPreview.flush(currentSubject.source(scenario.flushSource), scenario.flushSubstrings);
+      expect(masked(fA)).toBe(masked(fB));
+      expect(fA.text).toBe(fB.text);
+    }), runs);
+  }, TIMEOUT);
+});

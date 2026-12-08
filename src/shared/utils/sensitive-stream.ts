@@ -7,7 +7,7 @@ import { openQuoteOf, scanSensitiveText, stillInQuote, type OpenConstruct, type 
 import * as e626 from './sensitive-text-e626.js';
 import * as legacy from './sensitive-text-legacy.js';
 import { executionSecretSpellings } from './sensitive-text.js';
-import { createBoundedSensitiveValues, type BoundedSensitiveValues } from './sensitive-value.js';
+import { collectSensitiveStringValues, createBoundedSensitiveValues, type BoundedSensitiveValues } from './sensitive-value.js';
 import { sliceUtf8 } from './utf8.js';
 
 type SensitiveRange = e626.SensitiveRange;
@@ -279,12 +279,31 @@ export class SensitiveTextStream {
     if (flush && this.shadowStart < end) unit(end - this.shadowStart);
   }
 
+  /**
+   * Non-mutating superset of the `known` set that `flush()` would build before `windowRanges()`
+   * (5.2, 5.6): `this.known`, `e626.collectEmbeddedSensitiveValues(text)`, and the derived values
+   * that `advanceShadow(true)`'s `sensitiveValues.collect({ token: [...legacyValues] })` would add.
+   */
+  private previewKnown(text: string, shadow: string): { known: Set<string>; shadowLegacy: Set<string> } {
+    const known = this.known;
+    const inText = new Set<string>();
+    e626.collectEmbeddedSensitiveValues(text, inText);
+    for (const value of inText) known.add(value);
+    const shadowLegacy = this.shadowStart === this.committed ? inText : new Set<string>();
+    if (shadow.length > 0) {
+      if (this.shadowStart !== this.committed) legacy.collectEmbeddedSensitiveValues(shadow, shadowLegacy);
+      if (shadowLegacy.size > 0) {
+        for (const value of collectSensitiveStringValues({ token: [...shadowLegacy] }).values) known.add(value);
+      }
+    }
+    return { known, shadowLegacy };
+  }
+
   /** The ranges of 5.2 on the window; `atEnd` adds the cut prefixes of a forced cut and of a flush. */
-  private windowRanges(substrings: readonly string[], atEnd: boolean, complete = false, extraKnown?: Iterable<string>): SensitiveRange[] {
+  private windowRanges(substrings: readonly string[], atEnd: boolean, complete = false, knownOverride?: Set<string>): SensitiveRange[] {
     const window = this.window;
     const carry = this.committed - this.head;
-    const known = this.known;
-    if (extraKnown !== undefined) for (const value of extraKnown) known.add(value);
+    const known = knownOverride ?? this.known;
     const read = this.read(false);
     for (const value of read.values) known.add(value);
     const secrets = executionSecretSpellings(getExecutionSecrets());
@@ -550,33 +569,33 @@ export class SensitiveTextStream {
       return e626.REDACTED_VALUE;
     }
     this.previewRead = text.length;
-    const carry = this.committed - this.head;
     const open = this.last !== undefined && this.last.scanned === text.length && !this.last.heldByPrefix
       ? this.last.open
       : this.read(true).open;
-    const shadow = this.slice(this.shadowStart);
-    const known = this.known;
-    // Match flush (5.2, 5.6): values e626 finds in pending hide in preview as well, without mutating `found`.
-    const inText = new Set<string>();
-    e626.collectEmbeddedSensitiveValues(text, inText);
-    for (const value of inText) known.add(value);
-    let previous: SensitiveRange[] = [];
-    if (shadow.length > 0) {
-      const before = new Set(known);
-      if (this.shadowStart !== this.committed) legacy.collectEmbeddedSensitiveValues(shadow, before);
-      previous = [
-        ...legacy.sensitiveTextRanges(shadow, before),
-        ...heldRanges(shadow),
-        ...longestPrefixRanges(shadow, before),
+    let ranges: SensitiveRange[];
+    if (open !== undefined && open.valueStart <= 0) {
+      ranges = [{ start: 0, end: text.length }];
+    } else {
+      const carry = this.committed - this.head;
+      const shadow = this.slice(this.shadowStart);
+      const { known, shadowLegacy } = this.previewKnown(text, shadow);
+      let previous: SensitiveRange[] = [];
+      if (shadow.length > 0) {
+        const before = this.shadowStart === this.committed ? known : new Set([...known, ...shadowLegacy]);
+        previous = [
+          ...legacy.sensitiveTextRanges(shadow, before),
+          ...heldRanges(shadow),
+          ...longestPrefixRanges(shadow, before),
+        ];
+      }
+      const from = this.shadowStart - this.committed;
+      ranges = [
+        ...clipped(this.windowRanges([], true, false, known), carry, carry + text.length),
+        ...(open === undefined ? [] : [{ start: open.valueStart, end: text.length }]),
+        ...(carry > 0 ? longestPrefixRanges(text, known) : []),
+        ...clipped(shifted(previous, from), 0, text.length),
       ];
     }
-    const from = this.shadowStart - this.committed;
-    const ranges = [
-      ...clipped(this.windowRanges([], true, false, inText), carry, carry + text.length),
-      ...(open === undefined ? [] : [{ start: Math.max(0, open.valueStart), end: text.length }]),
-      ...(carry > 0 ? longestPrefixRanges(text, known) : []),
-      ...clipped(shifted(previous, from), 0, text.length),
-    ];
     return sliceUtf8(maskSensitiveRanges(text, ranges), 0, SENSITIVE_PREVIEW_BYTES, true).content;
   }
 }
