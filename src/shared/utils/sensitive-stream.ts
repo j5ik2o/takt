@@ -577,8 +577,6 @@ export class SensitiveTextStream {
 }
 
 /** The previous name of the stream; DeepSeek and OpenCode now use SensitiveTextStream. */
-export const SensitiveTextStreamBuffer = SensitiveTextStream;
-export type SensitiveTextStreamBuffer = SensitiveTextStream;
 
 /** Preserve text/thinking ownership without moving text across provider channels. */
 export function maskSensitiveTextChunks<T extends { text: string }>(commit: SensitiveTextCommit, chunks: T[]): {
