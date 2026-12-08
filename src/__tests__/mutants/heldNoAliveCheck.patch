@@ -1,0 +1,22 @@
+diff --git a/src/shared/utils/sensitive-stream.ts b/src/shared/utils/sensitive-stream.ts
+index 1111111..2222222 100644
+--- a/src/shared/utils/sensitive-stream.ts
++++ b/src/shared/utils/sensitive-stream.ts
+@@ -384,15 +384,8 @@ export class SensitiveTextStream {
+     if (open?.closer.kind === 'laterQuote' && fresh.includes(open.closer.quote)) return true;
+     if (last.heldByAnyOpen) return true;
+     if (last.heldByPrefix) {
+-      const pm = last.prefixMatch;
+-      if (pm === undefined) return true;
+-      const pending = this.pending;
+-      feedPrefixMatch(pm, pending, pm.scanned);
+-      if (allCutsHeldByPrefix(pm, pending.length)) {
+-        this.last = { ...last, scanned: pending.length };
+-        return false;
+-      }
+-      return true;
++      this.last = { ...last, scanned: this.end - this.committed };
++      return false;
+     }
+     if (!fresh.includes('\n')) return false;
+     if (open === undefined) return true;

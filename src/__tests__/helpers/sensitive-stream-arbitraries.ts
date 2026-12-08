@@ -20,7 +20,7 @@ const every = (text: string, size: number): string[] => {
 
 const m1 = fc.tuple(secret, fc.constantFrom(NL, '\r\n', LS)).chain(([s, end]) => {
   const text = `password='a\\${end}--password=''a'${end}${s}'${NL}`;
-  return fc.constantFrom([text], lines(text));
+  return fc.constantFrom([text], lines(text), [`echo 'password: '${NL}`, `${s}'${NL}`]);
 });
 
 const f7 = secret.chain((s) => {
@@ -50,7 +50,10 @@ const longWrite = fc.tuple(secret, fc.constantFrom('password=', 'Authorization: 
   .map(([s, head]) => [`${'x '.repeat(5_100)}${head}${s} tail${NL}`]);
 
 const openThenLong = fc.tuple(secret, fc.constantFrom('password="', "--password='", 'Authorization: Bearer ', '{"token":"'))
-  .map(([s, head]) => [head, `${'v'.repeat(10_500)}`, `${s}${NL}`]);
+  .chain(([s, head]) => fc.constantFrom(
+    [head, `${'v'.repeat(10_500)}`, `${s}${NL}`],
+    [`password="a${'b'.repeat(7_990)}\\${NL}`, `" ok echo 'token: '${NL}line2${NL}${'v'.repeat(2_500)}`, `${'q'.repeat(17_000)}${s}'${NL}`],
+  ));
 
 const PEM_BEGIN = ['-----BEGIN', 'PRIVATE KEY-----'].join(' ');
 const PEM_END = ['-----END', 'PRIVATE KEY-----'].join(' ');
@@ -70,7 +73,10 @@ const pem = secret.chain((s) => {
 });
 
 /** Design 5.5: an open construct near the end of a long write without a line end. */
-const shadowAheadOpen = secret.map((s) => [`${'x '.repeat(4_000)}password="${'v'.repeat(3_000)}`, `${s}"${NL}`]);
+const shadowAheadOpen = secret.chain((s) => fc.constantFrom(
+  [`${'x '.repeat(4_000)}password="${'v'.repeat(3_000)}`, `${s}"${NL}`],
+  [`${'x '.repeat(4_000)}password=${'v'.repeat(3_000)}`, `-u u:${'q'.repeat(17_000)}${s}${NL}`],
+));
 
 /** Design 5.5: a line end the previous reading closes, after an open construct. */
 const shadowAheadClosed = secret.map((s) => [`${'x '.repeat(5_100)}password='a'"${NL}${'y '.repeat(10)}`, `${s}"${NL}`]);
@@ -146,14 +152,14 @@ export const SKIP_SHAPES = {
     .map((text, index): ReadWrite => (index === 0 ? { text, executionSecrets: [LONG_PEM] } : { text }))),
   /** The values a write masks change from write to write: fewer, then others. */
   changingValues: secret.map((s) => [
-    { text: `head${NL}${s}`, substrings: [`${s}${NL}tail`], executionSecrets: [`${s}${NL}tail`] },
-    { text: NL, substrings: [], executionSecrets: [] },
+    { text: `${s}${NL}ta`, substrings: [`${s}${NL}tail`], executionSecrets: [`${s}${NL}tail`] },
+    { text: 'i', substrings: [], executionSecrets: [] },
     { text: `more ${s}`, substrings: [s], executionSecrets: ['other-value'] },
     { text: `${NL}tail${NL}`, substrings: [], executionSecrets: [] },
   ] as ReadWrite[]),
   oddBackslashCut: secret.map((s) => texts([`password="${'v'.repeat(10_050)}\\`, '\\', `"${NL}`, `${s}${NL}`])),
   escapedQuoteCut: fc.tuple(secret, fc.constantFrom(1, 2, 3), fc.constantFrom('\\"', '\\\\"', '\\\\\\"'))
-    .map(([s, before, after]) => texts([`{"cmd":"login --token=\\"${'v'.repeat(10_050)}${'\\'.repeat(before)}`, `${after} ${s}\\""}${NL}`])),
+    .map(([s, before, after]) => texts([`{"cmd":"password=\\"${'v'.repeat(10_050)}${'\\'.repeat(before)}`, 'a', `${after} ok${NL}`, `${s}\\""}${NL}`])),
   laterQuote: secret.map((s) => texts([`{"cmd":"x password=\\"a\\""}${NL}${s}${NL}`, `more${NL}`, '"', `${NL}`])),
 } as const;
 

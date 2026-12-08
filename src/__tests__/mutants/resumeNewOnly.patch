@@ -1,0 +1,17 @@
+diff --git a/src/shared/utils/sensitive-stream.ts b/src/shared/utils/sensitive-stream.ts
+index 1111111..2222222 100644
+--- a/src/shared/utils/sensitive-stream.ts
++++ b/src/shared/utils/sensitive-stream.ts
+@@ -470,10 +470,8 @@ export class SensitiveTextStream {
+     if (forced) {
+       const state = scanSensitiveText(text, { prefix: true, ...(this.start === undefined ? {} : { from: this.start }) }).end;
+       this.start = state;
+-      this.second = this.shadowStart > end ? this.shadowStart : undefined;
+-      let head = this.head;
+-      for (const cut of this.cuts) if (cut <= end && cut > head) head = cut;
+-      this.head = head;
++      this.second = undefined;
++      this.head = end;
+     } else {
+       this.start = undefined;
+       this.second = undefined;
