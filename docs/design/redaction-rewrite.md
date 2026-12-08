@@ -914,27 +914,27 @@ DeepSeek の応答（`deepseek-harness/client.ts`）と OpenCode の応答（`Op
 
 `designWide`（16 steps・30,000・seed 1）では順に 1,385／1,150／12,818／254／465／16,416／15,509／1,704／965／1,704／11,181／110。READ-5 を受けて案2 に替えた後も、`wHeldSkipped` のほかは同じ数だった（2026-11-30）。どちらも READ-4 を受けた直しの後の数（2026-11-30）である。値の集合が減る手（write の約8回に1回）を足して乱択の分かれ方が変わり、`wSecretHeld` は `held` を接頭辞だけに狭めて減った。前の版（PR 1 の Codex のレビューの後）は 8,573／197／6,712／151／2,093／9,723／7,668／1,061／5,588／1,401、`designWide` は 1,405／987／12,684／254／440／16,555／15,674／1,736／957／2,766。設計の版は `SKIP_NEW_ONLY = true`（5.4 は走査器の `open` だけで省く）。
 
-### (c) 設計との対応
+### (c) 設計・本番との対応
 
-本番のコードはまだ無いので、設計の節と対応させる。muse の本番の PR で、この表に本番の行を足す。
+設計の節と本番実装（`src/shared/utils/sensitive-scan.ts`・`sensitive-stream.ts`・`sensitive-text.ts`・`sensitive-text-e626.ts`）の対応。
 
-| モデル | 設計 |
-|---|---|
-| `stepMode(prev = false)` | 3節の走査器の引用の読み（`\` の後を1文字エスケープ、引用は行をまたぐ）と、3.5 の続き（`NEXT_WORD`、むき出しの値だけ） |
-| `stepMode(prev = true)` | 凍った e626 の (a) の引用の式（1節）。`\`＋行の終わりで値が終わる |
-| `displayHid` | 4節の `displayRanges` |
-| `lastCut`（`HOLD_UNION`・`HOLD_NEXT_WORD`） | 5.3 の 1〜3（3 は (d) の注のとおり近似。1 は 3.5 の続きの中で切らない） |
-| `attempt` の強制の切り：`cn`（`RESUME`・`RESUME_AT_END`） | 5.5 の走査器の `ScanResult.end`（`RESUME_AT_END = false` は `open.resume` から読む誤りの形で、`valueStartMode` が値の頭の状態を返す） |
-| `heldByPrefixAt`・`heldByCrossingAt`（`SECRET_ON`） | 5.3 の 4 の1つ目（行の終わりを含む値の接頭辞）と2つ目（`c` をまたぐ出現）で切らない |
-| `allCutsHeld`、`writeSkip` | 5.3 の追補。全改行直後が完全一致の内部か末尾の接頭辞で覆われるかを、モデルは直接列挙する。 |
-| `Stream.held`、`writeSkip` の `RECHECK_HELD` | 5.1 の `heldByPrefix`（1つ目だけのために切らなかった切れる所があったか。2つ目の保留を残した最後の切れる所が、両方の保留での最後の切れる所より後ろなら立つ。強制の切りと flush で偽）と、5.4 の「`heldByPrefix` なら 1〜3 を使わない」。READ-4 の軽3 を受けて、前の版の「秘密の保留を両方外すと切れる所が増える」から狭めた |
-| `secretLive`・`writeDropping`・`Stream.liveAt`、`writeSkip` の `RECHECK_VALUES` | 5.1 の `holdValues` と、5.4 の「値が最後に読んだときと違えば 1〜3 を使わない」（READ-4 の中2）。モデルの値の変化は、秘密を外す1回だけ |
-| `closerIn` の `carried`（`ESC_CARRY`） | 5.4 の 2 の「強制の切りの後は `start` の `\` の偶奇から数える」 |
-| `attempt` の強制の切り：`cp`（`RESUME_PREV`） | 5.5 の、凍った読みの carry を `[S, X)` から取る形（(d) の注。モデルの強制の切りは窓を全部確定するので、`S = shadow.start` の場合だけ） |
-| `writeSkip`・`closerIn`（`ESCAPE_PARITY`・`PREV_CLOSERS`・`FROM_LAST_SCAN`） | 5.4 |
-| `withPreview`（`PV_SMALL`・`PV_HIDE_ALL`）・`previewHid` | 5.6 の preview の範囲と重さの上限（比 2） |
-| `flushNowHid` | 5.6 の「今 flush したときの範囲」 |
-| `flushOf` | 5.2 の flush |
+| モデル | 設計 | 本番 |
+|---|---|---|
+| `stepMode(prev = false)` | 3節の走査器の引用の読み（`\` の後を1文字エスケープ、引用は行をまたぐ）と、3.5 の続き（`NEXT_WORD`、むき出しの値だけ） | `src/shared/utils/sensitive-scan.ts`（`scanSensitiveText`・`readQuotedValue`・`readJsonEscapedValue`・`nextWordAfter`） |
+| `stepMode(prev = true)` | 凍った e626 の (a) の引用の式（1節）。`\`＋行の終わりで値が終わる | `src/shared/utils/sensitive-text-e626.ts`（`sensitiveTextRanges`・`collectEmbeddedSensitiveValues`） |
+| `displayHid` | 4節の `displayRanges` | `src/shared/utils/sensitive-text.ts`（`displayRanges`・`sanitizeSensitiveText`・`sensitiveTextRanges`） |
+| `lastCut`（`HOLD_UNION`・`HOLD_NEXT_WORD`） | 5.3 の 1〜3（3 は (d) の注のとおり近似。1 は 3.5 の続きの中で切らない） | `src/shared/utils/sensitive-stream.ts`（`SensitiveTextStream.cutLength`・`advanceShadow`・`heldRanges`） |
+| `attempt` の強制の切り：`cn`（`RESUME`・`RESUME_AT_END`） | 5.5 の走査器の `ScanResult.end`（`RESUME_AT_END = false` は `open.resume` から読む誤りの形で、`valueStartMode` が値の頭の状態を返す） | `src/shared/utils/sensitive-stream.ts`（`SensitiveTextStream.commit` の `forced` 分岐で `scanSensitiveText(text, ...).end` を `this.start` へ保存）・`src/shared/utils/sensitive-scan.ts`（`ScanResult.end`・`ResumeState`） |
+| `heldByPrefixAt`・`heldByCrossingAt`（`SECRET_ON`） | 5.3 の 4 の1つ目（行の終わりを含む値の接頭辞）と2つ目（`c` をまたぐ出現）で切らない | `src/shared/utils/sensitive-stream.ts`（`SensitiveTextStream.cutLength` の `heldOccurrences`・`minPrefixStart`） |
+| `allCutsHeld`、`writeSkip` | 5.3 の追補。全改行直後が完全一致の内部か末尾の接頭辞で覆われるかを、モデルは直接列挙する。 | `src/shared/utils/sensitive-stream.ts`（`feedPrefixMatch`・`allCutsHeldByPrefix`・`SensitiveTextStream.mustRead`） |
+| `Stream.held`、`writeSkip` の `RECHECK_HELD` | 5.1 の `heldByPrefix`（1つ目だけのために切らなかった切れる所があったか。2つ目の保留を残した最後の切れる所が、両方の保留での最後の切れる所より後ろなら立つ。強制の切りと flush で偽）と、5.4 の「`heldByPrefix` なら 1〜3 を使わない」。READ-4 の軽3 を受けて、前の版の「秘密の保留を両方外すと切れる所が増える」から狭めた | `src/shared/utils/sensitive-stream.ts`（`LastRead.heldByPrefix`・`LastRead.prefixMatch`・`SensitiveTextStream.mustRead`） |
+| `secretLive`・`writeDropping`・`Stream.liveAt`、`writeSkip` の `RECHECK_VALUES` | 5.1 の `holdValues` と、5.4 の「値が最後に読んだときと違えば 1〜3 を使わない」（READ-4 の中2）。モデルの値の変化は、秘密を外す1回だけ | `src/shared/utils/sensitive-stream.ts`（`LastRead.holdKey`・`SensitiveTextStream.mustRead` の `last.holdKey !== holdKey`） |
+| `closerIn` の `carried`（`ESC_CARRY`） | 5.4 の 2 の「強制の切りの後は `start` の `\` の偶奇から数える」 | `src/shared/utils/sensitive-stream.ts`（`SensitiveTextStream.mustRead` の `open.closer.kind === 'quote'`・`stillInQuote` 経路）・`src/shared/utils/sensitive-scan.ts`（`readQuotedValue`・`readJsonEscapedValue`・`ScanOptions.from`） |
+| `attempt` の強制の切り：`cp`（`RESUME_PREV`） | 5.5 の、凍った読みの carry を `[S, X)` から取る形（(d) の注。モデルの強制の切りは窓を全部確定するので、`S = shadow.start` の場合だけ） | `src/shared/utils/sensitive-stream.ts`（`SensitiveTextStream.commit` の `this.head`・`this.second`、`windowRanges` の `e626.sensitiveTextRanges`） |
+| `writeSkip`・`closerIn`（`ESCAPE_PARITY`・`PREV_CLOSERS`・`FROM_LAST_SCAN`） | 5.4 | `src/shared/utils/sensitive-stream.ts`（`SensitiveTextStream.mustRead`・`write`）・`src/shared/utils/sensitive-scan.ts`（`openQuoteOf`・`stillInQuote`） |
+| `withPreview`（`PV_SMALL`・`PV_HIDE_ALL`）・`previewHid` | 5.6 の preview の範囲と重さの上限（比 2） | `src/shared/utils/sensitive-stream.ts`（`SensitiveTextStream.preview`・`ALWAYS_PREVIEWED`・`previewRead`） |
+| `flushNowHid` | 5.6 の「今 flush したときの範囲」 | `src/shared/utils/sensitive-stream.ts`（`SensitiveTextStream.preview` の `clipped(this.windowRanges([], true), ...)`） |
+| `flushOf` | 5.2 の flush | `src/shared/utils/sensitive-stream.ts`（`SensitiveTextStream.flush`） |
 
 ### (d) 範囲（見ていないもの）
 
@@ -1230,7 +1230,7 @@ P6 は「書いた全体の表示」とは比べない。後ろの文字で前�
 | 1 | 設計 | この文書と `specs/quint/redaction-rewrite/` | Opus（この枝） | 別の Opus の読み |
 | 2 | 台 | 比べの台を `tools/redaction-gate/` に置く（7群、8.2 の生成器の直し（第3版の台の `rnd()` を含む）、8.1 の門の次元 1〜10・12・12'・13・14 と記録の次元 11、8.1 の「残る形」の記録（#266 の 8 形、#267 の4つの根、候補が表示で直した 40 入力の流れ、#290 の閉じない PEM の後の行）、8.3 の速さ（#233 を時間の門に入れる。daemonEsc の行ごと＋preview を、本体の形で測る行として必ず持ち、2.0 倍を超えたら止めて副元帥へ上げる。READ-3 の軽4。8.3 の 5.3 の 4 の照合の重さの形（自分と重なる値、PEM の4字ずつ・16字ずつ）を、工夫を外した同じ流れと比べる行として必ず持ち、1.2 倍を超えたら止めて副元帥へ上げる。8.3 の「2.0 倍の超えの元」の形（秘密の無い jsonLog と PEM の4字ずつ・16字ずつ）も変更前と比べる行として持つ。READ-4 の中1、READ-5 の重1）、8.4 の伏せすぎ（種を実装ごとに戻す）、e626 の `git archive` を作る手順）。12' は位置で数える台（変更前の流れの写しと候補の伏せの関数に区間と範囲を返す口、`ToolActivityDisplay` の写しに書いた文字の出所を返す口）を作り、READ-1 の (1) の 2,894 件の分かれ方の表を PR に書く。本番のコードは触らない。e626 を候補にして流すと、次元 14 を除く全次元が 0 件であること（台の自己検査）を PR に書く | Sonnet | 1 |
 | 3 | red | 9 節の性質（P10 は「P10 の形」のとおり書き換え、P11 を足す）と、10.1 の形の固定例を足す（落ちる。10.1 の「強制の切りの後の続き」の3形を含む）。P10・P7・P8 が9節の変異でどれも落ちることを確かめる台（`resumeAtValueStart` は P8 と 10.1 の3形で、`valuesDropSkipped`・`escapeNoCarry`・`skipHeldPrefix` は P8 で落とす。READ-4 の中3）と、生成器の断片が 5% 以上入ることの数えを置く。P10-cap と P10-cap' を、9 節の値の多い列と `re-*` の断片で流した表を PR に付ける。P9 の `streamBound.hasUntrackedValues` の真偽（初めて持てなかった操作の前は偽、その後は真）を、9 節の値の多い列と、16 KiB を超える値・バイトの上限に先に届く列（READ-3 の中1）で確かめ、`newBound` の ⊇ を、9 節の `source` を 40 回・1,100 回渡す形で確かめる。既存の赤は 10.2 で向きを付けた表を PR に付ける（このPRでは期待を直さない） | Sonnet | 1、2 |
-| 4 | 本番 | 3〜6 節と 5.10。走査器（3.5 を含む）、凍った e626 の写し（ハッシュで固定）、和集合、流れ（5.3 の `shadow`（変更前の write の順をそのまま写し、PEM の単位を含む。PEM の中では頭を進めない）、5.5 の `shadow` からの carry、5.6 の比 2 と走査器の `open.valueStart` からの読み（必須の項）、5.7 の3つの入れ物と、値の集めを1回にまとめる必須の項）、実行の秘密（5.3 の 4 のまたぐ出現、5.10 の強制の切りの後の持ち越し、表示の口の範囲）、7 つの経路、`SensitiveTextStreamBuffer` の呼び手の移し。2 の台で門の次元が全部 0 件、8.3 の速さ（必須の項と 5.7 を入れた形で測り、load average 20 未満の回の比も PR に書く。jsonLog の行ごとは縁にいるので必ず測る。daemonEsc の行ごと＋preview も、本体の形（`ResumeState`）では誰も測っておらず、測りの候補の近似では 1.93〜2.01 倍にいるので必ず測り、変更前の 2.0 倍を超えたら止めて副元帥へ上げる。READ-3 の軽4。5.3 の 4 の照合は案2 の形（`prefixMatch`、保留した接頭辞が続く間は窓を読まない）で入れ、8.3 の照合の重さの形を工夫を外した同じ流れと比べて必ず測り、1.2 倍を超えたら止めて副元帥へ上げる。8.3 の「2.0 倍の超えの元」（小さな write ごとの `shadow` と値の集め、PEM の既知の値の照合）を削る候補を入れて、その形を変更前と比べて測り、2.0 倍に収まらなければ数を添えて副元帥へ上げる。READ-4 の中1、READ-5 の重1）、3.5 の後の (1) の数（8.1）、Quint の対応表に本番の行を足す。`ToolActivityDisplay` は変えない（12' が 0 でなければ (ii) で変える、8.1）。**既存の試験の期待には触らない**（元帥の条件4）。門の条件に次の2つを足す（2026-12-08、副元帥の決め）：9 節の変異ごとに P10・P7・P8 のどれかが落ちる表と、P9 の `streamBound.hasUntrackedValues` の移り目（初めて持てなかった操作の前は偽、後は真） | muse | 1〜3 |
+| 4 | 本番 | 3〜6 節と 5.10。走査器（3.5 を含む）、凍った e626 の写し（ハッシュで固定）、和集合、流れ（5.3 の `shadow`（変更前の write の順をそのまま写し、PEM の単位を含む。PEM の中では頭を進めない）、5.5 の `shadow` からの carry、5.6 の比 2 と走査器の `open.valueStart` からの読み（必須の項）、5.7 の3つの入れ物と、値の集めを1回にまとめる必須の項）、実行の秘密（5.3 の 4 のまたぐ出現、5.10 の強制の切りの後の持ち越し、表示の口の範囲）、7 つの経路、`SensitiveTextStreamBuffer` の呼び手の移し。2 の台で門の次元が全部 0 件、8.3 の速さ（必須の項と 5.7 を入れた形で測り、load average 20 未満の回の比も PR に書く。jsonLog の行ごとは縁にいるので必ず測る。daemonEsc の行ごと＋preview も、本体の形（`ResumeState`）では誰も測っておらず、測りの候補の近似では 1.93〜2.01 倍にいるので必ず測り、変更前の 2.0 倍を超えたら止めて副元帥へ上げる。READ-3 の軽4。5.3 の 4 の照合は案2 の形（`prefixMatch`、保留した接頭辞が続く間は窓を読まない）で入れ、8.3 の照合の重さの形を工夫を外した同じ流れと比べて必ず測り、1.2 倍を超えたら止めて副元帥へ上げる。8.3 の「2.0 倍の超えの元」（小さな write ごとの `shadow` と値の集め、PEM の既知の値の照合）を削る候補を入れて、その形を変更前と比べて測り、2.0 倍に収まらなければ数を添えて副元帥へ上げる。READ-4 の中1、READ-5 の重1）、3.5 の後の (1) の数（8.1）、Quint の対応表に本番の行を足す。`ToolActivityDisplay` は変えない（12' が 0 でなければ (ii) で変える、8.1）。**既存の試験の期待には触らない**（元帥の条件4）。門の条件に次の2つを足す（2026-12-08、副元帥の決め）：9 節の変異ごとに P10・P7・P8 のどれかが落ちる表と、P9 の `streamBound.hasUntrackedValues` の移り目（初めて持てなかった操作の前は偽、後は真） | Claude Opus（muse の縛りをかける）→ Antigravity Neon 中（上限引き継ぎ、muse 縛り維持） | 1〜3 |
 | 4' | 赤の直し（4 の枝の上の別のコミット） | 4 の本番の出力で既存の赤を流し直し、10.2 で1件ずつ向きを書いて、1・2 の期待を直す。3 の本当の後退は直さずに muse へ返す | Sonnet | 4 |
 
 PR 3 で上の表から変えた所（2026-12-08、副元帥の決め）：
