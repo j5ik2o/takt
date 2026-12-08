@@ -3,7 +3,7 @@
 // or cut by force past MAX_PENDING (5.5). What it commits hides the union of the scanner, the frozen
 // e626 display, the known values, the substring values and the execution secrets (5.2, 5.10).
 import { getExecutionSecrets } from './execution-secrets.js';
-import { scanSensitiveText, type ResumeState, type ScanResult } from './sensitive-scan.js';
+import { openQuoteOf, scanSensitiveText, stillInQuote, type OpenConstruct, type OpenQuote, type ResumeState, type ScanResult } from './sensitive-scan.js';
 import * as e626 from './sensitive-text-e626.js';
 import * as legacy from './sensitive-text-legacy.js';
 import { executionSecretSpellings } from './sensitive-text.js';
@@ -13,7 +13,8 @@ import { sliceUtf8 } from './utf8.js';
 type SensitiveRange = e626.SensitiveRange;
 
 const MAX_PENDING = 10_000;
-const PREVIEW_BYTES = 8 * 1024;
+const SENSITIVE_PREVIEW_BYTES = 8 * 1024;
+const { maskSensitiveRanges } = e626;
 /** A pending text up to this long is read again by every preview (5.6). */
 const ALWAYS_PREVIEWED = 1_024;
 const PEM_BEGIN = /-----BEGIN ((?:[A-Z0-9]+ )*PRIVATE KEY)-----/u;
@@ -41,12 +42,35 @@ function occurrences(text: string, value: string): SensitiveRange[] {
   return found;
 }
 
-/** Every length of a proper prefix of `value` that `text` ends with, longest first. */
-function prefixLengthsAtEnd(text: string, value: string): number[] {
-  const lengths: number[] = [];
-  for (let length = Math.min(value.length - 1, text.length); length > 0; length -= 1) {
-    if (text.endsWith(value.slice(0, length))) lengths.push(length);
+const failureCache = new Map<string, Int32Array>();
+
+function buildFailure(value: string): Int32Array {
+  const cached = failureCache.get(value);
+  if (cached !== undefined) return cached;
+  const failure = new Int32Array(value.length);
+  for (let i = 1, k = 0; i < value.length; i++) {
+    while (k > 0 && value.charCodeAt(i) !== value.charCodeAt(k)) k = failure[k - 1]!;
+    if (value.charCodeAt(i) === value.charCodeAt(k)) k++;
+    failure[i] = k;
   }
+  if (failureCache.size >= 256) failureCache.clear();
+  failureCache.set(value, failure);
+  return failure;
+}
+
+/** Every length of a proper prefix of `value` that `text` ends with, longest first (KMP over the end of `text`). */
+function prefixLengthsAtEnd(text: string, value: string): number[] {
+  const limit = Math.min(value.length - 1, text.length);
+  if (limit <= 0) return [];
+  const failure = buildFailure(value);
+  let matched = 0;
+  for (let i = text.length - limit; i < text.length; i++) {
+    const ch = text.charCodeAt(i);
+    while (matched > 0 && (matched === limit || ch !== value.charCodeAt(matched))) matched = failure[matched - 1]!;
+    if (ch === value.charCodeAt(matched)) matched++;
+  }
+  const lengths: number[] = [];
+  for (let length = matched; length > 0; length = failure[length - 1]!) lengths.push(length);
   return lengths;
 }
 
@@ -83,6 +107,68 @@ function heldRanges(text: string): SensitiveRange[] {
 /** A value whose start the stream committed by force: `matched` characters of it are behind (5.10). */
 interface Continuation { readonly value: string; readonly matched: number }
 
+/** Incremental KMP state for 5.3-4 (READ-6 addendum): tracks whether every line end in pending is held. */
+interface KmpMatcher {
+  readonly value: string;
+  readonly failure: Int32Array;
+  matched: number;
+}
+
+interface PrefixMatch {
+  readonly matchers: KmpMatcher[];
+  readonly cuts: number[];
+  cutHead: number;
+  scanned: number;
+}
+
+function feedPrefixMatch(pm: PrefixMatch, text: string, from: number): void {
+  for (let i = from; i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) pm.cuts.push(i + 1);
+  }
+  for (const m of pm.matchers) {
+    const value = m.value;
+    const len = value.length;
+    let matched = m.matched;
+    for (let i = from; i < text.length; i++) {
+      const ch = text.charCodeAt(i);
+      while (matched > 0 && value.charCodeAt(matched) !== ch) matched = m.failure[matched - 1]!;
+      if (value.charCodeAt(matched) === ch) matched++;
+      if (matched === len) {
+        const e = i + 1;
+        const s = e - len;
+        while (pm.cutHead < pm.cuts.length && pm.cuts[pm.cutHead]! > s && pm.cuts[pm.cutHead]! < e) pm.cutHead++;
+        matched = m.failure[matched - 1]!;
+      }
+    }
+    m.matched = matched;
+  }
+  pm.scanned = text.length;
+}
+
+function allCutsHeldByPrefix(pm: PrefixMatch, pendingLength: number): boolean {
+  if (pm.cutHead >= pm.cuts.length) return true;
+  const firstCut = pm.cuts[pm.cutHead]!;
+  for (const m of pm.matchers) {
+    if (m.matched > 0 && pendingLength - m.matched < firstCut) return true;
+  }
+  return false;
+}
+
+/** What the last read of the whole window decided, so the next writes can skip reading (5.4). */
+interface LastRead {
+  /** The length of pending then. */
+  readonly scanned: number;
+  readonly open: OpenConstruct | undefined;
+  /** A line end was kept only because the window ended with the start of a value that holds a line end (5.3, 4). */
+  readonly heldByPrefix: boolean;
+  /** The substring values and the execution secrets of that read (`holdValues`). */
+  readonly holdKey: string;
+  /** The open quote of the glued word the open construct waits in. */
+  readonly quote: OpenQuote | undefined;
+  /** Incremental KMP state when `heldByPrefix` is true and carry is empty (5.3, 4). */
+  readonly prefixMatch: PrefixMatch | undefined;
+}
+
 /**
  * The stream (5.1). Commits come as `{text, ranges}` on the original text; `createSensitiveTextStreamRedactor`
  * replaces the ranges. Values found in what it commits are tracked in `sensitiveValues` (5.7).
@@ -93,7 +179,9 @@ export class SensitiveTextStream {
   private readonly found = new Set<string>();
   /** Values this stream put in `streamBound` alone: they do not hide, `found` does. */
   private readonly ownStreamValues = new Set<string>();
+  /** The written text from `base` on: what lies before the window and the shadow is dropped. */
   private written = '';
+  private base = 0;
   /** Absolute positions: the window is [head, end), pending is [committed, end). */
   private head = 0;
   private committed = 0;
@@ -103,14 +191,27 @@ export class SensitiveTextStream {
   private second: number | undefined;
   /** Where the stream of 337062193 would hold from, the cuts it made, and the PEM block it is in (5.3). */
   private shadowStart = 0;
-  private readonly cuts = new Set<number>();
+  private cuts = new Set<number>();
   private pemLabel: string | undefined;
+  /** The line ends of the shadow before this position are held: that depends on the text before them only. */
+  private shadowHeld = 0;
+  /** Where the shadow has looked for a PEM header or footer up to. */
+  private pemSearched = 0;
+  /** Cuts the shadow made since the last read of the whole window. */
+  private cutsSinceRead: number[] = [];
+  /** Values collected for the most recent shadow unit, reused by commit when the span matches (5.7). */
+  private lastShadowUnit: { readonly start: number; readonly end: number; readonly values: ReadonlySet<string> } | undefined;
   private continuations: Continuation[] = [];
   /** The pending length the last preview read the frozen readings at (5.6). */
   private previewRead: number | undefined;
+  private last: LastRead | undefined;
+  /** Reads of the current pending, dropped whenever pending or the scanner state changes. */
+  private reads: { prefix?: ScanResult; whole?: ScanResult } = {};
 
-  private get window(): string { return this.written.slice(this.head); }
-  private get pending(): string { return this.written.slice(this.committed); }
+  private get end(): number { return this.base + this.written.length; }
+  private slice(from: number, to = this.end): string { return this.written.slice(from - this.base, to - this.base); }
+  private get window(): string { return this.slice(this.head); }
+  private get pending(): string { return this.slice(this.committed); }
 
   private get known(): Set<string> {
     const values = this.sensitiveValues;
@@ -121,41 +222,63 @@ export class SensitiveTextStream {
     return known;
   }
 
-  private read(prefix: boolean, text = this.pending): ScanResult {
-    return scanSensitiveText(text, { ...(prefix ? { prefix } : {}), ...(this.start === undefined ? {} : { from: this.start }) });
+  private read(prefix: boolean): ScanResult {
+    const key = prefix ? 'prefix' : 'whole';
+    if (this.reads[key] !== undefined) return this.reads[key];
+    if (!prefix && this.reads.prefix !== undefined && this.reads.prefix.open === undefined) {
+      return (this.reads.whole = this.reads.prefix);
+    }
+    this.reads[key] = scanSensitiveText(this.pending, { ...(prefix ? { prefix } : {}), ...(this.start === undefined ? {} : { from: this.start }) });
+    return this.reads[key];
   }
 
   /** The units 337062193 would have committed (5.3, condition 3), with the values it tracked (5.7). */
-  private advanceShadow(flush: boolean): void {
+  private advanceShadow(flush: boolean, added = ''): void {
+    const end = this.end;
+    if (!flush && this.pemLabel === undefined && end - this.shadowStart <= MAX_PENDING
+      && !added.includes('\n') && !added.includes('-')) return;
     const unit = (length: number): void => {
+      const start = this.shadowStart;
       const values = new Set<string>();
-      legacy.collectEmbeddedSensitiveValues(this.written.slice(this.shadowStart, this.shadowStart + length), values);
+      legacy.collectEmbeddedSensitiveValues(this.slice(start, start + length), values);
       this.sensitiveValues.collect({ token: [...values] });
+      this.lastShadowUnit = { start, end: start + length, values };
       this.shadowStart += length;
       this.cuts.add(this.shadowStart);
+      this.cutsSinceRead.push(this.shadowStart);
       this.pemLabel = undefined;
+      this.shadowHeld = this.shadowStart;
+      this.pemSearched = this.shadowStart;
     };
-    while (this.shadowStart < this.written.length) {
-      const text = this.written.slice(this.shadowStart);
+    while (this.shadowStart < end) {
       if (this.pemLabel !== undefined) {
         const closing = `-----END ${this.pemLabel}-----`;
-        const end = text.indexOf(closing);
-        if (end < 0) break;
-        unit(end + closing.length);
+        const from = Math.max(this.shadowStart, this.pemSearched - closing.length);
+        const at = this.written.indexOf(closing, from - this.base);
+        this.pemSearched = end;
+        if (at < 0) break;
+        unit(at + this.base + closing.length - this.shadowStart);
         continue;
       }
-      let newline = text.indexOf('\n');
-      while (newline >= 0 && heldRanges(text.slice(0, newline + 1)).length > 0) newline = text.indexOf('\n', newline + 1);
-      const begin = PEM_BEGIN.exec(newline < 0 ? text : text.slice(0, newline + 1));
+      let newline = this.written.indexOf('\n', this.shadowHeld - this.base);
+      while (newline >= 0 && heldRanges(this.slice(this.shadowStart, newline + this.base + 1)).length > 0) {
+        this.shadowHeld = newline + this.base + 1;
+        newline = this.written.indexOf('\n', newline + 1);
+      }
+      const unitEnd = newline < 0 ? end : newline + this.base + 1;
+      const beginFrom = Math.max(this.shadowStart, this.pemSearched - 256);
+      const begin = PEM_BEGIN.exec(this.slice(beginFrom, unitEnd));
       if (begin !== null) {
         this.pemLabel = begin[1]!;
+        this.pemSearched = this.shadowStart;
         continue;
       }
-      if (newline >= 0) { unit(newline + 1); continue; }
-      if (text.length > MAX_PENDING) unit(text.length);
+      this.pemSearched = unitEnd;
+      if (newline >= 0) { unit(unitEnd - this.shadowStart); continue; }
+      if (end - this.shadowStart > MAX_PENDING) unit(end - this.shadowStart);
       break;
     }
-    if (flush && this.shadowStart < this.written.length) unit(this.written.length - this.shadowStart);
+    if (flush && this.shadowStart < end) unit(end - this.shadowStart);
   }
 
   /** The ranges of 5.2 on the window; `atEnd` adds the cut prefixes of a forced cut and of a flush. */
@@ -171,7 +294,7 @@ export class SensitiveTextStream {
       ...shifted(read.ranges, carry),
       ...e626.sensitiveTextRanges(window, known),
       ...(this.second === undefined ? [] : shifted(
-        e626.sensitiveTextRanges(this.written.slice(this.second), new Set()), this.second - this.head)),
+        e626.sensitiveTextRanges(this.slice(this.second), new Set()), this.second - this.head)),
       ...e626.substringSensitiveRanges(window, substrings),
       ...e626.substringSensitiveRanges(window, secrets),
       ...(atEnd ? [...longestPrefixRanges(window, known, complete), ...longestPrefixRanges(window, secrets)] : []),
@@ -184,25 +307,82 @@ export class SensitiveTextStream {
     ];
   }
 
-  /** The latest line end of the window where 5.3 cuts, as a length of pending. */
-  private cutLength(substrings: readonly string[]): number | undefined {
+  /** The latest line end of the window where 5.3 cuts, as a length of pending; remembers what it decided. */
+  private cutLength(substrings: readonly string[], holdKey: string): number | undefined {
     const window = this.window;
     const carry = this.committed - this.head;
     const pending = this.pending;
     const read = this.read(true);
     const held = [...this.known, ...read.values, ...substrings, ...executionSecretSpellings(getExecutionSecrets())]
       .filter((value) => LINE_END_IN_VALUE.test(value));
+    let heldByPrefix = false;
+    let found: number | undefined;
     for (let at = pending.lastIndexOf('\n'); at >= 0; at = at === 0 ? -1 : pending.lastIndexOf('\n', at - 1)) {
       const length = at + 1;
       const cut = carry + length;
       if (read.open !== undefined && length > read.open.start) continue;
       if (read.findings.some(({ span }) => span.start < length && length < span.end)) continue;
       if (!this.cuts.has(this.head + cut)) continue;
-      if (held.some((value) => prefixLengthsAtEnd(window, value).some((size) => window.length - size < cut)
-        || occurrences(window, value).some((range) => range.start < cut && cut < range.end))) continue;
-      return length;
+      if (held.some((value) => occurrences(window, value).some((range) => range.start < cut && cut < range.end))) continue;
+      if (held.some((value) => prefixLengthsAtEnd(window, value).some((size) => window.length - size < cut))) {
+        heldByPrefix = true;
+        continue;
+      }
+      found = length;
+      break;
     }
-    return undefined;
+    const quote = read.open === undefined ? undefined : openQuoteOf(read.open);
+    let prefixMatch: PrefixMatch | undefined;
+    if (heldByPrefix && found === undefined && carry === 0 && held.length > 0) {
+      const uniqueHeld = [...new Set(held)];
+      prefixMatch = {
+        matchers: uniqueHeld.map((value) => ({ value, failure: buildFailure(value), matched: 0 })),
+        cuts: [],
+        cutHead: 0,
+        scanned: 0,
+      };
+      feedPrefixMatch(prefixMatch, pending, 0);
+    }
+    this.last = { scanned: pending.length, open: read.open, heldByPrefix, holdKey, quote, prefixMatch };
+    this.cutsSinceRead = [];
+    return found;
+  }
+
+  /**
+   * 5.4: whether reading the window again could find a cut. Without a line end since the last read
+   * (1), or with an open quote whose quote character has not come (2), it cannot; neither can a new
+   * line end while the glued word of the open construct is still inside its quotes (3), since every
+   * new line end comes after the start of that construct. When held by a multiline prefix (5.3, 4),
+   * incremental KMP skips the full read while every line-end candidate remains covered.
+   */
+  private mustRead(holdKey: string): boolean {
+    const last = this.last;
+    if (last === undefined || last.holdKey !== holdKey) return true;
+    const fresh = this.slice(this.committed + last.scanned);
+    const open = last.open;
+    if (open?.closer.kind === 'laterQuote' && fresh.includes(open.closer.quote)) return true;
+    if (last.heldByPrefix) {
+      const pm = last.prefixMatch;
+      if (pm === undefined) return true;
+      const pending = this.pending;
+      feedPrefixMatch(pm, pending, pm.scanned);
+      if (allCutsHeldByPrefix(pm, pending.length)) {
+        this.last = { ...last, scanned: pending.length };
+        return false;
+      }
+      return true;
+    }
+    if (!fresh.includes('\n')) return false;
+    if (open === undefined) return true;
+    if (this.cutsSinceRead.some((cut) => cut - this.committed <= open.start)) return true;
+    if (open.closer.kind !== 'quote') return true;
+    if (!fresh.includes(open.closer.quote === '\\"' ? '"' : open.closer.quote)) return false;
+    const quote = last.quote === undefined ? undefined : stillInQuote(this.pending, last.quote);
+    if (quote === undefined) return true;
+    const pending = this.end - this.committed;
+    const closer = { kind: 'quote', quote: this.slice(this.committed + quote.at, this.committed + quote.at + 1) as '"' | "'" } as const;
+    this.last = { ...last, scanned: pending, quote, open: { ...open, valueStart: quote.at + 1, closer } };
+    return false;
   }
 
   /** 5.5, then the value boundaries of 5.10. */
@@ -237,13 +417,21 @@ export class SensitiveTextStream {
 
   private commit(length: number, substrings: readonly string[], forced: boolean, complete = false): SensitiveTextCommit {
     const carry = this.committed - this.head;
-    const text = this.pending.slice(0, length);
+    const pending = this.pending;
+    const text = pending.slice(0, length);
     const inText = new Set<string>();
-    e626.collectEmbeddedSensitiveValues(text, inText);
+    const shadow = this.lastShadowUnit;
+    if (shadow !== undefined && shadow.start === this.committed && shadow.end === this.committed + length) {
+      for (const value of shadow.values) inText.add(value);
+      e626.collectNewEmbeddedValues(text, inText);
+    } else {
+      e626.collectEmbeddedSensitiveValues(text, inText);
+    }
     for (const value of inText) this.found.add(value);
-    for (const value of this.read(false).values) this.found.add(value);
-    this.trackFound(text, inText);
-    const all = length === this.pending.length;
+    const whole = this.read(false);
+    for (const value of whole.values) this.found.add(value);
+    this.trackFound(text, inText, length === pending.length && this.start === undefined ? whole : undefined);
+    const all = length === pending.length;
     const ranges = clipped(this.windowRanges(substrings, forced, complete), carry, carry + length);
 
     this.continuations = this.continuations.filter(({ value, matched }) =>
@@ -258,82 +446,111 @@ export class SensitiveTextStream {
     const end = this.committed + length;
     this.previewRead = undefined;
     if (forced) {
-      const state = this.read(true, text).end;
+      const state = scanSensitiveText(text, { prefix: true, ...(this.start === undefined ? {} : { from: this.start }) }).end;
       this.start = state;
       this.second = this.shadowStart > end ? this.shadowStart : undefined;
-      this.head = Math.max(this.head, ...[...this.cuts].filter((cut) => cut <= end));
+      let head = this.head;
+      for (const cut of this.cuts) if (cut <= end && cut > head) head = cut;
+      this.head = head;
     } else {
       this.start = undefined;
       this.second = undefined;
       this.head = end;
     }
     this.committed = end;
+    this.moved();
     return { text, ranges };
+  }
+
+  /** Pending changed: forget the reads, and the text and cuts no one reads any more. */
+  private moved(): void {
+    this.reads = {};
+    this.last = undefined;
+    for (const cut of this.cuts) if (cut < this.head) this.cuts.delete(cut);
+    const keep = Math.min(this.head, this.shadowStart, this.second ?? Number.POSITIVE_INFINITY);
+    if (keep - this.base > this.written.length / 2) {
+      this.written = this.written.slice(keep - this.base);
+      this.base = keep;
+    }
   }
 
   /**
    * The third bound takes what the scanner and the frozen e626 read in the committed text (5.7, P9);
    * the values the other two bounds hold are not counted there.
    */
-  private trackFound(text: string, inText: ReadonlySet<string>): void {
-    const values = new Set([...scanSensitiveText(text).values, ...inText]);
-    const before = new Set(this.sensitiveValues.values);
+  private trackFound(text: string, inText: ReadonlySet<string>, scanned: ScanResult | undefined): void {
+    const values = new Set([...(scanned ?? scanSensitiveText(text)).values, ...inText]);
+    const fresh = [...values].filter((value) => !this.sensitiveValues.values.has(value));
     this.sensitiveValues.collectStreamOnly(values);
-    for (const value of this.sensitiveValues.streamBound.values) if (!before.has(value)) this.ownStreamValues.add(value);
+    for (const value of fresh) if (this.sensitiveValues.streamBound.values.has(value)) this.ownStreamValues.add(value);
   }
 
   write(text: string, source: unknown, substringValues: readonly string[] = []): SensitiveTextCommit {
     this.sensitiveValues.collect(source);
     this.written += text;
-    this.advanceShadow(false);
-    const length = this.cutLength(substringValues);
+    this.reads = {};
+    this.advanceShadow(false, text);
+    const execSecrets = getExecutionSecrets();
+    const holdKey = substringValues.length === 0 && execSecrets.length === 0
+      ? ''
+      : [...substringValues, '\u0000', ...execSecrets].join('\u0001');
+    if (this.end - this.committed <= MAX_PENDING && !this.mustRead(holdKey)) return NO_COMMIT;
+    const length = this.cutLength(substringValues, holdKey);
     if (length !== undefined) {
       const commit = this.commit(length, substringValues, false);
-      if (this.pending.length <= MAX_PENDING) return commit;
+      if (this.end - this.committed <= MAX_PENDING) return commit;
       const rest = this.commit(this.forcedLength(substringValues), substringValues, true);
       return { text: commit.text + rest.text, ranges: [...commit.ranges, ...shifted(rest.ranges, commit.text.length)] };
     }
-    if (this.pending.length <= MAX_PENDING) return NO_COMMIT;
+    if (this.end - this.committed <= MAX_PENDING) return NO_COMMIT;
     return this.commit(this.forcedLength(substringValues), substringValues, true);
   }
 
   flush(source: unknown, substringValues: readonly string[] = []): SensitiveTextCommit {
     this.sensitiveValues.collect(source);
+    this.reads = {};
     this.advanceShadow(true);
-    const commit = this.commit(this.pending.length, substringValues, true, true);
+    const commit = this.commit(this.end - this.committed, substringValues, true, true);
     this.start = undefined;
     this.second = undefined;
     this.head = this.committed;
     this.continuations = [];
+    this.moved();
     return commit;
   }
 
   preview(source: unknown): string {
-    const pending = this.pending;
-    if (pending === '') return '';
+    if (this.end === this.committed) return '';
+    const text = this.pending;
     this.sensitiveValues.collect(source);
-    if (pending.length > ALWAYS_PREVIEWED && this.previewRead !== undefined && pending.length < 2 * this.previewRead) {
+    if (text.length > ALWAYS_PREVIEWED && this.previewRead !== undefined && text.length < 2 * this.previewRead) {
       return e626.REDACTED_VALUE;
     }
-    this.previewRead = pending.length;
+    this.previewRead = text.length;
     const carry = this.committed - this.head;
-    const open = this.read(true).open;
-    const shadow = this.written.slice(this.shadowStart);
-    const before = new Set(this.known);
-    legacy.collectEmbeddedSensitiveValues(shadow, before);
-    const previous = [
-      ...legacy.sensitiveTextRanges(shadow, before),
-      ...heldRanges(shadow),
-      ...longestPrefixRanges(shadow, before),
-    ];
+    const open = this.last !== undefined && this.last.scanned === text.length && !this.last.heldByPrefix
+      ? this.last.open
+      : this.read(true).open;
+    const shadow = this.slice(this.shadowStart);
+    const known = this.known;
+    let previous: SensitiveRange[] = [];
+    if (shadow.length > 0) {
+      const before = new Set(known);
+      legacy.collectEmbeddedSensitiveValues(shadow, before);
+      previous = [
+        ...legacy.sensitiveTextRanges(shadow, before),
+        ...heldRanges(shadow),
+        ...longestPrefixRanges(shadow, before),
+      ];
+    }
     const from = this.shadowStart - this.committed;
     const ranges = [
-      ...clipped(this.windowRanges([], true), carry, this.window.length),
-      ...(open === undefined ? [] : [{ start: open.valueStart, end: pending.length }]),
-      ...longestPrefixRanges(pending, this.known),
-      ...clipped(shifted(previous, from), 0, pending.length),
+      ...clipped(this.windowRanges([], true), carry, carry + text.length),
+      ...(open === undefined ? [] : [{ start: Math.max(0, open.valueStart), end: text.length }]),
+      ...longestPrefixRanges(text, known),
+      ...clipped(shifted(previous, from), 0, text.length),
     ];
-    return sliceUtf8(e626.maskSensitiveRanges(pending, ranges), 0, PREVIEW_BYTES, true).content;
+    return sliceUtf8(maskSensitiveRanges(text, ranges), 0, SENSITIVE_PREVIEW_BYTES, true).content;
   }
 }
 

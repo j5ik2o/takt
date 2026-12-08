@@ -75,13 +75,52 @@ export interface ScanOptions {
   readonly from?: ResumeState;
 }
 
+/** A glued word of a key's value that is inside a quote: where that quote opens, and the quotes the key's line leaves open before the key. */
+export interface OpenQuote {
+  readonly at: number;
+  readonly outer: string;
+}
+
 interface State {
   /** The text read before the position of the state. */
   readonly context: string;
+  /** At the start of an open quote of a glued word: that quote (5.4, 3). */
+  readonly quote?: () => OpenQuote | undefined;
 }
 
 const stateOf = (state: ResumeState): State => state as unknown as State;
-const resumeState = (context: string): ResumeState => ({ context } satisfies State) as unknown as ResumeState;
+const resumeState = (context: string, quote?: () => OpenQuote | undefined): ResumeState =>
+  ({ context, ...(quote === undefined ? {} : { quote }) } satisfies State) as unknown as ResumeState;
+
+/** The open quote of a glued word that `open` waits in, on the text that was read; undefined for other constructs. */
+export function openQuoteOf(open: OpenConstruct): OpenQuote | undefined {
+  return stateOf(open.resume).quote?.();
+}
+
+const isGluedStop = (code: number): boolean =>
+  code === 34 || code === 39 || code === 91 || code === 123 || code === 44 || code === 125 || code === 93
+  || code === 59 || code === 38 || code === 124 || isSpaceCode(code);
+
+/**
+ * Reads on the glued word of `quote` over `text` (the same text, grown), as the scanner reads a
+ * glued word: the next quote of the same kind closes the part, and a quote that closes a quote of
+ * the key's line ends the word when its pair is on a later line or missing. Returns the quote the
+ * word is in at the end of `text`, or undefined when the word ended or left its quotes.
+ */
+export function stillInQuote(text: string, quote: OpenQuote): OpenQuote | undefined {
+  const n = text.length;
+  let cursor = quote.at;
+  for (;;) {
+    const q = text[cursor]!;
+    const close = text.indexOf(q, cursor + 1);
+    if (close < 0) return quote.outer.includes(q) ? undefined : { at: cursor, outer: quote.outer };
+    const lineEnd = text.indexOf('\n', cursor);
+    if (lineEnd >= 0 && lineEnd < close && quote.outer.includes(q)) return undefined;
+    cursor = close + 1;
+    while (cursor < n && !isGluedStop(text.charCodeAt(cursor))) cursor += 1;
+    if (cursor >= n || (text[cursor] !== '"' && text[cursor] !== "'")) return undefined;
+  }
+}
 
 const KEY_WORD_REGEX = /api[_-]?key|token|password|secret|credentials?|access[_-]?key|access[_-]?token|refresh[_-]?token|private[_-]?key/i;
 const KEY_WORD_GLOBAL_REGEX = new RegExp(KEY_WORD_REGEX.source, 'gi');
@@ -113,17 +152,44 @@ const P_OTHER_MEANING = /^(?:mkdir|cp|install|(?:docker|podman) (?:run|exec|crea
 // A port (digits and `:`) or a path.
 const P_NOT_A_PASSWORD = /^(?:[\d:]+|(?:\/|\.\/|\.\.\/|~).*|.*\/.*)$/su;
 
-const isKeyChar = (c: string | undefined): boolean => c !== undefined && /[A-Za-z0-9_.-]/.test(c);
-const isWordChar = (c: string | undefined): boolean => c !== undefined && /[A-Za-z0-9_]/.test(c);
-const isSpace = (c: string | undefined): boolean => c !== undefined && /\s/.test(c);
-const isBearerChar = (c: string | undefined): boolean => c !== undefined && /[A-Za-z0-9._~+/=-]/.test(c);
-const isSchemeChar = (c: string | undefined): boolean => c !== undefined && /[A-Za-z0-9+.-]/.test(c);
+const KEY = 1;
+const WORD = 2;
+const BEARER = 4;
+const SCHEME = 8;
+/** Character classes of the ASCII characters. */
+const ASCII_CLASSES = (() => {
+  const classes = new Uint8Array(128);
+  const mark = (chars: string, flag: number): void => {
+    for (const c of chars) classes[c.charCodeAt(0)]! |= flag;
+  };
+  const alnum = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+  mark(`${alnum}_.-`, KEY);
+  mark(`${alnum}_`, WORD);
+  mark(`${alnum}._~+/=-`, BEARER);
+  mark(`${alnum}+.-`, SCHEME);
+  return classes;
+})();
+
+const inClass = (c: string | undefined, flag: number): boolean => {
+  if (c === undefined) return false;
+  const code = c.charCodeAt(0);
+  return code < 128 && (ASCII_CLASSES[code]! & flag) !== 0;
+};
+/** The characters of `/\s/`. */
+const isSpaceCode = (code: number): boolean => code === 32 || (code >= 9 && code <= 13) || (code > 127 && (
+  code === 0xa0 || code === 0x1680 || (code >= 0x2000 && code <= 0x200a) || code === 0x2028 || code === 0x2029
+  || code === 0x202f || code === 0x205f || code === 0x3000 || code === 0xfeff));
+const isKeyChar = (c: string | undefined): boolean => inClass(c, KEY);
+const isWordChar = (c: string | undefined): boolean => inClass(c, WORD);
+const isSpace = (c: string | undefined): boolean => c !== undefined && isSpaceCode(c.charCodeAt(0));
+const isBearerChar = (c: string | undefined): boolean => inClass(c, BEARER);
+const isSchemeChar = (c: string | undefined): boolean => inClass(c, SCHEME);
 
 
 type Finder = (i: number) => number;
 
 /** Next index ≥ i whose character passes `test`, for every i; the table is built once, lazily. */
-function nextFinder(text: string, test: (c: string) => boolean): Finder {
+function nextFinder(text: string, test: (code: number) => boolean): Finder {
   let table: Int32Array | undefined;
   return (i) => {
     if (i >= text.length) return text.length;
@@ -131,15 +197,15 @@ function nextFinder(text: string, test: (c: string) => boolean): Finder {
       const n = text.length;
       table = new Int32Array(n + 1);
       table[n] = n;
-      for (let k = n - 1; k >= 0; k--) table[k] = test(text[k]!) ? k : table[k + 1]!;
+      for (let k = n - 1; k >= 0; k--) table[k] = test(text.charCodeAt(k)) ? k : table[k + 1]!;
     }
     return table[i]!;
   };
 }
 
 const charSet = (chars: string, space: boolean) => {
-  const set = new Set(chars);
-  return (c: string): boolean => set.has(c) || (space && /\s/.test(c));
+  const set = new Set([...chars].map((c) => c.charCodeAt(0)));
+  return (code: number): boolean => set.has(code) || (space && isSpaceCode(code));
 };
 
 interface Tables {
@@ -175,12 +241,12 @@ function makeTables(text: string): Tables {
   const run = (at: number): number => {
     if (runs === undefined) {
       runs = new Int32Array(text.length + 1);
-      for (let k = 1; k <= text.length; k++) runs[k] = text[k - 1] === '\\' ? runs[k - 1]! + 1 : 0;
+      for (let k = 1; k <= text.length; k++) runs[k] = text.charCodeAt(k - 1) === 92 ? runs[k - 1]! + 1 : 0;
     }
     return runs[at]!;
   };
-  const doubleRaw = nextFinder(text, (c) => c === '"');
-  const singleRaw = nextFinder(text, (c) => c === "'");
+  const doubleRaw = nextFinder(text, (c) => c === 34);
+  const singleRaw = nextFinder(text, (c) => c === 39);
   // Whether a quote is escaped depends only on the backslashes right before it, so the next
   // unescaped quote is a table as well.
   const skipping = (raw: Finder, skip: (r: number) => boolean): Finder => {
@@ -215,9 +281,9 @@ function makeTables(text: string): Tables {
       }
       return table[Math.min(i, text.length)]!;
     },
-    statementEnd: nextFinder(text, (c) => c === ';' || c === '&' || c === '|' || c === '\n'),
-    lineEnd: nextFinder(text, (c) => c === '\n'),
-    whitespace: nextFinder(text, (c) => /\s/.test(c)),
+    statementEnd: nextFinder(text, (c) => c === 59 || c === 38 || c === 124 || c === 10),
+    lineEnd: nextFinder(text, (c) => c === 10),
+    whitespace: nextFinder(text, isSpaceCode),
     assignStop: nextFinder(text, charSet(`"'[{,}]`, true)),
     headerAssignStop: nextFinder(text, charSet(`"';,}]`, true)),
     queryStop: nextFinder(text, charSet('&', true)),
@@ -226,7 +292,7 @@ function makeTables(text: string): Tables {
     shellWordEnd: nextFinder(text, charSet(';&|', true)),
     shellSeparator: nextFinder(text, charSet(';&|', false)),
     urlStop: nextFinder(text, charSet('/?#@', true)),
-    colon: nextFinder(text, (c) => c === ':'),
+    colon: nextFinder(text, (c) => c === 58),
     doubleQuoteRaw: doubleRaw,
     singleQuoteRaw: singleRaw,
     doubleQuote: skipping(doubleRaw, (r) => r % 2 === 1),
@@ -265,11 +331,24 @@ class ValueSink {
   }
 }
 
+/**
+ * The construct written short (design 3.1, ResumeState): read before more text, it puts the scanner
+ * in the same state. It keeps the reader, the quote it is in, the run of `\` that ends the text
+ * (modulo 4), whether the value so far holds a `\`, and the 3.5 state; not the value itself.
+ */
+type Compact = () => string;
+
 interface RawOpen {
   readonly start: number;
   readonly valueStart: number;
   readonly closer: CloserKind;
+  readonly compact: Compact;
+  /** The open quote of a glued word, when the construct waits in one. */
+  readonly quoteAt?: number;
 }
+
+/** At most this much of a construct is kept as it was written when it is not written short. */
+const EXACT_LIMIT = 256;
 
 const ANY_CLOSER: CloserKind = { kind: 'any' };
 
@@ -280,6 +359,13 @@ interface GluedWord {
   /** J-6: that quote stands right after the closing quote and no quote of its kind follows. */
   readonly later?: boolean;
 }
+
+/**
+ * A closed quoted part, then a glued quote that is still open (`''a'` for `''v\\'⏎…`). Right after
+ * the closing quote for J-6, one character after it otherwise.
+ */
+const gluedSkeleton = (open: string, close: string, glued: string, later: boolean | undefined): string =>
+  `${open}a${close}${later === true ? '' : 'a'}${glued}`;
 
 const gluedCloser = (quote: string, later: boolean | undefined): CloserKind =>
   later === true ? { kind: 'laterQuote', quote } : quoteCloser(quote);
@@ -310,7 +396,7 @@ class Scanner {
   private trailingRunStart(): number {
     if (this.trailingRun === undefined) {
       let start = this.n;
-      while (start > 0 && /[A-Za-z0-9_.-]/.test(this.text[start - 1]!)) start--;
+      while (start > 0 && isKeyChar(this.text[start - 1])) start--;
       this.trailingRun = start;
     }
     return this.trailingRun;
@@ -325,8 +411,54 @@ class Scanner {
   }
 
   /** `closer` says what can end the construct; `any` when other characters can change its reading too. */
-  private markOpen(start: number, valueStart: number, closer: CloserKind = ANY_CLOSER): void {
-    if (this.open === undefined || start < this.open.start) this.open = { start, valueStart, closer };
+  private markOpen(start: number, valueStart: number, closer: CloserKind = ANY_CLOSER, compact: Compact = this.exactly(start), quoteAt?: number): void {
+    if (this.open === undefined || start < this.open.start) {
+      this.open = { start, valueStart, closer, compact, ...(quoteAt === undefined ? {} : { quoteAt }) };
+    }
+  }
+
+  /** A short construct (a key waiting for its value, a URL, a token) as it was written. */
+  private exactly(start: number): Compact {
+    return () => {
+      const written = this.text.slice(start);
+      return written.length <= EXACT_LIMIT ? written : written.slice(0, EXACT_LIMIT);
+    };
+  }
+
+  /** The key up to `v`, then `skeleton` for the parts of the value before the one the text ends in. */
+  private value(keyStart: number, v: number, skeleton: string): Compact {
+    return () => this.text.slice(keyStart, v) + skeleton + this.valueTail(v);
+  }
+
+  /** `a`, `a\\a` when the value so far holds a `\`, and the run of `\` that ends the text, modulo 4. */
+  private valueTail(v: number): string {
+    let run = 0;
+    while (run < this.n - v && this.text.charCodeAt(this.n - 1 - run) === 92) run += 1;
+    const body = this.text.slice(v, this.n - run).includes('\\') ? 'a\\\\a' : 'a';
+    return body + '\\'.repeat(run === 0 ? 0 : ((run - 1) % 4) + 1);
+  }
+
+  /** The quotes left open between the start of the line and `at`, one of each kind. */
+  parityBefore(at: number): string {
+    const line = this.t.lineStart(at);
+    return ['"', "'"].filter((q) => (this.t.quotesBefore(q, at) - this.t.quotesBefore(q, line)) % 2 === 1).join('');
+  }
+
+  /** The state at the end of the text, written short. */
+  endContext(): string {
+    const open = this.open;
+    if (open !== undefined) {
+      const parity = this.parityBefore(Math.max(0, open.start));
+      return `${parity}${parity === '' ? '' : ' '}${open.compact()}`;
+    }
+    const line = this.t.lineStart(this.n);
+    if (this.n - line <= EXACT_LIMIT) return this.text.slice(line);
+    // A long line: from a word start near its end, with the quotes left open before it.
+    let from = this.n - EXACT_LIMIT;
+    while (from < this.n && !isSpace(this.text[from - 1])) from += 1;
+    if (from >= this.n) from = this.n - EXACT_LIMIT;
+    const parity = this.parityBefore(from);
+    return `${parity}${parity === '' ? '' : ' '}${this.text.slice(from)}`;
   }
 
   /** The findings, with the next word of 3.5 on the keyed ones. */
@@ -339,8 +471,8 @@ class Scanner {
     const keyed = new Set(this.keyed);
     return this.findings.map((finding) => {
       if (!keyed.has(finding)) return finding;
-      const { next, open } = nexts.get(finding.hidden.end)!;
-      if (open && this.prefix) this.markOpen(finding.span.start, finding.hidden.end);
+      const { next, open, resume } = nexts.get(finding.hidden.end)!;
+      if (open && this.prefix) this.markOpen(finding.span.start, finding.hidden.end, ANY_CLOSER, () => `--password=a\\${resume}`);
       return next === undefined ? finding : { ...finding, next, span: { start: finding.span.start, end: Math.max(finding.span.end, next.end) } };
     });
   }
@@ -381,7 +513,7 @@ class Scanner {
       this.pemMissing.add(label);
       this.hide(i, this.n);
       this.sink.add(this.text.slice(i));
-      this.markOpen(i, i);
+      this.markOpen(i, i, ANY_CLOSER, () => `-----BEGIN ${label}-----`);
       return;
     }
     const end = close + closing.length;
@@ -486,7 +618,7 @@ class Scanner {
     if (end === start) return;
     this.hide(start, end, i);
     this.sink.addNested('query', end, () => this.sink.add(this.text.slice(start, end)));
-    if (end >= this.n) this.markOpen(i, start);
+    if (end >= this.n) this.markOpen(i, start, ANY_CLOSER, this.value(i, start, ''));
   }
 
   private queryFrom = -1;
@@ -537,7 +669,7 @@ class Scanner {
     const complete = length >= 8 && (digit || length >= 20);
     if (end >= n && this.prefix) {
       this.hide(v, end, i);
-      this.markOpen(i, v);
+      this.markOpen(i, v, ANY_CLOSER, this.value(i, v, ''));
       return;
     }
     if (!complete) return;
@@ -639,7 +771,7 @@ class Scanner {
       if (kind === 'assign') addShellStatementValue(this.sink.values, value);
     });
     this.addStatementPart(v, end);
-    if (end >= n && this.prefix) this.markOpen(keyStart, v);
+    if (end >= n && this.prefix) this.markOpen(keyStart, v, ANY_CLOSER, this.value(keyStart, v, ''));
   }
 
   private readQuotedValue(keyStart: number, v: number, kind: string): void {
@@ -657,14 +789,14 @@ class Scanner {
         if (end > v + 1) {
           this.hide(v + 1, end, keyStart, true);
           this.sink.add(text.slice(v + 1, end));
-          if (end >= n && this.prefix) this.markOpen(keyStart, v + 1);
+          if (end >= n && this.prefix) this.markOpen(keyStart, v + 1, ANY_CLOSER, this.value(keyStart, v, q));
         }
         return;
       }
       // Never closes: hide from after the opening quote to the end of the text (#213).
       this.hide(v + 1, n, keyStart, true);
       this.sink.add(text.slice(v + 1));
-      this.markOpen(keyStart, v + 1, quoteCloser(q));
+      this.markOpen(keyStart, v + 1, quoteCloser(q), this.value(keyStart, v, q));
       return;
     }
     const inner = text.slice(v + 1, close);
@@ -673,7 +805,7 @@ class Scanner {
       // `password='a'"⏎…`: the glued quote opens and never closes.
       this.hide(v + 1, n, keyStart, true);
       this.sink.add(inner);
-      this.markOpen(keyStart, glued.open + 1, gluedCloser(text[glued.open]!, glued.later));
+      this.markOpen(keyStart, glued.open + 1, gluedCloser(text[glued.open]!, glued.later), this.value(keyStart, v, gluedSkeleton(q, q, text[glued.open]!, glued.later)), glued.later === true ? undefined : glued.open);
       return;
     }
     this.hide(v + 1, glued.end > close + 1 ? glued.end : close, keyStart, true);
@@ -689,7 +821,7 @@ class Scanner {
     }
     this.collectInner(inner);
     // A value whose word reaches the end of a window may go on, glued to more of the word.
-    if (glued.end >= n && this.prefix) this.markOpen(keyStart, v + 1);
+    if (glued.end >= n && this.prefix) this.markOpen(keyStart, v + 1, ANY_CLOSER, this.value(keyStart, v, `${q}a${q}`));
   }
 
   private readJsonEscapedValue(keyStart: number, v: number, kind: string): void {
@@ -698,7 +830,7 @@ class Scanner {
     if (close >= n) {
       this.hide(v + 2, n, keyStart, true);
       this.sink.add(text.slice(v + 2));
-      this.markOpen(keyStart, v + 2, quoteCloser('\\"'));
+      this.markOpen(keyStart, v + 2, quoteCloser('\\"'), this.value(keyStart, v, '\\"'));
       return;
     }
     // A closing `\"` hides up to its backslash; a bare `"` ends the value where it stands.
@@ -708,7 +840,7 @@ class Scanner {
     if (glued.open !== undefined) {
       this.hide(v + 2, n, keyStart, true);
       this.sink.add(text.slice(v + 2, valueEnd));
-      this.markOpen(keyStart, glued.open + 1, gluedCloser(text[glued.open]!, glued.later));
+      this.markOpen(keyStart, glued.open + 1, gluedCloser(text[glued.open]!, glued.later), this.value(keyStart, v, gluedSkeleton('\\"', '\\"', text[glued.open]!, glued.later)), glued.later === true ? undefined : glued.open);
       return;
     }
     const end = glued.end > close + 1 ? glued.end : valueEnd;
@@ -717,7 +849,7 @@ class Scanner {
     const inner = text.slice(v + 2, valueEnd);
     this.sink.addNested(`json-${kind}`, valueEnd, () => this.sink.add(inner));
     this.collectInner(inner);
-    if (glued.end >= n && this.prefix) this.markOpen(keyStart, v + 2);
+    if (glued.end >= n && this.prefix) this.markOpen(keyStart, v + 2, ANY_CLOSER, this.value(keyStart, v, '\\"a\\"'));
   }
 
   /**
@@ -804,18 +936,18 @@ class Scanner {
           const end = this.t.whitespace(v);
           this.hide(v, end, keyStart, true);
           this.sink.add(text.slice(v + 1, end));
-          if (end >= n && this.prefix) this.markOpen(keyStart, v + 1);
+          if (end >= n && this.prefix) this.markOpen(keyStart, v + 1, ANY_CLOSER, this.value(keyStart, v, first));
           return;
         }
         this.hide(v, n, keyStart, true);
         this.sink.add(text.slice(v + 1));
-        this.markOpen(keyStart, v + 1, quoteCloser(first));
+        this.markOpen(keyStart, v + 1, quoteCloser(first), this.value(keyStart, v, first));
         return;
       }
       const glued = this.gluedWordEnd(close + 1, keyStart);
       if (glued.open !== undefined) {
         this.hide(v, n, keyStart, true);
-        this.markOpen(keyStart, glued.open + 1, gluedCloser(text[glued.open]!, glued.later));
+        this.markOpen(keyStart, glued.open + 1, gluedCloser(text[glued.open]!, glued.later), this.value(keyStart, v, gluedSkeleton(first, first, text[glued.open]!, glued.later)), glued.later === true ? undefined : glued.open);
         this.sink.add(text.slice(v + 1, close));
         return;
       }
@@ -823,7 +955,7 @@ class Scanner {
       this.hide(v, end, keyStart, true);
       this.sink.addNested(kind, end, () => this.addShellWord(text.slice(v, end)));
       this.collectInner(text.slice(v + 1, close));
-      if (end >= n && this.prefix) this.markOpen(keyStart, v + 1);
+      if (end >= n && this.prefix) this.markOpen(keyStart, v + 1, ANY_CLOSER, this.value(keyStart, v, `${first}a${first}`));
       return;
     }
     const end = this.t.whitespace(v);
@@ -831,7 +963,7 @@ class Scanner {
     this.hide(v, end, keyStart, true);
     this.sink.addNested(kind, end, () => this.addShellWord(text.slice(v, end)));
     this.addStatementPart(v, end);
-    if (end >= n && this.prefix) this.markOpen(keyStart, v);
+    if (end >= n && this.prefix) this.markOpen(keyStart, v, ANY_CLOSER, this.value(keyStart, v, ''));
   }
 
   /**
@@ -892,7 +1024,7 @@ class Scanner {
     if (colon >= end) {
       if (end >= n && this.prefix) {
         this.hide(valueStart, n, keyStart);
-        this.markOpen(keyStart, valueStart);
+        this.markOpen(keyStart, valueStart, ANY_CLOSER, this.value(keyStart, valueStart, 'a:'));
       }
       return;
     }
@@ -900,7 +1032,7 @@ class Scanner {
     const value = text.slice(valueStart, end);
     this.sink.add(value);
     addCredentialComponents(this.sink.values, value);
-    if (end >= n && this.prefix) this.markOpen(keyStart, valueStart);
+    if (end >= n && this.prefix) this.markOpen(keyStart, valueStart, ANY_CLOSER, this.value(keyStart, valueStart, 'a:'));
   }
 
   // ---- `-p` after any command (#231, 3.4) ----
@@ -1002,7 +1134,7 @@ class Scanner {
         addCookieValues(this.sink.values, value);
       }
     });
-    if (end >= n && this.prefix) this.markOpen(keyStart, credentialStart);
+    if (end >= n && this.prefix) this.markOpen(keyStart, credentialStart, ANY_CLOSER, this.value(keyStart, credentialStart, ''));
   }
 }
 
@@ -1119,6 +1251,18 @@ interface NextWord {
   readonly next: SensitiveRange | undefined;
   /** The text ends before the next word could end: more text may change it. */
   readonly open: boolean;
+  /** When open, what follows the value word, written short: blanks, the line end, the next word so far. */
+  readonly resume: string;
+}
+
+/** The next word so far, written short: `x`, then the quote it is still inside, if any. */
+function wordSoFar(text: string, from: number): string {
+  let inside: string | undefined;
+  for (let at = from; at < text.length; at += 1) {
+    const c = text[at]!;
+    if (inside === undefined ? c === '"' || c === "'" : c === inside) inside = inside === undefined ? c : undefined;
+  }
+  return `x${inside ?? ''}`;
 }
 
 /**
@@ -1129,19 +1273,24 @@ interface NextWord {
 function nextWordAfter(text: string, hidden: SensitiveRange): NextWord {
   const n = text.length;
   let wordEnd = hidden.end;
-  while (wordEnd < n && !/\s/u.test(text[wordEnd]!)) wordEnd += 1;
-  if (!text.slice(hidden.start, wordEnd).includes('\\')) return { next: undefined, open: false };
-  const rest = (open: boolean): NextWord => ({ next: wordEnd > hidden.end ? { start: hidden.end, end: wordEnd } : undefined, open });
+  while (wordEnd < n && !isSpace(text[wordEnd])) wordEnd += 1;
+  if (!text.slice(hidden.start, wordEnd).includes('\\')) return { next: undefined, open: false, resume: '' };
+  const rest = (open: boolean, resume = ''): NextWord => ({
+    next: wordEnd > hidden.end ? { start: hidden.end, end: wordEnd } : undefined, open, resume,
+  });
   let cursor = wordEnd;
   while (isBlank(text[cursor])) cursor += 1;
+  let lineEnd = false;
   if (isLineEnd(text[cursor])) {
+    lineEnd = true;
     cursor += text.startsWith('\r\n', cursor) ? 2 : 1;
     while (isBlank(text[cursor])) cursor += 1;
     if (isLineEnd(text[cursor])) return rest(false);
   }
-  if (cursor >= n) return rest(true);
+  const between = lineEnd ? '\n' : wordEnd < n ? ' ' : '';
+  if (cursor >= n) return rest(true, between);
   const end = shellWordEnd(text, cursor);
-  return { next: { start: hidden.end, end }, open: end >= n };
+  return { next: { start: hidden.end, end }, open: end >= n, resume: end >= n ? `${between}${wordSoFar(text, cursor)}` : '' };
 }
 
 /** The content of every quoted part of a word (3.3): `"<a>""}` gives `<a>`, `''a'"b"` gives `a` and `b`. */
@@ -1157,8 +1306,10 @@ function addQuotedParts(values: Set<string>, word: string): void {
 const MIN_REPEATED_VALUE_LENGTH = 4;
 
 /**
- * `from` reads the text as if the text read up to that state came first: the findings are shifted
- * back onto `text`, and what lies wholly before it is left out.
+ * `from` reads the text as if the text that state was taken from came first: the findings are
+ * shifted back onto `text`, what lies wholly before it is left out, and so are the values that do not
+ * occur in `text`. `end` writes the state at the end short (the open construct, or the end of the
+ * last line), so a stream that reads on from it does not read again what it committed.
  */
 export function scanSensitiveText(text: string, options: ScanOptions = {}): ScanResult {
   const prefix = options.prefix === true;
@@ -1173,7 +1324,7 @@ export function scanSensitiveText(text: string, options: ScanOptions = {}): Scan
     if (end <= shift) continue;
     findings.push(shifted(finding, shift));
   }
-  const values = scanner.sink.values;
+  const values = shift === 0 ? scanner.sink.values : new Set([...scanner.sink.values].filter((value) => text.includes(value)));
   const repeated = [...values].filter((value) => value.length >= MIN_REPEATED_VALUE_LENGTH);
   const ranges: SensitiveRange[] = [];
   for (const finding of findings) {
@@ -1187,11 +1338,19 @@ export function scanSensitiveText(text: string, options: ScanOptions = {}): Scan
   // A construct opened in the text of `from` has a start before 0: it holds the whole of `text`.
   const open = raw === undefined ? undefined : {
     start: raw.start - shift,
-    valueStart: raw.valueStart - shift,
-    resume: resumeState(full.slice(0, raw.valueStart)),
+    valueStart: Math.max(0, raw.valueStart - shift),
+    resume: resumeState(full.slice(0, Math.max(shift, raw.valueStart)), raw.quoteAt === undefined || raw.quoteAt < shift ? undefined
+      : () => ({ at: raw.quoteAt! - shift, outer: scanner.parityBefore(Math.max(0, raw.start)) })),
     closer: raw.closer,
   };
-  return { findings, ranges, values, open, end: resumeState(full) };
+  let end: ResumeState | undefined;
+  return {
+    findings, ranges, values, open,
+    get end(): ResumeState {
+      end ??= resumeState(scanner.endContext());
+      return end;
+    },
+  };
 }
 
 const clip = (range: SensitiveRange): SensitiveRange => ({ start: Math.max(0, range.start), end: range.end });

@@ -191,7 +191,14 @@ export class BoundedSensitiveValues implements TrackedSensitiveValues {
   }
 
   collect(source: unknown): void {
-    if (source === this) return;
+    if (source === this || source === null || source === undefined || typeof source === 'boolean' || typeof source === 'number') return;
+    if (typeof source === 'object' && Object.getPrototypeOf(source) === Object.prototype) {
+      let empty = true;
+      for (const key in source) {
+        if (Object.hasOwn(source, key)) { empty = false; break; }
+      }
+      if (empty) return;
+    }
     if (source instanceof BoundedSensitiveValues) {
       // Each bound copies the same bound of the source; the either-bound marks are not copied.
       this.legacySide.copy(source.legacySide, this.keep);

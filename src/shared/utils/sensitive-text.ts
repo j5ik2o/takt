@@ -26,10 +26,18 @@ function displayRanges(text: string): SensitiveRange[] {
   return [...scanSensitiveText(text).ranges, ...e626.displayRanges(text, legacySequentialRanges(text, []).ranges)];
 }
 
+let cachedSecrets: readonly string[] | undefined;
+let cachedSpellings: string[] = [];
+
 /** The three spellings of an execution secret, as `redactExecutionSecrets` writes them (5.10). */
 export function executionSecretSpellings(secrets: readonly string[]): string[] {
-  return [...new Set(secrets.flatMap((secret) => [secret, JSON.stringify(secret).slice(1, -1), encodeURIComponent(secret)]))]
+  if (secrets.length === 0) return [];
+  if (cachedSecrets !== undefined && cachedSecrets.length === secrets.length
+    && cachedSecrets.every((s, i) => s === secrets[i])) return cachedSpellings;
+  cachedSecrets = [...secrets];
+  cachedSpellings = [...new Set(secrets.flatMap((secret) => [secret, JSON.stringify(secret).slice(1, -1), encodeURIComponent(secret)]))]
     .filter((spelling) => spelling.length > 0);
+  return cachedSpellings;
 }
 
 /** Every occurrence of every spelling of the execution secrets, of any length (5.10). */

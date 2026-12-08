@@ -589,7 +589,7 @@ export function collectTrackedEmbeddedSensitiveValues(text: string, into: { lega
 
 // `visited` holds the texts already collected into `values`: collecting one again adds nothing,
 // and glued quoted assignments (`token="a"token="a"…`) repeat the same quoted value many times.
-function collectNewEmbeddedValues(text: string, values: Set<string>, visited = new Set<string>()): void {
+export function collectNewEmbeddedValues(text: string, values: Set<string>, visited = new Set<string>()): void {
   visited.add(text);
   const matches = findSensitiveMatches(text);
   for (const { start, end } of matches.whole) addSensitiveValue(values, text.slice(start, end));
