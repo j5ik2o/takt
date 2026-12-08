@@ -131,10 +131,11 @@ class ReferenceStream implements StreamLike<BoundedSensitiveValues> {
   }
 
   /** The ranges of 5.2 on the window; `atEnd` adds the cut prefixes of a forced cut and of a flush. */
-  private windowRanges(substrings: readonly string[], atEnd: boolean, complete = false): SensitiveRange[] {
+  private windowRanges(substrings: readonly string[], atEnd: boolean, complete = false, extraKnown?: Iterable<string>): SensitiveRange[] {
     const window = this.window;
     const carry = this.committed - this.head;
     const known = this.known;
+    if (extraKnown !== undefined) for (const value of extraKnown) known.add(value);
     const read = this.read(false);
     for (const value of read.values) known.add(value);
     const secrets = spellings(getExecutionSecrets());
@@ -276,7 +277,11 @@ class ReferenceStream implements StreamLike<BoundedSensitiveValues> {
     const carry = this.committed - this.head;
     const open = this.read(true).open;
     const shadow = this.written.slice(this.shadowStart);
-    const before = new Set(this.known);
+    const known = this.known;
+    const inText = new Set<string>();
+    e626.collectEmbeddedSensitiveValues(pending, inText);
+    for (const value of inText) known.add(value);
+    const before = new Set(known);
     legacy.collectEmbeddedSensitiveValues(shadow, before);
     const previous = [
       ...legacy.sensitiveTextRanges(shadow, before),
@@ -285,9 +290,9 @@ class ReferenceStream implements StreamLike<BoundedSensitiveValues> {
     ];
     const from = this.shadowStart - this.committed;
     const ranges = [
-      ...clipped(this.windowRanges([], true), carry, this.window.length),
+      ...clipped(this.windowRanges([], true, false, inText), carry, this.window.length),
       ...(open === undefined ? [] : [{ start: open.valueStart, end: pending.length }]),
-      ...longestPrefixRanges(pending, this.known),
+      ...longestPrefixRanges(pending, known),
       ...clipped(shifted(previous, from), 0, pending.length),
     ];
     return sliceUtf8(maskSensitiveRanges(pending, ranges), 0, PREVIEW_BYTES, true).content;

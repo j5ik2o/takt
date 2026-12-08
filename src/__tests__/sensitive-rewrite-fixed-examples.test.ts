@@ -112,3 +112,18 @@ describe('a secret that overlaps itself (exec-overlap-chars)', () => {
     expect(display([text])).toBe(`a [REDACTED] b${NL}`);
   });
 });
+
+describe('S-preview covers flush when e626 collects embedded values from pending (#13.previewCoversFlush)', () => {
+  it.each<[string, string]>([
+    ['nested quoted key value', `'token': Bearer x{"password":"{"password"`],
+    ['partial glued word after escaped quote', `--password ""FAKE_PASS`],
+  ])('preview hides at least what an immediate flush hides: %s', (_name, input) => {
+    const live = createSensitiveTextStreamRedactor();
+    const copy = createSensitiveTextStreamRedactor();
+    live.write(input, undefined);
+    copy.write(input, undefined);
+    const preview = live.preview(undefined);
+    const flushed = copy.flush(undefined);
+    expect(preview).toBe(flushed);
+  });
+});

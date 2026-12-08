@@ -280,10 +280,11 @@ export class SensitiveTextStream {
   }
 
   /** The ranges of 5.2 on the window; `atEnd` adds the cut prefixes of a forced cut and of a flush. */
-  private windowRanges(substrings: readonly string[], atEnd: boolean, complete = false): SensitiveRange[] {
+  private windowRanges(substrings: readonly string[], atEnd: boolean, complete = false, extraKnown?: Iterable<string>): SensitiveRange[] {
     const window = this.window;
     const carry = this.committed - this.head;
     const known = this.known;
+    if (extraKnown !== undefined) for (const value of extraKnown) known.add(value);
     const read = this.read(false);
     for (const value of read.values) known.add(value);
     const secrets = executionSecretSpellings(getExecutionSecrets());
@@ -467,8 +468,8 @@ export class SensitiveTextStream {
 
     const end = this.committed + length;
     this.previewRead = undefined;
-    if (forced) {
-      const state = scanSensitiveText(text, { prefix: true, ...(this.start === undefined ? {} : { from: this.start }) }).end;
+    if (forced && !complete) {
+      const state = (all ? this.read(true) : scanSensitiveText(text, { prefix: true, ...(this.start === undefined ? {} : { from: this.start }) })).end;
       this.start = state;
       this.second = this.shadowStart > end ? this.shadowStart : undefined;
       let head = this.head;
@@ -555,10 +556,14 @@ export class SensitiveTextStream {
       : this.read(true).open;
     const shadow = this.slice(this.shadowStart);
     const known = this.known;
+    // Match flush (5.2, 5.6): values e626 finds in pending hide in preview as well, without mutating `found`.
+    const inText = new Set<string>();
+    e626.collectEmbeddedSensitiveValues(text, inText);
+    for (const value of inText) known.add(value);
     let previous: SensitiveRange[] = [];
     if (shadow.length > 0) {
       const before = new Set(known);
-      legacy.collectEmbeddedSensitiveValues(shadow, before);
+      if (this.shadowStart !== this.committed) legacy.collectEmbeddedSensitiveValues(shadow, before);
       previous = [
         ...legacy.sensitiveTextRanges(shadow, before),
         ...heldRanges(shadow),
@@ -567,9 +572,9 @@ export class SensitiveTextStream {
     }
     const from = this.shadowStart - this.committed;
     const ranges = [
-      ...clipped(this.windowRanges([], true), carry, carry + text.length),
+      ...clipped(this.windowRanges([], true, false, inText), carry, carry + text.length),
       ...(open === undefined ? [] : [{ start: Math.max(0, open.valueStart), end: text.length }]),
-      ...longestPrefixRanges(text, known),
+      ...(carry > 0 ? longestPrefixRanges(text, known) : []),
       ...clipped(shifted(previous, from), 0, text.length),
     ];
     return sliceUtf8(maskSensitiveRanges(text, ranges), 0, SENSITIVE_PREVIEW_BYTES, true).content;
