@@ -13,15 +13,22 @@ import { LONG_VALUE_COLUMNS, valueColumns } from './helpers/sensitive-value-colu
 const TIMEOUT = scaledMs(300_000);
 
 /** The columns that find more than the bound holds, so a transition that never happens is a failure. */
-const MUST_LEAVE_OUT = [/^(?:re-)?json 2100 /u, / chars x /u];
+const MUST_LEAVE_OUT = [/^(?:re-)?json 2100 /u, /^(?:12000|20000) chars x /u];
+/** The column that fits within the 1 MiB streamBound (and 3 MiB total), so every value stays tracked. */
+const MUST_HOLD_ALL = [/^4000 chars x /u];
 
 describe('P9: the flag turns true at the first write that left a value out', () => {
   it.each([...valueColumns(), ...LONG_VALUE_COLUMNS])('$name', async ({ name, writes }) => {
     const subject = requireStreamSubject();
     const scan = await requireScanner();
-    const result = checkUntrackedTransition(subject.create(), scan, writes);
+    const stream = subject.create();
+    const result = checkUntrackedTransition(stream, scan, writes);
     expect(result.violation).toBeUndefined();
     if (MUST_LEAVE_OUT.some((pattern) => pattern.test(name))) expect(result.firstLeftOut).toBeDefined();
+    if (MUST_HOLD_ALL.some((pattern) => pattern.test(name))) {
+      expect(result.firstLeftOut).toBeUndefined();
+      expect(stream.sensitiveValues.streamBound.hasUntrackedValues).toBe(false);
+    }
   }, TIMEOUT);
 });
 

@@ -177,7 +177,7 @@ describe('P11: execution secrets are hidden on every path (5.10)', () => {
   it('known values', () => property(({ text }) => sanitizeSensitiveTextWithKnownValues(text, {})), TIMEOUT);
   it('ranges', () => property(({ text }) => maskSensitiveRanges(text, sensitiveTextRanges(text, new Set()))), TIMEOUT);
   it('stream commits and flush', () => property(({ writes }) => streamed(writes)), TIMEOUT);
-  it('SensitiveTextStreamBuffer commits', () => property(({ writes }) => {
+  it('SensitiveTextStream commits', () => property(({ writes }) => {
     const stream = currentSubject.create();
     return writes.map((text) => masked(stream.write(text, undefined))).join('') + masked(stream.flush(undefined));
   }), TIMEOUT);

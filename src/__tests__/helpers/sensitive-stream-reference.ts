@@ -38,10 +38,12 @@ function prefixLengthsAtEnd(text: string, value: string): number[] {
   return lengths;
 }
 
-function longestPrefixRanges(text: string, values: Iterable<string>): SensitiveRange[] {
+function longestPrefixRanges(text: string, values: Iterable<string>, complete = false): SensitiveRange[] {
   const ranges: SensitiveRange[] = [];
   for (const value of values) {
-    const [length] = prefixLengthsAtEnd(text, value);
+    const length = complete
+      ? prefixLengthsAtEnd(text, value).find((size) => size >= 4 || /[\p{L}\p{N}]/u.test(value.slice(0, size)))
+      : prefixLengthsAtEnd(text, value)[0];
     if (length !== undefined) ranges.push({ start: text.length - length, end: text.length });
   }
   return ranges;
@@ -129,7 +131,7 @@ class ReferenceStream implements StreamLike<BoundedSensitiveValues> {
   }
 
   /** The ranges of 5.2 on the window; `atEnd` adds the cut prefixes of a forced cut and of a flush. */
-  private windowRanges(substrings: readonly string[], atEnd: boolean): SensitiveRange[] {
+  private windowRanges(substrings: readonly string[], atEnd: boolean, complete = false): SensitiveRange[] {
     const window = this.window;
     const carry = this.committed - this.head;
     const known = this.known;
@@ -143,7 +145,7 @@ class ReferenceStream implements StreamLike<BoundedSensitiveValues> {
         e626.sensitiveTextRanges(this.written.slice(this.second), new Set()), this.second - this.head)),
       ...e626.substringSensitiveRanges(window, substrings),
       ...e626.substringSensitiveRanges(window, secrets),
-      ...(atEnd ? longestPrefixRanges(window, [...known, ...secrets]) : []),
+      ...(atEnd ? longestPrefixRanges(window, [...known, ...secrets], complete) : []),
       ...this.continuations.map(({ value, matched }) => {
         const rest = value.slice(matched);
         let length = 0;
@@ -159,7 +161,7 @@ class ReferenceStream implements StreamLike<BoundedSensitiveValues> {
     const carry = this.committed - this.head;
     const read = this.read(true);
     const held = [...this.known, ...read.values, ...substrings, ...spellings(getExecutionSecrets())]
-      .filter((value) => /[\r\n  ]/u.test(value));
+      .filter((value) => /[\r\n\u2028\u2029]/u.test(value));
     for (let at = this.pending.lastIndexOf('\n'); at >= 0; at = at === 0 ? -1 : this.pending.lastIndexOf('\n', at - 1)) {
       const length = at + 1;
       const cut = carry + length;
@@ -203,13 +205,13 @@ class ReferenceStream implements StreamLike<BoundedSensitiveValues> {
     return length <= 0 || pending.length - length > MAX_PENDING ? pending.length : length;
   }
 
-  private commit(length: number, substrings: readonly string[], forced: boolean): SensitiveTextCommit {
+  private commit(length: number, substrings: readonly string[], forced: boolean, complete = false): SensitiveTextCommit {
     const carry = this.committed - this.head;
     const text = this.pending.slice(0, length);
     e626.collectEmbeddedSensitiveValues(text, this.found);
     for (const value of this.read(false).values) this.found.add(value);
     const all = length === this.pending.length;
-    const ranges = clipped(this.windowRanges(substrings, forced), carry, carry + length);
+    const ranges = clipped(this.windowRanges(substrings, forced, complete), carry, carry + length);
 
     this.continuations = this.continuations.filter(({ value, matched }) =>
       value.slice(matched).startsWith(text) && matched + length < value.length)
@@ -255,7 +257,7 @@ class ReferenceStream implements StreamLike<BoundedSensitiveValues> {
   flush(source: unknown, substringValues: readonly string[] = []): SensitiveTextCommit {
     this.sensitiveValues.collect(source);
     this.advanceShadow(true);
-    const commit = this.commit(this.pending.length, substringValues, true);
+    const commit = this.commit(this.pending.length, substringValues, true, true);
     this.start = undefined;
     this.second = undefined;
     this.head = this.committed;
