@@ -748,7 +748,7 @@ AI 拒绝的操作作为工具结果返回 manager。TAKT 不会自动将拒绝�
 
 ### 配置和启动
 
-在仓库的 `.takt/config.yaml` 中指定一个用于对话和通知的频道：
+在仓库的 `.takt/config.yaml` 中指定一个用于对话和询问的频道：
 
 ```yaml
 manager:
@@ -756,7 +756,9 @@ manager:
     channel_id: C0123ABCD
 ```
 
-在本机的全局配置 `~/.takt/config.yaml` 中指定允许发送消息和操作按钮的 Slack 用户：
+`manager.slack.channel_id` 是对话回复和询问消息的发送目标。完成通知等其他通知并不由此设置决定，而是发送到由 `TAKT_NOTIFY_WEBHOOK` 配置的 Slack Incoming Webhook。
+
+在本机的全局配置文件中指定允许发送消息和操作按钮的 Slack 用户（未设置 `TAKT_CONFIG_DIR` 时是 `~/.takt/config.yaml`；设置时是该目录下的 `config.yaml`）。
 
 ```yaml
 # ~/.takt/config.yaml
@@ -767,7 +769,9 @@ manager:
 
 所有 manager 共用一个允许列表，频道消息、线程回复、`thread_broadcast` 和询问按钮都使用该列表。未设置或为空数组时，拒绝所有用户的消息和按钮操作。该列表与 `director.slack.allowed_user_ids` 独立，仓库配置不能增加获准用户。
 
-迁移旧配置时，请从仓库配置中删除 `manager.slack.allowed_user_ids`，并将相同的值移到全局 `~/.takt/config.yaml` 的 `manager.slack.allowed_user_ids`。仓库中保留旧键会导致配置错误，即使其值为空数组也一样。`manager.slack.channel_id` 仍保留在仓库配置中。全局 `manager.slack` 只接受 `allowed_user_ids`，配置验证会拒绝令牌字段。
+迁移旧配置时，请从仓库配置中删除 `manager.slack.allowed_user_ids`，并将相同的值移到全局配置文件的 `manager.slack.allowed_user_ids`。全局配置文件在未设置 `TAKT_CONFIG_DIR` 时是 `~/.takt/config.yaml`；设置时请写入该目录下的 `config.yaml`，因为 daemon 从那里读取全局配置。仓库中保留旧键会导致配置错误，即使其值为空数组也一样。`manager.slack.channel_id` 仍保留在仓库配置中。全局 `manager.slack` 只接受 `allowed_user_ids`，配置验证会拒绝令牌字段。
+
+全局只允许一个允许列表，因此无法原样保留各仓库不同的允许列表。如果仓库 A 允许 `[U1]`、B 允许 `[U2]`，只保留最后一个值会拒绝另一方的用户，而合并两个列表则会让每位用户都能向两个 manager 发消息。迁移前请重新审视谁应访问哪个 manager，并有意识地决定允许列表。
 
 Slack 配置和已注册的仓库列表在 daemon 启动时读取。更改后，请运行 `takt daemon stop` 并重新启动 daemon，以应用包括移除允许用户在内的更改。
 

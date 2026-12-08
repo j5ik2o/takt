@@ -232,8 +232,9 @@ export function canonicalizeExistingPath(targetPath: string): string {
   const resolved = path.resolve(targetPath);
   try {
     return realpathNative(resolved);
-  } catch {
-    return resolved;
+  } catch (error) {
+    if (isMissingLikePathError(error)) return resolved;
+    throw error;
   }
 }
 

@@ -857,7 +857,7 @@ Slack の Socket Mode を使うと、公開 URL を用意せずに manager と�
 
 ### 設定して起動する
 
-リポジトリの `.takt/config.yaml` に会話と通知に使う1つのチャンネルを指定します。
+リポジトリの `.takt/config.yaml` に会話と問い合わせに使う1つのチャンネルを指定します。
 
 ```yaml
 manager:
@@ -865,7 +865,9 @@ manager:
     channel_id: C0123ABCD
 ```
 
-発言・ボタン操作を受け付ける Slack ユーザーは手元のグローバル設定 `~/.takt/config.yaml` に指定します。
+`manager.slack.channel_id` は会話の返信や問い合わせの送信先です。完了通知などの通知先はこの設定では決まらず、`TAKT_NOTIFY_WEBHOOK` に設定した Slack の Incoming Webhook に送られます。
+
+発言・ボタン操作を受け付ける Slack ユーザーは手元のグローバル設定ファイルに指定します（`TAKT_CONFIG_DIR` を設定していなければ `~/.takt/config.yaml`、設定していればそのディレクトリの `config.yaml`）。
 
 ```yaml
 # ~/.takt/config.yaml
@@ -876,7 +878,9 @@ manager:
 
 この許可リストは全 manager 共通です。チャンネルの発言、スレッドの返信、`thread_broadcast`、問い合わせボタンのすべてに適用されます。未指定または空配列の場合は誰の発言やボタン操作も受け付けません。`director.slack.allowed_user_ids` とは独立しており、リポジトリ設定から許可ユーザーを増やすことはできません。
 
-旧設定から移行する場合はリポジトリの `manager.slack.allowed_user_ids` を削除し、同じ値をグローバルの `~/.takt/config.yaml` の `manager.slack.allowed_user_ids` へ移してください。リポジトリに旧キーが残っていると、空配列でも設定エラーになります。`manager.slack.channel_id` はリポジトリ設定に残します。グローバルの `manager.slack` に指定できるのは `allowed_user_ids` だけです。トークンを設定に書くと検証で拒否されます。
+旧設定から移行する場合はリポジトリの `manager.slack.allowed_user_ids` を削除し、同じ値をグローバルの設定ファイルの `manager.slack.allowed_user_ids` へ移してください。グローバルの設定ファイルは、`TAKT_CONFIG_DIR` を設定していなければ `~/.takt/config.yaml`、設定していればそのディレクトリの `config.yaml` です（daemon はそこから読みます）。リポジトリに旧キーが残っていると、空配列でも設定エラーになります。`manager.slack.channel_id` はリポジトリ設定に残します。グローバルの `manager.slack` に指定できるのは `allowed_user_ids` だけです。トークンを設定に書くと検証で拒否されます。
+
+グローバルの許可リストは1つしかないため、リポジトリごとに違う許可リストをそのまま保つことはできません。リポジトリ A が `[U1]`、B が `[U2]` を許可していた場合、最後の値だけ残すと他方の利用者が拒否され、両方をまとめると各利用者が両方の manager に発言できてしまいます。移行する前に、誰がどの manager に届くべきかを見直し、許可リストを意識して決めてください。
 
 Slack 設定と登録済みリポジトリの一覧は daemon の起動時に読み込まれます。許可ユーザーの削除を含む変更を反映するには、`takt daemon stop` を実行してから daemon を起動し直してください。
 

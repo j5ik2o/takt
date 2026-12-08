@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   assertPathSegmentsAreSafe,
+  canonicalizeExistingPath,
   inspectSafePathSegments,
   isPathInside,
   isRealPathInside,
@@ -127,6 +128,40 @@ describe('assertPathSegmentsAreSafe', () => {
     expect(() =>
       inspectSafePathSegments(tmpDir, join(innerLink, 'child.txt'), buildTestError)
     ).toThrow('symlink');
+  });
+});
+
+describe('canonicalizeExistingPath missing-vs-error contract', () => {
+  it('returns the resolved path when the target is missing', () => {
+    const spy = vi.spyOn(realpathSync, 'native').mockImplementation(() => {
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+    try {
+      expect(canonicalizeExistingPath('/does/not/exist/anywhere')).toBe('/does/not/exist/anywhere');
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it.each(['EIO', 'EACCES', 'EPERM'])('rethrows a %s error instead of silently returning the unresolved path', (code) => {
+    const failure = Object.assign(new Error(`${code} during realpath`), { code });
+    const spy = vi.spyOn(realpathSync, 'native').mockImplementation(() => {
+      throw failure;
+    });
+    try {
+      expect(() => canonicalizeExistingPath('/some/existing/target')).toThrow(failure);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('returns the real path for an existing target', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'takt-canon-existing-'));
+    try {
+      expect(canonicalizeExistingPath(dir)).toBe(realpathSync.native(dir));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

@@ -860,7 +860,7 @@ Use Slack Socket Mode to talk to manager without exposing a public URL. Conversa
 
 ### Configure and start
 
-In the repository's `.takt/config.yaml`, choose one channel for conversations and notifications:
+In the repository's `.takt/config.yaml`, choose one channel for conversations and inquiries:
 
 ```yaml
 manager:
@@ -868,7 +868,9 @@ manager:
     channel_id: C0123ABCD
 ```
 
-List the Slack users allowed to send messages and use buttons in your local global configuration, `~/.takt/config.yaml`:
+`manager.slack.channel_id` is where conversation replies and inquiry messages go. Completion notices and other notifications are not routed by this setting; they go to the Slack Incoming Webhook configured by `TAKT_NOTIFY_WEBHOOK`.
+
+List the Slack users allowed to send messages and use buttons in your local global configuration file (`~/.takt/config.yaml` unless `TAKT_CONFIG_DIR` is set; then `config.yaml` in that directory):
 
 ```yaml
 # ~/.takt/config.yaml
@@ -879,7 +881,9 @@ manager:
 
 One allowlist applies to all managers and to channel messages, thread replies, `thread_broadcast`, and inquiry buttons. An omitted or empty allowlist rejects every user's messages and button actions. It is independent of `director.slack.allowed_user_ids`; repository configuration cannot add allowed users.
 
-To migrate, remove `manager.slack.allowed_user_ids` from the repository configuration and put the same value under `manager.slack.allowed_user_ids` in global `~/.takt/config.yaml`. The old repository key causes a configuration error even when its value is an empty array. Keep `manager.slack.channel_id` in repository configuration. Global `manager.slack` accepts only `allowed_user_ids`. Configuration validation rejects token fields.
+To migrate, remove `manager.slack.allowed_user_ids` from the repository configuration and put the same value under `manager.slack.allowed_user_ids` in the global configuration file. The global configuration file is `~/.takt/config.yaml` unless the `TAKT_CONFIG_DIR` environment variable is set; when it is set, write it to `config.yaml` in that directory, because that is where the daemon reads the global configuration. The old repository key causes a configuration error even when its value is an empty array. Keep `manager.slack.channel_id` in repository configuration. Global `manager.slack` accepts only `allowed_user_ids`. Configuration validation rejects token fields.
+
+A single global allowlist cannot keep per-repository allowlists apart. If one repository allowed `[U1]` and another allowed `[U2]`, one global key cannot preserve both: keeping only the last value rejects the other users, and merging the lists lets each user talk to both managers. Review who should reach which manager before migrating, and choose the allowlist deliberately.
 
 Slack settings and the registered repository list are loaded when the daemon starts. After changing them, run `takt daemon stop` and start the daemon again to apply the changes, including removal of allowed users.
 
