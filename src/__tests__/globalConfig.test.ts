@@ -330,7 +330,16 @@ workflow_overrides:
       writeFileSync(testConfigPath, 'future_only_key: true\n', 'utf-8');
 
       expect(() => GlobalConfigManager.getInstance().load()).toThrow(
-        `takt ${packageVersion} does not support key "future_only_key"`,
+        `Configuration error: invalid (root) in ${testConfigPath}: Unrecognized key: "future_only_key". `
+        + `takt ${packageVersion} does not support key "future_only_key"`,
+      );
+    });
+
+    it('should list multiple unknown global keys with the running takt version', () => {
+      writeFileSync(testConfigPath, 'future_key_a: true\nfuture_key_b: 1\n', 'utf-8');
+
+      expect(() => GlobalConfigManager.getInstance().load()).toThrow(
+        `takt ${packageVersion} does not support keys "future_key_a", "future_key_b"`,
       );
     });
 

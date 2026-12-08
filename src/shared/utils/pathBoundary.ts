@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, realpathSync, type Stats } from 'node:fs';
+import { lstatSync, realpathSync, type Stats } from 'node:fs';
 import * as path from 'node:path';
 
 export type PathPlatform = 'win32' | 'posix';
@@ -30,13 +30,15 @@ export function hasInvalidPathCharacter(value: string, platform: PathPlatform): 
   return false;
 }
 
-function defaultPlatform(): PathPlatform {
+export function defaultPathPlatform(): PathPlatform {
   return process.platform === 'win32' || path.sep === '\\' ? 'win32' : 'posix';
 }
 
 /** OS の実体解決（Windows では GetFinalPathNameByHandleW）を行う唯一の入口。 */
 export function realpathNative(targetPath: string): string {
-  return realpathSync.native(targetPath);
+  return typeof realpathSync.native === 'function'
+    ? realpathSync.native(targetPath)
+    : realpathSync(targetPath);
 }
 
 interface AbsolutePathShape {
@@ -125,18 +127,19 @@ function isSafeMissingSegment(segment: string, platform: PathPlatform): boolean 
   return true;
 }
 
-function isMissingLikeError(error: unknown): boolean {
-  const code = (error as NodeJS.ErrnoException).code;
+export function isMissingLikePathError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null || !('code' in error)) return false;
+  const code = error.code;
   return code === 'ENOENT' || code === 'ENOTDIR' || code === 'EINVAL' || code === 'ENAMETOOLONG';
 }
 
 /**
  * OS の実体解決（realpathSync.native / fs/promises.realpath）を経た正規化済み絶対パスを構造化する。
- * 不正形式・非絶対・未正規化（'.' / '..' 残存）・デバイス名前空間は null を返す（m-1: 拒否 = null）。
+ * 不正形式・非絶対・未正規化（'.' / '..' 残存）・デバイス名前空間は null を返す。
  */
 export function parseCanonicalPath(
   canonicalPath: string,
-  platform: PathPlatform = defaultPlatform(),
+  platform: PathPlatform = defaultPathPlatform(),
 ): ParsedCanonicalPath | null {
   const shape = parseAbsolutePathShape(canonicalPath, platform);
   if (shape === null) return null;
@@ -146,7 +149,7 @@ export function parseCanonicalPath(
 export function isCanonicalPathInside(
   canonicalTarget: string,
   canonicalRoot: string,
-  platform: PathPlatform = defaultPlatform(),
+  platform: PathPlatform = defaultPathPlatform(),
 ): boolean {
   const parsedRoot = parseCanonicalPath(canonicalRoot, platform);
   const parsedTarget = parseCanonicalPath(canonicalTarget, platform);
@@ -162,7 +165,7 @@ export function isCanonicalPathInside(
 export function isSameCanonicalPath(
   canonicalLeft: string,
   canonicalRight: string,
-  platform: PathPlatform = defaultPlatform(),
+  platform: PathPlatform = defaultPathPlatform(),
 ): boolean {
   const parsedLeft = parseCanonicalPath(canonicalLeft, platform);
   const parsedRight = parseCanonicalPath(canonicalRight, platform);
@@ -174,13 +177,13 @@ export function isSameCanonicalPath(
 
 /**
  * 存在する最長の祖先まで親を辿って OS 実体解決し、残余の未作成セグメントを検証付きで結合する。
- * 祖先が一切存在しない場合や残余セグメントが不正な場合は null（範囲外）を返す（m-2）。
+ * 祖先が一切存在しない場合や残余セグメントが不正な場合は null（範囲外）を返す。
  */
 export function canonicalizePathWithExistingAncestor(
   targetPath: string,
   options: CanonicalizePathOptions = {},
 ): string | null {
-  const platform = options.platform ?? defaultPlatform();
+  const platform = options.platform ?? defaultPathPlatform();
   const realpath = options.realpathNative ?? realpathNative;
   const shape = parseAbsolutePathShape(targetPath, platform);
   if (shape === null) return null;
@@ -191,7 +194,7 @@ export function canonicalizePathWithExistingAncestor(
     try {
       resolved = realpath(candidate);
     } catch (error) {
-      if (isMissingLikeError(error)) continue;
+      if (isMissingLikePathError(error)) continue;
       throw error;
     }
     const resolvedShape = parseAbsolutePathShape(resolved, platform);
@@ -221,19 +224,48 @@ export function lstatIfExists(targetPath: string): Stats | null {
   }
 }
 
+/**
+ * 実体解決できる既存パスは実体に、未作成パスは解決済み表記のまま返す。
+ * フォーク側の agy プロバイダ（sandbox の書込み拒否規則）が使う。
+ */
 export function canonicalizeExistingPath(targetPath: string): string {
   const resolved = path.resolve(targetPath);
-  return existsSync(resolved) ? realpathSync.native(resolved) : resolved;
+  try {
+    return realpathNative(resolved);
+  } catch (error) {
+    if (isMissingLikePathError(error)) return resolved;
+    throw error;
+  }
 }
 
-export function isRealPathInside(basePath: string, candidatePath: string): boolean {
+export function checkRealPathBoundary(
+  basePath: string,
+  candidatePath: string,
+  options?: { readonly rejectSamePath?: boolean },
+): 'inside' | 'outside' | 'unresolved' {
   const resolvedBase = path.resolve(basePath);
   const resolvedCandidate = path.resolve(candidatePath);
-  const normalizedBase = canonicalizePathWithExistingAncestor(resolvedBase);
-  const normalizedCandidate = canonicalizePathWithExistingAncestor(resolvedCandidate);
-  if (normalizedBase === null || normalizedCandidate === null) return false;
+  let normalizedBase: string | null;
+  let normalizedCandidate: string | null;
+  try {
+    normalizedBase = canonicalizePathWithExistingAncestor(resolvedBase);
+    normalizedCandidate = canonicalizePathWithExistingAncestor(resolvedCandidate);
+  } catch {
+    return 'unresolved';
+  }
+  if (normalizedBase === null || normalizedCandidate === null) return 'outside';
+  if (options?.rejectSamePath === true && isSameCanonicalPath(normalizedCandidate, normalizedBase)) {
+    return 'outside';
+  }
+  return isCanonicalPathInside(normalizedCandidate, normalizedBase) ? 'inside' : 'outside';
+}
 
-  return isCanonicalPathInside(normalizedCandidate, normalizedBase);
+export function isRealPathInside(
+  basePath: string,
+  candidatePath: string,
+  options?: { readonly rejectSamePath?: boolean },
+): boolean {
+  return checkRealPathBoundary(basePath, candidatePath, options) === 'inside';
 }
 
 export type BoundaryViolation = 'outside' | 'symlink' | 'not_directory';
@@ -255,7 +287,7 @@ export function inspectSafePathSegments(
 ): SafePathSegmentInspection {
   const resolvedRoot = path.resolve(rootDir);
   const resolvedTarget = path.resolve(targetPath);
-  const platform = defaultPlatform();
+  const platform = defaultPathPlatform();
   const parsedRoot = parseCanonicalPath(resolvedRoot, platform);
   const parsedTarget = parseCanonicalPath(resolvedTarget, platform);
   const inside = parsedRoot !== null && parsedTarget !== null

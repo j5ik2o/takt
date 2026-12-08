@@ -1,13 +1,15 @@
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { join, resolve } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   assertPathSegmentsAreSafe,
+  canonicalizeExistingPath,
   inspectSafePathSegments,
   isPathInside,
   isRealPathInside,
+  realpathNative,
   type BoundaryViolation,
 } from '../shared/utils/index.js';
 
@@ -116,7 +118,7 @@ describe('assertPathSegmentsAreSafe', () => {
     expect(stats?.isFile()).toBe(true);
   });
 
-  it('M-1: inspectSafePathSegments rejects an intermediate symlink even when it points inside rootDir', () => {
+  it('inspectSafePathSegments rejects an intermediate symlink even when it points inside rootDir', () => {
     const innerRealDir = join(tmpDir, 'inner-real');
     mkdirSync(innerRealDir);
     writeFileSync(join(innerRealDir, 'child.txt'), 'content');
@@ -129,7 +131,41 @@ describe('assertPathSegmentsAreSafe', () => {
   });
 });
 
-describe('isPathInside and isRealPathInside boundary contracts (Issue #262 M-1 / M-2)', () => {
+describe('canonicalizeExistingPath missing-vs-error contract', () => {
+  it('returns the resolved path when the target is missing', () => {
+    const spy = vi.spyOn(realpathSync, 'native').mockImplementation(() => {
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+    try {
+      expect(canonicalizeExistingPath('/does/not/exist/anywhere')).toBe(resolve('/does/not/exist/anywhere'));
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it.each(['EIO', 'EACCES', 'EPERM'])('rethrows a %s error instead of silently returning the unresolved path', (code) => {
+    const failure = Object.assign(new Error(`${code} during realpath`), { code });
+    const spy = vi.spyOn(realpathSync, 'native').mockImplementation(() => {
+      throw failure;
+    });
+    try {
+      expect(() => canonicalizeExistingPath('/some/existing/target')).toThrow(failure);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('returns the real path for an existing target', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'takt-canon-existing-'));
+    try {
+      expect(canonicalizeExistingPath(dir)).toBe(realpathSync.native(dir));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('isPathInside and isRealPathInside boundary contracts', () => {
   let tmpDir: string;
 
   beforeEach(() => {
@@ -160,6 +196,37 @@ describe('isPathInside and isRealPathInside boundary contracts (Issue #262 M-1 /
     expect(isRealPathInside(lfRoot, lfChild)).toBe(true);
   });
 
+  it('realpathNative uses fs.realpathSync.native when available', () => {
+    const spy = vi.spyOn(realpathSync, 'native');
+    try {
+      const resolved = realpathNative(tmpDir);
+      expect(spy).toHaveBeenCalledWith(tmpDir);
+      expect(resolved).toBe(realpathSync.native(tmpDir));
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it.runIf(process.platform !== 'win32')('returns false for a symbolic link cycle', () => {
+    const cycle = join(tmpDir, 'cycle');
+    symlinkSync(cycle, cycle);
+
+    expect(() => realpathSync.native(cycle)).toThrow(expect.objectContaining({ code: 'ELOOP' }));
+    expect(isRealPathInside(tmpDir, cycle)).toBe(false);
+  });
+
+  it.each(['ELOOP', 'EACCES', 'EPERM'])('returns false when the candidate realpath fails with %s', (code) => {
+    const failure = Object.assign(new Error('realpath failed'), { code });
+    const realpath = vi.spyOn(realpathSync, 'native')
+      .mockImplementationOnce(() => tmpDir)
+      .mockImplementationOnce(() => { throw failure; });
+    try {
+      expect(isRealPathInside(tmpDir, join(tmpDir, 'clone'))).toBe(false);
+    } finally {
+      realpath.mockRestore();
+    }
+  });
+
   it('rejects a non-existent path whose existing ancestor is a symlink escaping root', () => {
     const rootDir = join(tmpDir, 'root');
     const outsideDir = join(tmpDir, 'outside');
@@ -172,7 +239,7 @@ describe('isPathInside and isRealPathInside boundary contracts (Issue #262 M-1 /
   });
 
   it.runIf(process.platform === 'win32')(
-    'M-2: rejects distinct-case NTFS directory while allowing normal case-insensitive directory',
+    'rejects distinct-case NTFS directory while allowing normal case-insensitive directory',
     (ctx) => {
       const csParent = join(tmpDir, 'cs');
       mkdirSync(csParent);

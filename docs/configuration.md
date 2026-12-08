@@ -201,6 +201,7 @@ Dynamic parallel and `dynamic_facets` selectors use read-only mode with only `Re
 | `language` | `"en"` \| `"ja"` | `"en"` | UI language |
 | `director.slack.channel_id` | string | - | Director Slack channel. Global-only; see [Slack conversations with director](#slack-conversations-with-director). |
 | `director.slack.allowed_user_ids` | string[] | - | Users allowed to send messages to director and use its registration and inquiry buttons on Slack. Required when `director.slack` is configured; an empty list accepts no users' messages or actions. |
+| `manager.slack.allowed_user_ids` | string[] | - | Global Slack allowlist shared by all managers. Omitted or empty lists reject all messages and button actions. Keep `channel_id` in repository configuration. |
 | `logging.level` | `"debug"` \| `"info"` \| `"warn"` \| `"error"` | `"info"` | Log level |
 | `logging.trace` | boolean | `false` | Enable trace-level logging (suppresses high-frequency debug noise) |
 | `logging.debug` | boolean | `false` | Enable debug logging (`debug.log` + `prompts.jsonl`) |
@@ -859,18 +860,30 @@ Use Slack Socket Mode to talk to manager without exposing a public URL. Conversa
 
 ### Configure and start
 
-In the repository's `.takt/config.yaml`, choose one channel and list the Slack users allowed to send messages and use buttons:
+In the repository's `.takt/config.yaml`, choose one channel for conversations and inquiries:
 
 ```yaml
 manager:
   slack:
     channel_id: C0123ABCD
+```
+
+`manager.slack.channel_id` is where conversation replies and inquiry messages go. Completion notices and other notifications are not routed by this setting; they go to the Slack Incoming Webhook configured by `TAKT_NOTIFY_WEBHOOK`.
+
+List the Slack users allowed to send messages and use buttons in your local global configuration file (`~/.takt/config.yaml` unless `TAKT_CONFIG_DIR` is set; then `config.yaml` in that directory):
+
+```yaml
+# ~/.takt/config.yaml
+manager:
+  slack:
     allowed_user_ids: [U0AAAAAA]
 ```
 
-`manager.slack` is available only in repository configuration, not global `~/.takt/config.yaml`. Do not put tokens under `manager.slack`: configuration validation rejects token fields.
+One allowlist applies to all managers and to channel messages, thread replies, `thread_broadcast`, and inquiry buttons. An omitted or empty allowlist rejects every user's messages and button actions. It is independent of `director.slack.allowed_user_ids`; repository configuration cannot add allowed users.
 
-The repository's `.takt/config.yaml` may be version-controlled and shared. Changes to `manager.slack.allowed_user_ids` change which Slack users can send input to manager. Before starting the daemon, review changes to the repository configuration and use only settings you trust.
+To migrate, remove `manager.slack.allowed_user_ids` from the repository configuration and put the same value under `manager.slack.allowed_user_ids` in the global configuration file. The global configuration file is `~/.takt/config.yaml` unless the `TAKT_CONFIG_DIR` environment variable is set; when it is set, write it to `config.yaml` in that directory, because that is where the daemon reads the global configuration. The old repository key causes a configuration error even when its value is an empty array. Keep `manager.slack.channel_id` in repository configuration. Global `manager.slack` accepts only `allowed_user_ids`. Configuration validation rejects token fields.
+
+A single global allowlist cannot keep per-repository allowlists apart. If one repository allowed `[U1]` and another allowed `[U2]`, one global key cannot preserve both: keeping only the last value rejects the other users, and merging the lists lets each user talk to both managers. Review who should reach which manager before migrating, and choose the allowlist deliberately.
 
 Slack settings and the registered repository list are loaded when the daemon starts. After changing them, run `takt daemon stop` and start the daemon again to apply the changes, including removal of allowed users.
 

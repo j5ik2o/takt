@@ -22,8 +22,8 @@ import {
   fetchPullRequestBaseIntoIsolatedCloneAbortable,
   fetchRemoteBranchIntoIsolatedClone,
   fetchRemoteBranchIntoIsolatedCloneAbortable,
-  fetchBaseBranchIntoIsolatedClone,
-  fetchBaseBranchIntoIsolatedCloneAbortable,
+  fetchCommitIntoIsolatedClone,
+  fetchCommitIntoIsolatedCloneAbortable,
   REMOTE_BRANCH_FETCH_FAILED_MESSAGE,
   resolveCloneSubmoduleOptions,
   runGitCommandAbortable,
@@ -31,6 +31,7 @@ import {
 import { loadCloneMeta, removeCloneMeta as removeCloneMetaFile, saveCloneMeta as saveCloneMetaFile, saveGeneratedCloneMeta } from './clone-meta.js';
 import { syncProjectLocalTaktForRetry } from './projectLocalTaktSync.js';
 import {
+  toCloneBaseRef,
   toLocalBranchRef,
   toPullRequestBaseRef,
   toRemoteTrackingBranchRef,
@@ -332,6 +333,7 @@ export class CloneManager {
       ? requestedBranch
       : resolveGeneratedBranch(projectDir, requestedBranch, options.cloneMetadataDirectory);
     const cloneSubmoduleOptions = resolveCloneSubmoduleOptions(projectDir);
+    let reviewBaseCommit: string | undefined;
 
     log.info(
       `Creating shared clone (${cloneSubmoduleOptions.label}, targets: ${cloneSubmoduleOptions.targets})`,
@@ -398,7 +400,7 @@ export class CloneManager {
       // Initialize from the base tree so source HEAD submodule URLs and commits are not used.
       cloneAndIsolate(projectDir, clonePath, baseCommit ? undefined : baseBranch, Boolean(baseCommit));
       if (baseCommit) {
-        fetchBaseBranchIntoIsolatedClone(projectDir, clonePath, baseBranch);
+        fetchCommitIntoIsolatedClone(projectDir, clonePath, baseCommit);
         execFileSync('git', ['reset', '--hard', baseCommit], { cwd: clonePath, stdio: 'pipe' });
         if (cloneSubmoduleOptions.updateArgs.length > 0) {
           execFileSync('git', ['submodule', 'update', ...cloneSubmoduleOptions.updateArgs], {
@@ -408,6 +410,9 @@ export class CloneManager {
         }
         execFileSync('git', ['remote', 'remove', 'origin'], { cwd: clonePath, stdio: 'pipe' });
       }
+      reviewBaseCommit = execFileSync('git', ['rev-parse', 'HEAD'], {
+        cwd: clonePath, encoding: 'utf-8', stdio: 'pipe',
+      }).toString().trim();
       execFileSync('git', ['checkout', '-b', branch], { cwd: clonePath, stdio: 'pipe' });
     }
 
@@ -427,6 +432,17 @@ export class CloneManager {
         }
       } catch (err) {
         removeFreshCloneTree(clonePath);
+        throw err;
+      }
+    }
+    if (reviewBaseCommit !== undefined) {
+      try {
+        execFileSync('git', ['update-ref', toCloneBaseRef(branch), reviewBaseCommit, ''], {
+          cwd: clonePath, stdio: 'pipe',
+        });
+      } catch (err) {
+        removeFreshCloneTree(clonePath);
+        this.removeCloneMeta(projectDir, branch, options.cloneMetadataDirectory);
         throw err;
       }
     }
@@ -455,6 +471,7 @@ export class CloneManager {
       ? requestedBranch
       : await resolveGeneratedBranchAbortable(projectDir, requestedBranch, abortSignal, options.cloneMetadataDirectory);
     const cloneSubmoduleOptions = resolveCloneSubmoduleOptions(projectDir);
+    let reviewBaseCommit: string | undefined;
 
     log.info(
       `Creating shared clone (${cloneSubmoduleOptions.label}, targets: ${cloneSubmoduleOptions.targets})`,
@@ -530,7 +547,7 @@ export class CloneManager {
         projectDir, clonePath, baseCommit ? undefined : baseBranch, abortSignal, Boolean(baseCommit),
       );
       if (baseCommit) {
-        await fetchBaseBranchIntoIsolatedCloneAbortable(projectDir, clonePath, baseBranch, abortSignal);
+        await fetchCommitIntoIsolatedCloneAbortable(projectDir, clonePath, baseCommit, abortSignal);
         await runGitCommandAbortable(clonePath, ['reset', '--hard', baseCommit], abortSignal);
         if (cloneSubmoduleOptions.updateArgs.length > 0) {
           await runGitCommandAbortable(
@@ -541,6 +558,8 @@ export class CloneManager {
         }
         await runGitCommandAbortable(clonePath, ['remote', 'remove', 'origin'], abortSignal);
       }
+      const { stdout: reviewBaseStdout } = await runGitCommandAbortable(clonePath, ['rev-parse', 'HEAD'], abortSignal);
+      reviewBaseCommit = reviewBaseStdout.trim();
       await runGitCommandAbortable(clonePath, ['checkout', '-b', branch], abortSignal);
     }
 
@@ -569,6 +588,15 @@ export class CloneManager {
         }
       } catch (err) {
         removeFreshCloneTree(clonePath);
+        throw err;
+      }
+    }
+    if (reviewBaseCommit !== undefined) {
+      try {
+        await runGitCommandAbortable(clonePath, ['update-ref', toCloneBaseRef(branch), reviewBaseCommit, ''], abortSignal);
+      } catch (err) {
+        removeFreshCloneTree(clonePath);
+        this.removeCloneMeta(projectDir, branch, options.cloneMetadataDirectory);
         throw err;
       }
     }

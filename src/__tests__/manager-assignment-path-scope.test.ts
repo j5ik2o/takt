@@ -22,7 +22,7 @@ function createEnoentError(targetPath: string): NodeJS.ErrnoException {
   return error;
 }
 
-describe('resolveAssignedProjectRoot canonical path matching (M-3)', () => {
+describe('resolveAssignedProjectRoot canonical path matching', () => {
   const originalPlatformDescriptor = Object.getOwnPropertyDescriptor(process, 'platform');
 
   beforeEach(() => {
@@ -61,22 +61,26 @@ describe('resolveAssignedProjectRoot canonical path matching (M-3)', () => {
     expect(realpathMock).not.toHaveBeenCalled();
   });
 
-  it('matches extended-length prefix via isSameCanonicalPath on Windows without runtime realpath re-resolution', async () => {
+  it('falls back to realpath and matches extended-length prefix via isSameCanonicalPath on Windows', async () => {
     setProcessPlatform('win32');
     resolveGitRepositoryDirectoryMock.mockResolvedValue('C:\\cs\\Repo');
-    realpathMock.mockRejectedValue(createEnoentError('unexpected'));
+    realpathMock.mockImplementation(async (directory) => {
+      if (directory === 'C:\\cs\\missing') throw createEnoentError(directory);
+      if (directory === 'C:\\cs\\link-repo') return '\\\\?\\C:\\cs\\Repo';
+      throw createEnoentError(directory);
+    });
 
     const assignment: ManagerAssignment = {
       kind: 'workspace',
       workspaceId: 'ws-1',
       name: 'ws',
-      repositoryDirectories: ['C:\\cs\\missing', '\\\\?\\C:\\cs\\Repo'],
+      repositoryDirectories: ['C:\\cs\\missing', 'C:\\cs\\link-repo'],
     };
 
     const resolved = await resolveAssignedProjectRoot('C:\\cs\\Repo', assignment);
 
     expect(resolved).toBe('C:\\cs\\Repo');
-    expect(realpathMock).not.toHaveBeenCalled();
+    expect(realpathMock).toHaveBeenCalledTimes(2);
   });
 
   it('rejects NTFS case-sensitive distinct directory even when assigned directory differs only in case', async () => {
@@ -92,7 +96,6 @@ describe('resolveAssignedProjectRoot canonical path matching (M-3)', () => {
 
     await expect(resolveAssignedProjectRoot('C:\\cs\\repo', assignment))
       .rejects.toThrow(/Git repository is not assigned to this manager/);
-    expect(realpathMock).not.toHaveBeenCalled();
   });
 
   it('skips deleted workspace candidates and matches a workspace symlink alias via realpath', async () => {

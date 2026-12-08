@@ -1,10 +1,11 @@
 import * as path from 'node:path';
 import {
   isCanonicalPathInside,
+  isMissingLikePathError,
   realpathNative,
   type PathPlatform,
 } from '../../shared/utils/pathBoundary.js';
-import { createFrozenMcpPathScope, createMcpPathScope } from './scope/pathScope.js';
+import { createFrozenMcpPathScope, createMcpPathScope, McpPathScopeError } from './scope/pathScope.js';
 
 export interface FrozenMcpRoot {
   readonly kind: 'frozen-mcp-root';
@@ -54,8 +55,9 @@ export function isPathAllowedByFrozenMcpRoot(
 ): boolean {
   try {
     return isCanonicalPathInside(realpathNative(target), allowedProjectRoot.path);
-  } catch {
-    return false;
+  } catch (error) {
+    if (error instanceof McpPathScopeError || isMissingLikePathError(error)) return false;
+    throw error;
   }
 }
 
@@ -78,8 +80,9 @@ export function isPathAllowedByMcpRoot(
   }
   try {
     return createMcpPathScope(allowedProjectRoot).isPathInside(target);
-  } catch {
-    return false;
+  } catch (error) {
+    if (error instanceof McpPathScopeError) return false;
+    throw error;
   }
 }
 

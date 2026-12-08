@@ -1,8 +1,11 @@
+import { posix, win32 } from 'node:path';
 import type { CheckedCwd } from './approval.js';
 import {
   canonicalizePathWithExistingAncestor,
+  defaultPathPlatform,
   hasInvalidPathCharacter,
   isCanonicalPathInside,
+  isMissingLikePathError,
   isSameCanonicalPath,
   parseCanonicalPath,
   realpathNative,
@@ -52,12 +55,8 @@ const WIN32_VOLUME_GUID = /^\\\\\?\\Volume\{/iu;
 const WIN32_EXTENDED_DRIVE = /^\\\\\?\\[A-Za-z]:\\/u;
 const WIN32_EXTENDED_UNC = /^\\\\\?\\UNC\\/iu;
 
-function defaultPlatform(): PathPlatform {
-  return process.platform === 'win32' ? 'win32' : 'posix';
-}
-
 function isEnoent(error: unknown): boolean {
-  return (error as NodeJS.ErrnoException).code === 'ENOENT';
+  return typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT';
 }
 
 /**
@@ -111,7 +110,7 @@ export function createFrozenMcpPathScope(
   canonicalRoot: string,
   options: McpPathScopeOptions = {},
 ): McpPathScope {
-  const platform = options.platform ?? defaultPlatform();
+  const platform = options.platform ?? defaultPathPlatform();
   const resolveRealPath = options.realpathNative ?? realpathNative;
 
   if (!isCanonicalAbsolutePath(canonicalRoot, platform)) throw errorForInvalidPath(canonicalRoot);
@@ -121,8 +120,9 @@ export function createFrozenMcpPathScope(
     try {
       const resolved = resolveRealPath(targetPath);
       return isCanonicalAbsolutePath(resolved, platform) ? resolved : null;
-    } catch {
-      return null;
+    } catch (error) {
+      if (isMissingLikePathError(error)) return null;
+      throw error;
     }
   };
 
@@ -149,15 +149,22 @@ export function createFrozenMcpPathScope(
     },
     assertCwdAllowed(cwd: string): CheckedCwd {
       if (hasInvalidInputForm(cwd, platform)) throw errorForInvalidPath(cwd);
-      let resolved: string;
-      try {
-        resolved = resolveRealPath(cwd);
-      } catch (error) {
-        if (isEnoent(error)) throw errorForMissingPath(cwd);
-        throw error;
-      }
-      if (!isCanonicalAbsolutePath(resolved, platform)) throw errorForInvalidPath(cwd);
-      if (!isCanonicalPathInside(resolved, canonicalRoot, platform)) throw outsideRootError(cwd);
+      const assertInside = (targetPath: string): string => {
+        let resolved: string;
+        try {
+          resolved = resolveRealPath(targetPath);
+        } catch (error) {
+          if (isEnoent(error)) throw errorForMissingPath(cwd);
+          throw error;
+        }
+        if (!isCanonicalAbsolutePath(resolved, platform)) throw errorForInvalidPath(cwd);
+        if (!isCanonicalPathInside(resolved, canonicalRoot, platform)) throw outsideRootError(cwd);
+        return resolved;
+      };
+      const normalized = (platform === 'win32' ? win32 : posix).normalize(cwd);
+      const resolved = assertInside(normalized);
+      // Callers use cwd both directly and in paths built with path.join.
+      if (cwd !== normalized) assertInside(cwd);
       return resolved as CheckedCwd;
     },
     isPathWithExistingAncestorInside(targetPath: string): boolean {
@@ -174,7 +181,7 @@ export function createMcpPathScope(
   allowedRoot: string,
   options: McpPathScopeOptions = {},
 ): McpPathScope {
-  const platform = options.platform ?? defaultPlatform();
+  const platform = options.platform ?? defaultPathPlatform();
   const resolveRealPath = options.realpathNative ?? realpathNative;
 
   if (hasInvalidInputForm(allowedRoot, platform)) throw errorForInvalidPath(allowedRoot);
