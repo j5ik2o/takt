@@ -543,4 +543,16 @@ describe('sensitiveText', () => {
       setExecutionSecrets([]);
     }
   });
+
+  it('includes scanner-derived shadow values in preview so preview covers flush (rnd-9298 / S-preview)', () => {
+    const marker = ['Zq', '51', 'Zq'].join('');
+    const input = `--password ?token=-p--password -----END PRIVATE KEY-----@@https://redis://${marker}faghp_`;
+    const live = new SensitiveTextStream();
+    live.write(input, undefined);
+    const preview = live.preview(undefined);
+    const copy = new SensitiveTextStream();
+    copy.write(input, undefined);
+    const flushed = copy.flush(undefined);
+    expect(preview).toBe(maskSensitiveRanges(flushed.text, flushed.ranges));
+  });
 });

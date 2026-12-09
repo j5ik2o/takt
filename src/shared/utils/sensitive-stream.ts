@@ -294,7 +294,10 @@ export class SensitiveTextStream {
     if (shadow.length > 0) {
       if (this.shadowStart !== this.committed) legacy.collectEmbeddedSensitiveValues(shadow, shadowLegacy);
       if (shadowLegacy.size > 0) {
-        for (const value of collectSensitiveStringValues({ token: [...shadowLegacy] }).values) known.add(value);
+        // Mirror advanceShadow(true)'s sensitiveValues.collect({ token: [...values] }), including scanner-derived values (#19).
+        for (const value of collectSensitiveStringValues({ token: [...shadowLegacy] }, Number.POSITIVE_INFINITY, { scanStrings: true }).values) {
+          known.add(value);
+        }
       }
     }
     return { known, shadowLegacy };
