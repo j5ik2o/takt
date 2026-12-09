@@ -69,6 +69,7 @@ describe('the P3 check can fail', () => {
 
   it.each([
     ['a value without a finding', fake([finding], [secret, 'elsewhere'])],
+    ['an arbitrary substring of a finding', fake([finding], [secret, secret.slice(1)])],
     ['a derived value that is not collected', fake([finding], [])],
     ['a secret without a finding', fake([], [])],
     ['a raw that is not the hidden text', fake([{ ...finding, raw: 'other' }], [secret])],

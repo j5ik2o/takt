@@ -577,16 +577,20 @@ class Scanner {
     let hostChar = false;
     let passedComma = false;
     let cursor = firstEnd + 1;
-    for (; cursor < n; cursor++) {
-      const ch = text[cursor]!;
+    for (; cursor < n;) {
+      const cp = text.codePointAt(cursor)!;
+      const step = cp > 0xffff ? 2 : 1;
+      const ch = text.slice(cursor, cursor + step);
       if (/[/?#\s"'`<>(){}]/.test(ch)) break;
-      if (ch === '@') { end = cursor; hostChar = false; passedComma = false; continue; }
+      if (ch === '@') { end = cursor; hostChar = false; passedComma = false; cursor += step; continue; }
       if (ch === ',') {
         if (hostChar && !passedComma) break;
         passedComma = true;
+        cursor += step;
         continue;
       }
       if (/[\p{L}\p{N}]/u.test(ch)) hostChar = true;
+      cursor += step;
     }
     this.userinfoEnds.set(start, end);
     this.hide(start, end, schemeStart);
@@ -1059,6 +1063,7 @@ class Scanner {
   }
 
   private statementStarts: Int32Array | undefined;
+  private statementCommands: Map<number, string> | undefined;
 
   /** The command word, and for docker and podman the subcommand, of the statement holding `at`. */
   private commandBefore(at: number): string {
@@ -1067,10 +1072,27 @@ class Scanner {
       const starts = new Int32Array(this.n + 1);
       for (let k = 1; k <= this.n; k++) starts[k] = /[;&|\n(`]/u.test(text[k - 1]!) ? k : starts[k - 1]!;
       this.statementStarts = starts;
+      this.statementCommands = new Map();
     }
-    const words = text.slice(this.statementStarts[at]!, at).trim().split(/\s+/u);
-    const command = (words[0] ?? '').replace(/^.*\//u, '');
-    return /^(?:docker|podman)$/u.test(command) ? `${command} ${words[1] ?? ''}` : command;
+    const stmtStart = this.statementStarts[at]!;
+    const cached = this.statementCommands!.get(stmtStart);
+    if (cached !== undefined) return cached;
+    let p = stmtStart;
+    while (p < at && /\s/u.test(text[p]!)) p++;
+    if (p >= at) return '';
+    const w1Start = p;
+    while (p < at && !/\s/u.test(text[p]!)) p++;
+    const command = text.slice(w1Start, p).replace(/^.*\//u, '');
+    let result = command;
+    if (/^(?:docker|podman)$/u.test(command)) {
+      while (p < at && /\s/u.test(text[p]!)) p++;
+      if (p >= at) return `${command} `;
+      const w2Start = p;
+      while (p < at && !/\s/u.test(text[p]!)) p++;
+      result = `${command} ${text.slice(w2Start, p)}`;
+    }
+    this.statementCommands!.set(stmtStart, result);
+    return result;
   }
 
   // ---- HTTP headers: Authorization, Cookie, Set-Cookie ----

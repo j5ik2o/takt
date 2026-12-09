@@ -932,7 +932,7 @@ DeepSeek の応答（`deepseek-harness/client.ts`）と OpenCode の応答（`Op
 | `closerIn` の `carried`（`ESC_CARRY`） | 5.4 の 2 の「強制の切りの後は `start` の `\` の偶奇から数える」 | `src/shared/utils/sensitive-stream.ts`（`SensitiveTextStream.mustRead` の `open.closer.kind === 'quote'`・`stillInQuote` 経路）・`src/shared/utils/sensitive-scan.ts`（`readQuotedValue`・`readJsonEscapedValue`・`ScanOptions.from`） |
 | `attempt` の強制の切り：`cp`（`RESUME_PREV`） | 5.5 の、凍った読みの carry を `[S, X)` から取る形（(d) の注。モデルの強制の切りは窓を全部確定するので、`S = shadow.start` の場合だけ） | `src/shared/utils/sensitive-stream.ts`（`SensitiveTextStream.commit` の `this.head`・`this.second`、`windowRanges` の `e626.sensitiveTextRanges`） |
 | `writeSkip`・`closerIn`（`ESCAPE_PARITY`・`PREV_CLOSERS`・`FROM_LAST_SCAN`） | 5.4 | `src/shared/utils/sensitive-stream.ts`（`SensitiveTextStream.mustRead`・`write`）・`src/shared/utils/sensitive-scan.ts`（`openQuoteOf`・`stillInQuote`） |
-| `withPreview`（`PV_SMALL`・`PV_HIDE_ALL`）・`previewHid` | 5.6 の preview の範囲と重さの上限（比 2） | `src/shared/utils/sensitive-stream.ts`（`SensitiveTextStream.preview`・`ALWAYS_PREVIEWED`・`previewRead`） |
+| `withPreview`（`PV_SMALL`・`PV_HIDE_ALL`）・`previewHid` | 5.6 の preview の範囲と重さの上限（比 2） | `src/shared/utils/sensitive-stream.ts`（`SensitiveTextStream.preview`・`ALWAYS_PREVIEWED`・`previewRead`）。※ 現行 `preview()` は比 2 制御を実装しているが、再読回は `windowRanges()` → `read(false)` で `pending` 全体を再走査しており、5.6（L640）・12 節（L1233）が要求する `open.valueStart` からの部分走査は未実装（追跡 sub-issue: https://github.com/j5ik2o/takt/issues/427） |
 | `flushNowHid` | 5.6 の「今 flush したときの範囲」 | `src/shared/utils/sensitive-stream.ts`（`SensitiveTextStream.preview` の `clipped(this.windowRanges([], true), ...)`） |
 | `flushOf` | 5.2 の flush | `src/shared/utils/sensitive-stream.ts`（`SensitiveTextStream.flush`） |
 

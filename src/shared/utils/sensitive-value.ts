@@ -206,13 +206,19 @@ export class BoundedSensitiveValues implements TrackedSensitiveValues {
       this.streamSide.copy(source.streamSide, this.keep, this.heldByOtherBounds, false);
       return;
     }
-    if (this.legacySide.exhausted && this.newSide.exhausted) return;
-    const collected = collectSensitiveStringValues(source, MAX_INSPECTED_BYTES_PER_SOURCE);
+    if (this.legacySide.exhausted && this.newSide.exhausted && this.streamSide.exhausted) return;
+    const scanned = this.streamSide.exhausted ? undefined : new Set<string>();
+    const collected = collectSensitiveStringValues(source, MAX_INSPECTED_BYTES_PER_SOURCE, {
+      ...(scanned === undefined ? {} : { collectScannerValues: scanned }),
+    });
     if (!this.legacySide.exhausted) {
       if (collected.truncated) this.legacySide.truncatedSourceCount += 1;
       this.legacySide.add(collected.legacyValues, this.keep);
     }
     this.addNew(collected, (value) => collected.legacyValues.has(value));
+    if (scanned !== undefined && scanned.size > 0) {
+      this.collectStreamOnly(scanned);
+    }
   }
 
   /** Tracks every value of `source` in the new bound only: values repacked from the new reading. */
@@ -404,7 +410,15 @@ function sanitizeValue(
 export function collectSensitiveStringValues(
   source: unknown,
   maxInspectedBytes = Number.POSITIVE_INFINITY,
-  { inspectPropertyNames = false, scanStrings = false }: { readonly inspectPropertyNames?: boolean; readonly scanStrings?: boolean } = {},
+  {
+    inspectPropertyNames = false,
+    scanStrings = false,
+    collectScannerValues,
+  }: {
+    readonly inspectPropertyNames?: boolean;
+    readonly scanStrings?: boolean;
+    readonly collectScannerValues?: Set<string>;
+  } = {},
 ): SensitiveValues {
   if (source instanceof BoundedSensitiveValues) {
     return {
@@ -444,7 +458,11 @@ export function collectSensitiveStringValues(
         addSensitiveValue(result.values, item.value, item.key);
       }
       collectTrackedEmbeddedSensitiveValues(item.value, { legacy: result.legacyValues, all: result.values });
-      if (scanStrings) for (const value of scanSensitiveText(item.value).values) result.values.add(value);
+      if (scanStrings || collectScannerValues !== undefined) {
+        const scanned = scanSensitiveText(item.value).values;
+        if (scanStrings) for (const value of scanned) result.values.add(value);
+        if (collectScannerValues !== undefined) for (const value of scanned) collectScannerValues.add(value);
+      }
       continue;
     }
     if (item.value === null || typeof item.value !== 'object' || seen.has(item.value)) {

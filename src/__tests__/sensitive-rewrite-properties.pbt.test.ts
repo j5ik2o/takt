@@ -215,7 +215,8 @@ describe('S-preview (#13.previewCoversFlush and #13.previewChangesCommit)', () =
       '--password=',
       '--password ""',
       '{"password":"',
-      'FAKE_VAL ',
+      'Zq1Zq ',
+      'Zq2Zq ',
       'B',
       '"',
       "'",
@@ -226,6 +227,7 @@ describe('S-preview (#13.previewCoversFlush and #13.previewChangesCommit)', () =
   ).map((parts) => parts.join(''));
 
   it('preview hides every character an immediate flush hides at every char boundary', () => {
+    let checkedRedactedMarkers = 0;
     fc.assert(fc.property(headerAndKeyFragments, (text) => {
       const live = createSensitiveTextStreamRedactor();
       const chars = [...text];
@@ -235,13 +237,23 @@ describe('S-preview (#13.previewCoversFlush and #13.previewChangesCommit)', () =
         const copy = createSensitiveTextStreamRedactor();
         for (let j = 0; j <= i; j++) copy.write(chars[j]!, undefined);
         const flushed = copy.flush(undefined);
-        // After the same prefix of writes, preview must not reveal any character flush hides.
+        // After the same prefix of writes, preview must not reveal any marker flush hides.
         if (preview !== '') {
+          if (flushed.includes('[REDACTED]') && /Zq\d+Zq/.test(text.slice(0, i + 1))) {
+            checkedRedactedMarkers += 1;
+          }
           expect(shownMore(preview, flushed)).toBeUndefined();
         }
       }
     }), { numRuns: Math.min(NUM_RUNS, 120), seed: runs.seed });
+    expect(checkedRedactedMarkers).toBeGreaterThan(0);
   }, TIMEOUT);
+
+  it('S-preview negative control: rejects a preview that leaks a marker flush hides', () => {
+    const leakedPreview = 'Authorization: Bearer Zq1Zq ';
+    const flushed = 'Authorization: Bearer [REDACTED]';
+    expect(shownMore(leakedPreview, flushed)).toBeDefined();
+  });
 
   it('calling preview after every write does not change commits or final flush', () => {
     fc.assert(fc.property(shortScenario, (scenario) => {

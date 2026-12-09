@@ -118,10 +118,16 @@ export function previewTail(masked: string): string {
   return bytes.subarray(start).toString('utf8');
 }
 
-/** `SensitiveTextStream` commits and previews (falling back to the frozen `SensitiveTextStreamBuffer` for e626). */
-function bufferStream(m: TreeModules): GateStream {
-  const Stream = m.stream.SensitiveTextStream ?? m.stream.SensitiveTextStreamBuffer;
-  if (Stream === undefined) throw new RigError('sensitive-stream.ts exports neither SensitiveTextStream nor SensitiveTextStreamBuffer');
+/** `SensitiveTextStream` commits and previews (`allowLegacyBuffer` enables frozen `SensitiveTextStreamBuffer` fallback for e626/legacy trees only). */
+function bufferStream(m: TreeModules, allowLegacyBuffer: boolean): GateStream {
+  const Stream = m.stream.SensitiveTextStream ?? (allowLegacyBuffer ? m.stream.SensitiveTextStreamBuffer : undefined);
+  if (Stream === undefined) {
+    throw new RigError(
+      allowLegacyBuffer
+        ? 'sensitive-stream.ts exports neither SensitiveTextStream nor SensitiveTextStreamBuffer'
+        : 'sensitive-stream.ts must export SensitiveTextStream (legacy SensitiveTextStreamBuffer fallback is disabled for candidate)',
+    );
+  }
   const buffer = new Stream();
   let pending = '';
   const commit = (c: Commit): Commit => {
@@ -204,7 +210,7 @@ export function emittingStream(redactor: PublicRedactor, mask: (text: string, ra
   };
 }
 
-function treeImpl(name: string, m: TreeModules): Impl {
+function treeImpl(name: string, m: TreeModules, allowLegacyBuffer: boolean): Impl {
   return {
     name,
     display: (text) => m.text.sanitizeSensitiveText(text),
@@ -221,8 +227,8 @@ function treeImpl(name: string, m: TreeModules): Impl {
     },
     ranges: (text, values) => m.text.sensitiveTextRanges(text, values),
     mask: (text, ranges) => m.text.maskSensitiveRanges(text, ranges),
-    stream: () => bufferStream(m),
-    textStream: () => bufferStream(m),
+    stream: () => bufferStream(m, allowLegacyBuffer),
+    textStream: () => bufferStream(m, allowLegacyBuffer),
     publicRedactor: () => m.stream.createSensitiveTextStreamRedactor(),
     setExecutionSecrets: (values) => {
       if (m.secrets === undefined) return false;
@@ -233,11 +239,13 @@ function treeImpl(name: string, m: TreeModules): Impl {
 }
 
 /** A tree prepare.ts built under .work/impl: base, candidate, or a --tree name. */
-export async function loadImpl(name: string): Promise<Impl> {
-  return treeImpl(name, await loadTree(join(WORK, 'impl', name)));
+export async function loadImpl(name: string, options?: { readonly allowLegacyBuffer?: boolean }): Promise<Impl> {
+  const allowLegacyBuffer = options?.allowLegacyBuffer ?? (name !== 'candidate');
+  return treeImpl(name, await loadTree(join(WORK, 'impl', name)), allowLegacyBuffer);
 }
 
 /** An implementation outside the repository (for example a prototype), laid out like `src/shared` under `tree`. */
-export async function loadTreeImpl(name: string, tree: string): Promise<Impl> {
-  return treeImpl(name, await loadTree(tree));
+export async function loadTreeImpl(name: string, tree: string, options?: { readonly allowLegacyBuffer?: boolean }): Promise<Impl> {
+  const allowLegacyBuffer = options?.allowLegacyBuffer ?? (name !== 'candidate');
+  return treeImpl(name, await loadTree(tree), allowLegacyBuffer);
 }

@@ -12,7 +12,7 @@ import {
 } from '../shared/utils/sensitiveText.js';
 import { sanitizeOpenCodeToolInput } from '../infra/opencode/tool-input-sanitizer.js';
 import { collectSensitiveStringValues } from '../shared/utils/sensitive-value.js';
-import { maskSensitiveRanges, sensitiveTextRanges, substringSensitiveRanges } from '../shared/utils/sensitive-text.js';
+import { executionSecretSpellings, maskSensitiveRanges, sensitiveTextRanges, substringSensitiveRanges } from '../shared/utils/sensitive-text.js';
 
 describe('sensitiveText', () => {
   it('can inspect property names using the same assignment rules as string values', () => {
@@ -890,5 +890,32 @@ describe('sensitiveText', () => {
       self: '[REDACTED]',
     });
     expect(sanitizeSensitiveTextWithKnownValues('cycle-secret', source)).toBe('[REDACTED]');
+  });
+
+  it('does not poison executionSecretSpellings cache when URI encoding throws (#17)', () => {
+    const valid = ['fake', 'first', 'val'].join('-');
+    expect(executionSecretSpellings([valid])).toContain(valid);
+    const loneSurrogate = '\uD800';
+    expect(() => executionSecretSpellings([loneSurrogate])).toThrow(URIError);
+    expect(() => executionSecretSpellings([loneSurrogate])).toThrow(URIError);
+  });
+
+  it('does not corrupt existing [REDACTED] markers with short execution secrets (#18)', () => {
+    expect(sanitizeSensitiveText('[REDACTED] D', ['D'])).toBe('[REDACTED] [REDACTED]');
+    expect(sanitizeSensitiveText('plain D value', ['D'])).toBe('plain [REDACTED] value');
+  });
+
+  it('collects scanner-found source values into streamBound without leaking standalone echoes (#19)', () => {
+    const secret = ['fake', 'db', 'pass', '99'].join('-');
+    const bounded = createBoundedSensitiveValues();
+    bounded.collect({ command: `mysql -p ${secret}` });
+    expect(bounded.streamBound.values.has(secret)).toBe(true);
+    expect(bounded.values.has(secret)).toBe(true);
+    expect(sanitizeSensitiveTextWithKnownValues(`echo ${secret}`, bounded)).toBe('echo [REDACTED]');
+  });
+
+  it('keeps -p command exclusion fast across many -p flags in one statement (#10)', () => {
+    const line = `mkdir ${'-p dir '.repeat(2_000)}`;
+    expect(sanitizeSensitiveText(line)).toBe(line);
   });
 });

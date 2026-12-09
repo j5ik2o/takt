@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { MUTANTS } from './mutants.mjs';
+import { scaledMs } from '../../scripts/test-time-factor.mjs';
 
 const root = resolve(import.meta.dirname, '../..');
 const { values: options } = parseArgs({ options: { only: { type: 'string' }, runs: { type: 'string', default: '400' } } });
@@ -36,9 +37,27 @@ function measure(patch) {
       if (applied.status !== 0) return { note: `patch が当たらない: ${applied.stderr.trim().split('\n')[0]}` };
     }
     const report = join(copy, 'report.json');
+    const parsedRuns = Number.parseInt(options.runs, 10);
+    const numRuns = Number.isInteger(parsedRuns) && parsedRuns > 0 ? parsedRuns : 400;
+    const timeoutMs = scaledMs(Math.max(300_000, numRuns * 1000) + 60_000);
     const run = spawnSync(join(root, 'node_modules/.bin/vitest'), [
       'run', '--config', 'vitest.config.unit.parallel.ts', PROBE, '--reporter=json', `--outputFile=${report}`,
-    ], { cwd: copy, encoding: 'utf8', env: { ...process.env, TAKT_MUTANT_PROBE: '1', TAKT_PBT_NUM_RUNS: options.runs } });
+    ], {
+      cwd: copy,
+      encoding: 'utf8',
+      timeout: timeoutMs,
+      killSignal: 'SIGKILL',
+      env: { ...process.env, TAKT_MUTANT_PROBE: '1', TAKT_PBT_NUM_RUNS: options.runs },
+    });
+    if (run.error?.code === 'ETIMEDOUT' || run.signal !== null) {
+      return { note: `vitest が時間切れ/強制終了 (${run.error?.code ?? run.signal})` };
+    }
+    if (patch === undefined && run.status !== 0) {
+      return { note: `vitest 基準測定が非ゼロ終了 (exit ${run.status})` };
+    }
+    if (patch !== undefined && run.status !== 0 && run.status !== 1) {
+      return { note: `vitest が異常終了 (exit ${run.status})` };
+    }
     if (!existsSync(report)) return { note: `vitest が結果を出さない (exit ${run.status})` };
     const tests = JSON.parse(readFileSync(report, 'utf8')).testResults.flatMap((file) => file.assertionResults);
     return Object.fromEntries(PROPERTIES.map((property) => {

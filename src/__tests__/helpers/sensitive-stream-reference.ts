@@ -145,7 +145,7 @@ class ReferenceStream implements StreamLike<BoundedSensitiveValues> {
         e626.sensitiveTextRanges(this.written.slice(this.second), new Set()), this.second - this.head)),
       ...e626.substringSensitiveRanges(window, substrings),
       ...e626.substringSensitiveRanges(window, secrets),
-      ...(atEnd ? longestPrefixRanges(window, [...known, ...secrets], complete) : []),
+      ...(atEnd ? [...longestPrefixRanges(window, known, complete), ...longestPrefixRanges(window, secrets)] : []),
       ...this.continuations.map(({ value, matched }) => {
         const rest = value.slice(matched);
         let length = 0;

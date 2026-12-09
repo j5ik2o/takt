@@ -2183,7 +2183,8 @@ it.each(splitSecretScenarios.flatMap((scenario) => [
     await f.owner.progress(turn, toolEvent(turn, 'result', { type: 'tool_result', data: { id: 'env', content: '', isError: false } }), signal());
     await f.finish(turn);
     expect((await f.snapshotHistory())!.history.entries[0]!.output).toBe(sensitiveText.sanitizeSensitiveTextWithKnownValues(text, text));
-    const delivered = f.toolOutputs().flatMap((output) => output.kind === 'tool_output' ? [output.text]
+    const delivered = f.toolOutputs().flatMap((output) => output.kind === 'tool_output'
+      ? [output.text, ...(output.tail === undefined ? [] : [output.tail])]
       : output.kind === 'tool_completed' || output.kind === 'tool_started' ? [output.entry.output] : []);
     const saved = await readFile(toolHistoryFile(directory), 'utf8');
     for (const text of [f.streamedText(key), ...delivered, saved]) expect(secretFragmentsIn(text, scenario)).toEqual([]);

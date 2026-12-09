@@ -508,4 +508,27 @@ describe('sensitiveText', () => {
     expect(tail.token).toBe('[REDACTED]');
     expect(tail.cycle).toBe('[REDACTED]');
   });
+
+  it('ignores empty substringValues during oversized forced cut without looping (#12)', () => {
+    const stream = new SensitiveTextStream();
+    const commit = stream.write('a'.repeat(10_050), undefined, ['']);
+    expect(commit.text.length).toBeGreaterThan(0);
+    expect(stream.flush(undefined, ['']).text.length).toBeGreaterThanOrEqual(0);
+  });
+
+  it('handles oversized non-whitespace line ending with space without quadratic backtracking (#13)', () => {
+    const stream = new SensitiveTextStream();
+    const start = performance.now();
+    const commit = stream.write(`${'a'.repeat(20_000)} `, undefined);
+    expect(performance.now() - start).toBeLessThan(1_000);
+    expect(commit.text.length).toBe(20_001);
+  });
+
+  it('merges overlapping kept ranges while preserving touching boundaries in forcedLength (#14)', () => {
+    const stream = new SensitiveTextStream();
+    const start = performance.now();
+    const commit = stream.write(`${'a '.repeat(5_001)}a`, undefined, ['a a']);
+    expect(performance.now() - start).toBeLessThan(1_000);
+    expect(commit.text.length).toBeGreaterThan(0);
+  });
 });

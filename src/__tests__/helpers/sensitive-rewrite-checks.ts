@@ -17,19 +17,70 @@ export interface DerivationCase {
   readonly hiddenOnly: readonly string[];
 }
 
+/**
+ * Independent derivation oracle for 3.3: every value the scanner may legally derive from one
+ * `finding.raw`. Rejects arbitrary substrings (e.g. `q1Zq` from `Zq1Zq`).
+ */
+function allowedDerivedValues(raw: string): Set<string> {
+  const allowed = new Set<string>();
+  const addForm = (candidate: string): void => {
+    const trimmed = candidate.trim();
+    if (trimmed.length === 0) return;
+    allowed.add(trimmed);
+    const unquoted = (
+      (trimmed.startsWith('"') && trimmed.endsWith('"'))
+      || (trimmed.startsWith("'") && trimmed.endsWith("'"))
+    ) && trimmed.length >= 2
+      ? trimmed.slice(1, -1).trim()
+      : trimmed;
+    if (unquoted.length > 0) allowed.add(unquoted);
+  };
+  const addWithSubforms = (candidate: string): void => {
+    addForm(candidate);
+    const trimmed = candidate.trim();
+    const scheme = /^(?:Bearer|Basic|Digest|Token|ApiKey)\s+(.+)$/iu.exec(trimmed);
+    if (scheme !== null) addForm(scheme[1]!);
+    for (const match of trimmed.matchAll(/"([^"\\]*)"|'([^']*)'/gu)) {
+      const inner = match[1] ?? match[2] ?? '';
+      if (inner.length > 0) addForm(inner);
+    }
+    const colon = trimmed.indexOf(':');
+    if (colon >= 0 && colon + 1 < trimmed.length) addForm(trimmed.slice(colon + 1));
+    if (trimmed.includes(';')) {
+      for (const part of trimmed.split(';')) {
+        const piece = part.trim();
+        if (piece.length === 0) continue;
+        addForm(piece);
+        const eq = piece.indexOf('=');
+        if (eq >= 0 && eq + 1 < piece.length) addForm(piece.slice(eq + 1));
+      }
+    } else {
+      const eq = trimmed.indexOf('=');
+      if (eq >= 0 && eq + 1 < trimmed.length) addForm(trimmed.slice(eq + 1));
+    }
+  };
+  addWithSubforms(raw);
+  if (raw.includes('\n') || raw.includes('\r')) {
+    for (const line of raw.split(/\r?\n/u)) addWithSubforms(line);
+  }
+  return allowed;
+}
+
 /** P3 (S2): the values and the findings of the scanner are the same thing. */
 export function checkValuesMatchFindings(scan: Scan, { text, derived, hiddenOnly }: DerivationCase): string | undefined {
   const { findings, values } = scan(text);
+  const allowed = new Set<string>();
   for (const finding of findings) {
     if (finding.raw !== text.slice(finding.hidden.start, finding.hidden.end)) {
       return `raw ${JSON.stringify(finding.raw)} is not the text of hidden`;
     }
+    for (const candidate of allowedDerivedValues(finding.raw)) allowed.add(candidate);
   }
   for (const value of values) {
-    if (!findings.some((finding) => finding.raw.includes(value))) return `value ${JSON.stringify(value)} comes from no finding`;
+    if (!allowed.has(value)) return `value ${JSON.stringify(value)} is not a 3.3 derivation of any finding`;
   }
   for (const value of derived) {
-    if (!findings.some((finding) => finding.raw.includes(value))) return `no finding holds ${JSON.stringify(value)}`;
+    if (!allowed.has(value)) return `no finding derives ${JSON.stringify(value)}`;
     if (!values.has(value)) return `values lack ${JSON.stringify(value)}`;
   }
   for (const word of hiddenOnly) {

@@ -34,15 +34,25 @@ export function executionSecretSpellings(secrets: readonly string[]): readonly s
   if (secrets.length === 0) return [];
   if (cachedSecrets !== undefined && cachedSecrets.length === secrets.length
     && cachedSecrets.every((s, i) => s === secrets[i])) return cachedSpellings;
-  cachedSecrets = [...secrets];
-  cachedSpellings = [...new Set(secrets.flatMap((secret) => [secret, JSON.stringify(secret).slice(1, -1), encodeURIComponent(secret)]))]
+  const nextSecrets = [...secrets];
+  const nextSpellings = [...new Set(secrets.flatMap((secret) => [secret, JSON.stringify(secret).slice(1, -1), encodeURIComponent(secret)]))]
     .filter((spelling) => spelling.length > 0);
+  cachedSecrets = nextSecrets;
+  cachedSpellings = nextSpellings;
   return cachedSpellings;
 }
 
-/** Every occurrence of every spelling of the execution secrets, of any length (5.10). */
+/** Every occurrence of every spelling of the execution secrets, of any length (5.10), excluding matches wholly inside an existing `[REDACTED]` marker. */
 export function executionSecretRanges(text: string, secrets: readonly string[]): SensitiveRange[] {
-  return secrets.length === 0 ? [] : e626.substringSensitiveRanges(text, executionSecretSpellings(secrets));
+  if (secrets.length === 0) return [];
+  const ranges = e626.substringSensitiveRanges(text, executionSecretSpellings(secrets));
+  if (ranges.length === 0 || !text.includes(e626.REDACTED_VALUE)) return ranges;
+  const markers: SensitiveRange[] = [];
+  const markerLen = e626.REDACTED_VALUE.length;
+  for (let at = text.indexOf(e626.REDACTED_VALUE); at >= 0; at = text.indexOf(e626.REDACTED_VALUE, at + markerLen)) {
+    markers.push({ start: at, end: at + markerLen });
+  }
+  return ranges.filter((range) => !markers.some((m) => range.start >= m.start && range.end <= m.end));
 }
 
 export function sanitizeSensitiveText(text: string, executionSecrets: readonly string[] = getExecutionSecrets()): string {

@@ -37,6 +37,7 @@ export interface SensitiveTextCommit {
 const NO_COMMIT: SensitiveTextCommit = { text: '', ranges: [] };
 
 function occurrences(text: string, value: string): SensitiveRange[] {
+  if (value.length === 0) return [];
   const found: SensitiveRange[] = [];
   for (let at = text.indexOf(value); at >= 0; at = text.indexOf(value, at + 1)) found.push({ start: at, end: at + value.length });
   return found;
@@ -435,22 +436,35 @@ export class SensitiveTextStream {
     if (open !== undefined) {
       if (open.start >= pending.length / 2) length = open.start;
     } else {
-      const lastWord = /\S*$/u.exec(pending)!.index;
+      let lastWord = pending.length;
+      while (lastWord > 0 && !/\s/u.test(pending[lastWord - 1]!)) lastWord -= 1;
       if (pending.length - lastWord <= MAX_PENDING) length = lastWord;
     }
     const values = [...this.known, ...substrings, ...executionSecretSpellings(getExecutionSecrets())];
     const carry = this.committed - this.head;
     const window = this.window;
-    const kept = [
+    const rawKept = [
       ...values.flatMap((value) => occurrences(window, value)),
       ...longestPrefixRanges(window, values).map((range) => ({ start: range.start, end: range.end + 1 })),
     ];
-    for (let moved = true; moved;) {
-      moved = false;
-      for (const range of kept) {
-        if (range.start < carry + length && carry + length < range.end) {
+    if (rawKept.length > 0) {
+      rawKept.sort((a, b) => a.start - b.start || a.end - b.end);
+      const merged: SensitiveRange[] = [rawKept[0]!];
+      for (let i = 1; i < rawKept.length; i++) {
+        const next = rawKept[i]!;
+        const top = merged[merged.length - 1]!;
+        // Strictly overlapping ranges merge; touching ranges (next.start === top.end) stay separate (§5.10).
+        if (next.start < top.end) {
+          if (next.end > top.end) merged[merged.length - 1] = { start: top.start, end: next.end };
+        } else {
+          merged.push(next);
+        }
+      }
+      for (let i = merged.length - 1; i >= 0 && length > 0; i--) {
+        const range = merged[i]!;
+        const cut = carry + length;
+        if (range.start < cut && cut < range.end) {
           length = Math.max(0, range.start - carry);
-          moved = length > 0;
         }
       }
     }

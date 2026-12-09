@@ -286,18 +286,48 @@ describe('sensitive text redaction properties (#151)', () => {
   }, TIMEOUT);
 
   it('R: masks at least everything hidden by the reference scanner plus the previous ranges', () => {
+    const uncoveredPositions = (
+      expectedRanges: readonly { start: number; end: number }[],
+      actualRanges: readonly { start: number; end: number }[],
+    ): number[] => {
+      const actualCovered = new Set<number>();
+      for (const { start, end } of actualRanges) {
+        for (let pos = start; pos < end; pos += 1) actualCovered.add(pos);
+      }
+      const missing: number[] = [];
+      const seen = new Set<number>();
+      for (const { start, end } of expectedRanges) {
+        for (let pos = start; pos < end; pos += 1) {
+          if (seen.has(pos)) continue;
+          seen.add(pos);
+          if (!actualCovered.has(pos)) missing.push(pos);
+        }
+      }
+      return missing;
+    };
+
+    let checkedPositions = 0;
     fc.assert(fc.property(referenceText, (text) => {
-      const expected = legacy.maskSensitiveRanges(text, [
+      const expectedRanges = [
         ...referenceRanges(text),
         ...legacySequentialRanges(text, []).ranges,
         ...legacy.sensitiveTextRanges(text, new Set()),
-      ]);
-      const actual = sanitizeSensitiveText(text);
-      // 設計 10.1（多く伏せる）: PR 4 走査器は旧参照走査器＋旧区間の和集合以上の範囲を伏せる
-      for (const marker of markersIn(text)) {
-        if (!expected.includes(marker)) expect(actual, JSON.stringify(text)).not.toContain(marker);
+      ];
+      const actualRanges = sensitiveTextRanges(text, new Set());
+      const expectedPositions = new Set<number>();
+      for (const { start, end } of expectedRanges) {
+        for (let pos = start; pos < end; pos += 1) expectedPositions.add(pos);
       }
+      checkedPositions += expectedPositions.size;
+      // 設計 10.1（多く伏せる）: PR 4 走査器は旧参照走査器＋旧区間の和集合の全位置を包含する
+      expect(uncoveredPositions(expectedRanges, actualRanges), JSON.stringify(text)).toEqual([]);
     }), runs);
+    expect(checkedPositions).toBeGreaterThan(0);
+
+    // Negative control: dropping a range on a generated-form credential must be caught.
+    const sample = 'token=abcd';
+    const expected = [...referenceRanges(sample), ...legacySequentialRanges(sample, []).ranges, ...legacy.sensitiveTextRanges(sample, new Set())];
+    expect(uncoveredPositions(expected, [])).not.toEqual([]);
   }, TIMEOUT);
 
   it('O: changes nothing outside the credential lines but the known over-masked forms', () => {
