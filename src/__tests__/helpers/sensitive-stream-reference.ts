@@ -6,7 +6,7 @@
  */
 import { getExecutionSecrets } from '../../shared/utils/execution-secrets.js';
 import type { SensitiveTextCommit } from '../../shared/utils/sensitive-stream.js';
-import { maskSensitiveRanges, type SensitiveRange } from '../../shared/utils/sensitive-text.js';
+import { executionSecretRanges, maskSensitiveRanges, type SensitiveRange } from '../../shared/utils/sensitive-text.js';
 import { collectSensitiveStringValues, createBoundedSensitiveValues, type BoundedSensitiveValues } from '../../shared/utils/sensitive-value.js';
 import { sliceUtf8 } from '../../shared/utils/utf8.js';
 import * as e626 from './e626-sensitive-text.js';
@@ -137,14 +137,15 @@ class ReferenceStream implements StreamLike<BoundedSensitiveValues> {
     const known = knownOverride ?? this.known;
     const read = this.read(false);
     for (const value of read.values) known.add(value);
-    const secrets = spellings(getExecutionSecrets());
+    const execSecrets = getExecutionSecrets();
+    const secrets = spellings(execSecrets);
     return [
       ...shifted(read.ranges, carry),
       ...e626.sensitiveTextRanges(window, known),
       ...(this.second === undefined ? [] : shifted(
         e626.sensitiveTextRanges(this.written.slice(this.second), new Set()), this.second - this.head)),
       ...e626.substringSensitiveRanges(window, substrings),
-      ...e626.substringSensitiveRanges(window, secrets),
+      ...executionSecretRanges(window, execSecrets),
       ...(atEnd ? [...longestPrefixRanges(window, known, complete), ...longestPrefixRanges(window, secrets)] : []),
       ...this.continuations.map(({ value, matched }) => {
         const rest = value.slice(matched);
@@ -284,7 +285,9 @@ class ReferenceStream implements StreamLike<BoundedSensitiveValues> {
     if (shadow.length > 0) {
       if (this.shadowStart !== this.committed) legacy.collectEmbeddedSensitiveValues(shadow, shadowLegacy);
       if (shadowLegacy.size > 0) {
-        for (const value of collectSensitiveStringValues({ token: [...shadowLegacy] }).values) known.add(value);
+        for (const value of collectSensitiveStringValues({ token: [...shadowLegacy] }, Number.POSITIVE_INFINITY, { scanStrings: true }).values) {
+          known.add(value);
+        }
       }
     }
     const before = this.shadowStart === this.committed ? known : new Set([...known, ...shadowLegacy]);

@@ -2,6 +2,7 @@ import fc from 'fast-check';
 import { afterEach, describe, expect, it } from 'vitest';
 import { scaledMs } from '../../scripts/test-time-factor.mjs';
 import { setExecutionSecrets } from '../shared/utils/execution-secrets.js';
+import { scanSensitiveText } from '../shared/utils/sensitive-scan.js';
 import { createSensitiveTextStreamRedactor, type SensitiveTextCommit } from '../shared/utils/sensitive-stream.js';
 import { maskSensitiveRanges, sanitizeSensitiveText, sensitiveTextRanges } from '../shared/utils/sensitive-text.js';
 import {
@@ -13,7 +14,8 @@ import {
 } from '../shared/utils/sensitive-value.js';
 import * as e626Text from './helpers/e626-sensitive-text.js';
 import { streamScenario } from './helpers/sensitive-stream-arbitraries.js';
-import { currentSubject, masked, missingFrom, shownMore } from './helpers/sensitive-stream-harness.js';
+import { checkSameAsReference, currentSubject, masked, missingFrom, shownMore } from './helpers/sensitive-stream-harness.js';
+import { referenceSubject } from './helpers/sensitive-stream-reference.js';
 import { LONG_VALUE_COLUMNS, valueColumn } from './helpers/sensitive-value-columns.js';
 
 // P4, S-window of P6, P9 and P11 (docs/design/redaction-rewrite.md 9). They fail before the rewrite.
@@ -274,4 +276,30 @@ describe('S-preview (#13.previewCoversFlush and #13.previewChangesCommit)', () =
       expect(fA.text).toBe(fB.text);
     }), runs);
   }, TIMEOUT);
+
+  it('P8 reference agrees with production preview on rnd-9298 shadow scanner values', () => {
+    const marker = ['Zq', '51', 'Zq'].join('');
+    const scenario = {
+      names: ['rnd-9298'],
+      writes: [{ text: `--password ?token=-p--password -----END PRIVATE KEY-----@@https://redis://${marker}faghp_`, source: { kind: 'none' as const }, substrings: [] }],
+      flushSource: { kind: 'none' as const },
+      flushSubstrings: [],
+    };
+    expect(checkSameAsReference(currentSubject, referenceSubject(scanSensitiveText), scenario)).toBeUndefined();
+  });
+
+  it('P8 reference agrees with production on [REDACTED] marker protection under short execution secrets', () => {
+    setExecutionSecrets(['D']);
+    try {
+      const scenario = {
+        names: ['exec-marker'],
+        writes: [{ text: '[REDACTED] D\n', source: { kind: 'none' as const }, substrings: [] }],
+        flushSource: { kind: 'none' as const },
+        flushSubstrings: [],
+      };
+      expect(checkSameAsReference(currentSubject, referenceSubject(scanSensitiveText), scenario)).toBeUndefined();
+    } finally {
+      setExecutionSecrets([]);
+    }
+  });
 });
