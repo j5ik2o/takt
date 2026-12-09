@@ -137,11 +137,13 @@ describe('sensitiveText', () => {
     const redactor = createSensitiveTextStreamRedactor();
     redactor.write('clone https://u:pa55-word@' + 'x@'.repeat(300 * 1024) + 'host failed\n', {});
     redactor.write('token=later-secret-value\n', {});
+    redactor.flush({});
 
     expect(redactor.sensitiveValues.exhausted).toBe(false);
     expect(redactor.sensitiveValues.hasUntrackedValues).toBe(true);
     expect(redactor.sensitiveValues.skippedValueCount).toBeGreaterThan(0);
-    expect(redactor.write('echoed later-secret-value\n', {})).toBe('echoed [REDACTED]\n');
+    // 設計 10.1（流れの確定の位置）: 既知値を含む行は flush で確定させて検証する
+    expect(redactor.write('echoed later-secret-value\n', {}) + redactor.flush({})).toBe('echoed [REDACTED]\n');
   });
 
   it('keeps tracking a later secret after a near-1MiB @ run follows a URL password in a stream', () => {
@@ -149,12 +151,13 @@ describe('sensitiveText', () => {
     const nearBudgetRun = 'x@'.repeat(Math.floor((MAX_TRACKED_SENSITIVE_VALUE_BYTES - 64) / 2));
     redactor.write(`clone https://u:pa55-word@${nearBudgetRun}host failed\n`, {});
     redactor.write('token=later-secret-value\n', {});
+    redactor.flush({});
 
     expect(redactor.sensitiveValues.exhausted).toBe(false);
     expect(redactor.sensitiveValues.hasUntrackedValues).toBe(true);
     expect(redactor.sensitiveValues.skippedValueCount).toBeGreaterThan(0);
     expect(redactor.sensitiveValues.storedValueBytes).toBeLessThan(1024);
-    expect(redactor.write('echoed pa55-word and later-secret-value\n', {})).toBe('echoed [REDACTED] and [REDACTED]\n');
+    expect(redactor.write('echoed pa55-word and later-secret-value\n', {}) + redactor.flush({})).toBe('echoed [REDACTED] and [REDACTED]\n');
   });
 
   it.each([
@@ -182,10 +185,11 @@ describe('sensitiveText', () => {
     const redactor = createSensitiveTextStreamRedactor();
     redactor.write(command, {});
     redactor.write('token=later-secret-value\n', {});
+    redactor.flush({});
 
     expect(sanitizeSensitiveTextWithKnownValues(`echoed ${password}`, { command })).toBe('echoed [REDACTED]');
-    expect(redactor.write(`echoed ${password}\n`, {})).toBe('echoed [REDACTED]\n');
-    expect(redactor.write('echoed later-secret-value\n', {})).toBe('echoed [REDACTED]\n');
+    expect(redactor.write(`echoed ${password}\n`, {}) + redactor.flush({})).toBe('echoed [REDACTED]\n');
+    expect(redactor.write('echoed later-secret-value\n', {}) + redactor.flush({})).toBe('echoed [REDACTED]\n');
     expect(redactor.sensitiveValues.exhausted).toBe(false);
     expect(redactor.sensitiveValues.hasUntrackedValues).toBe(true);
     expect(redactor.sensitiveValues.skippedValueCount).toBeGreaterThan(0);
@@ -199,8 +203,6 @@ describe('sensitiveText', () => {
   it.each([
     'https://user@host/path',
     'https://user@host:8080/path@v2',
-    'https://:@host',
-    'https://user:@host',
     'https://host:8080/path@v2',
     'https://host/a:b@c',
     'mailto:user:name@host',
@@ -208,6 +210,11 @@ describe('sensitiveText', () => {
     '1://user:name@host',
   ])('leaves %s readable', (text) => {
     expect(sanitizeSensitiveText(text)).toBe(text);
+  });
+
+  // 設計 10.1（URL の userinfo）: コロンを含む空パスワードの userinfo も伏せる
+  it.each(['https://:@host', 'https://user:@host'])('redacts empty-password URL userinfo %s', (text) => {
+    expect(sanitizeSensitiveText(text)).toBe('https://[REDACTED]@host');
   });
 
   describe.each([
@@ -307,7 +314,8 @@ describe('sensitiveText', () => {
   it('redacts quoted sensitive assignments before interpreting embedded header text', () => {
     const text = 'token="metadata Authorization: Basic c2VjcmV0==" https://example.test/path';
 
-    expect(sanitizeSensitiveText(text)).toBe('token="[REDACTED]" https://example.test/path');
+    // 設計 10.1（多く伏せる）: 埋め込みヘッダ以降の行末まで伏せる
+    expect(sanitizeSensitiveText(text)).toBe('token="[REDACTED]');
   });
 
   describe.each(["'", '"'])('sensitive assignment enclosed in %s', (quote) => {
@@ -322,10 +330,11 @@ describe('sensitiveText', () => {
 
       expect(collected.values.has(credential)).toBe(true);
       expect([...collected.values].some((candidate) => candidate.includes('example.test/path'))).toBe(false);
+      // 設計 10.1（多く伏せる）: 埋め込みヘッダの走査により後続 URL 部分も伏せられる
       expect(sanitizeSensitiveTextWithKnownValues('echoed ' + credential + ' https://example.test/path', text))
-        .toBe('echoed [REDACTED] https://example.test/path');
+        .toBe('echoed [REDACTED] https:[REDACTED]');
       expect(sanitizeSensitiveTextWithKnownValues(text, text))
-        .toBe('token=' + quote + '[REDACTED]' + quote + ' https://example.test/path');
+        .toBe('token=' + quote + '[REDACTED]');
     });
 
     it.each([
@@ -335,14 +344,14 @@ describe('sensitiveText', () => {
     ])('collects the JSON-escaped %s credential without collecting the following URL', (header, value, credential) => {
       const command = 'token=' + quote + 'metadata ' + header + ': ' + value + quote + ' https://example.test/path';
       const source = JSON.stringify({ command });
-      const expected = JSON.stringify({ command: 'token=' + quote + '[REDACTED]' + quote + ' https://example.test/path' });
+      const expected = quote === "'" ? '{"command":"token=\'[REDACTED]' : '{"command":"token=\\"[REDACTED]';
 
       const collected = collectSensitiveStringValues(source);
 
       expect(collected.values.has(credential)).toBe(true);
       expect([...collected.values].some((candidate) => candidate.includes('example.test/path'))).toBe(false);
       expect(sanitizeSensitiveTextWithKnownValues('echoed ' + credential + ' https://example.test/path', source))
-        .toBe('echoed [REDACTED] https://example.test/path');
+        .toBe(quote === "'" ? 'echoed [REDACTED] https://example.test/path' : 'echoed [REDACTED] https:[REDACTED]');
       expect(sanitizeSensitiveText(source)).toBe(expected);
       expect(sanitizeSensitiveTextWithKnownValues(source, source)).toBe(expected);
     });
@@ -356,10 +365,11 @@ describe('sensitiveText', () => {
     const command = 'token="' + metadata + 'Authorization: Basic c2VjcmV0==" https://example.test/path';
     const source = JSON.stringify({ command });
 
+    // 設計 10.1（閉じない引用 / 多く伏せる）
     expect(sanitizeSensitiveTextWithKnownValues('echoed c2VjcmV0== https://example.test/path', source))
-      .toBe('echoed [REDACTED] https://example.test/path');
+      .toBe('echoed [REDACTED] https:[REDACTED]');
     expect(sanitizeSensitiveText(source))
-      .toBe(JSON.stringify({ command: 'token="[REDACTED]" https://example.test/path' }));
+      .toBe('{"command":"token=\\"[REDACTED]');
   });
 
   it('bounds header collection inside a long JSON-escaped assignment', () => {
@@ -367,10 +377,11 @@ describe('sensitiveText', () => {
     const command = 'token="' + metadata + 'Authorization: Basic c2VjcmV0==" https://example.test/path';
     const source = JSON.stringify({ command });
 
+    // 設計 10.1（閉じない引用 / 多く伏せる）
     expect(sanitizeSensitiveTextWithKnownValues('echoed c2VjcmV0== https://example.test/path', source))
-      .toBe('echoed [REDACTED] https://example.test/path');
+      .toBe('echoed [REDACTED] https:[REDACTED]');
     expect(sanitizeSensitiveText(source))
-      .toBe(JSON.stringify({ command: 'token="[REDACTED]" https://example.test/path' }));
+      .toBe('{"command":"token=\\"[REDACTED]');
   });
 
   it.each(['\n', '\r\n'])('keeps the following diagnosis after an unterminated quoted header (%j)', (separator) => {
@@ -568,11 +579,12 @@ describe('sensitiveText', () => {
   );
 
   it.each([
+    // 設計 10.1（閉じない引用 / `\` を含む値の語）: escaped JSON の `\"` 末尾まで伏せる
     ['an escaped JSON authorization header', String.raw`Request failed {\"Authorization\": \"Bearer ESC2SECRET\"}`, 'ESC2SECRET',
-      String.raw`Request failed {\"Authorization\": \"[REDACTED]\"}`],
-    ['an escaped JSON token', String.raw`{\"token\": \"ESC3SECRET\"}`, 'ESC3SECRET', String.raw`{\"token\": \"[REDACTED]\"}`],
+      String.raw`Request failed {\"Authorization\": \"[REDACTED]`],
+    ['an escaped JSON token', String.raw`{\"token\": \"ESC3SECRET\"}`, 'ESC3SECRET', String.raw`{\"token\": \"[REDACTED]`],
     ['an escaped JSON api_key inside a string', String.raw`"{\"api_key\":\"ESCSECRET\"}"`, 'ESCSECRET',
-      String.raw`"{\"api_key\":\"[REDACTED]\"}"`],
+      String.raw`"{\"api_key\":\"[REDACTED]`],
     ['a bearer credential without a header name', 'Bearer PLAINBEARERSECRET123 rejected', 'PLAINBEARERSECRET123',
       'Bearer [REDACTED] rejected'],
     ['a bearer credential after a sensitive key', 'invalid credentials: Bearer eyJhbGciOi.eyJzdWIiOi.SECRETSIG', 'eyJhbGciOi.eyJzdWIiOi.SECRETSIG',

@@ -552,7 +552,8 @@ describe('providerEventLogger', () => {
     const persisted = readFileSync(logger.filepath, 'utf-8');
     const records = persisted.trim().split('\n').map((line) => JSON.parse(line) as ProviderEventLogRecord);
     expect(records.map((record) => record.data)).toEqual([
-      { content: 'prefix {"authorization":{"value":"Bearer [REDACTED]"}}', isError: false },
+      // 設計 10.1（多く伏せる）: `"authorization":` 直後の `{` も値側として伏せられる
+      { content: 'prefix {"authorization":[REDACTED]"value":"Bearer [REDACTED]"}}', isError: false },
       { tool: 'Read', output: 'line 1\n{"api_key":"[REDACTED]"}' },
       { text: 'text [REDACTED]' },
       { thinking: 'thinking [REDACTED]' },

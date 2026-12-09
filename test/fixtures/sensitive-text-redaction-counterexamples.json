@@ -136,7 +136,7 @@
     {
       "name": "fast-check/known values never show what the patterns hide",
       "input": "echoed --token=\"\\ Zq0Zq\"-u a:b--password --password Zq0Zqa",
-      "expected": "echoed --token=[REDACTED]-u [REDACTED] [REDACTED] [REDACTED]",
+      "expected": "echoed --token=[REDACTED] [REDACTED] [REDACTED]",
       "later": "echoed --token=\"\\ Zq0Zq\"-u a:b--password --password Zq0Zqa"
     }
   ]

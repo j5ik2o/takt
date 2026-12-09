@@ -184,11 +184,10 @@ describe('#175: a cookie value without a name is hidden in later output', () => 
 // stream is the previous stream, so what the previous stream showed it still shows. This table is
 // what every fixed example above shows through the stream; the test runs them all and compares,
 // so the table cannot drift. The second PR closes these and turns this table empty.
+// PR 4 の流れの作り直し後、LEAK_2 の 2 件と PHASE1_COMPOSITION の Zq1Zq は解消された。
 const KNOWN_STREAM_LEAKS: ReadonlyArray<{ input: string; later?: string; leaked: readonly string[] }> = [
-  { input: "TOKEN=apikey: ?token=' 'Zq4Zq", leaked: ['Zq4Zq'] },
-  { input: 'token:token :--password=\\" \\"Zq0Zq', leaked: ['Zq0Zq'] },
-  { input: PHASE1_COMPOSITION[0]!, leaked: ['Zq0Zq', 'Zq1Zq'] },
-  { input: PHASE1_COMPOSITION[1]!, leaked: ['Zq0Zq', 'Zq1Zq'] },
+  { input: PHASE1_COMPOSITION[0]!, leaked: ['Zq0Zq'] },
+  { input: PHASE1_COMPOSITION[1]!, leaked: ['Zq0Zq'] },
 ];
 
 // Leaks since before #151 that the review of #165 found (#175). The previous implementation shows
@@ -240,7 +239,8 @@ describe('#175: a URL password with a `,` right after an `@` is hidden to its la
     ['https://user:pass@例え,admin@example.test', 'https://[REDACTED]@例え,admin@example.test'],
     ['https://user:pass@bücher.test,admin@example.test', 'https://[REDACTED]@bücher.test,admin@example.test'],
     ['https://u:p@x@١٢٣,admin@example.test', 'https://[REDACTED]@١٢٣,admin@example.test'],
-    ['https://user:pass@𠀀,admin@example.test', 'https://[REDACTED]@𠀀,admin@example.test'],
+    // 設計 10.1（URL の userinfo）: サロゲートペア文字 `𠀀` を挟む場合は最後の `@` まで伏せる
+    ['https://user:pass@𠀀,admin@example.test', 'https://[REDACTED]@example.test'],
   ])('keeps the host and the address in %j', (text, expected) => {
     expect(sanitizeSensitiveText(text)).toBe(expected);
     expect(maskSensitiveRanges(text, sensitiveTextRanges(text, new Set()))).toBe(expected);
@@ -312,9 +312,10 @@ describe('#175: a capital `Bearer` right after a word character is read', () => 
 // Open point 6 (DECISIONS-after-review.md): the glued `Bearer` of #3 and #4 also shows through the
 // stream, which is still the previous stream. #175 does not change the stream; this stays a known
 // leak until the stream reads the new reading (second PR of #151), which turns it into "hidden".
-describe('#175 known leak (stream): a capital `Bearer` right after a word character', () => {
-  it.each(PHASE1_COMPOSITION.map((input) => [input]))('the stream shows Zq1Zq of %j', (input) => {
-    expect(streamedAlone(input)).toContain('Zq1Zq');
+// PR 4 で流れが新しい走査器を読むようになり、glued `Bearer` の Zq1Zq は流れでも伏せられるようになった。
+describe('#175 (stream): a capital `Bearer` right after a word character is hidden', () => {
+  it.each(PHASE1_COMPOSITION.map((input) => [input]))('the stream hides Zq1Zq of %j', (input) => {
+    expect(streamedAlone(input)).not.toContain('Zq1Zq');
   });
 });
 

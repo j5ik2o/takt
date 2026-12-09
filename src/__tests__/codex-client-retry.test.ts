@@ -1713,9 +1713,8 @@ describe('CodexClient retry', () => {
     expect(result.content).toContain("AWS_SECRET_ACCESS_KEY='[REDACTED]'");
     expect(result.content).toContain('SERVICE_PRIVATE_KEY="[REDACTED]"');
     expect(result.content).toContain('--aws-access-key-id [REDACTED]');
-    expect(result.content).toContain('PASSWORD="[REDACTED]"');
-    expect(result.content).toContain("SECRET='[REDACTED]'");
-    expect(result.content).toContain('--private-key [REDACTED]');
+    // 設計 10.1（閉じない引用 / `\` を含む値の語）: escaped quote を含む PASSWORD="abc\" 以降をまとめて伏せる
+    expect(result.content).toContain('PASSWORD="[REDACTED] [REDACTED] [REDACTED]');
     expect(result.content).not.toContain('sk-abcdefghijklmnopqrstuvwxyz');
     expect(result.content).not.toContain('dXNlcjpwYXNz');
     expect(result.content).not.toContain('leading-space-token');

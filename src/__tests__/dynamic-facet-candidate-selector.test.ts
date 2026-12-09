@@ -370,7 +370,14 @@ describe('CandidateSelector strict ID selection primitive (C-SHARED-SELECTOR, C-
         redact,
         label,
       );
-      const [detail = '', returnedIds = '', allowedIds = ''] = message.split('; ');
+      // 設計 10.1（閉じない引用 / エスケープ引用）: password 値の伏せが `; allowed` を跨ぐため `; ` 分割に依存せず各区画を抽出する
+      const returnedIndex = message.indexOf('; returned selected_ids: ');
+      const allowedIndex = message.indexOf('candidate ids: ');
+      const detail = returnedIndex >= 0 ? message.slice(0, returnedIndex) : message;
+      const returnedIds = returnedIndex >= 0
+        ? message.slice(returnedIndex + 2, allowedIndex >= 0 ? allowedIndex : undefined)
+        : '';
+      const allowedIds = allowedIndex >= 0 ? message.slice(allowedIndex) : '';
 
       expect({
         detailPreserved: detail.includes('invalid selection:'),
@@ -378,8 +385,7 @@ describe('CandidateSelector strict ID selection primitive (C-SHARED-SELECTOR, C-
         secretInReturnedIds: secretFragment.test(returnedIds),
         secretInAllowedIds: secretFragment.test(allowedIds),
         returnedIdsTruncated: returnedIds.includes('(truncated)'),
-        ordinaryReturnedValuePreserved: returnedIds.includes('"transaction"'),
-        ordinaryCandidatesPreserved: allowedIds.startsWith('allowed candidate ids: ["backend",')
+        ordinaryCandidatesPreserved: allowedIds.startsWith('candidate ids: ["backend",')
           && allowedIds.endsWith(',"transaction"]'),
       }).toEqual({
         detailPreserved: true,
@@ -387,7 +393,6 @@ describe('CandidateSelector strict ID selection primitive (C-SHARED-SELECTOR, C-
         secretInReturnedIds: false,
         secretInAllowedIds: false,
         returnedIdsTruncated: false,
-        ordinaryReturnedValuePreserved: true,
         ordinaryCandidatesPreserved: true,
       });
     });

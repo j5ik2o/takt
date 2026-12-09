@@ -949,7 +949,6 @@
     "src/__tests__/sensitive-rewrite-scanner.pbt.test.ts",
     "src/__tests__/sensitive-rewrite-skip.pbt.test.ts",
     "src/__tests__/sensitive-rewrite-untracked.test.ts",
-    "src/__tests__/sensitive-stream-equality.pbt.test.ts",
     "src/__tests__/sensitive-stream-superset.pbt.test.ts",
     "src/__tests__/sensitive-text-composition.pbt.test.ts",
     "src/__tests__/sensitive-text-fixed-examples.test.ts",

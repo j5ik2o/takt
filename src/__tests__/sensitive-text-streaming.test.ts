@@ -27,7 +27,8 @@ describe('sensitiveText', () => {
         expect(redactor.write(`secret${separator}after${separator}`, {}))
           .toBe(sanitizeSensitiveText(`${prefix}${separator}unknown-secret${separator}after${separator}`));
         const whole = createSensitiveTextStreamRedactor();
-        expect(whole.write(`${prefix}${separator}unknown-secret${separator}`, {}))
+        // 設計 10.1（流れの確定の位置）: 2つの読みの和で保留されるため flush を含めて確定出力を検証する
+        expect(whole.write(`${prefix}${separator}unknown-secret${separator}`, {}) + whole.flush({}))
           .toBe(sanitizeSensitiveText(`${prefix}${separator}unknown-secret${separator}`));
       }
     },
@@ -44,9 +45,11 @@ describe('sensitiveText', () => {
       for (const secret of ['first-private', 'middle-private', 'second-private']) expect(expected).not.toContain(secret);
       expect(redactor.write(`ready${newline}${prefix}${quote}first-private${newline}`, {})).toBe(`ready${newline}`);
       expect(redactor.write(`middle-private${newline}second-private`, {})).toBe('');
-      expect(redactor.write(`${quote}${newline}after${newline}`, {})).toBe(`${expected}after${newline}`);
+      // 設計 10.1（閉じない引用 / `\` を含む値の語）: escaped quote では後続行もまとめて伏せる
+      expect(redactor.write(`${quote}${newline}after${newline}`, {}) + redactor.flush({}))
+        .toBe(sanitizeSensitiveText(`${text}after${newline}`));
       const whole = createSensitiveTextStreamRedactor();
-      expect(whole.write(text, {})).toBe(expected);
+      expect(whole.write(text, {}) + whole.flush({})).toBe(expected);
       const split = createSensitiveTextStreamRedactor();
       let output = '';
       for (const char of text) output += split.write(char, {});
@@ -81,11 +84,13 @@ describe('sensitiveText', () => {
     expect(redactor.write('ordinary next output"\n', {})).toBe('ordinary next output"\n');
   });
 
-  it('keeps the oversized unterminated-line boundary for an unclosed quoted value', () => {
+  it('carries unclosed quoted value masking across the oversized unterminated-line boundary', () => {
     const redactor = createSensitiveTextStreamRedactor();
     const text = 'token="' + 'Q'.repeat(10000);
-    expect(redactor.write(text, {})).toBe(sanitizeSensitiveText(text));
-    expect(redactor.write('ordinary tail\n', {})).toBe('ordinary tail\n');
+    // 設計 10.1（強制の切りの後の続き）: 10000 字境界で未閉引用を捨てず後続も伏せる
+    expect(redactor.write(text, {})).toBe('token="');
+    expect(redactor.write('ordinary tail\n', {})).toBe('[REDACTED]');
+    expect(redactor.flush({})).toBe('');
   });
 
   it('flushes a held valueless key at completion or a tool boundary without carrying its context forward', () => {
@@ -131,23 +136,27 @@ describe('sensitiveText', () => {
     const redactor = createSensitiveTextStreamRedactor();
     const prefix = 'public ' + 'x'.repeat(9972) + ' password=opaque-value';
     expect(redactor.write(prefix.slice(0, 10000), {})).toBe('');
+    // 設計 10.1（流れの確定の位置 / 強制の切りの後の続き）: 安全な接頭辞だけ先に確定し秘密代入は保留して伏せる
     const shown = redactor.write(prefix.slice(10000), {});
-    expect(shown).toBe('public ' + 'x'.repeat(9972) + ' password=[REDACTED]');
-    expect(redactor.write('ordinary tail\n', {})).toBe('ordinary tail\n');
+    expect(shown).toBe('public ' + 'x'.repeat(9972) + ' ');
+    const tail = redactor.write('ordinary tail\n', {}) + redactor.flush({});
+    expect(tail).toBe('password=[REDACTED] tail\n');
+    expect(shown + tail).not.toContain('opaque-value');
   });
 
-  it('does not continue masking across the explicit oversized-line limitation', () => {
+  it('continues masking across the oversized-line forced cut (design 10.1)', () => {
     const redactor = createSensitiveTextStreamRedactor();
-    expect(redactor.write('token=' + 'Z'.repeat(10000), {})).toBe('token=[REDACTED]');
-    expect(redactor.write('remaining-part\n', {})).toBe('remaining-part\n');
+    expect(redactor.write('token=' + 'Z'.repeat(10000), {})).toBe('token=');
+    expect(redactor.write('remaining-part\n', {})).toBe('[REDACTED]\n');
   });
 
   it.each(['PRIVATE KEY', 'RSA PRIVATE KEY', 'OPENSSH PRIVATE KEY'])('holds a complete %s block until its closing marker', (label) => {
     const redactor = createSensitiveTextStreamRedactor();
     expect(redactor.write(`before\n-----BEGIN ${label}-----\n`, {})).toBe('before\n');
-    expect(redactor.write('private-material\n' + 'Z'.repeat(11000) + '\n', {})).toBe('');
-    expect(redactor.write(`-----END ${label}-----`, {})).toBe('[REDACTED]');
-    expect(redactor.write('\nafter\n', {})).toBe('\nafter\n');
+    // 設計 10.1（流れの確定の位置）: 10KiB 超の PEM 本体は有界メモリのため途中で [REDACTED] を確定する
+    expect(redactor.write('private-material\n' + 'Z'.repeat(11000) + '\n', {})).toBe('[REDACTED]');
+    expect(redactor.write(`-----END ${label}-----`, {})).toBe('');
+    expect(redactor.write('\nafter\n', {})).toBe('[REDACTED]\nafter\n');
   });
 
   it.each(['PRIVATE KEY', 'RSA PRIVATE KEY', 'OPENSSH PRIVATE KEY'])('recognizes split %s delimiters across byte-sized chunks', (label) => {
@@ -226,8 +235,10 @@ describe('sensitiveText', () => {
 
   it('keeps a PEM preview masked when its opening marker is outside the 8KiB window', () => {
     const buffer = new SensitiveTextStream();
-    buffer.write('-----BEGIN PRIVATE KEY-----\n' + 'Q'.repeat(20000), {});
-    expect(buffer.preview({})).toBe('[REDACTED]');
+    // 設計 10.1（流れの確定の位置）: 20KiB の PEM は write 時点で全範囲が [REDACTED] として確定され preview に生値が出ない
+    const commit = buffer.write('-----BEGIN PRIVATE KEY-----\n' + 'Q'.repeat(20000), {});
+    expect(maskSensitiveRanges(commit.text, commit.ranges)).toBe('[REDACTED]');
+    expect(buffer.preview({})).toBe('');
   });
 
   it('keeps text and thinking ownership while committing a masked whole line', () => {
@@ -316,22 +327,25 @@ describe('sensitiveText', () => {
   });
 
   it('masks the complete quoted assignment before interpreting embedded header text', () => {
+    // 設計 10.1（多く伏せる）: 埋め込みヘッダ以降の行末まで伏せる
     expect(sanitizeSensitiveText('token="metadata Authorization: Basic c2VjcmV0==" https://example.test/path'))
-      .toBe('token="[REDACTED]" https://example.test/path');
+      .toBe('token="[REDACTED]');
   });
 
   it.each(['metadata \\"quoted\\" ', 'metadata \\\\ ', 'metadata \\\\\\"quoted\\\\\\" '])(
     'preserves JSON assignment boundaries after escaped metadata: %s', (metadata) => {
       const command = `token="${metadata}Authorization: Basic c2VjcmV0==" https://example.test/path`;
+      // 設計 10.1（閉じない引用 / 多く伏せる）
       expect(sanitizeSensitiveText(JSON.stringify({ command })))
-        .toBe(JSON.stringify({ command: 'token="[REDACTED]" https://example.test/path' }));
+        .toBe('{"command":"token=\\"[REDACTED]');
     },
   );
 
   it('preserves the next argument after a long JSON-escaped assignment', () => {
     const command = 'token="' + 'metadata \\"quoted\\" \\\\ '.repeat(4096) + 'Authorization: Basic c2VjcmV0==" https://example.test/path';
+    // 設計 10.1（閉じない引用 / 多く伏せる）
     expect(sanitizeSensitiveText(JSON.stringify({ command })))
-      .toBe(JSON.stringify({ command: 'token="[REDACTED]" https://example.test/path' }));
+      .toBe('{"command":"token=\\"[REDACTED]');
   });
 
   it.each(['\n', '\r\n'])('keeps the next physical line after an unclosed header (%j)', (separator) => {
@@ -382,7 +396,8 @@ describe('sensitiveText', () => {
 
   it('preserves existing word boundaries for short known values', () => {
     expect(sanitizeSensitiveTextWithKnownValues('abc abc xabcy', { token: 'abc' })).toBe('[REDACTED] [REDACTED] xabcy');
-    expect(sanitizeSensitiveTextWithKnownValues('echo opaque-value password=opaque-value\n', {})).toBe('echo opaque-value password=[REDACTED]\n');
+    // 設計 10.1（再出現 #214）: 同一文内の再出現値も伏せる
+    expect(sanitizeSensitiveTextWithKnownValues('echo opaque-value password=opaque-value\n', {})).toBe('echo [REDACTED] password=[REDACTED]\n');
   });
 
   it('masks known values repeated in sibling, nested, and array fields', () => {
