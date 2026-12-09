@@ -903,6 +903,9 @@ describe('sensitiveText', () => {
   it('does not corrupt existing [REDACTED] markers with short execution secrets (#18)', () => {
     expect(sanitizeSensitiveText('[REDACTED] D', ['D'])).toBe('[REDACTED] [REDACTED]');
     expect(sanitizeSensitiveText('plain D value', ['D'])).toBe('plain [REDACTED] value');
+    expect(sanitizeSensitiveText('[[REDACTED]', ['['])).toBe('[REDACTED][REDACTED]');
+    expect(sanitizeSensitiveText('[REDACTED]]', [']'])).toBe('[REDACTED][REDACTED]');
+    expect(sanitizeSensitiveText('[REDACTED]x', ['D]x'])).not.toContain('D]x');
   });
 
   it('collects scanner-found source values into streamBound without leaking standalone echoes (#19)', () => {

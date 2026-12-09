@@ -42,17 +42,42 @@ export function executionSecretSpellings(secrets: readonly string[]): readonly s
   return cachedSpellings;
 }
 
+function isInsideMarker(markers: readonly SensitiveRange[], start: number, end: number): boolean {
+  let lo = 0;
+  let hi = markers.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const marker = markers[mid]!;
+    if (start < marker.start) {
+      hi = mid - 1;
+    } else if (start >= marker.end) {
+      lo = mid + 1;
+    } else {
+      return end <= marker.end;
+    }
+  }
+  return false;
+}
+
 /** Every occurrence of every spelling of the execution secrets, of any length (5.10), excluding matches wholly inside an existing `[REDACTED]` marker. */
 export function executionSecretRanges(text: string, secrets: readonly string[]): SensitiveRange[] {
   if (secrets.length === 0) return [];
-  const ranges = e626.substringSensitiveRanges(text, executionSecretSpellings(secrets));
-  if (ranges.length === 0 || !text.includes(e626.REDACTED_VALUE)) return ranges;
+  const spellings = executionSecretSpellings(secrets);
+  if (spellings.length === 0) return [];
+  if (!text.includes(e626.REDACTED_VALUE)) return e626.substringSensitiveRanges(text, spellings);
   const markers: SensitiveRange[] = [];
   const markerLen = e626.REDACTED_VALUE.length;
   for (let at = text.indexOf(e626.REDACTED_VALUE); at >= 0; at = text.indexOf(e626.REDACTED_VALUE, at + markerLen)) {
     markers.push({ start: at, end: at + markerLen });
   }
-  return ranges.filter((range) => !markers.some((m) => range.start >= m.start && range.end <= m.end));
+  const ranges: SensitiveRange[] = [];
+  for (const spelling of spellings) {
+    for (let at = text.indexOf(spelling); at >= 0; at = text.indexOf(spelling, at + 1)) {
+      const end = at + spelling.length;
+      if (!isInsideMarker(markers, at, end)) ranges.push({ start: at, end });
+    }
+  }
+  return ranges;
 }
 
 export function sanitizeSensitiveText(text: string, executionSecrets: readonly string[] = getExecutionSecrets()): string {

@@ -6,7 +6,7 @@ import { getExecutionSecrets } from './execution-secrets.js';
 import { openQuoteOf, scanSensitiveText, stillInQuote, type OpenConstruct, type OpenQuote, type ResumeState, type ScanResult } from './sensitive-scan.js';
 import * as e626 from './sensitive-text-e626.js';
 import * as legacy from './sensitive-text-legacy.js';
-import { executionSecretSpellings } from './sensitive-text.js';
+import { executionSecretRanges, executionSecretSpellings } from './sensitive-text.js';
 import { collectSensitiveStringValues, createBoundedSensitiveValues, type BoundedSensitiveValues } from './sensitive-value.js';
 import { sliceUtf8 } from './utf8.js';
 
@@ -307,7 +307,8 @@ export class SensitiveTextStream {
     const known = knownOverride ?? this.known;
     const read = this.read(false);
     for (const value of read.values) known.add(value);
-    const secrets = executionSecretSpellings(getExecutionSecrets());
+    const execSecrets = getExecutionSecrets();
+    const secrets = executionSecretSpellings(execSecrets);
     const pending = this.pending;
     return [
       ...shifted(read.ranges, carry),
@@ -315,7 +316,7 @@ export class SensitiveTextStream {
       ...(this.second === undefined ? [] : shifted(
         e626.sensitiveTextRanges(this.slice(this.second), new Set()), this.second - this.head)),
       ...e626.substringSensitiveRanges(window, substrings),
-      ...e626.substringSensitiveRanges(window, secrets),
+      ...executionSecretRanges(window, execSecrets),
       ...(atEnd ? [...longestPrefixRanges(window, known, complete), ...longestPrefixRanges(window, secrets)] : []),
       ...this.continuations.map(({ value, matched }) => {
         const rest = value.slice(matched);

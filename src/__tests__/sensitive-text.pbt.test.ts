@@ -273,7 +273,7 @@ describe('sensitive text redaction properties (#151)', () => {
       const valueSource = input === CURL_USER_AT_LINE_END ? `${input}\n${after}` : input;
       if (
         sanitizeSensitiveTextWithKnownValues(before, valueSource) === before
-        && sanitizeSensitiveTextWithKnownValues(next, input) === next
+        && sanitizeSensitiveTextWithKnownValues(next, valueSource) === next
       ) {
         expect(sanitizeSensitiveText(text), JSON.stringify(text)).toBe(expected);
         expect(rangeOutput(text), JSON.stringify(text)).toBe(expected);

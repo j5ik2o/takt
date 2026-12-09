@@ -5,6 +5,7 @@ import {
   sanitizeSensitiveTextWithKnownValues, sanitizeSensitiveValue, sanitizeSensitiveValueWithKnownValues,
 } from '../shared/utils/sensitiveText.js';
 import { SensitiveTextStream, maskSensitiveTextChunks } from '../shared/utils/sensitive-stream.js';
+import { setExecutionSecrets } from '../shared/utils/execution-secrets.js';
 import { maskSensitiveRanges } from '../shared/utils/sensitive-text.js';
 import { scenarioText, secretFragmentsIn, splitSecretScenarios } from './helpers/split-secret-scenarios.js';
 
@@ -530,5 +531,16 @@ describe('sensitiveText', () => {
     const commit = stream.write(`${'a '.repeat(5_001)}a`, undefined, ['a a']);
     expect(performance.now() - start).toBeLessThan(1_000);
     expect(commit.text.length).toBeGreaterThan(0);
+  });
+
+  it('preserves existing [REDACTED] markers in stream output under short execution secrets (#18)', () => {
+    setExecutionSecrets(['D']);
+    try {
+      const stream = new SensitiveTextStream();
+      const commit = stream.write('[REDACTED] D\n', undefined);
+      expect(maskSensitiveRanges(commit.text, commit.ranges)).toBe('[REDACTED] [REDACTED]\n');
+    } finally {
+      setExecutionSecrets([]);
+    }
   });
 });
