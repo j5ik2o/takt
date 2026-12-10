@@ -26,13 +26,25 @@ function copyWorktree(dest: string): void {
   cpSync(join(ROOT, 'src/shared'), join(dest, 'src/shared'), { recursive: true });
 }
 
-function patch(file: string, anchor: string, replacement: string): void {
+function patchOneOf(file: string, variants: readonly (readonly [anchor: string, replacement: string])[]): void {
   const text = readFileSync(file, 'utf8');
-  const at = text.indexOf(anchor);
-  if (at < 0 || text.indexOf(anchor, at + 1) >= 0) {
-    throw new Error(`${file}: the anchor must occur exactly once\n${anchor}`);
+  let matched: { at: number; anchor: string; replacement: string } | undefined;
+  for (const [anchor, replacement] of variants) {
+    const at = text.indexOf(anchor);
+    if (at < 0) continue;
+    if (text.indexOf(anchor, at + 1) >= 0 || matched !== undefined) {
+      throw new Error(`${file}: expected exactly one anchor match across variants\n${anchor}`);
+    }
+    matched = { at, anchor, replacement };
   }
-  writeFileSync(file, text.slice(0, at) + replacement + text.slice(at + anchor.length));
+  if (matched === undefined) {
+    throw new Error(`${file}: none of the expected anchors matched\n${variants.map(([anchor]) => anchor).join('\n---\n')}`);
+  }
+  writeFileSync(file, text.slice(0, matched.at) + matched.replacement + text.slice(matched.at + matched.anchor.length));
+}
+
+function patch(file: string, anchor: string, replacement: string): void {
+  patchOneOf(file, [[anchor, replacement]]);
 }
 
 const EMIT = '(globalThis as { __REDACTION_GATE_EMIT?: unknown[] }).__REDACTION_GATE_EMIT?.push';
@@ -46,15 +58,26 @@ function instrumentRedaction(tree: string): void {
     `    ${EMIT}({ kind: 'preview', text, ranges });\n` +
       '    return sliceUtf8(maskSensitiveRanges(text, ranges), 0, SENSITIVE_PREVIEW_BYTES, true).content;',
   );
-  patch(
-    join(utils, 'sensitive-text.ts'),
-    '  return maskSensitiveRanges(text, [\n    ...displayRanges(text, display),\n' +
-      '    ...occurrences.flatMap((occurrence) => occurrence.ranges),\n    ...composed,\n  ]);',
-    '  const gateRanges = [\n    ...displayRanges(text, display),\n' +
-      '    ...occurrences.flatMap((occurrence) => occurrence.ranges),\n    ...composed,\n  ];\n' +
-      `  ${EMIT}({ kind: 'known', text, ranges: gateRanges });\n` +
-      '  return maskSensitiveRanges(text, gateRanges);',
-  );
+  patchOneOf(join(utils, 'sensitive-text.ts'), [
+    [
+      '  return maskSensitiveRanges(text, [\n    ...displayRanges(text, display),\n' +
+        '    ...occurrences.flatMap((occurrence) => occurrence.ranges),\n    ...composed,\n  ]);',
+      '  const gateRanges = [\n    ...displayRanges(text, display),\n' +
+        '    ...occurrences.flatMap((occurrence) => occurrence.ranges),\n    ...composed,\n  ];\n' +
+        `  ${EMIT}({ kind: 'known', text, ranges: gateRanges });\n` +
+        '  return maskSensitiveRanges(text, gateRanges);',
+    ],
+    [
+      '  return e626.maskSensitiveRanges(text, [\n    ...displayRanges(text),\n' +
+        '    ...occurrences.flatMap((occurrence) => occurrence.ranges),\n    ...composed,\n' +
+        '    ...executionSecretRanges(text, getExecutionSecrets()),\n  ]);',
+      '  const gateRanges = [\n    ...displayRanges(text),\n' +
+        '    ...occurrences.flatMap((occurrence) => occurrence.ranges),\n    ...composed,\n' +
+        '    ...executionSecretRanges(text, getExecutionSecrets()),\n  ];\n' +
+        `  ${EMIT}({ kind: 'known', text, ranges: gateRanges });\n` +
+        '  return e626.maskSensitiveRanges(text, gateRanges);',
+    ],
+  ]);
 }
 
 /** ToolActivityDisplay with its redaction entry points routed to the rig, and its output limits switchable. */

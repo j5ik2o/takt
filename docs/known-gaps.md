@@ -107,6 +107,7 @@
 | 穴 | 起きること | issue | 関わるファイル |
 |---|---|---|---|
 | 流れが見つけた値のうち、3つ目の入れ物に持てないものは `sensitiveValues` に入らない | 伏せの流れが見つけた値のうち、3つ目の入れ物（`streamBound`、1,024 個・1 MiB、1つの値は 16 KiB まで）に持てないもの（満杯になった後の値と、16 KiB を超える値）は `sensitiveValues` に入らない（#283 の族。値の多い出力で起き、json の 2,100 行では見つけた 8,401 個のうち 6,353 個を持たない。数 KiB の値が並ぶと、数より先にバイトの上限に届く）。持てない値が出たことは `streamBound.hasUntrackedValues` が真になることで分かる（`streamBound.exhausted` は、16 KiB を超える値とバイトの上限に先に届く形では偽のまま）。 | [#283](https://github.com/j5ik2o/takt/issues/283) | `src/shared/utils/sensitive-value.ts`、`src/shared/utils/sensitive-stream.ts` |
+| `> tsc -p tsconfig.json` の `-p` 引数が過伏せされる | 秘密の伏せの `-p` 規則（設計 3.4・#231）により、`> tsc -p tsconfig.json` のような `>` 接頭辞つきの `tsc -p` コマンド出力で `tsconfig.json` が `[REDACTED]` に伏せられる既知の過伏せがある（PR 4' の `tui-conversation-view.test.tsx` で確認）。 | [#283](https://github.com/j5ik2o/takt/issues/283) | `src/shared/utils/sensitive-scan.ts`（`readPasswordP()`）、`src/__tests__/tui-conversation-view.test.tsx` |
 
 ## 軽微な既知の制約と試験の弱さ
 

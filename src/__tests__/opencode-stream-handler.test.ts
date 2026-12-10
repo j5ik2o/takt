@@ -602,6 +602,8 @@ describe('handlePartUpdated', () => {
 
       handlePartUpdated(part, secret.slice(0, split), onStream, state);
       handlePartUpdated(part, `${secret.slice(split)}\n`, onStream, state);
+      // 設計 10.1（流れの確定の位置）: 2つの読みの和で保留されるため flush して確定出力を検証する
+      flushSensitiveTextStreams(onStream, state);
 
       const streamedText = onStream.mock.calls
         .map(([event]) => (event as { data: { text?: string } }).data.text ?? '')

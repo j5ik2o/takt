@@ -5,7 +5,7 @@
  */
 import { responseBoundaryRanges } from '../../infra/deepseek-harness/client.js';
 import { setExecutionSecrets } from '../../shared/utils/execution-secrets.js';
-import { SensitiveTextStreamBuffer, type SensitiveTextCommit } from '../../shared/utils/sensitive-stream.js';
+import { SensitiveTextStream, type SensitiveTextCommit } from '../../shared/utils/sensitive-stream.js';
 import { maskSensitiveRanges, type SensitiveRange } from '../../shared/utils/sensitive-text.js';
 import { createBoundedSensitiveValues, type BoundedSensitiveValues } from '../../shared/utils/sensitive-value.js';
 import * as e626Stream from './e626-sensitive-stream.js';
@@ -65,7 +65,7 @@ function sourceOf(spec: SourceSpec, bounded: () => { collect(source: unknown): v
 }
 
 export const currentSubject: StreamSubject = {
-  create: () => new SensitiveTextStreamBuffer(),
+  create: () => new SensitiveTextStream(),
   source: (spec) => sourceOf(spec, createBoundedSensitiveValues),
 };
 

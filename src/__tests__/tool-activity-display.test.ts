@@ -207,6 +207,8 @@ describe('tool activity display', () => {
         }
 
         const text = scenarioText(scenario);
+        // 設計 10.1（流れの確定の位置）: 閉じない/エスケープ引用は tool_result の flush まで保留されるため、完了後の表示を sanitize 結果と照合する
+        display.handle({ type: 'tool_result', data: { id: 'build', content: '', isError: false } });
         expect(display.detail('1', 0).result.text).toBe(sanitizeSensitiveTextWithKnownValues(text, text).replace(/\n$/u, ''));
       },
     );

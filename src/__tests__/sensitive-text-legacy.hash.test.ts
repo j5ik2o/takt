@@ -8,6 +8,7 @@ import { describe, expect, it } from 'vitest';
 // hash only with the reason and the design review named in the commit body.
 const FROZEN: ReadonlyArray<readonly [path: string, sha256: string]> = [
   ['src/shared/utils/sensitive-text-legacy.ts', '1b9fb74528d9a9b53d750a853bc25ee30263ef493bb9360abce15afcf5dc96b0'],
+  ['src/shared/utils/sensitive-text-e626.ts', 'dfc1ab3381c7d2ea7ce8a4adeb4b0536b9910fac6cea346f59bd91a5116a5c6e'],
   ['src/__tests__/helpers/legacy-sensitive-text.ts', 'f60b021489ac4a8804f5e3329188ef95f258fb21c166969817498264ce1ded25'],
   ['src/__tests__/helpers/legacy-sensitive-value.ts', '185a9d7b6198f0d2ab1c05ea1a0a1b5cbeeb437ef702334a2065c1eb274462a5'],
   ['src/__tests__/helpers/legacy-sensitive-stream.ts', 'f3f4e81c2115af9ea759b68f97388a21f0d95e125279bb5be302994bcf1f0449'],

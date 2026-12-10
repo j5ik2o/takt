@@ -1,0 +1,21 @@
+diff --git a/src/shared/utils/sensitive-stream.ts b/src/shared/utils/sensitive-stream.ts
+index 1111111..2222222 100644
+--- a/src/shared/utils/sensitive-stream.ts
++++ b/src/shared/utils/sensitive-stream.ts
+@@ -399,6 +399,16 @@ export class SensitiveTextStream {
+     if (this.cutsSinceRead.some((cut) => cut - this.committed <= open.start)) return true;
+     if (open.closer.kind !== 'quote') return true;
+     if (!fresh.includes(open.closer.quote === '\\"' ? '"' : open.closer.quote)) return false;
++    if (open.closer.quote === '\\"') {
++      const pending = this.pending;
++      let allEscaped = true;
++      for (let at = pending.indexOf('"', last.scanned); at >= 0; at = pending.indexOf('"', at + 1)) {
++        let slashes = 0;
++        for (let i = at - 1; i >= 0 && pending[i] === '\\'; i -= 1) slashes += 1;
++        if (slashes % 2 === 0) { allEscaped = false; break; }
++      }
++      if (allEscaped) return false;
++    }
+     const quote = last.quote === undefined ? undefined : stillInQuote(this.pending, last.quote);
+     if (quote === undefined) return true;
+     const pending = this.end - this.committed;

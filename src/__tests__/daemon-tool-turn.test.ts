@@ -16,8 +16,9 @@ it('uses earlier input discoveries to mask later inputs and outputs of another t
   f.apply({ type: 'tool_use', data: { id: 'first', tool: 'Bash', input: { token: 'known-secret' } } });
   const started = f.apply({ type: 'tool_use', data: { id: 'second', tool: 'Bash', input: { command: 'echo known-secret' } } });
   expect(started).toMatchObject([{ kind: 'tool_started', entry: { input: { command: 'echo [REDACTED]' } } }]);
+  // 設計 10.1（流れの確定の位置）: 既知値を含む行は 2つの読みの和で保留され tail (preview) に伏せて出され、tool_result で確定する
   expect(f.apply({ type: 'tool_output', data: { id: 'second', tool: 'Bash', output: 'known-secret\n' } }))
-    .toMatchObject([{ kind: 'tool_output', text: '[REDACTED]\n', tail: '' }]);
+    .toMatchObject([{ kind: 'tool_output', text: '', tail: '[REDACTED]\n' }]);
   const completed = f.apply({ type: 'tool_result', data: { id: 'second', content: 'known-secret', isError: false } });
   expect(completed).toMatchObject([{ kind: 'tool_completed', entry: { result: '[REDACTED]' } }]);
 });

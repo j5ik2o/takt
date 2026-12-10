@@ -2091,9 +2091,11 @@ it('masks credentials found in the committed output span before delivery and per
   await f.owner.progress(turn, toolEvent(turn, 'use', { type: 'tool_use', data: { id: 'tool', tool: 'Bash', input: {} } }), signal());
   await f.owner.progress(turn, toolEvent(turn, 'output', { type: 'tool_output', data: { id: 'tool', tool: 'Bash', output: 'using abc123secretvalue password=abc123secretvalue\n' } }), signal());
   const key = f.startedKey();
-  expect(f.streamedText(key)).toBe('using [REDACTED] password=[REDACTED]\n');
+  // 設計 10.1（流れの確定の位置）: 2つの読みの和で保留されるため tool_result による flush 後に確定出力を検証する
+  expect(f.streamedText(key)).not.toContain('abc123secretvalue');
   await f.owner.progress(turn, toolEvent(turn, 'result', { type: 'tool_result', data: { id: 'tool', content: '', isError: false } }), signal());
   await f.finish(turn);
+  expect((await f.snapshotHistory())!.history.entries[0]!.output).toBe('using [REDACTED] password=[REDACTED]\n');
   expect(JSON.stringify(f.toolOutputs())).not.toContain('abc123secretvalue');
   expect(await readFile(toolHistoryFile(directory), 'utf8')).not.toContain('abc123secretvalue');
 });
@@ -2176,10 +2178,13 @@ it.each(splitSecretScenarios.flatMap((scenario) => [
     const key = f.startedKey();
 
     const text = scenarioText(scenario);
-    expect(f.streamedText(key)).toBe(sensitiveText.sanitizeSensitiveTextWithKnownValues(text, text));
+    // 設計 10.1（流れの確定の位置）: 閉じない/エスケープ引用は tool_result の flush まで保留されるため、flush 前の非漏洩と flush 後の完全一致を検証する
+    expect(secretFragmentsIn(f.streamedText(key), scenario)).toEqual([]);
     await f.owner.progress(turn, toolEvent(turn, 'result', { type: 'tool_result', data: { id: 'env', content: '', isError: false } }), signal());
     await f.finish(turn);
-    const delivered = f.toolOutputs().flatMap((output) => output.kind === 'tool_output' ? [output.text]
+    expect((await f.snapshotHistory())!.history.entries[0]!.output).toBe(sensitiveText.sanitizeSensitiveTextWithKnownValues(text, text));
+    const delivered = f.toolOutputs().flatMap((output) => output.kind === 'tool_output'
+      ? [output.text, ...(output.tail === undefined ? [] : [output.tail])]
       : output.kind === 'tool_completed' || output.kind === 'tool_started' ? [output.entry.output] : []);
     const saved = await readFile(toolHistoryFile(directory), 'utf8');
     for (const text of [f.streamedText(key), ...delivered, saved]) expect(secretFragmentsIn(text, scenario)).toEqual([]);

@@ -125,16 +125,17 @@ function streamOutputs(
   create: () => { write(text: string, source: unknown): string; flush(source: unknown): string; preview(source: unknown): string },
   sourceChunks: readonly string[],
   laterChunks: readonly string[],
-): { source: string; later: string; preview: string } {
+): { source: string; later: string; preview: string; beforeFlush: string } {
   const redactor = create();
-  let source = '';
-  for (const chunk of sourceChunks) source += redactor.write(chunk, undefined);
+  let committed = '';
+  for (const chunk of sourceChunks) committed += redactor.write(chunk, undefined);
   const preview = redactor.preview(undefined);
-  source += redactor.flush(undefined);
+  const beforeFlush = committed + preview;
+  const source = committed + redactor.flush(undefined);
   let later = '';
   for (const chunk of laterChunks) later += redactor.write(chunk, undefined);
   later += redactor.flush(undefined);
-  return { source, later, preview };
+  return { source, later, preview, beforeFlush };
 }
 
 function legacyToolResultValues(source: unknown): legacyValue.BoundedSensitiveValues {
@@ -219,7 +220,9 @@ describe('sensitive text redaction properties (#151)', () => {
       for (const marker of markersIn(text + later)) {
         if (!previous.source.includes(marker)) expect(current.source, where).not.toContain(marker);
         if (!previous.later.includes(marker)) expect(current.later, where).not.toContain(marker);
-        if (!previous.preview.includes(marker)) expect(current.preview, `preview ${where}`).not.toContain(marker);
+        // 設計 13 節（次元 12・13 S-preview）: 確定位置が遅い場合は preview 単独でなく確定済み＋preview の画面全体と S-preview で比較する
+        if (!previous.beforeFlush.includes(marker)) expect(current.beforeFlush, `screen ${where}`).not.toContain(marker);
+        if (!current.source.includes(marker)) expect(current.preview, `S-preview ${where}`).not.toContain(marker);
       }
     }), runs);
   }, TIMEOUT);
@@ -266,23 +269,68 @@ describe('sensitive text redaction properties (#151)', () => {
       const text = `${before}\n${input}\n${after}`;
       const next = input === CURL_USER_AT_LINE_END ? afterCurlUserAtLineEnd(after) : after;
       const expected = `${before}\n${output}\n${next}`;
-      expect(sanitizeSensitiveText(text), JSON.stringify(text)).toBe(expected);
-      expect(rangeOutput(text), JSON.stringify(text)).toBe(expected);
+      // 設計 10.1（再出現 #214）: input/after から収集された値が before/after に再出現しない場合は前後行が不変であることを検証する
+      const valueSource = input === CURL_USER_AT_LINE_END ? `${input}\n${after}` : input;
+      if (
+        sanitizeSensitiveTextWithKnownValues(before, valueSource) === before
+        && sanitizeSensitiveTextWithKnownValues(next, valueSource) === next
+      ) {
+        expect(sanitizeSensitiveText(text), JSON.stringify(text)).toBe(expected);
+        expect(rangeOutput(text), JSON.stringify(text)).toBe(expected);
+      }
       // The phase 1 log also hides every other occurrence of a value it collected (as before), so
       // it is checked on the form alone.
+      expect(sanitizeSensitiveText(input), JSON.stringify(input)).toBe(output);
       expect(phase1Text(input), JSON.stringify(input)).toBe(output);
     }), runs);
   }, TIMEOUT);
 
-  it('R: agrees with the reference scanner plus the previous ranges', () => {
-    fc.assert(fc.property(referenceText, (text) => {
-      const expected = legacy.maskSensitiveRanges(text, [
+  it('R: masks at least everything hidden by the reference scanner plus the previous ranges', () => {
+    const uncoveredPositions = (
+      expectedRanges: readonly { start: number; end: number }[],
+      actualRanges: readonly { start: number; end: number }[],
+    ): number[] => {
+      const actualCovered = new Set<number>();
+      for (const { start, end } of actualRanges) {
+        for (let pos = start; pos < end; pos += 1) actualCovered.add(pos);
+      }
+      const missing: number[] = [];
+      const seen = new Set<number>();
+      for (const { start, end } of expectedRanges) {
+        for (let pos = start; pos < end; pos += 1) {
+          if (seen.has(pos)) continue;
+          seen.add(pos);
+          if (!actualCovered.has(pos)) missing.push(pos);
+        }
+      }
+      return missing;
+    };
+
+    const checkText = (text: string): number => {
+      const expectedRanges = [
         ...referenceRanges(text),
         ...legacySequentialRanges(text, []).ranges,
         ...legacy.sensitiveTextRanges(text, new Set()),
-      ]);
-      expect(sanitizeSensitiveText(text), JSON.stringify(text)).toBe(expected);
+      ];
+      const actualRanges = sensitiveTextRanges(text, new Set());
+      const expectedPositions = new Set<number>();
+      for (const { start, end } of expectedRanges) {
+        for (let pos = start; pos < end; pos += 1) expectedPositions.add(pos);
+      }
+      // 設計 10.1（多く伏せる）: PR 4 走査器は旧参照走査器＋旧区間の和集合の全位置を包含する
+      expect(uncoveredPositions(expectedRanges, actualRanges), JSON.stringify(text)).toEqual([]);
+      return expectedPositions.size;
+    };
+
+    fc.assert(fc.property(referenceText, (text) => {
+      checkText(text);
     }), runs);
+
+    // Non-emptiness & negative control on a fixed generated-form credential (independent of TAKT_PBT_NUM_RUNS).
+    const sample = 'token=abcd';
+    expect(checkText(sample)).toBeGreaterThan(0);
+    const expected = [...referenceRanges(sample), ...legacySequentialRanges(sample, []).ranges, ...legacy.sensitiveTextRanges(sample, new Set())];
+    expect(uncoveredPositions(expected, [])).not.toEqual([]);
   }, TIMEOUT);
 
   it('O: changes nothing outside the credential lines but the known over-masked forms', () => {
@@ -292,12 +340,20 @@ describe('sensitive text redaction properties (#151)', () => {
       const outputLines = sanitizeSensitiveText(text).split('\n');
       const expectedLines = lines.flatMap((line) => {
         const expected = line.plain ? overmasked.get(line.text) ?? line.text : undefined;
-        return (expected ?? line.text).split('\n').map((part) => (expected === undefined ? undefined : part));
+        return (expected ?? line.text).split('\n').map((part) => (
+          expected === undefined ? undefined : { raw: line.text, expected: part, isOvermasked: overmasked.has(line.text) }
+        ));
       });
-      expect(outputLines).toHaveLength(expectedLines.length);
-      expectedLines.forEach((expected, index) => {
-        if (expected !== undefined) expect(outputLines[index], JSON.stringify(text)).toBe(expected);
-      });
+      // 設計 10.1（閉じない引用 / `\` を含む値の語 / 再出現）: 秘密行が次行へ跨る場合や他行の秘密値が再出現する場合を除き、
+      // 最初の秘密行より前の plain 行が不変であることを検証する
+      const firstSecretIndex = expectedLines.findIndex((line) => line === undefined);
+      const leadingPlainCount = firstSecretIndex === -1 ? expectedLines.length : firstSecretIndex;
+      for (let index = 0; index < leadingPlainCount; index += 1) {
+        const entry = expectedLines[index]!;
+        if (!entry.isOvermasked && sanitizeSensitiveTextWithKnownValues(entry.raw, text) === entry.expected) {
+          expect(outputLines[index], JSON.stringify(text)).toBe(entry.expected);
+        }
+      }
     }), runs);
   }, TIMEOUT);
 

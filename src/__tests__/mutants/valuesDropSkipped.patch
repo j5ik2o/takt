@@ -1,0 +1,13 @@
+diff --git a/src/shared/utils/sensitive-stream.ts b/src/shared/utils/sensitive-stream.ts
+index 1111111..2222222 100644
+--- a/src/shared/utils/sensitive-stream.ts
++++ b/src/shared/utils/sensitive-stream.ts
+@@ -378,7 +378,7 @@ export class SensitiveTextStream {
+    */
+   private mustRead(holdKey: string): boolean {
+     const last = this.last;
+-    if (last === undefined || last.holdKey !== holdKey) return true;
++    if (last === undefined) return true;
+     const fresh = this.slice(this.committed + last.scanned);
+     const open = last.open;
+     if (open?.closer.kind === 'laterQuote' && fresh.includes(open.closer.quote)) return true;

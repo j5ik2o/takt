@@ -7,6 +7,7 @@ import {
   type LegacyStage,
   type TrackedSensitiveValues,
 } from './sensitive-text.js';
+import { scanSensitiveText } from './sensitive-scan.js';
 
 const MAX_SENSITIVE_VALUE_NODES = 10_000;
 export const MAX_TRACKED_SENSITIVE_VALUES = 1_024;
@@ -111,15 +112,17 @@ class SensitiveValueBound implements SensitiveValueBoundView {
  * 1 つの入力の検査上限（バイト・ノード数）は走査コストのためのもので、超えた入力も
  * それまでに集めた候補を追加し、打ち切り回数を記録したうえで以後の入力の追跡は止めない。
  *
- * 値は2本の上限で持つ（#151）。`legacyBound` は変更前の実装が同じ呼び出しで集めたはずの値を、
+ * 値は3本の上限で持つ（#151、設計 5.7）。`legacyBound` は変更前の実装が同じ呼び出しで集めたはずの値を、
  * 変更前と同じ上限・順番・数えで持つ。`newBound` はそれ以外の値を、別の同じ大きさの上限で持つ。
- * 満杯は上限ごとで、満杯になった側だけが止まる。`values` は両方の和集合。
+ * `streamBound` は流れが確定で見つけた値のうち、ほかの2本に無いものを持つ。
+ * 満杯は上限ごとで、満杯になった側だけが止まる。`values` は3本の和集合。
  */
 export class BoundedSensitiveValues implements TrackedSensitiveValues {
   readonly values = new Set<string>();
-  // The bounds change only through collect, collectNewOnly and reset, which keep `values` their union.
+  // The bounds change only through collect, collectNewOnly, collectStreamOnly and reset, which keep `values` their union.
   private readonly legacySide = new SensitiveValueBound();
   private readonly newSide = new SensitiveValueBound();
+  private readonly streamSide = new SensitiveValueBound();
   private readonly keep = (value: string): void => {
     this.values.add(value);
   };
@@ -144,6 +147,11 @@ export class BoundedSensitiveValues implements TrackedSensitiveValues {
     return this.newSide;
   }
 
+  /** Values a stream found in what it committed, apart from the two bounds above (design 5.7). */
+  get streamBound(): SensitiveValueBoundView {
+    return this.streamSide;
+  }
+
   get legacyExhausted(): boolean {
     return this.legacySide.exhausted;
   }
@@ -152,47 +160,65 @@ export class BoundedSensitiveValues implements TrackedSensitiveValues {
     return this.newSide.exhausted;
   }
 
-  /** Either bound is full. For reporting only. */
-  get exhausted(): boolean {
-    return this.legacySide.exhausted || this.newSide.exhausted;
+  private get sides(): readonly SensitiveValueBound[] {
+    return [this.legacySide, this.newSide, this.streamSide];
   }
 
-  /** Either bound left a value untracked. For reporting only. */
+  /** Any bound is full. For reporting only. */
+  get exhausted(): boolean {
+    return this.sides.some((side) => side.exhausted);
+  }
+
+  /** Any bound left a value untracked. For reporting only. */
   get hasUntrackedValues(): boolean {
-    return this.legacySide.hasUntrackedValues || this.newSide.hasUntrackedValues;
+    return this.sides.some((side) => side.hasUntrackedValues);
   }
 
   get storedValueBytes(): number {
-    return this.legacySide.storedValueBytes + this.newSide.storedValueBytes;
+    return this.sides.reduce((sum, side) => sum + side.storedValueBytes, 0);
   }
 
   get skippedValueCount(): number {
-    return this.legacySide.skippedValueCount + this.newSide.skippedValueCount;
+    return this.sides.reduce((sum, side) => sum + side.skippedValueCount, 0);
   }
 
   get skippedValueBytes(): number {
-    return this.legacySide.skippedValueBytes + this.newSide.skippedValueBytes;
+    return this.sides.reduce((sum, side) => sum + side.skippedValueBytes, 0);
   }
 
   get truncatedSourceCount(): number {
-    return Math.max(this.legacySide.truncatedSourceCount, this.newSide.truncatedSourceCount);
+    return Math.max(...this.sides.map((side) => side.truncatedSourceCount));
   }
 
   collect(source: unknown): void {
-    if (source === this) return;
+    if (source === this || source === null || source === undefined || typeof source === 'boolean' || typeof source === 'number') return;
+    if (typeof source === 'object' && Object.getPrototypeOf(source) === Object.prototype) {
+      let empty = true;
+      for (const key in source) {
+        if (Object.hasOwn(source, key)) { empty = false; break; }
+      }
+      if (empty) return;
+    }
     if (source instanceof BoundedSensitiveValues) {
       // Each bound copies the same bound of the source; the either-bound marks are not copied.
       this.legacySide.copy(source.legacySide, this.keep);
       this.newSide.copy(source.newSide, this.keep, (value) => this.legacySide.values.has(value), false);
+      this.streamSide.copy(source.streamSide, this.keep, this.heldByOtherBounds, false);
       return;
     }
-    if (this.legacySide.exhausted && this.newSide.exhausted) return;
-    const collected = collectSensitiveStringValues(source, MAX_INSPECTED_BYTES_PER_SOURCE);
+    if (this.legacySide.exhausted && this.newSide.exhausted && this.streamSide.exhausted) return;
+    const scanned = this.streamSide.exhausted ? undefined : new Set<string>();
+    const collected = collectSensitiveStringValues(source, MAX_INSPECTED_BYTES_PER_SOURCE, {
+      ...(scanned === undefined ? {} : { collectScannerValues: scanned }),
+    });
     if (!this.legacySide.exhausted) {
       if (collected.truncated) this.legacySide.truncatedSourceCount += 1;
       this.legacySide.add(collected.legacyValues, this.keep);
     }
     this.addNew(collected, (value) => collected.legacyValues.has(value));
+    if (scanned !== undefined && scanned.size > 0) {
+      this.collectStreamOnly(scanned);
+    }
   }
 
   /** Tracks every value of `source` in the new bound only: values repacked from the new reading. */
@@ -200,6 +226,18 @@ export class BoundedSensitiveValues implements TrackedSensitiveValues {
     if (this.newSide.exhausted) return;
     this.addNew(collectSensitiveStringValues(source, MAX_INSPECTED_BYTES_PER_SOURCE), () => false);
   }
+
+  /**
+   * Tracks the values a stream found in a committed segment, as they were found, in the stream bound
+   * only. Values the other two bounds hold are not counted, so those bounds fill as before (design 5.7).
+   */
+  collectStreamOnly(values: Iterable<string>): void {
+    if (this.streamSide.exhausted) return;
+    this.streamSide.add([...values].filter((value) => value.length > 0), this.keep, this.heldByOtherBounds);
+  }
+
+  private readonly heldByOtherBounds = (value: string): boolean =>
+    this.legacySide.values.has(value) || this.newSide.values.has(value);
 
   private addNew(collected: SensitiveValues, fromLegacy: (value: string) => boolean): void {
     if (this.newSide.exhausted) return;
@@ -209,8 +247,7 @@ export class BoundedSensitiveValues implements TrackedSensitiveValues {
 
   reset(): void {
     this.values.clear();
-    this.legacySide.reset();
-    this.newSide.reset();
+    for (const side of this.sides) side.reset();
   }
 }
 
@@ -280,7 +317,8 @@ export function sanitizeSensitiveValueWithKnownValues(
 }
 
 export function sanitizeSensitiveTextWithKnownValues(text: string, source: unknown): string {
-  const sensitiveValues = collectSensitiveStringValues(source);
+  // The values of the source are what the new scanner and the frozen e626 read in it (design 4).
+  const sensitiveValues = collectSensitiveStringValues(source, Number.POSITIVE_INFINITY, { scanStrings: true });
   return sanitizeTextWithValues(text, trackedValues(sensitiveValues));
 }
 
@@ -372,7 +410,15 @@ function sanitizeValue(
 export function collectSensitiveStringValues(
   source: unknown,
   maxInspectedBytes = Number.POSITIVE_INFINITY,
-  { inspectPropertyNames = false }: { readonly inspectPropertyNames?: boolean } = {},
+  {
+    inspectPropertyNames = false,
+    scanStrings = false,
+    collectScannerValues,
+  }: {
+    readonly inspectPropertyNames?: boolean;
+    readonly scanStrings?: boolean;
+    readonly collectScannerValues?: Set<string>;
+  } = {},
 ): SensitiveValues {
   if (source instanceof BoundedSensitiveValues) {
     return {
@@ -412,6 +458,11 @@ export function collectSensitiveStringValues(
         addSensitiveValue(result.values, item.value, item.key);
       }
       collectTrackedEmbeddedSensitiveValues(item.value, { legacy: result.legacyValues, all: result.values });
+      if (scanStrings || collectScannerValues !== undefined) {
+        const scanned = scanSensitiveText(item.value).values;
+        if (scanStrings) for (const value of scanned) result.values.add(value);
+        if (collectScannerValues !== undefined) for (const value of scanned) collectScannerValues.add(value);
+      }
       continue;
     }
     if (item.value === null || typeof item.value !== 'object' || seen.has(item.value)) {
