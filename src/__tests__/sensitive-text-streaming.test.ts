@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { scaledMs } from '../../scripts/test-time-factor.mjs';
 import {
   createBoundedSensitiveValues, createSensitiveTextStreamRedactor, MAX_TRACKED_SENSITIVE_SINGLE_VALUE_BYTES,
   MAX_TRACKED_SENSITIVE_VALUES, MAX_TRACKED_SENSITIVE_VALUE_BYTES, sanitizeSensitiveText,
@@ -521,7 +522,7 @@ describe('sensitiveText', () => {
     const stream = new SensitiveTextStream();
     const start = performance.now();
     const commit = stream.write(`${'a'.repeat(20_000)} `, undefined);
-    expect(performance.now() - start).toBeLessThan(1_000);
+    expect(performance.now() - start).toBeLessThan(scaledMs(1_000));
     expect(commit.text.length).toBe(20_001);
   });
 
@@ -529,7 +530,7 @@ describe('sensitiveText', () => {
     const stream = new SensitiveTextStream();
     const start = performance.now();
     const commit = stream.write(`${'a '.repeat(5_001)}a`, undefined, ['a a']);
-    expect(performance.now() - start).toBeLessThan(1_000);
+    expect(performance.now() - start).toBeLessThan(scaledMs(1_000));
     expect(commit.text.length).toBeGreaterThan(0);
   });
 

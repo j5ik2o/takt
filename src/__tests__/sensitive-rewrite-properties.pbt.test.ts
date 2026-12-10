@@ -4,7 +4,7 @@ import { scaledMs } from '../../scripts/test-time-factor.mjs';
 import { setExecutionSecrets } from '../shared/utils/execution-secrets.js';
 import { scanSensitiveText } from '../shared/utils/sensitive-scan.js';
 import { createSensitiveTextStreamRedactor, type SensitiveTextCommit } from '../shared/utils/sensitive-stream.js';
-import { maskSensitiveRanges, sanitizeSensitiveText, sensitiveTextRanges } from '../shared/utils/sensitive-text.js';
+import { executionSecretRanges, executionSecretSpellings, maskSensitiveRanges, sanitizeSensitiveText, sensitiveTextRanges } from '../shared/utils/sensitive-text.js';
 import {
   MAX_TRACKED_SENSITIVE_SINGLE_VALUE_BYTES,
   MAX_TRACKED_SENSITIVE_VALUE_BYTES,
@@ -229,8 +229,8 @@ describe('S-preview (#13.previewCoversFlush and #13.previewChangesCommit)', () =
   ).map((parts) => parts.join(''));
 
   it('preview hides every character an immediate flush hides at every char boundary', () => {
-    let checkedRedactedMarkers = 0;
-    fc.assert(fc.property(headerAndKeyFragments, (text) => {
+    const checkPrefix = (text: string): number => {
+      let checked = 0;
       const live = createSensitiveTextStreamRedactor();
       const chars = [...text];
       for (let i = 0; i < chars.length; i++) {
@@ -242,13 +242,19 @@ describe('S-preview (#13.previewCoversFlush and #13.previewChangesCommit)', () =
         // After the same prefix of writes, preview must not reveal any marker flush hides.
         if (preview !== '') {
           if (flushed.includes('[REDACTED]') && /Zq\d+Zq/.test(text.slice(0, i + 1))) {
-            checkedRedactedMarkers += 1;
+            checked += 1;
           }
           expect(shownMore(preview, flushed)).toBeUndefined();
         }
       }
+      return checked;
+    };
+
+    fc.assert(fc.property(headerAndKeyFragments, (text) => {
+      checkPrefix(text);
     }), { numRuns: Math.min(NUM_RUNS, 120), seed: runs.seed });
-    expect(checkedRedactedMarkers).toBeGreaterThan(0);
+    // Non-emptiness check on a fixed marker-bearing input (independent of TAKT_PBT_NUM_RUNS).
+    expect(checkPrefix('Authorization: Bearer Zq1Zq ')).toBeGreaterThan(0);
   }, TIMEOUT);
 
   it('S-preview negative control: rejects a preview that leaks a marker flush hides', () => {
@@ -301,5 +307,48 @@ describe('S-preview (#13.previewCoversFlush and #13.previewChangesCommit)', () =
     } finally {
       setExecutionSecrets([]);
     }
+  });
+});
+
+describe('executionSecretRanges KMP equivalence and linear time', () => {
+  const indexOfReference = (text: string, secrets: readonly string[]) => {
+    if (secrets.length === 0) return [];
+    const spellings = executionSecretSpellings(secrets);
+    if (spellings.length === 0) return [];
+    if (!text.includes('[REDACTED]')) return e626Text.substringSensitiveRanges(text, spellings);
+    const markers: Array<{ start: number; end: number }> = [];
+    for (let at = text.indexOf('[REDACTED]'); at >= 0; at = text.indexOf('[REDACTED]', at + '[REDACTED]'.length)) {
+      markers.push({ start: at, end: at + '[REDACTED]'.length });
+    }
+    const ranges: Array<{ start: number; end: number }> = [];
+    for (const spelling of spellings) {
+      for (let at = text.indexOf(spelling); at >= 0; at = text.indexOf(spelling, at + 1)) {
+        const end = at + spelling.length;
+        if (!markers.some((m) => at >= m.start && end <= m.end)) ranges.push({ start: at, end });
+      }
+    }
+    return ranges;
+  };
+
+  it('matches the indexOf reference exactly across overlapping, marker-internal, boundary-crossing, and repeated-char inputs', () => {
+    const piece = fc.constantFrom('[REDACTED]', 'a', 'aa', 'aaa', '[', ']', 'D', 'D]x', 'x[R', ' ', 'b');
+    const secretPiece = fc.constantFrom('a', 'aa', 'aaa', '[', ']', 'D', 'D]x', 'x[R', 'ab');
+    const arb = fc.tuple(
+      fc.array(piece, { minLength: 1, maxLength: 16 }).map((parts) => parts.join('')),
+      fc.array(secretPiece, { minLength: 1, maxLength: 4 }),
+    );
+    fc.assert(fc.property(arb, ([text, secrets]) => {
+      expect(executionSecretRanges(text, secrets)).toEqual(indexOfReference(text, secrets));
+    }), runs);
+  }, TIMEOUT);
+
+  it('runs in linear time on repeated characters with a trailing [REDACTED] marker', () => {
+    const text = `${'a'.repeat(200_000)}[REDACTED]`;
+    const secret = 'a'.repeat(100_000);
+    const start = performance.now();
+    const ranges = executionSecretRanges(text, [secret]);
+    const elapsed = performance.now() - start;
+    expect(ranges).toHaveLength(100_001);
+    expect(elapsed).toBeLessThan(scaledMs(1_000));
   });
 });

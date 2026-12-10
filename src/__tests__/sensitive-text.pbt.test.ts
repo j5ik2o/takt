@@ -306,8 +306,7 @@ describe('sensitive text redaction properties (#151)', () => {
       return missing;
     };
 
-    let checkedPositions = 0;
-    fc.assert(fc.property(referenceText, (text) => {
+    const checkText = (text: string): number => {
       const expectedRanges = [
         ...referenceRanges(text),
         ...legacySequentialRanges(text, []).ranges,
@@ -318,14 +317,18 @@ describe('sensitive text redaction properties (#151)', () => {
       for (const { start, end } of expectedRanges) {
         for (let pos = start; pos < end; pos += 1) expectedPositions.add(pos);
       }
-      checkedPositions += expectedPositions.size;
       // 設計 10.1（多く伏せる）: PR 4 走査器は旧参照走査器＋旧区間の和集合の全位置を包含する
       expect(uncoveredPositions(expectedRanges, actualRanges), JSON.stringify(text)).toEqual([]);
-    }), runs);
-    expect(checkedPositions).toBeGreaterThan(0);
+      return expectedPositions.size;
+    };
 
-    // Negative control: dropping a range on a generated-form credential must be caught.
+    fc.assert(fc.property(referenceText, (text) => {
+      checkText(text);
+    }), runs);
+
+    // Non-emptiness & negative control on a fixed generated-form credential (independent of TAKT_PBT_NUM_RUNS).
     const sample = 'token=abcd';
+    expect(checkText(sample)).toBeGreaterThan(0);
     const expected = [...referenceRanges(sample), ...legacySequentialRanges(sample, []).ranges, ...legacy.sensitiveTextRanges(sample, new Set())];
     expect(uncoveredPositions(expected, [])).not.toEqual([]);
   }, TIMEOUT);

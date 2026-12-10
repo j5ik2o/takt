@@ -72,9 +72,23 @@ export function executionSecretRanges(text: string, secrets: readonly string[]):
   }
   const ranges: SensitiveRange[] = [];
   for (const spelling of spellings) {
-    for (let at = text.indexOf(spelling); at >= 0; at = text.indexOf(spelling, at + 1)) {
-      const end = at + spelling.length;
-      if (!isInsideMarker(markers, at, end)) ranges.push({ start: at, end });
+    const m = spelling.length;
+    const lps = new Int32Array(m);
+    for (let i = 1, len = 0; i < m; i++) {
+      while (len > 0 && spelling.charCodeAt(i) !== spelling.charCodeAt(len)) len = lps[len - 1]!;
+      if (spelling.charCodeAt(i) === spelling.charCodeAt(len)) len += 1;
+      lps[i] = len;
+    }
+    for (let i = 0, q = 0; i < text.length; i++) {
+      const ch = text.charCodeAt(i);
+      while (q > 0 && spelling.charCodeAt(q) !== ch) q = lps[q - 1]!;
+      if (spelling.charCodeAt(q) === ch) q += 1;
+      if (q === m) {
+        const start = i - m + 1;
+        const end = i + 1;
+        if (!isInsideMarker(markers, start, end)) ranges.push({ start, end });
+        q = lps[q - 1]!;
+      }
     }
   }
   return ranges;
